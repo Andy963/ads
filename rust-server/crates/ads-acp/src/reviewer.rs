@@ -1014,7 +1014,7 @@ fn extract_shell_inline_script(args: &[String]) -> Option<String> {
     let mut saw_command_flag = false;
     while index < args.len() {
         let arg = args[index].as_str();
-        if matches!(arg, "--" | "-") {
+        if matches!(arg, "--" | "-" | "+") {
             index += 1;
             break;
         }
@@ -1038,10 +1038,9 @@ fn extract_shell_inline_script(args: &[String]) -> Option<String> {
             continue;
         }
         if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
-            let is_minus = arg.starts_with('-');
             let mut extra_args = 0usize;
             for ch in arg[1..].chars() {
-                if is_minus && ch == 'c' {
+                if ch == 'c' {
                     saw_command_flag = true;
                 }
                 if matches!(ch, 'o' | 'O') {
@@ -1655,6 +1654,9 @@ fn extract_program_and_args(tokens: &[String]) -> Option<(String, &[String])> {
                 let current = tokens[index].as_str();
                 if current == "--" {
                     index += 1;
+                    if base == "env" && tokens.get(index).map(String::as_str) == Some("-") {
+                        index += 1;
+                    }
                     break;
                 }
                 if base == "env" {
@@ -1809,7 +1811,13 @@ fn extract_git_subcommand(args: &[String]) -> Option<(&str, &[String])> {
         let arg = args[index].as_str();
         if matches!(
             arg,
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+                | "--attr-source"
         ) {
             index += 2;
             continue;
@@ -1879,7 +1887,16 @@ mod tests {
         assert!(is_mutating_review_command("sh --command='git commit -m nope'").is_some());
         assert!(is_mutating_review_command("bash -c - 'rm -rf foo'").is_some());
         assert!(is_mutating_review_command("sh -c - 'rm -rf foo'").is_some());
+        assert!(is_mutating_review_command("bash -c + 'rm -rf foo'").is_some());
+        assert!(is_mutating_review_command("sh -c + 'rm -rf foo'").is_some());
+        assert!(is_mutating_review_command("bash +c 'rm -rf foo'").is_some());
+        assert!(is_mutating_review_command("bash +ec 'rm -rf foo'").is_some());
+        assert!(is_mutating_review_command("sh +c 'rm -rf foo'").is_some());
         assert!(is_mutating_review_command("env - rm -rf foo").is_some());
+        assert!(is_mutating_review_command("env -- - rm -rf foo").is_some());
+        assert!(is_mutating_review_command("env -- - FOO=1 rm -rf foo").is_some());
+        assert!(is_mutating_review_command("git --config-env a.b=PATH config user.name evil").is_some());
+        assert!(is_mutating_review_command("git --attr-source HEAD config user.name evil").is_some());
         assert!(is_mutating_review_command("env --uns PATH /bin/rm -rf foo").is_some());
         assert!(is_mutating_review_command("env --chd /tmp /bin/rm -rf foo").is_some());
         assert!(is_mutating_review_command("env --split 'rm -rf foo'").is_some());
