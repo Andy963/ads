@@ -652,6 +652,7 @@ impl RuntimeRegistry {
         let mut models = self.discovered_codex_models(&combined_existing);
         for model in &models {
             combined_existing.insert(model.id.clone());
+            combined_existing.insert(model.model_id.clone());
         }
         models.extend(self.discovered_agy_models(&combined_existing));
         models
@@ -1897,6 +1898,21 @@ impl ScheduleExecutor for RoutingPromptRunner {
             executor.execute(input).await
         })
     }
+}
+
+pub fn collect_model_collision_ids(models: &[ModelConfig]) -> HashSet<String> {
+    let mut ids = HashSet::with_capacity(models.len() * 2);
+    for model in models {
+        let id = model.id.trim();
+        if !id.is_empty() {
+            ids.insert(id.to_string());
+        }
+        let model_id = model.model_id.trim();
+        if !model_id.is_empty() {
+            ids.insert(model_id.to_string());
+        }
+    }
+    ids
 }
 
 fn agy_agent_id(account_id: &str) -> String {

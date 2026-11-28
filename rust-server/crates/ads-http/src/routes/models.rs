@@ -330,8 +330,7 @@ pub(super) async fn list_conversation_models(
         for model in &mut models {
             scope_provider_model_to_native(model);
         }
-        let existing_ids: std::collections::HashSet<String> =
-            models.iter().map(|model| model.id.clone()).collect();
+        let existing_ids = crate::runtimes::collect_model_collision_ids(&models);
         models.extend(registry.discovered_acp_models(&existing_ids));
     }
     Ok(Json(models))
