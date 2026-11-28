@@ -6089,6 +6089,7 @@ mod tests {
                 sliding_sessions: false,
                 login_max_attempts: 5,
                 login_base_lockout: std::time::Duration::from_secs(1),
+                ..AuthConfig::default()
             },
         ));
         let transport = Arc::new(RecordingTransport {
@@ -6111,8 +6112,10 @@ mod tests {
             .expect("save sub");
 
         let ws = Arc::new(WebSocketHub::new(WebSocketConfig::default()));
+        let login_semaphore = Arc::new(tokio::sync::Semaphore::new(auth.login_max_concurrency()));
         let state = AppState {
             auth,
+            login_semaphore,
             cookie_secure: crate::CookieSecureMode::Never,
             allowed_dirs: Arc::new(vec![dir.path().to_path_buf()]),
             allowed_origins: Arc::new(HashSet::new()),

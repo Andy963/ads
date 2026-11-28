@@ -16,6 +16,7 @@ use crate::ws::WebSocketHub;
 #[derive(Clone)]
 pub struct AppState {
     pub auth: Arc<AuthService>,
+    pub login_semaphore: Arc<tokio::sync::Semaphore>,
     pub cookie_secure: CookieSecureMode,
     pub allowed_dirs: Arc<Vec<PathBuf>>,
     pub allowed_origins: Arc<HashSet<String>>,

@@ -37,6 +37,12 @@ pub(super) async fn login(
 
     let auth = state.auth.clone();
     let metadata = request_metadata(&headers);
+    if let Some(retry_after) = auth.check_login_locked(&request, &metadata) {
+        return locked_response(retry_after);
+    }
+    let Ok(_login_permit) = state.login_semaphore.acquire().await else {
+        return ApiError::internal().into_response();
+    };
     let result = run_auth(move || auth.login(&request, &metadata)).await;
 
     match result {
@@ -46,23 +52,25 @@ pub(super) async fn login(
             json_with_cookie(StatusCode::OK, LoginResponse { success: true }, cookie)
         }
         Ok(LoginOutcome::Unauthorized) => ApiError::unauthorized().into_response(),
-        Ok(LoginOutcome::Locked { retry_after }) => {
-            let retry_after = retry_after.as_millis().div_ceil(1000).to_string();
-            let mut response = ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many login attempts. Please try again later.",
-            )
-            .into_response();
-            if let Ok(value) = HeaderValue::from_str(&retry_after) {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
-            }
-            response
-        }
+        Ok(LoginOutcome::Locked { retry_after }) => locked_response(retry_after),
         Ok(LoginOutcome::InvalidPayload) => {
             ApiError::bad_request("Invalid payload").into_response()
         }
         Err(error) => error.into_response(),
     }
+}
+
+fn locked_response(retry_after: std::time::Duration) -> Response {
+    let retry_after = retry_after.as_millis().div_ceil(1000).to_string();
+    let mut response = ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many login attempts. Please try again later.",
+    )
+    .into_response();
+    if let Ok(value) = HeaderValue::from_str(&retry_after) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 pub(super) async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {

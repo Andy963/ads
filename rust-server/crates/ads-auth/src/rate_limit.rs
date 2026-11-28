@@ -14,6 +14,7 @@ pub struct LockState {
 #[derive(Debug)]
 struct AttemptRecord {
     failures: u32,
+    in_flight: u32,
     lock_level: u32,
     locked_until: Option<Instant>,
 }
@@ -38,6 +39,15 @@ impl LoginRateLimiter {
         }
     }
 
+    fn lockout_duration_for_level(
+        base_lockout: Duration,
+        max_lockout: Duration,
+        lock_level: u32,
+    ) -> Duration {
+        let multiplier = 1_u32 << lock_level.min(20);
+        base_lockout.saturating_mul(multiplier).min(max_lockout)
+    }
+
     pub fn check(&self, keys: &[String]) -> LockState {
         let now = Instant::now();
         let retry_after = keys
@@ -52,6 +62,135 @@ impl LoginRateLimiter {
         LockState {
             locked: !retry_after.is_zero(),
             retry_after,
+        }
+    }
+
+    /// Atomically checks lockout state and reserves an in-flight attempt slot
+    /// before entering expensive password verification so concurrent bursts
+    /// cannot bypass `max_attempts`.
+    pub fn try_reserve(&mut self, keys: &[String]) -> LockState {
+        let now = Instant::now();
+        let existing_lock = self.check(keys);
+        if existing_lock.locked {
+            return existing_lock;
+        }
+
+        let mut saturated_retry: Option<Duration> = None;
+        for key in keys {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(record) = self.records.get_mut(key) {
+                if record
+                    .locked_until
+                    .is_some_and(|locked_until| locked_until <= now)
+                {
+                    record.locked_until = None;
+                }
+                if record.failures.saturating_add(record.in_flight) >= self.max_attempts {
+                    let retry = Self::lockout_duration_for_level(
+                        self.base_lockout,
+                        self.max_lockout,
+                        record.lock_level,
+                    );
+                    saturated_retry = Some(
+                        saturated_retry
+                            .map_or(retry, |current| current.max(retry)),
+                    );
+                }
+            }
+        }
+        if let Some(retry_after) = saturated_retry {
+            return LockState {
+                locked: true,
+                retry_after,
+            };
+        }
+
+        self.prune_if_needed(now);
+        for key in keys {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let record = self
+                .records
+                .entry(key.to_string())
+                .or_insert(AttemptRecord {
+                    failures: 0,
+                    in_flight: 0,
+                    lock_level: 0,
+                    locked_until: None,
+                });
+            record.in_flight = record.in_flight.saturating_add(1);
+        }
+
+        LockState {
+            locked: false,
+            retry_after: Duration::ZERO,
+        }
+    }
+
+    pub fn complete_failure(&mut self, keys: &[String]) {
+        self.decrement_in_flight(keys);
+        self.record_failure(keys);
+    }
+
+    pub fn complete_success(&mut self, keys: &[String]) {
+        for key in keys {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let remove = if let Some(record) = self.records.get_mut(key) {
+                record.in_flight = record.in_flight.saturating_sub(1);
+                record.failures = 0;
+                record.lock_level = 0;
+                record.locked_until = None;
+                record.in_flight == 0
+            } else {
+                false
+            };
+            if remove {
+                self.records.remove(key);
+            }
+        }
+    }
+
+    pub fn release_reservation(&mut self, keys: &[String]) {
+        let now = Instant::now();
+        for key in keys {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let remove = if let Some(record) = self.records.get_mut(key) {
+                record.in_flight = record.in_flight.saturating_sub(1);
+                record.in_flight == 0
+                    && record.failures == 0
+                    && record.lock_level == 0
+                    && !record
+                        .locked_until
+                        .is_some_and(|locked_until| locked_until > now)
+            } else {
+                false
+            };
+            if remove {
+                self.records.remove(key);
+            }
+        }
+    }
+
+    fn decrement_in_flight(&mut self, keys: &[String]) {
+        for key in keys {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(record) = self.records.get_mut(key) {
+                record.in_flight = record.in_flight.saturating_sub(1);
+            }
         }
     }
 
@@ -70,6 +209,7 @@ impl LoginRateLimiter {
                 .entry(key.to_string())
                 .or_insert(AttemptRecord {
                     failures: 0,
+                    in_flight: 0,
                     lock_level: 0,
                     locked_until: None,
                 });
@@ -82,11 +222,11 @@ impl LoginRateLimiter {
 
             record.failures += 1;
             if record.failures >= self.max_attempts {
-                let multiplier = 1_u32 << record.lock_level.min(20);
-                let duration = self
-                    .base_lockout
-                    .saturating_mul(multiplier)
-                    .min(self.max_lockout);
+                let duration = Self::lockout_duration_for_level(
+                    self.base_lockout,
+                    self.max_lockout,
+                    record.lock_level,
+                );
                 record.locked_until = now.checked_add(duration);
                 record.lock_level += 1;
                 record.failures = 0;
@@ -105,9 +245,10 @@ impl LoginRateLimiter {
             return;
         }
         self.records.retain(|_, record| {
-            record
-                .locked_until
-                .is_some_and(|locked_until| locked_until > now)
+            record.in_flight > 0
+                || record
+                    .locked_until
+                    .is_some_and(|locked_until| locked_until > now)
         });
     }
 }

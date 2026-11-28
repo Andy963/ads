@@ -32,13 +32,14 @@ ADS 会在启动时从当前工作目录向上查找 `.env` 文件，并自动�
 | `ADS_WEB_WS_OUTBOUND_QUEUE_CAPACITY` | `256` | 每个 WebSocket 物理连接的出站有界队列容量，写满后触发限流关闭（close code `4429`） |
 | `ADS_WEB_ALLOWED_ORIGINS` | 未设置 | 跨域与 WebSocket 握手白名单，未设置仅放行同源与 localhost |
 | `ADS_WEB_SESSION_TTL_SECONDS` | `604800` (7天) | 登录状态认证 Cookie 的有效期 |
-| `ADS_WEB_SESSION_PEPPER` | 空 | 密码与 Session Token 哈希增强混淆盐值 |
+| `ADS_WEB_SESSION_PEPPER` | 必填（Web 服务启动） | 仅用于 Web Session Token 哈希的混淆密钥（不影响用户密码的 `scrypt` 哈希）；启动 Web 服务时未设置或为空白将直接报错退出，`init-admin` / `reset-admin` 管理命令不要求该变量。首次启用或修改该值会使所有既有 Session 失效并要求重新登录（见 [ADR 0079](adr/0079-harden-web-auth-boundary-and-require-session-pepper.md)） |
 | `ADS_WEB_COOKIE_SECURE` | `auto` | 认证 Cookie 的 Secure 属性 (`auto` / `true` / `false`) |
 | `ADS_WEB_PUSH_PUBLIC_KEY` | 未设置 | Web Push 的 VAPID 公钥；仅在服务端完成配置后返回给已登录客户端 |
 | `ADS_WEB_PUSH_PRIVATE_KEY` | 未设置 | Web Push 的 VAPID 私钥，只能保存在服务端环境中 |
 | `ADS_WEB_PUSH_SUBJECT` | 未设置 | VAPID 联系 URI，例如 `mailto:admin@example.com` |
-| `ADS_WEB_LOGIN_MAX_ATTEMPTS` | `5` | 触发 IP 锁定的连续密码错误阈值 |
+| `ADS_WEB_LOGIN_MAX_ATTEMPTS` | `5` | 触发 IP/用户名锁定的连续密码错误阈值（并发登录在校验前会预占尝试额度） |
 | `ADS_WEB_LOGIN_LOCKOUT_MS` | `300000` (5分钟) | 触发锁定后的基础冷却时长 |
+| `ADS_WEB_LOGIN_MAX_CONCURRENCY` | `4` | 登录密码 `scrypt` 校验（单次约 16 MiB 工作集）的最大应用层并发数（最小 `1`），用于防止突发请求耗尽内存或 Tokio 阻塞线程池 |
 | `ADS_WEB_SESSION_SLIDING` | `false` | 是否开启滑动刷新 Session 有效期 |
 | `ADS_ADVISOR_CODEX_MODEL` | 未设置 | Advisor Lane 专用的 Codex 模型覆盖（旧名 `ADS_PLANNER_CODEX_MODEL` 仍兼容，已弃用） |
 | `ADS_ADVISOR_SANDBOX_MODE` | `danger-full-access` | Codex/Advisor Lane 沙箱权限覆盖；用于需要调用 GitHub CLI 的场景。非法值安全回退为 `workspace-write`（旧名 `ADS_PLANNER_SANDBOX_MODE` 仍兼容，已弃用）；不影响 Native Runtime 的直接宿主机执行语义 |

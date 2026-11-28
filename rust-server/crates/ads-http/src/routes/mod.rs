@@ -160,8 +160,10 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
     if let Some(registry) = config.runtime_registry.as_ref() {
         registry.attach_ws_hub(Arc::clone(&ws));
     }
+    let login_semaphore = Arc::new(tokio::sync::Semaphore::new(auth.login_max_concurrency()));
     let mut state = AppState {
         auth,
+        login_semaphore,
         cookie_secure: config.cookie_secure,
         allowed_dirs: Arc::new(config.allowed_dirs),
         allowed_origins: Arc::new(config.allowed_origins),

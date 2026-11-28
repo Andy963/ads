@@ -31,6 +31,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
+    let auth_config = match AuthConfig::from_env_for_server() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("[ads-rust] configuration error: {error}");
+            std::process::exit(1);
+        }
+    };
+
     let host = std::env::var("ADS_WEB_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port = std::env::var("ADS_WEB_PORT")
         .ok()
@@ -86,7 +94,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schedule_executor: Arc<dyn ScheduleExecutor> = routing_runner;
 
     let schedule_compiler = Arc::new(NativeScheduleCompiler::new(model_resolver));
-    let auth = Arc::new(AuthService::new(state_db, AuthConfig::from_env()));
+    let auth = Arc::new(AuthService::new(state_db, auth_config));
     let allowed_dirs_raw = std::env::var("ALLOWED_DIRS").ok();
     let allowed_dirs = resolve_allowed_dirs(allowed_dirs_raw.as_deref(), &fallback_allowed_dir);
     let allowed_origins =
