@@ -3110,3 +3110,243 @@ for raw in sys.stdin:
     probe_handle.await.expect("probe join");
     registry.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn conversation_models_and_role_profiles_unify_acp_collision_ids_with_native_db_models() {
+    let fixture = setup_reviewer_routing_fixture().await;
+
+    // Create a Native provider and two DB models whose upstream `modelId` values collide with
+    // discovered Codex (`gpt-4.1`) and Agy (`gemini-2.5-pro`) ACP models.
+    let (status, provider) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-providers",
+        &fixture.cookie,
+        Some(json!({
+            "name": "CollisionNativeProvider",
+            "baseUrl": "https://api.example.com/v1",
+            "wireApi": "responses",
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{provider}");
+    let provider_id = provider["id"].as_str().expect("provider id").to_string();
+
+    let (status, native_codex_collision) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-configs",
+        &fixture.cookie,
+        Some(json!({
+            "modelId": "gpt-4.1",
+            "displayName": "GPT-4.1 Native DB",
+            "provider": "CollisionNativeProvider",
+            "providerId": provider_id,
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{native_codex_collision}");
+    let native_gpt41_id = native_codex_collision["id"]
+        .as_str()
+        .expect("native gpt-4.1 id")
+        .to_string();
+    assert!(native_gpt41_id.starts_with("model-"));
+
+    let (status, native_agy_collision) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-configs",
+        &fixture.cookie,
+        Some(json!({
+            "modelId": "gemini-2.5-pro",
+            "displayName": "Gemini 2.5 Pro Native DB",
+            "provider": "CollisionNativeProvider",
+            "providerId": provider_id,
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{native_agy_collision}");
+    let native_gemini_id = native_agy_collision["id"]
+        .as_str()
+        .expect("native gemini id")
+        .to_string();
+    assert!(native_gemini_id.starts_with("model-"));
+
+    // Enable both colliding Native models in the conversation service.
+    let (status, _) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/model-services/conversation",
+        &fixture.cookie,
+        Some(json!({
+            "modelIds": [native_gpt41_id, native_gemini_id],
+            "defaultModelId": native_gpt41_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 1. GET /api/models MUST emit distinct, unambiguous IDs for Native DB vs Codex/Agy ACP.
+    let (status, models_body) =
+        authed_request(&fixture.app, "GET", "/api/models", &fixture.cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{models_body}");
+    let models = models_body.as_array().expect("models array");
+
+    let native_gpt41 = models
+        .iter()
+        .find(|m| m["id"] == native_gpt41_id)
+        .expect("native gpt-4.1 entry");
+    assert_eq!(native_gpt41["modelId"], json!("gpt-4.1"));
+    assert_eq!(native_gpt41["configJson"]["runtime"], json!(NATIVE_AGENT_ID));
+
+    let codex_gpt41 = models
+        .iter()
+        .find(|m| m["provider"] == "codex" && m["modelId"] == "gpt-4.1")
+        .expect("codex gpt-4.1 entry");
+    assert_eq!(
+        codex_gpt41["id"],
+        json!("codex:gpt-4.1"),
+        "GET /api/models must prefix colliding Codex ACP model ID: {codex_gpt41}"
+    );
+
+    let native_gemini = models
+        .iter()
+        .find(|m| m["id"] == native_gemini_id)
+        .expect("native gemini entry");
+    assert_eq!(native_gemini["modelId"], json!("gemini-2.5-pro"));
+    assert_eq!(native_gemini["configJson"]["runtime"], json!(NATIVE_AGENT_ID));
+
+    let agy_gemini = models
+        .iter()
+        .find(|m| m["provider"] == "antigravity" && m["modelId"] == "gemini-2.5-pro")
+        .expect("agy gemini entry");
+    assert_eq!(
+        agy_gemini["id"],
+        json!("agy:gemini-2.5-pro"),
+        "GET /api/models must prefix colliding Agy ACP model ID: {agy_gemini}"
+    );
+
+    // Non-colliding ACP model stays unprefixed.
+    let codex_primary = models
+        .iter()
+        .find(|m| m["provider"] == "codex" && m["modelId"] == "gpt-5.3-codex")
+        .expect("non-colliding codex model");
+    assert_eq!(codex_primary["id"], json!("gpt-5.3-codex"));
+
+    // 2. Saving each ACP model identifier returned by GET /api/models via PUT /api/role-profiles/:id
+    //    MUST persist the ACP model ID rather than resolving to the colliding Native DB model_configs.id.
+    let codex_selected_id = codex_gpt41["id"].as_str().expect("codex id");
+    let (status, updated_codex) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-reviewer",
+        &fixture.cookie,
+        Some(json!({ "model_id": codex_selected_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_codex}");
+    assert_eq!(updated_codex["model_id"], json!("codex:gpt-4.1"));
+    assert_ne!(updated_codex["model_id"], json!(native_gpt41_id));
+
+    let agy_selected_id = agy_gemini["id"].as_str().expect("agy id");
+    let (status, updated_agy) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-reviewer",
+        &fixture.cookie,
+        Some(json!({ "model_id": agy_selected_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_agy}");
+    assert_eq!(updated_agy["model_id"], json!("agy:gemini-2.5-pro"));
+    assert_ne!(updated_agy["model_id"], json!(native_gemini_id));
+
+    // 3. Selecting the Native DB model's ID still resolves cleanly to the Native DB model.
+    let (status, updated_native) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-reviewer",
+        &fixture.cookie,
+        Some(json!({ "model_id": native_gpt41_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_native}");
+    assert_eq!(updated_native["model_id"], json!(native_gpt41_id));
+
+    // 4. When two Native DB models share `gpt-4.1`, bare `gpt-4.1` is rejected as ambiguous
+    //    rather than silently binding to Codex, while `codex:gpt-4.1` resolves unambiguously.
+    let (status, provider_two) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-providers",
+        &fixture.cookie,
+        Some(json!({
+            "name": "SecondNativeProvider",
+            "baseUrl": "https://api2.example.com/v1",
+            "wireApi": "responses",
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{provider_two}");
+    let provider_two_id = provider_two["id"].as_str().expect("provider 2 id").to_string();
+    let (status, native_gpt41_second) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-configs",
+        &fixture.cookie,
+        Some(json!({
+            "modelId": "gpt-4.1",
+            "displayName": "GPT-4.1 Native DB #2",
+            "provider": "SecondNativeProvider",
+            "providerId": provider_two_id,
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{native_gpt41_second}");
+    let native_gpt41_second_id = native_gpt41_second["id"]
+        .as_str()
+        .expect("second id")
+        .to_string();
+    let (status, _) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/model-services/conversation",
+        &fixture.cookie,
+        Some(json!({
+            "modelIds": [native_gpt41_id, native_gpt41_second_id, native_gemini_id],
+            "defaultModelId": native_gpt41_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, ambiguous_err) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-reviewer",
+        &fixture.cookie,
+        Some(json!({ "model_id": "gpt-4.1" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "ambiguous bare model_id should fail instead of hijacking to ACP: {ambiguous_err}"
+    );
+
+    let (status, prefixed_codex_again) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-reviewer",
+        &fixture.cookie,
+        Some(json!({ "model_id": "codex:gpt-4.1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{prefixed_codex_again}");
+    assert_eq!(prefixed_codex_again["model_id"], json!("codex:gpt-4.1"));
+}

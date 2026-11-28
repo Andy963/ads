@@ -31,46 +31,64 @@ pub(super) async fn list(
     Ok(Json(profiles))
 }
 
+fn resolve_discovered_acp_model(
+    connection: &rusqlite::Connection,
+    registry: &crate::runtimes::RuntimeRegistry,
+    trimmed: &str,
+) -> Result<Option<String>, ads_state::StateError> {
+    let existing = ads_state::list_service_models(connection, ads_state::CONVERSATION_SERVICE)?;
+    let existing_ids = crate::runtimes::collect_model_collision_ids(&existing);
+    let discovered = registry.discovered_acp_models(&existing_ids);
+    if let Some(exact) = discovered.iter().find(|model| model.id == trimmed) {
+        return Ok(Some(exact.id.clone()));
+    }
+    let mut by_model_id = discovered.iter().filter(|model| {
+        if model.model_id == trimmed && !existing_ids.contains(trimmed) {
+            return true;
+        }
+        let runtime = model
+            .config_json
+            .as_ref()
+            .and_then(|cfg| cfg.get("runtime"))
+            .and_then(serde_json::Value::as_str);
+        runtime.is_some_and(|rt| trimmed == format!("{rt}:{}", model.model_id))
+    });
+    if let Some(first) = by_model_id.next()
+        && by_model_id.next().is_none()
+    {
+        return Ok(Some(first.id.clone()));
+    }
+    Ok(None)
+}
+
 fn resolve_role_profile_model(
     connection: &rusqlite::Connection,
     registry: Option<&crate::runtimes::RuntimeRegistry>,
     reference: &str,
 ) -> Result<String, ads_state::StateError> {
     let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return resolve_conversation_model(connection, trimmed).map(|model| model.id);
+    }
+
+    // Explicit ACP runtime prefixes (`codex:<model>`, `agy:<model>`) must resolve
+    // against discovered ACP models before DB `model_id` fallback so a Native DB row
+    // can never shadow an explicitly selected ACP model.
+    if (trimmed.starts_with("codex:") || trimmed.starts_with("agy:"))
+        && let Some(registry) = registry
+        && let Some(acp_id) = resolve_discovered_acp_model(connection, registry, trimmed)?
+    {
+        return Ok(acp_id);
+    }
+
     match resolve_conversation_model(connection, trimmed) {
         Ok(model) => Ok(model.id),
         Err(db_err) => {
-            if trimmed.is_empty() {
-                return Err(db_err);
-            }
             let Some(registry) = registry else {
                 return Err(db_err);
             };
-            let existing =
-                ads_state::list_service_models(connection, ads_state::CONVERSATION_SERVICE)?;
-            let mut existing_ids = std::collections::HashSet::with_capacity(existing.len());
-            for model in &existing {
-                existing_ids.insert(model.model_id.clone());
-            }
-            let discovered = registry.discovered_acp_models(&existing_ids);
-            if let Some(exact) = discovered.iter().find(|model| model.id == trimmed) {
-                return Ok(exact.id.clone());
-            }
-            let mut by_model_id = discovered.iter().filter(|model| {
-                if model.model_id == trimmed {
-                    return true;
-                }
-                let runtime = model
-                    .config_json
-                    .as_ref()
-                    .and_then(|cfg| cfg.get("runtime"))
-                    .and_then(serde_json::Value::as_str);
-                runtime.is_some_and(|rt| trimmed == format!("{rt}:{}", model.model_id))
-            });
-            if let Some(first) = by_model_id.next()
-                && by_model_id.next().is_none()
-            {
-                return Ok(first.id.clone());
+            if let Some(acp_id) = resolve_discovered_acp_model(connection, registry, trimmed)? {
+                return Ok(acp_id);
             }
             Err(db_err)
         }
