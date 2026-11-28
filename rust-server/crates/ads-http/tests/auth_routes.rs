@@ -32,6 +32,7 @@ fn test_app(login_max_attempts: u32) -> (Router, TempDir) {
             sliding_sessions: false,
             login_max_attempts,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = directory.path().join("workspace");
@@ -207,4 +208,187 @@ async fn locks_repeated_login_failures() {
     let locked = login(&app, "wrong").await;
     assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(locked.headers().get(header::RETRY_AFTER).is_some());
+}
+
+#[tokio::test]
+async fn missing_disabled_and_wrong_password_return_identical_unauthorized_status_and_body() {
+    let directory = tempdir();
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("admin user");
+    insert_user(
+        &db,
+        "user-2",
+        "disabled",
+        &hash_password_scrypt("disabled-secret"),
+        1_700_000_000,
+    )
+    .expect("disabled user");
+    {
+        let conn = db.connect().expect("conn");
+        conn.execute(
+            "UPDATE web_users SET disabled_at = 1700000005 WHERE id = 'user-2'",
+            [],
+        )
+        .expect("disable user");
+    }
+
+    let auth = Arc::new(AuthService::new(
+        db,
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 20,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces db"));
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![],
+        HashSet::new(),
+        workspace_db,
+        workspace,
+    )
+    .with_workspace_state_dir(directory.path().join("state"));
+    let app = build_router(auth, config);
+
+    let attempt = |username: &str, password: &str| {
+        let app = app.clone();
+        let body = json!({ "username": username, "password": password }).to_string();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/login")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .expect("login request"),
+                )
+                .await
+                .expect("login response");
+            let status = response.status();
+            let json = response_json(response).await;
+            (status, json)
+        }
+    };
+
+    let (wrong_status, wrong_body) = attempt("admin", "wrong").await;
+    let (missing_status, missing_body) = attempt("no-such-user", "secret").await;
+    let (disabled_status, disabled_body) = attempt("disabled", "disabled-secret").await;
+
+    assert_eq!(wrong_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(missing_status, wrong_status);
+    assert_eq!(disabled_status, wrong_status);
+    assert_eq!(missing_body, wrong_body);
+    assert_eq!(disabled_body, wrong_body);
+}
+
+#[tokio::test]
+async fn simultaneous_http_login_burst_passing_rate_limit_never_exceeds_scrypt_concurrency_limit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let directory = tempdir();
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let active_h = Arc::clone(&active);
+    let peak_h = Arc::clone(&peak);
+    let calls_h = Arc::clone(&calls);
+
+    let max_concurrency = 2usize;
+    let auth = Arc::new(
+        AuthService::new(
+            db,
+            AuthConfig {
+                session_ttl_seconds: 3_600,
+                session_pepper: "test-pepper".to_string(),
+                sliding_sessions: false,
+                login_max_attempts: 20,
+                login_base_lockout: Duration::from_secs(1),
+                login_max_concurrency: max_concurrency,
+            },
+        )
+        .with_password_verifier(Arc::new(move |_password, _stored| {
+            let current = active_h.fetch_add(1, Ordering::AcqRel) + 1;
+            calls_h.fetch_add(1, Ordering::AcqRel);
+            peak_h.fetch_max(current, Ordering::AcqRel);
+            std::thread::sleep(Duration::from_millis(45));
+            active_h.fetch_sub(1, Ordering::AcqRel);
+            false
+        })),
+    );
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces db"));
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![],
+        HashSet::new(),
+        workspace_db,
+        workspace,
+    )
+    .with_workspace_state_dir(directory.path().join("state"));
+    let app = build_router(auth, config);
+
+    let burst = 8usize;
+    let mut futures = Vec::with_capacity(burst);
+    for idx in 0..burst {
+        let app = app.clone();
+        futures.push(async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "username": format!("burst-user-{idx}"),
+                            "password": "wrong"
+                        })
+                        .to_string(),
+                    ))
+                    .expect("login request"),
+            )
+            .await
+            .expect("login response")
+        });
+    }
+
+    let responses = futures_util::future::join_all(futures).await;
+    for response in responses {
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    assert_eq!(calls.load(Ordering::Acquire), burst);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+    let observed_peak = peak.load(Ordering::Acquire);
+    assert!(
+        observed_peak <= max_concurrency,
+        "observed peak HTTP login concurrency {observed_peak} exceeded cap {max_concurrency}"
+    );
+    assert_eq!(observed_peak, max_concurrency);
 }

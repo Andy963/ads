@@ -11,6 +11,12 @@ const SCRYPT_P: u32 = 1;
 const SCRYPT_OUTPUT_LEN: usize = 32;
 const SCRYPT_SALT_LEN: usize = 16;
 
+/// Deterministic dummy scrypt hash using the exact production parameters
+/// (`N=16384, r=8, p=1`, 16-byte salt, 32-byte digest). Used to perform
+/// equivalent scrypt work for missing or disabled users without leaking
+/// account existence or status via login response timing.
+pub const DUMMY_SCRYPT_HASH: &str = "scrypt$N=16384$r=8$p=1$salt=AAAAAAAAAAAAAAAAAAAAAA$hash=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
 struct ParsedScrypt {
     log_n: u8,
     r: u32,
@@ -120,5 +126,17 @@ mod tests {
     fn scrypt_encoding_uses_node_compatible_n_value() {
         let encoded = hash_password_scrypt("password");
         assert!(encoded.starts_with("scrypt$N=16384$r=8$p=1$salt="));
+    }
+
+    #[test]
+    fn dummy_scrypt_hash_uses_valid_production_parameters() {
+        let parsed = super::parse_scrypt_hash(super::DUMMY_SCRYPT_HASH)
+            .expect("dummy scrypt hash must parse");
+        assert_eq!(parsed.log_n, super::SCRYPT_LOG_N);
+        assert_eq!(parsed.r, super::SCRYPT_R);
+        assert_eq!(parsed.p, super::SCRYPT_P);
+        assert_eq!(parsed.salt.len(), super::SCRYPT_SALT_LEN);
+        assert_eq!(parsed.hash.len(), super::SCRYPT_OUTPUT_LEN);
+        assert!(!verify_password_scrypt("any-password", super::DUMMY_SCRYPT_HASH));
     }
 }

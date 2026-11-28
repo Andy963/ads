@@ -87,4 +87,5 @@
 - 0076 - [ADR 0076: Unified Bounded Transient Retry Policy for Native and ACP Runtimes](0076-unified-bounded-transient-retry-for-native-and-acp.md)
 - 0077 - [ADR 0077: Activity-Aware Liveness Watchdogs and Resilient Transport Timeouts Across Native and ACP Runtimes](0077-activity-aware-liveness-and-resilient-timeouts.md)
 - 0078 - [ADR 0078: Host-Owned `review_action` Agent Handoff for ACP Runtimes and User-Initiated Actions Turns](0078-host-owned-review-action-handoff-for-acp.md)
+- 0079 - [ADR 0079: Harden Web Authentication Boundary and Require Non-Empty Session Pepper](0079-harden-web-auth-boundary-and-require-session-pepper.md)
 <!-- ADS:ADR_INDEX_END -->

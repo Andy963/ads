@@ -295,6 +295,7 @@ fn build_runtime_fixture() -> TestRuntimeFixture {
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = dir.path().join("workspace");
@@ -1534,6 +1535,7 @@ async fn setup_reviewer_routing_fixture() -> ReviewerRoutingFixture {
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = dir.path().join("workspace");
@@ -1971,6 +1973,7 @@ async fn codex_acp_probing_three_way_runtime_switching_and_persistent_auth_reuse
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = dir.path().join("workspace");
@@ -2884,6 +2887,7 @@ async fn role_profile_update_awaits_initial_probe_for_acp_model_and_skips_for_no
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = dir.path().join("workspace");
