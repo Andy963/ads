@@ -2861,3 +2861,252 @@ for line in sys.stdin:
 
     registry.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn role_profile_update_awaits_initial_probe_for_acp_model_and_skips_for_non_model_patch() {
+    let dir = TempDir::new().expect("temp dir");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let db = StateDb::open(state_dir.join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+        },
+    ));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
+
+    let started_file = dir.path().join("probe_started.flag");
+    let started_escaped = started_file.to_string_lossy().replace('\\', "\\\\");
+    let gate_file = dir.path().join("release_probe.flag");
+    let gate_escaped = gate_file.to_string_lossy().replace('\\', "\\\\");
+    let mock_agy = dir.path().join("gated-mock-agy.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+STARTED = "{started_escaped}"
+GATE = "{gate_escaped}"
+
+if "--version" in sys.argv[1:]:
+    print("1.5.18")
+    sys.exit(0)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        with open(STARTED, "w", encoding="utf-8") as fh:
+            fh.write("started")
+        deadline = time.monotonic() + 15.0
+        while not os.path.exists(GATE) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "antigravity", "version": "1.5.18"}},
+                "agentCapabilities": {{}},
+                "authMethods": []
+            }}
+        }})
+    elif method == "session/new":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "agy-gated-1",
+                "configOptions": [
+                    {{
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "gemini-2.5-pro",
+                        "options": [
+                            {{"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}}
+                        ]
+                    }}
+                ]
+            }}
+        }})
+    elif req_id is not None:
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+"#
+    );
+    fs::write(&mock_agy, script).expect("write gated mock agy");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&mock_agy).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_agy, perms).expect("chmod");
+    }
+
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    reg_cfg.codex_acp_binary = dir.path().join("missing-codex").to_string_lossy().to_string();
+    reg_cfg.agy_binary = mock_agy.to_string_lossy().to_string();
+    reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+    let registry = RuntimeRegistry::new(reg_cfg);
+
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![],
+        HashSet::new(),
+        workspace_db,
+        workspace,
+    )
+    .with_workspace_state_dir(state_dir)
+    .with_runtime_registry(Arc::clone(&registry));
+    let app = build_router(auth, config);
+
+    // Log in before starting the gated probe.
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "admin", "password": "secret"}).to_string(),
+                ))
+                .expect("login req"),
+        )
+        .await
+        .expect("login resp");
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let cookie = login_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("set-cookie")
+        .to_str()
+        .expect("cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_string();
+
+    // Launch startup probe in the background and wait until it is actively blocked on `gate_file`.
+    let probe_handle = registry.spawn_startup_probe();
+    let wait_started = tokio::time::timeout(Duration::from_secs(5), async {
+        while !started_file.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        wait_started.is_ok(),
+        "startup probe did not reach gated mock agy binary in time"
+    );
+
+    // 1. Non-model role profile update MUST NOT block on RuntimeRegistry::ensure_probed().
+    let non_model_resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        app.clone().oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/role-profiles/profile-default-reviewer")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Fast Reviewer",
+                        "reasoning_effort": "high"
+                    })
+                    .to_string(),
+                ))
+                .expect("non-model update req"),
+        ),
+    )
+    .await
+    .expect("non-model role profile update must not block on startup probe")
+    .expect("non-model update response");
+    assert_eq!(non_model_resp.status(), StatusCode::OK);
+    assert!(
+        !probe_handle.is_finished() && !gate_file.exists(),
+        "non-model update must complete while startup probe is still blocked"
+    );
+    let non_model_body: Value = serde_json::from_slice(
+        &non_model_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes(),
+    )
+    .expect("json");
+    assert_eq!(non_model_body["name"], json!("Fast Reviewer"));
+    assert_eq!(non_model_body["reasoning_effort"], json!("high"));
+
+    // 2. Updating `model_id` to an ACP model MUST await initial probing and resolve cleanly.
+    let gate_for_release = gate_file.clone();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        fs::write(&gate_for_release, "go").expect("write gate file");
+    });
+
+    let model_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/role-profiles/profile-default-reviewer")
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model_id": "gemini-2.5-pro"
+                    })
+                    .to_string(),
+                ))
+                .expect("model update req"),
+        )
+        .await
+        .expect("model update response");
+    let model_status = model_resp.status();
+    let model_body: Value = serde_json::from_slice(
+        &model_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes(),
+    )
+    .expect("json");
+    assert_eq!(
+        model_status,
+        StatusCode::OK,
+        "ACP model update should succeed after awaiting initial probe: {model_body}"
+    );
+    assert_eq!(model_body["model_id"], json!("gemini-2.5-pro"));
+    assert_eq!(model_body["name"], json!("Fast Reviewer"));
+
+    releaser.await.expect("releaser join");
+    probe_handle.await.expect("probe join");
+    registry.shutdown_all().await;
+}
