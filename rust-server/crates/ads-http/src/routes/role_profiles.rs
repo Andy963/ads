@@ -97,6 +97,11 @@ pub(super) async fn update(
 
     let db = state.auth.db().clone();
     let registry = state.runtime_registry.clone();
+    if patch.model_id.is_some()
+        && let Some(registry) = registry.as_ref()
+    {
+        registry.ensure_probed().await;
+    }
     let result = tokio::task::spawn_blocking(move || {
         let mut connection = db.connect().map_err(ProfileRouteError::State)?;
         initialize_model_services(&connection).map_err(ProfileRouteError::State)?;
