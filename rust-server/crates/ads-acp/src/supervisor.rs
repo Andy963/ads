@@ -72,6 +72,14 @@ pub enum SessionAttachMode {
     CreatedAfterResumeFallback,
 }
 
+impl SessionAttachMode {
+    /// Returns true when the turn is attached to a newly created ACP session
+    /// (either initial creation or fallback after `session/resume` / `session/load` failed).
+    pub fn is_fresh_session(self) -> bool {
+        matches!(self, Self::CreatedNew | Self::CreatedAfterResumeFallback)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SupervisedSessionRequest {
     pub session_key: String,
@@ -272,6 +280,21 @@ impl AcpSessionSupervisor {
         session_request: SupervisedSessionRequest,
         prompt_request: AcpPromptRequest,
     ) -> AcpResult<SupervisedTurnResult> {
+        self.run_turn_with_prompt(session_request, |_| prompt_request)
+            .await
+    }
+
+    /// Runs a single supervised turn, deferring `AcpPromptRequest` construction until
+    /// `spawn_and_attach` determines the concrete `SessionAttachMode` (e.g. `ReusedLive`,
+    /// `Resumed`, `Loaded`, `CreatedNew`, or `CreatedAfterResumeFallback`).
+    pub async fn run_turn_with_prompt<F>(
+        &self,
+        session_request: SupervisedSessionRequest,
+        build_prompt: F,
+    ) -> AcpResult<SupervisedTurnResult>
+    where
+        F: FnOnce(SessionAttachMode) -> AcpPromptRequest,
+    {
         if *self.shutdown_tx.borrow() {
             return Err(AcpError::Cancelled);
         }
@@ -334,6 +357,7 @@ impl AcpSessionSupervisor {
             }
         }
 
+        let prompt_request = build_prompt(attach_mode);
         let turn = session.prompt(prompt_request).await?;
         drop(in_flight_guard);
 
