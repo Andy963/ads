@@ -1700,11 +1700,15 @@ fn extract_program_and_args(tokens: &[String]) -> Option<(String, &[String])> {
                     index += 1;
                     continue;
                 }
-                if is_env_assignment(current) {
-                    index += 1;
-                    continue;
-                }
                 break;
+            }
+            if base == "env" {
+                // POSIX/GNU env treats every consecutive operand containing `=`
+                // (including after `--` or `-- -`, and non-shell names like `1=2`)
+                // as an environment assignment before the utility operand.
+                while index < tokens.len() && tokens[index].contains('=') {
+                    index += 1;
+                }
             }
             continue;
         }
@@ -1895,6 +1899,12 @@ mod tests {
         assert!(is_mutating_review_command("env - rm -rf foo").is_some());
         assert!(is_mutating_review_command("env -- - rm -rf foo").is_some());
         assert!(is_mutating_review_command("env -- - FOO=1 rm -rf foo").is_some());
+        assert!(is_mutating_review_command("env 1=2 rm -rf foo").is_some());
+        assert!(is_mutating_review_command("env a-b=1 bash -ec 'rm -rf foo'").is_some());
+        assert!(is_mutating_review_command("env =1 rm -rf foo").is_some());
+        assert!(is_mutating_review_command("env -- -a=b rm -rf foo").is_some());
+        assert!(is_mutating_review_command("env -- --foo=bar rm -rf foo").is_some());
+        assert!(is_mutating_review_command("env -- - 1=2 git config user.name evil").is_some());
         assert!(is_mutating_review_command("git --config-env a.b=PATH config user.name evil").is_some());
         assert!(is_mutating_review_command("git --attr-source HEAD config user.name evil").is_some());
         assert!(is_mutating_review_command("env --uns PATH /bin/rm -rf foo").is_some());
