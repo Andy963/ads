@@ -166,16 +166,21 @@ fn parse_patch_operations(patch: &str) -> NativeResult<Vec<PatchOperation>> {
         return Err(NativeError::Tool("Patch is too large".to_string()));
     }
     let normalized = patch.replace("\r\n", "\n");
-    let lines = normalized
-        .split('\n')
-        .filter(|line| *line != "*** Begin Patch" && *line != "*** End Patch")
-        .collect::<Vec<_>>();
     let mut operations = Vec::new();
     let mut current: Option<PatchOperation> = None;
     let mut unified_header: Option<(String, String)> = None;
-    for line in lines {
+    for line in normalized.lines() {
+        if line == "*** Begin Patch" {
+            continue;
+        }
+        if line == "*** End Patch" {
+            flush_operation(&mut operations, &mut current)?;
+            unified_header = None;
+            continue;
+        }
         if let Some(path) = line.strip_prefix("*** Update File: ") {
             flush_operation(&mut operations, &mut current)?;
+            unified_header = None;
             current = Some(PatchOperation {
                 action: PatchAction::Update,
                 file_path: normalize_patch_path(path),
@@ -185,6 +190,7 @@ fn parse_patch_operations(patch: &str) -> NativeResult<Vec<PatchOperation>> {
         }
         if let Some(path) = line.strip_prefix("*** Add File: ") {
             flush_operation(&mut operations, &mut current)?;
+            unified_header = None;
             current = Some(PatchOperation {
                 action: PatchAction::Add,
                 file_path: normalize_patch_path(path),
@@ -194,11 +200,17 @@ fn parse_patch_operations(patch: &str) -> NativeResult<Vec<PatchOperation>> {
         }
         if let Some(path) = line.strip_prefix("*** Delete File: ") {
             flush_operation(&mut operations, &mut current)?;
+            unified_header = None;
             current = Some(PatchOperation {
                 action: PatchAction::Delete,
                 file_path: normalize_patch_path(path),
                 lines: Vec::new(),
             });
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            flush_operation(&mut operations, &mut current)?;
+            unified_header = None;
             continue;
         }
         if let Some(path) = line.strip_prefix("--- ") {
@@ -327,8 +339,103 @@ fn apply_operation(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HunkLine {
+    Context(String),
+    Addition(String),
+    Deletion(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnifiedHunkCoords {
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PatchHunk {
+    coords: Option<UnifiedHunkCoords>,
+    anchor: Option<String>,
+    lines: Vec<HunkLine>,
+}
+
+fn parse_unified_range(token: &str, prefix: char) -> Option<(usize, usize)> {
+    let body = token.strip_prefix(prefix)?;
+    if let Some((start, count)) = body.split_once(',') {
+        Some((start.parse().ok()?, count.parse().ok()?))
+    } else {
+        Some((body.parse().ok()?, 1))
+    }
+}
+
+fn parse_hunk_header(header: &str) -> (Option<UnifiedHunkCoords>, Option<String>) {
+    let Some(rest) = header.strip_prefix("@@") else {
+        return (None, None);
+    };
+    if let Some((coord_section, after_closing)) = rest.split_once("@@") {
+        let mut parts = coord_section.split_whitespace();
+        let coords = match (parts.next(), parts.next(), parts.next()) {
+            (Some(old_part), Some(new_part), None) => {
+                match (
+                    parse_unified_range(old_part, '-'),
+                    parse_unified_range(new_part, '+'),
+                ) {
+                    (Some((old_start, old_count)), Some((new_start, new_count))) => {
+                        Some(UnifiedHunkCoords {
+                            old_start,
+                            old_count,
+                            new_start,
+                            new_count,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let anchor = after_closing.trim();
+        let anchor = (!anchor.is_empty()).then(|| anchor.to_string());
+        return (coords, anchor);
+    }
+    let anchor = rest.trim();
+    let anchor = (!anchor.is_empty()).then(|| anchor.to_string());
+    (None, anchor)
+}
+
+fn parse_hunk_line(line: &str) -> Option<HunkLine> {
+    if line == "\\ No newline at end of file" || line == "*** End of File" {
+        return None;
+    }
+    if line.is_empty() {
+        return Some(HunkLine::Context(String::new()));
+    }
+    if let Some(rest) = line.strip_prefix(' ') {
+        return Some(HunkLine::Context(rest.to_string()));
+    }
+    if let Some(rest) = line.strip_prefix('+') {
+        return Some(HunkLine::Addition(rest.to_string()));
+    }
+    if let Some(rest) = line.strip_prefix('-') {
+        return Some(HunkLine::Deletion(rest.to_string()));
+    }
+    None
+}
+
+fn matches_old_lines_at(lines: &[String], index: usize, old_lines: &[&str]) -> bool {
+    index + old_lines.len() <= lines.len()
+        && old_lines
+            .iter()
+            .enumerate()
+            .all(|(offset, expected)| lines[index + offset].trim_end() == expected.trim_end())
+}
+
 fn split_file(text: &str) -> (Vec<String>, bool) {
     let normalized = text.replace("\r\n", "\n");
+    if normalized.is_empty() {
+        return (Vec::new(), false);
+    }
     let trailing_newline = normalized.ends_with('\n');
     let body = if trailing_newline {
         &normalized[..normalized.len() - 1]
@@ -347,20 +454,25 @@ fn apply_update_hunks(
     file_path: &str,
 ) -> NativeResult<String> {
     let (mut lines, trailing_newline) = split_file(original);
-    let mut hunks = Vec::new();
-    let mut current: Option<Vec<String>> = None;
+    let mut hunks: Vec<PatchHunk> = Vec::new();
+    let mut current: Option<PatchHunk> = None;
     for line in patch_lines {
         if line.starts_with("@@") {
             if let Some(hunk) = current.take() {
                 hunks.push(hunk);
             }
-            current = Some(Vec::new());
+            let (coords, anchor) = parse_hunk_header(line);
+            current = Some(PatchHunk {
+                coords,
+                anchor,
+                lines: Vec::new(),
+            });
             continue;
         }
         if let Some(hunk) = current.as_mut()
-            && line != "\\ No newline at end of file"
+            && let Some(parsed) = parse_hunk_line(line)
         {
-            hunk.push(line.clone());
+            hunk.lines.push(parsed);
         }
     }
     if let Some(hunk) = current {
@@ -373,58 +485,83 @@ fn apply_update_hunks(
     }
 
     let mut search_from = 0usize;
-    for hunk_lines in hunks {
-        let old_lines = hunk_lines
-            .iter()
-            .filter(|line| line.starts_with(' ') || line.starts_with('-'))
-            .map(|line| line[1..].to_string())
-            .collect::<Vec<_>>();
-        let new_lines = hunk_lines
-            .iter()
-            .filter(|line| line.starts_with(' ') || line.starts_with('+'))
-            .map(|line| line[1..].to_string())
-            .collect::<Vec<_>>();
-        if old_lines.is_empty() && new_lines.is_empty() {
+    let mut line_delta: isize = 0;
+    for hunk in hunks {
+        if hunk.lines.is_empty() {
             continue;
         }
-        let mut match_at = None;
-        if old_lines.len() <= lines.len() {
-            for index in search_from..=lines.len() - old_lines.len() {
-                if old_lines.iter().enumerate().all(|(offset, expected)| {
-                    lines[index + offset].trim_end() == expected.trim_end()
-                }) {
-                    match_at = Some(index);
-                    break;
+        let old_lines: Vec<&str> = hunk
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                HunkLine::Context(text) | HunkLine::Deletion(text) => Some(text.as_str()),
+                HunkLine::Addition(_) => None,
+            })
+            .collect();
+        let has_additions = hunk
+            .lines
+            .iter()
+            .any(|line| matches!(line, HunkLine::Addition(_)));
+        if old_lines.is_empty() && !has_additions {
+            continue;
+        }
+
+        let match_at = if old_lines.is_empty() {
+            resolve_insertion_only_position(&hunk, &lines, search_from, line_delta, file_path)?
+        } else {
+            let mut found = None;
+            if let Some(coords) = hunk.coords
+                && coords.old_start >= 1
+            {
+                let hint = (coords.old_start - 1) as isize + line_delta;
+                if hint >= search_from as isize
+                    && matches_old_lines_at(&lines, hint as usize, &old_lines)
+                {
+                    found = Some(hint as usize);
+                }
+            }
+            if found.is_none() && old_lines.len() <= lines.len() {
+                for index in search_from..=lines.len() - old_lines.len() {
+                    if matches_old_lines_at(&lines, index, &old_lines) {
+                        found = Some(index);
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| {
+                NativeError::Tool(format!("Patch context did not match {file_path}"))
+            })?
+        };
+
+        let mut replacement = Vec::new();
+        let mut old_offset = 0usize;
+        for line in &hunk.lines {
+            match line {
+                HunkLine::Context(text) => {
+                    replacement.push(
+                        lines
+                            .get(match_at + old_offset)
+                            .cloned()
+                            .unwrap_or_else(|| text.clone()),
+                    );
+                    old_offset += 1;
+                }
+                HunkLine::Deletion(_) => {
+                    old_offset += 1;
+                }
+                HunkLine::Addition(text) => {
+                    replacement.push(text.clone());
                 }
             }
         }
-        let Some(match_at) = match_at else {
-            return Err(NativeError::Tool(format!(
-                "Patch context did not match {file_path}"
-            )));
-        };
-        let mut replacement = Vec::new();
-        let mut old_offset = 0usize;
-        for line in &hunk_lines {
-            if line.starts_with(' ') {
-                replacement.push(
-                    lines
-                        .get(match_at + old_offset)
-                        .cloned()
-                        .unwrap_or_else(|| line[1..].to_string()),
-                );
-                old_offset += 1;
-            } else if line.starts_with('-') {
-                old_offset += 1;
-            } else if let Some(value) = line.strip_prefix('+') {
-                replacement.push(value.to_string());
-            }
-        }
-        let suffix = lines.split_off(match_at + old_lines.len());
+        let old_len = old_lines.len();
+        let new_len = replacement.len();
+        let suffix = lines.split_off(match_at + old_len);
         lines.truncate(match_at);
-        search_from = lines.len() + replacement.len();
+        search_from = lines.len() + new_len;
         lines.extend(replacement);
         lines.extend(suffix);
+        line_delta += (new_len as isize) - (old_len as isize);
     }
     let output = lines.join("\n");
     Ok(if trailing_newline {
@@ -432,6 +569,61 @@ fn apply_update_hunks(
     } else {
         output
     })
+}
+
+fn resolve_insertion_only_position(
+    hunk: &PatchHunk,
+    lines: &[String],
+    search_from: usize,
+    line_delta: isize,
+    file_path: &str,
+) -> NativeResult<usize> {
+    if let Some(coords) = hunk.coords {
+        if coords.old_count != 0 {
+            return Err(NativeError::Tool(format!(
+                "Insertion-only patch hunk in {file_path} has non-zero old line count ({})",
+                coords.old_count
+            )));
+        }
+        let adjusted = (coords.old_start as isize) + line_delta;
+        if adjusted < search_from as isize {
+            return Err(NativeError::Tool(format!(
+                "Insertion-only patch hunk coordinate in {file_path} precedes prior hunk"
+            )));
+        }
+        let target = adjusted as usize;
+        if target > lines.len() {
+            return Err(NativeError::Tool(format!(
+                "Insertion-only patch hunk coordinate in {file_path} is out of bounds"
+            )));
+        }
+        let _ = (coords.new_start, coords.new_count);
+        return Ok(target);
+    }
+
+    if let Some(anchor) = hunk.anchor.as_deref() {
+        let trimmed_anchor = anchor.trim();
+        let matches: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .skip(search_from)
+            .filter(|(_, line)| line.trim() == trimmed_anchor)
+            .map(|(idx, _)| idx)
+            .collect();
+        return match matches.as_slice() {
+            [idx] => Ok(idx + 1),
+            [] => Err(NativeError::Tool(format!(
+                "Insertion-only patch anchor did not match {file_path}"
+            ))),
+            _ => Err(NativeError::Tool(format!(
+                "Insertion-only patch anchor was ambiguous in {file_path}"
+            ))),
+        };
+    }
+
+    Err(NativeError::Tool(format!(
+        "Insertion-only patch hunk in {file_path} requires hunk coordinates or an unambiguous context anchor"
+    )))
 }
 
 #[cfg(test)]
@@ -463,5 +655,169 @@ mod tests {
         )
         .expect("operations");
         assert!(apply_operation(Some("two\n".to_string()), &operations[0]).is_err());
+    }
+
+    #[test]
+    fn preserves_bare_empty_context_line_over_blank_line_file() {
+        let patch = [
+            "*** Begin Patch",
+            "*** Update File: blank.txt",
+            "@@",
+            " alpha",
+            "",
+            "-omega",
+            "+beta",
+            "*** End Patch",
+            "",
+        ]
+        .join("\n");
+        let operations = parse_patch_operations(&patch).expect("operations");
+        let result =
+            apply_operation(Some("alpha\n\nomega\n".to_string()), &operations[0]).expect("patched");
+        assert_eq!(result.as_deref(), Some("alpha\n\nbeta\n"));
+    }
+
+    #[test]
+    fn preserves_single_leading_space_empty_context_line() {
+        let patch = [
+            "*** Begin Patch",
+            "*** Update File: blank.txt",
+            "@@",
+            " alpha",
+            " ",
+            "-omega",
+            "+beta",
+            "*** End Patch",
+        ]
+        .join("\n");
+        let operations = parse_patch_operations(&patch).expect("operations");
+        let result =
+            apply_operation(Some("alpha\n\nomega\n".to_string()), &operations[0]).expect("patched");
+        assert_eq!(result.as_deref(), Some("alpha\n\nbeta\n"));
+    }
+
+    #[test]
+    fn inserts_pure_insertion_hunk_at_declared_unified_diff_coordinate() {
+        let patch = [
+            "--- a/lines.txt",
+            "+++ b/lines.txt",
+            "@@ -2,0 +3,1 @@",
+            "+inserted",
+            "",
+        ]
+        .join("\n");
+        let operations = parse_patch_operations(&patch).expect("operations");
+        let result = apply_operation(
+            Some("one\ntwo\nthree\n".to_string()),
+            &operations[0],
+        )
+        .expect("patched");
+        assert_eq!(result.as_deref(), Some("one\ntwo\ninserted\nthree\n"));
+    }
+
+    #[test]
+    fn inserts_pure_insertion_hunk_at_start_and_end_coordinates_and_unambiguous_anchor() {
+        // Start of file: @@ -0,0 +1,1 @@
+        let start_patch = "--- a/lines.txt\n+++ b/lines.txt\n@@ -0,0 +1,1 @@\n+zero\n";
+        let start_ops = parse_patch_operations(start_patch).expect("start ops");
+        let start_res =
+            apply_operation(Some("one\ntwo\n".to_string()), &start_ops[0]).expect("start");
+        assert_eq!(start_res.as_deref(), Some("zero\none\ntwo\n"));
+
+        // End of file: @@ -2,0 +3,1 @@
+        let end_patch = "--- a/lines.txt\n+++ b/lines.txt\n@@ -2,0 +3,1 @@\n+three\n";
+        let end_ops = parse_patch_operations(end_patch).expect("end ops");
+        let end_res = apply_operation(Some("one\ntwo\n".to_string()), &end_ops[0]).expect("end");
+        assert_eq!(end_res.as_deref(), Some("one\ntwo\nthree\n"));
+
+        // Unambiguous context anchor header: @@ fn target()
+        let anchor_patch = [
+            "*** Begin Patch",
+            "*** Update File: code.rs",
+            "@@ fn target()",
+            "+    let inserted = true;",
+            "*** End Patch",
+        ]
+        .join("\n");
+        let anchor_ops = parse_patch_operations(&anchor_patch).expect("anchor ops");
+        let anchor_res = apply_operation(
+            Some("fn other() {}\nfn target()\n{\n}\n".to_string()),
+            &anchor_ops[0],
+        )
+        .expect("anchor");
+        assert_eq!(
+            anchor_res.as_deref(),
+            Some("fn other() {}\nfn target()\n    let inserted = true;\n{\n}\n")
+        );
+    }
+
+    #[test]
+    fn rejects_unanchored_ambiguous_and_out_of_bounds_insertion_only_hunks_without_modifying_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("target.txt");
+        let original = "dup\none\ndup\n";
+        fs::write(&file, original).expect("write original");
+        let cancel = Cancellation::new();
+
+        // 1. Bare @@ insertion-only hunk (no coordinate, no anchor)
+        let unanchored = "*** Begin Patch\n*** Update File: target.txt\n@@\n+injected\n*** End Patch";
+        assert!(apply_patch(dir.path(), unanchored, &cancel).is_err());
+        assert_eq!(fs::read_to_string(&file).expect("read"), original);
+
+        // 2. Ambiguous anchor insertion-only hunk
+        let ambiguous = "*** Begin Patch\n*** Update File: target.txt\n@@ dup\n+injected\n*** End Patch";
+        assert!(apply_patch(dir.path(), ambiguous, &cancel).is_err());
+        assert_eq!(fs::read_to_string(&file).expect("read"), original);
+
+        // 3. Out-of-bounds coordinate insertion-only hunk
+        let oob = "--- a/target.txt\n+++ b/target.txt\n@@ -10,0 +11,1 @@\n+injected\n";
+        assert!(apply_patch(dir.path(), oob, &cancel).is_err());
+        assert_eq!(fs::read_to_string(&file).expect("read"), original);
+    }
+
+    #[test]
+    fn preserves_multi_hunk_forward_ordering_and_atomic_failure_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("multi.txt");
+        let original = "a\nb\nc\nd\n";
+        fs::write(&file, original).expect("write original");
+        let cancel = Cancellation::new();
+
+        // Valid multi-hunk with forward ordering + cumulative line delta into insertion-only hunk.
+        let valid_multi = [
+            "--- a/multi.txt",
+            "+++ b/multi.txt",
+            "@@ -1,2 +1,3 @@",
+            " a",
+            "+a2",
+            " b",
+            "@@ -3,0 +5,1 @@",
+            "+after_c",
+        ]
+        .join("\n");
+        let changed = apply_patch(dir.path(), &valid_multi, &cancel).expect("multi patch");
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&file).expect("read"),
+            "a\na2\nb\nc\nafter_c\nd\n"
+        );
+
+        // Atomic failure: hunk 1 matches, hunk 2 fails -> file remains unchanged.
+        let before_fail = fs::read_to_string(&file).expect("read");
+        let failing_multi = [
+            "*** Begin Patch",
+            "*** Update File: multi.txt",
+            "@@",
+            " a",
+            "-a2",
+            "+a3",
+            "@@",
+            "-does_not_exist",
+            "+nope",
+            "*** End Patch",
+        ]
+        .join("\n");
+        assert!(apply_patch(dir.path(), &failing_multi, &cancel).is_err());
+        assert_eq!(fs::read_to_string(&file).expect("read"), before_fail);
     }
 }
