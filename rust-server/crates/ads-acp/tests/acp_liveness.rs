@@ -907,3 +907,389 @@ for raw in sys.stdin:
 
     runner.shutdown().await;
 }
+
+#[tokio::test]
+async fn resume_and_load_fallback_to_new_inject_bootstrap_while_reused_resumed_loaded_do_not() {
+    let temp = TempDir::new().expect("temp dir");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let workspace_str = workspace.to_string_lossy().to_string();
+
+    let script_path = temp.path().join("mock_fallback_bootstrap.py");
+    let log_file = temp.path().join("rpc_and_prompts.jsonl");
+    let sessions_file = temp.path().join("valid_sessions.json");
+    let script = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log_path = os.environ["MOCK_LOG_FILE"]
+sessions_path = os.environ["MOCK_SESSIONS_FILE"]
+cap_mode = os.environ.get("MOCK_CAP_MODE", "resume")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def log_event(event):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(event) + "\n")
+
+def load_sessions():
+    if not os.path.exists(sessions_path):
+        return {"next": 0, "sessions": []}
+    with open(sessions_path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+def save_sessions(data):
+    with open(sessions_path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        if cap_mode == "load_only":
+            caps = {"loadSession": True, "sessionCapabilities": {}}
+        else:
+            caps = {"loadSession": True, "sessionCapabilities": {"resume": {}}}
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-fallback-bootstrap", "version": "1.0.0"},
+                "agentCapabilities": caps,
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        data = load_sessions()
+        data["next"] += 1
+        sid = f"sess-fresh-{data['next']}"
+        data["sessions"].append(sid)
+        save_sessions(data)
+        log_event({"method": "session/new", "sessionId": sid})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": sid,
+                "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}, {"id": "acceptEdits", "name": "Accept Edits"}]},
+                "configOptions": [],
+            },
+        })
+    elif method in ("session/resume", "session/load"):
+        sid = params.get("sessionId", "")
+        data = load_sessions()
+        if sid in data["sessions"]:
+            log_event({"method": method, "sessionId": sid, "ok": True})
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "sessionId": sid,
+                    "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}, {"id": "acceptEdits", "name": "Accept Edits"}]},
+                    "configOptions": [],
+                },
+            })
+        else:
+            log_event({"method": method, "sessionId": sid, "ok": False})
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32004, "message": f"Session not found: {sid}"},
+            })
+    elif method == "session/set_mode":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "")
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        log_event({"method": "session/prompt", "sessionId": sid, "text": text})
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "ACK:" + sid},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+    fs::write(&script_path, script).expect("write mock script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod");
+    }
+
+    let db = StateDb::open(temp.path().join("state.db")).expect("state db");
+    {
+        let conn = db.connect().expect("conn");
+        conn.execute(
+            "UPDATE role_profiles SET system_prompt = 'ISSUE_752_ROLE_INSTRUCTIONS' WHERE role = 'acopilot'",
+            [],
+        )
+        .expect("set acopilot system prompt");
+    }
+
+    let seed_lane_with_stale_session = |history_key: &str, driver_id: &str, stale_sid: &str| {
+        let conn = db.connect().expect("conn");
+        let history = ads_state::HistoryStore::new(
+            WEB_ACOPILOT_NAMESPACE,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        history
+            .add(
+                &conn,
+                history_key,
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "prior user question".to_string(),
+                    ts: 1_700_000_000_001,
+                    kind: Some("client:prev-1".to_string()),
+                },
+            )
+            .expect("seed user history");
+        history
+            .add(
+                &conn,
+                history_key,
+                ads_contract::ws::HistoryEntry {
+                    role: "ai".to_string(),
+                    text: "prior assistant answer".to_string(),
+                    ts: 1_700_000_000_002,
+                    kind: None,
+                },
+            )
+            .expect("seed ai history");
+        let storage_key = format!("{history_key}::{workspace_str}::{driver_id}::default::acopilot");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![ACP_THREAD_NAMESPACE, storage_key, stale_sid, 1_700_000_000_003_i64],
+        )
+        .expect("seed stale acp session id");
+    };
+
+    let read_events = || -> Vec<Value> {
+        fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    };
+
+    async fn run_turn_and_capture(runner: &AcpPromptRunner, turn: LaneTurn) -> Value {
+        let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let emitted_h = Arc::clone(&emitted);
+        let outcome = runner
+            .run_lane_turn(
+                turn,
+                PromptRunContext::new(Arc::new(move |ev| {
+                    emitted_h.lock().expect("evs").push(ev);
+                })),
+            )
+            .await
+            .expect("run lane turn");
+        assert!(outcome.ok, "turn failed: {:?}", outcome.error);
+        emitted
+            .lock()
+            .expect("evs")
+            .iter()
+            .find(|ev| ev["type"] == "result")
+            .cloned()
+            .expect("result event")
+    }
+
+    // 1. Failed `session/resume` -> `CreatedAfterResumeFallback` MUST inject role + history;
+    //    subsequent `ReusedLive` and `Resumed` turns MUST NOT duplicate bootstrap sections.
+    let resume_key = "user-1::proj-752::resume-fallback";
+    seed_lane_with_stale_session(resume_key, "mock-resume", "stale-resume-id");
+
+    let make_resume_runner = || {
+        let driver: Arc<dyn AcpDriver> = Arc::new(
+            GenericAcpDriver::new("mock-resume", script_path.to_string_lossy().to_string())
+                .with_env("MOCK_LOG_FILE", log_file.to_string_lossy().to_string())
+                .with_env(
+                    "MOCK_SESSIONS_FILE",
+                    sessions_file.to_string_lossy().to_string(),
+                )
+                .with_env("MOCK_CAP_MODE", "resume"),
+        );
+        AcpPromptRunner::new(db.clone(), AcpPromptRunnerConfig::new(driver))
+    };
+
+    let resume_runner = make_resume_runner();
+    let fallback_result = run_turn_and_capture(
+        &resume_runner,
+        lane_turn(1, "cm-resume-fallback", resume_key, &workspace_str, "after stale resume"),
+    )
+    .await;
+    assert_eq!(fallback_result["contextMode"], json!("fresh"));
+
+    let events = read_events();
+    assert!(
+        events.iter().any(|ev| {
+            ev["method"] == "session/resume"
+                && ev["sessionId"] == "stale-resume-id"
+                && ev["ok"] == json!(false)
+        }),
+        "expected failed session/resume attempt before fallback: {events:?}"
+    );
+    let fallback_prompt = events
+        .iter()
+        .rev()
+        .find(|ev| ev["method"] == "session/prompt")
+        .and_then(|ev| ev["text"].as_str())
+        .expect("fallback prompt text");
+    assert!(
+        fallback_prompt.contains("[Role Instructions]\nISSUE_752_ROLE_INSTRUCTIONS"),
+        "CreatedAfterResumeFallback (resume) must inject [Role Instructions]: {fallback_prompt}"
+    );
+    assert!(
+        fallback_prompt.contains("[Recent Conversation History]")
+            && fallback_prompt.contains("User: prior user question")
+            && fallback_prompt.contains("Assistant: prior assistant answer"),
+        "CreatedAfterResumeFallback (resume) must inject [Recent Conversation History]: {fallback_prompt}"
+    );
+    assert!(fallback_prompt.ends_with("after stale resume"));
+
+    // Next turn on live session (`ReusedLive`) sends only `user_text`.
+    let live_result = run_turn_and_capture(
+        &resume_runner,
+        lane_turn(2, "cm-reused-live", resume_key, &workspace_str, "live followup turn"),
+    )
+    .await;
+    assert_eq!(live_result["contextMode"], json!("resumed"));
+    let live_prompt = read_events()
+        .into_iter()
+        .rev()
+        .find(|ev| ev["method"] == "session/prompt")
+        .and_then(|ev| ev["text"].as_str().map(str::to_string))
+        .expect("live prompt text");
+    assert_eq!(
+        live_prompt, "live followup turn",
+        "ReusedLive turn must not duplicate bootstrap sections"
+    );
+    resume_runner.shutdown().await;
+
+    // Fresh runner resumes the now-valid persisted session (`Resumed`) without duplicating bootstrap.
+    let resumed_runner = make_resume_runner();
+    let resumed_result = run_turn_and_capture(
+        &resumed_runner,
+        lane_turn(3, "cm-resumed", resume_key, &workspace_str, "resumed followup turn"),
+    )
+    .await;
+    assert_eq!(resumed_result["contextMode"], json!("resumed"));
+    let events = read_events();
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev["method"] == "session/resume" && ev["ok"] == json!(true)),
+        "expected successful session/resume: {events:?}"
+    );
+    let resumed_prompt = events
+        .iter()
+        .rev()
+        .find(|ev| ev["method"] == "session/prompt")
+        .and_then(|ev| ev["text"].as_str())
+        .expect("resumed prompt text");
+    assert_eq!(
+        resumed_prompt, "resumed followup turn",
+        "Resumed turn must not duplicate bootstrap sections"
+    );
+    resumed_runner.shutdown().await;
+
+    // 2. Failed `session/load` -> `CreatedAfterResumeFallback` MUST inject role + history;
+    //    subsequent successful `Loaded` turn MUST NOT duplicate bootstrap sections.
+    let load_key = "user-1::proj-752::load-fallback";
+    seed_lane_with_stale_session(load_key, "mock-load", "stale-load-id");
+
+    let make_load_runner = || {
+        let driver: Arc<dyn AcpDriver> = Arc::new(
+            GenericAcpDriver::new("mock-load", script_path.to_string_lossy().to_string())
+                .with_env("MOCK_LOG_FILE", log_file.to_string_lossy().to_string())
+                .with_env(
+                    "MOCK_SESSIONS_FILE",
+                    sessions_file.to_string_lossy().to_string(),
+                )
+                .with_env("MOCK_CAP_MODE", "load_only"),
+        );
+        AcpPromptRunner::new(db.clone(), AcpPromptRunnerConfig::new(driver))
+    };
+
+    let load_runner = make_load_runner();
+    let load_fallback_result = run_turn_and_capture(
+        &load_runner,
+        lane_turn(4, "cm-load-fallback", load_key, &workspace_str, "after stale load"),
+    )
+    .await;
+    assert_eq!(load_fallback_result["contextMode"], json!("fresh"));
+
+    let events = read_events();
+    assert!(
+        events.iter().any(|ev| {
+            ev["method"] == "session/load"
+                && ev["sessionId"] == "stale-load-id"
+                && ev["ok"] == json!(false)
+        }),
+        "expected failed session/load attempt before fallback: {events:?}"
+    );
+    let load_fallback_prompt = events
+        .iter()
+        .rev()
+        .find(|ev| ev["method"] == "session/prompt")
+        .and_then(|ev| ev["text"].as_str())
+        .expect("load fallback prompt text");
+    assert!(
+        load_fallback_prompt.contains("[Role Instructions]\nISSUE_752_ROLE_INSTRUCTIONS"),
+        "CreatedAfterResumeFallback (load) must inject [Role Instructions]: {load_fallback_prompt}"
+    );
+    assert!(
+        load_fallback_prompt.contains("[Recent Conversation History]")
+            && load_fallback_prompt.contains("User: prior user question")
+            && load_fallback_prompt.contains("Assistant: prior assistant answer"),
+        "CreatedAfterResumeFallback (load) must inject [Recent Conversation History]: {load_fallback_prompt}"
+    );
+    assert!(load_fallback_prompt.ends_with("after stale load"));
+    load_runner.shutdown().await;
+
+    // Fresh runner loads the now-valid persisted session (`Loaded`) without duplicating bootstrap.
+    let loaded_runner = make_load_runner();
+    let loaded_result = run_turn_and_capture(
+        &loaded_runner,
+        lane_turn(5, "cm-loaded", load_key, &workspace_str, "loaded followup turn"),
+    )
+    .await;
+    assert_eq!(loaded_result["contextMode"], json!("loaded"));
+    let events = read_events();
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev["method"] == "session/load" && ev["ok"] == json!(true)),
+        "expected successful session/load: {events:?}"
+    );
+    let loaded_prompt = events
+        .iter()
+        .rev()
+        .find(|ev| ev["method"] == "session/prompt")
+        .and_then(|ev| ev["text"].as_str())
+        .expect("loaded prompt text");
+    assert_eq!(
+        loaded_prompt, "loaded followup turn",
+        "Loaded turn must not duplicate bootstrap sections"
+    );
+    loaded_runner.shutdown().await;
+}

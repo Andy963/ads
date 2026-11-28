@@ -420,28 +420,14 @@ impl AcpPromptRunner {
             .as_deref()
             .is_some_and(|saved| bootstrapped_session_id.as_deref() == Some(saved));
         let has_live_session = supervisor.has_live_session(&storage_key);
-        let include_review_protocol = action_tools.is_some()
+        let base_include_review_protocol = action_tools.is_some()
             && (saved_acp_session_id.is_none()
                 || !has_live_session
                 || !review_protocol_matches_saved
                 || entry.kind == LaneTurnKind::AgentHandoff);
-        let review_protocol_instructions = include_review_protocol.then(|| {
+        let review_protocol_text = action_tools.is_some().then(|| {
             build_review_action_handoff_instructions(entry.lane_namespace == WEB_ACTIONS_NAMESPACE)
         });
-
-        let prompt_text_for_acp = compose_acp_prompt_text(
-            &user_text,
-            saved_acp_session_id.is_none(),
-            role_instructions.as_deref(),
-            review_protocol_instructions.as_deref(),
-            &prior_entries,
-            &entry.client_message_id,
-        );
-
-        let mut current_blocks = images;
-        if !prompt_text_for_acp.is_empty() || current_blocks.is_empty() {
-            current_blocks.push(ContentBlock::text(prompt_text_for_acp));
-        }
 
         let desired_mode = if is_readonly {
             SessionMode::Plan
@@ -463,8 +449,59 @@ impl AcpPromptRunner {
         let mut accumulated_extra_results: Vec<String> = Vec::new();
         let mut accumulated_phases: Vec<(String, String)> = Vec::new();
         let mut phase_index_offset: usize = 0;
+        let mut repair_prompt_text: Option<String> = None;
 
         for handoff_round in 0..=MAX_REVIEW_HANDOFF_REPAIR_ROUNDS {
+            let saw_fresh_attach = AtomicBool::new(false);
+            let sent_review_protocol = AtomicBool::new(false);
+            let round_repair_prompt = repair_prompt_text.as_deref();
+            let build_round_blocks = |attach_mode: SessionAttachMode| -> Vec<ContentBlock> {
+                if attach_mode.is_fresh_session() {
+                    saw_fresh_attach.store(true, Ordering::Release);
+                }
+                let attached_fresh =
+                    attach_mode.is_fresh_session() || saw_fresh_attach.load(Ordering::Acquire);
+                if let Some(repair_text) = round_repair_prompt {
+                    let include_protocol = action_tools.is_some() && attached_fresh;
+                    if include_protocol {
+                        sent_review_protocol.store(true, Ordering::Release);
+                    }
+                    let composed = compose_acp_prompt_text(
+                        repair_text,
+                        attached_fresh,
+                        role_instructions.as_deref(),
+                        include_protocol
+                            .then_some(review_protocol_text.as_deref())
+                            .flatten(),
+                        &prior_entries,
+                        &entry.client_message_id,
+                    );
+                    return vec![ContentBlock::text(composed)];
+                }
+
+                let include_bootstrap = saved_acp_session_id.is_none() || attached_fresh;
+                let include_protocol =
+                    action_tools.is_some() && (base_include_review_protocol || attached_fresh);
+                if include_protocol {
+                    sent_review_protocol.store(true, Ordering::Release);
+                }
+                let prompt_text_for_acp = compose_acp_prompt_text(
+                    &user_text,
+                    include_bootstrap,
+                    role_instructions.as_deref(),
+                    include_protocol
+                        .then_some(review_protocol_text.as_deref())
+                        .flatten(),
+                    &prior_entries,
+                    &entry.client_message_id,
+                );
+                let mut blocks = images.clone();
+                if !prompt_text_for_acp.is_empty() || blocks.is_empty() {
+                    blocks.push(ContentBlock::text(prompt_text_for_acp));
+                }
+                blocks
+            };
+
             let supervised = match self
                 .execute_supervised_turn(
                     supervisor,
@@ -472,7 +509,7 @@ impl AcpPromptRunner {
                     &entry,
                     &context,
                     &session_req,
-                    &current_blocks,
+                    &build_round_blocks,
                     &desired_mode,
                     requested_model.as_deref(),
                     requested_thought.as_deref(),
@@ -492,7 +529,7 @@ impl AcpPromptRunner {
             if !supervised.turn.session_id.trim().is_empty() {
                 save_acp_session_id(&self.db, &storage_key, &supervised.turn.session_id)?;
                 session_req = session_req.with_preferred_session_id(&supervised.turn.session_id);
-                if include_review_protocol {
+                if sent_review_protocol.load(Ordering::Acquire) {
                     save_review_protocol_session_id(
                         &self.db,
                         &storage_key,
@@ -668,9 +705,7 @@ impl AcpPromptRunner {
                     );
                 }
                 if handoff_round < MAX_REVIEW_HANDOFF_REPAIR_ROUNDS {
-                    current_blocks = vec![ContentBlock::text(build_review_action_repair_prompt(
-                        &error,
-                    ))];
+                    repair_prompt_text = Some(build_review_action_repair_prompt(&error));
                     continue;
                 }
                 accumulated_extra_results.push(format_review_action_failure(&error));
@@ -793,21 +828,24 @@ impl AcpPromptRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn execute_supervised_turn(
+    async fn execute_supervised_turn<F>(
         &self,
         supervisor: &AcpSessionSupervisor,
         storage_key: &str,
         entry: &LaneTurn,
         context: &PromptRunContext,
         session_req: &SupervisedSessionRequest,
-        content_blocks: &[ContentBlock],
+        build_blocks: &F,
         desired_mode: &SessionMode,
         requested_model: Option<&str>,
         requested_thought: Option<&str>,
         phase_index_offset: usize,
         cancel_tx: &watch::Sender<bool>,
         cancel_rx: &watch::Receiver<bool>,
-    ) -> StateResult<Result<SupervisedTurnResult, PromptQueueRunOutcome>> {
+    ) -> StateResult<Result<SupervisedTurnResult, PromptQueueRunOutcome>>
+    where
+        F: Fn(SessionAttachMode) -> Vec<ContentBlock>,
+    {
         let attempts = ads_native::max_attempts(self.config.upstream_retry_count);
         let turn_cancel_rx = cancel_rx.clone();
         let timeout_message = || {
@@ -839,22 +877,6 @@ impl AcpPromptRunner {
             let unsafe_to_retry = Arc::new(AtomicBool::new(false));
             let activity_context = wrap_context_with_activity(context, Arc::clone(&liveness));
 
-            let prompt_req = AcpPromptRequest::with_blocks(
-                entry.client_message_id.clone(),
-                content_blocks.to_vec(),
-            )
-            .with_alignment(DesiredConfigAlignment {
-                mode: Some(desired_mode.clone()),
-                model: requested_model.map(str::to_string),
-                thought_level: requested_thought.map(str::to_string),
-                extra_options: Vec::new(),
-            })
-            .with_context(activity_context)
-            .with_cancel(cancel_rx.clone())
-            .with_liveness(Arc::clone(&liveness))
-            .with_retry_fence(Arc::clone(&unsafe_to_retry))
-            .with_phase_index_offset(phase_index_offset);
-
             let (watchdog_stop_tx, watchdog_stop_rx) = watch::channel(false);
             let watchdog_handle = self
                 .config
@@ -870,7 +892,25 @@ impl AcpPromptRunner {
                     )
                 });
 
-            let turn_res = supervisor.run_turn(session_req.clone(), prompt_req).await;
+            let turn_res = supervisor
+                .run_turn_with_prompt(session_req.clone(), |attach_mode| {
+                    AcpPromptRequest::with_blocks(
+                        entry.client_message_id.clone(),
+                        build_blocks(attach_mode),
+                    )
+                    .with_alignment(DesiredConfigAlignment {
+                        mode: Some(desired_mode.clone()),
+                        model: requested_model.map(str::to_string),
+                        thought_level: requested_thought.map(str::to_string),
+                        extra_options: Vec::new(),
+                    })
+                    .with_context(activity_context)
+                    .with_cancel(cancel_rx.clone())
+                    .with_liveness(Arc::clone(&liveness))
+                    .with_retry_fence(Arc::clone(&unsafe_to_retry))
+                    .with_phase_index_offset(phase_index_offset)
+                })
+                .await;
             let _ = watchdog_stop_tx.send(true);
             if let Some(handle) = watchdog_handle {
                 handle.abort();
