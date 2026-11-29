@@ -166,12 +166,21 @@ describe("MainChatModelSelectors runtime switcher", () => {
     expect(codexBtn.text()).toContain("codex CLI not found");
 
     const agyBtn = wrapper.get('[data-testid="agent-picker-item-agy"]');
+    expect(agyBtn.find(".settingsRowContent > .agyAccountRowTitle").exists()).toBe(true);
+    expect(agyBtn.text()).toContain("alice@example.com");
+    expect(agyBtn.text()).not.toContain("Host default");
+    const hostIcon = agyBtn.get('[data-testid="host-default-icon"]');
+    expect(hostIcon.attributes("aria-label")).toBe("Host default");
+    expect(hostIcon.attributes("title")).toBe("Host default");
     expect(agyBtn.get('[data-testid="agent-picker-tier-agy"]').text()).toBe("Pro");
-    expect(agyBtn.get('[data-testid="agent-picker-detail-agy"]').text()).toBe("alice@example.com · agy");
+    expect(agyBtn.find('[data-testid="agent-picker-detail-agy"]').exists()).toBe(false);
 
     const apiKeyBtn = wrapper.get('[data-testid="agent-picker-item-agy:api-key"]');
+    expect(apiKeyBtn.text()).toContain("API Key Agy");
+    expect(apiKeyBtn.text()).not.toContain("agy:api-key");
+    expect(apiKeyBtn.find('[data-testid="host-default-icon"]').exists()).toBe(false);
     expect(apiKeyBtn.find('[data-testid="agent-picker-tier-agy:api-key"]').exists()).toBe(false);
-    expect(apiKeyBtn.get('[data-testid="agent-picker-detail-agy:api-key"]').text()).toBe("agy:api-key");
+    expect(apiKeyBtn.find('[data-testid="agent-picker-detail-agy:api-key"]').exists()).toBe(false);
 
     await agyBtn.trigger("click");
     expect(wrapper.emitted("switchAgent")).toEqual([["agy"]]);
@@ -190,7 +199,7 @@ describe("MainChatModelSelectors runtime switcher", () => {
         busy: false,
         agents: [
           { id: "native", name: "Native", ready: true },
-          { id: "agy", name: "Antigravity", ready: true },
+          { id: "agy", name: "Antigravity", ready: true, accountEmail: "solo@example.com" },
         ],
         activeAgentId: "native",
         models: [
@@ -215,7 +224,18 @@ describe("MainChatModelSelectors runtime switcher", () => {
     await flushPromises();
     expect(wrapper.find('[data-testid="agent-picker-section"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="agy-account-picker-section"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="agent-picker-item-agy"]').exists()).toBe(true);
+    const singleAgy = wrapper.get('[data-testid="agent-picker-item-agy"]');
+    expect(singleAgy.get('[data-testid="agent-picker-detail-agy"]').text()).toBe("solo@example.com");
+    expect(singleAgy.text()).not.toContain("· agy");
+
+    await wrapper.setProps({
+      agents: [
+        { id: "native", name: "Native", ready: true },
+        { id: "agy", name: "Antigravity", ready: true },
+      ],
+    });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="agent-picker-detail-agy"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
@@ -252,6 +272,11 @@ describe("MainChatModelSelectors runtime switcher", () => {
     const agyRuntimeBtn = wrapper.get('[data-testid="agent-picker-runtime-agy"]');
     expect(agyRuntimeBtn.attributes("disabled")).toBeUndefined();
     expect(agyRuntimeBtn.text()).toContain("1 of 2 accounts ready");
+    const hostDefaultAccountBtn = wrapper.get('[data-testid="agy-account-picker-section"] [data-testid="agent-picker-item-agy"]');
+    expect(hostDefaultAccountBtn.text()).toContain("Antigravity");
+    expect(hostDefaultAccountBtn.text()).not.toContain("Host default");
+    expect(hostDefaultAccountBtn.text()).toContain("Sign in required");
+    expect(hostDefaultAccountBtn.get('[data-testid="host-default-icon"]').attributes("aria-label")).toBe("Host default");
     await agyRuntimeBtn.trigger("click");
     expect(wrapper.emitted("switchAgent")).toEqual([["agy:api-key"]]);
 
@@ -644,6 +669,19 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(wrapper.find('[data-testid="runtime-row-agy:acct-iso"]').exists()).toBe(false);
 
     // Start login on default account.
+    const unreadyDefaultCard = wrapper.get('[data-testid="agy-account-row-default"]');
+    expect(unreadyDefaultCard.get(".agyAccountHeader .agyAccountTitle .agyAccountName").text()).toBe(
+      "Google OAuth (Personal)",
+    );
+    expect(unreadyDefaultCard.text()).not.toContain("Host default");
+    expect(
+      unreadyDefaultCard
+        .get('.agyAccountHeader .agyAccountBadges [data-testid="host-default-icon"]')
+        .attributes("aria-label"),
+    ).toBe("Host default");
+    expect(unreadyDefaultCard.findAll(".agyAccountHeader .agyAccountDetails .settingsDetail").map((n) => n.text())).toEqual([
+      "Sign in required",
+    ]);
     await wrapper.get('[data-testid="agy-login-start-default"]').trigger("click");
     await flushPromises();
     expect(hasPendingAgyLoginView()).toBe(true);
@@ -730,6 +768,24 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
         authorizationUrl: null,
       },
       {
+        id: "gcp-acct",
+        agentId: "agy:gcp-acct",
+        label: "Gemini Enterprise (GCP)",
+        isDefault: false,
+        authMethod: "oauth-business",
+        gcpProject: "my-gcp-project",
+        hasApiKey: false,
+        ready: true,
+        status: "ready",
+        version: "1.5.18",
+        accountEmail: null,
+        tier: null,
+        error: null,
+        modelCount: 2,
+        loginPending: false,
+        authorizationUrl: null,
+      },
+      {
         id: "api-key-acct",
         agentId: "agy:api-key-acct",
         label: "Gemini API Key",
@@ -767,17 +823,27 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
 
     const defaultCard = wrapper.get('[data-testid="agy-account-row-default"]');
     expect(defaultCard.get(".agyAccountHeader .agyAccountTitle .agyAccountEmail").text()).toBe("host@example.com");
-    expect(defaultCard.get(".agyAccountHeader .agyAccountBadges .accountTag").text()).toBe("Host default");
+    expect(defaultCard.text()).not.toContain("Host default");
+    const defaultHostIcon = defaultCard.get('.agyAccountHeader .agyAccountBadges [data-testid="host-default-icon"]');
+    expect(defaultHostIcon.attributes("aria-label")).toBe("Host default");
+    expect(defaultHostIcon.attributes("title")).toBe("Host default");
     expect(defaultCard.get(".agyAccountHeader .agyAccountBadges .tierBadge").text()).toBe("Plus");
     expect(defaultCard.get(".agyAccountHeader .agyAccountStatus").text()).toBe("Ready · 5 models");
-    expect(defaultCard.get(".agyAccountHeader .agyAccountDetails .settingsDetail").text()).toContain(
-      "Google OAuth (Personal) · agy",
+    expect(defaultCard.get(".agyAccountHeader .agyAccountDetails .settingsDetail").text()).toBe(
+      "Google OAuth (Personal)",
     );
     expect(defaultCard.findAll(".agyAccountActions .agyActionBtn")).toHaveLength(2);
+
+    const gcpCard = wrapper.get('[data-testid="agy-account-row-gcp-acct"]');
+    expect(gcpCard.get(".agyAccountHeader .agyAccountTitle .agyAccountName").text()).toBe("my-gcp-project");
+    expect(gcpCard.get(".agyAccountHeader .agyAccountDetails .settingsDetail").text()).toBe("Gemini Enterprise (GCP)");
+    expect(gcpCard.text()).not.toContain("agy:gcp-acct");
 
     const apiKeyCard = wrapper.get('[data-testid="agy-account-row-api-key-acct"]');
     expect(apiKeyCard.get(".agyAccountHeader .agyAccountTitle .agyAccountName").text()).toBe("Gemini API Key");
     expect(apiKeyCard.find(".agyAccountHeader .agyAccountBadges").exists()).toBe(false);
+    expect(apiKeyCard.find(".agyAccountHeader .agyAccountDetails").exists()).toBe(false);
+    expect(apiKeyCard.text()).not.toContain("agy:api-key-acct");
     expect(apiKeyCard.get(".agyAccountHeader .agyAccountStatus").text()).toBe("Ready · 1 model");
 
     const addButton = wrapper.get('[data-testid="agy-account-add"]');

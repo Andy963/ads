@@ -10,6 +10,7 @@ import type {
 } from "../api/types";
 import { clearPendingAgyLoginView, markPendingAgyLoginView } from "../lib/agyPendingLogin";
 import { copyTextToClipboard } from "../lib/clipboard";
+import HostDefaultIcon from "./HostDefaultIcon.vue";
 import SettingsSheet from "./SettingsSheet.vue";
 
 const props = defineProps<{ api: ApiClient }>();
@@ -130,10 +131,7 @@ function accountDisplayName(account: AgyAccountView): string {
 function accountSubtitle(account: AgyAccountView): string {
   const methodLabel = AUTH_METHOD_LABELS[account.authMethod] || account.authMethod;
   const title = accountDisplayName(account);
-  if (title !== methodLabel) {
-    return `${methodLabel} · ${account.agentId}`;
-  }
-  return account.agentId;
+  return title !== methodLabel ? methodLabel : "";
 }
 
 function syncPendingLogins(list: AgyAccountView[]): void {
@@ -513,7 +511,7 @@ onBeforeUnmount(() => {
               v-if="account.isDefault || (account.ready && account.tier)"
               class="agyAccountBadges"
             >
-              <small v-if="account.isDefault" class="accountTag">Host default</small>
+              <HostDefaultIcon v-if="account.isDefault" />
               <small
                 v-if="account.ready && account.tier"
                 class="tierBadge"
@@ -521,8 +519,11 @@ onBeforeUnmount(() => {
               >{{ account.tier }}</small>
             </span>
             <span class="runtimeBadge agyAccountStatus" :class="{ ready: account.ready }">{{ statusLabel(account) }}</span>
-            <span class="agyAccountDetails">
-              <small class="settingsDetail">
+            <span
+              v-if="accountSubtitle(account) || (account.error && !account.ready)"
+              class="agyAccountDetails"
+            >
+              <small v-if="accountSubtitle(account)" class="settingsDetail">
                 {{ accountSubtitle(account) }}
               </small>
               <small v-if="account.error && !account.ready" class="settingsDetail">{{ account.error }}</small>
@@ -790,7 +791,6 @@ onBeforeUnmount(() => {
 .runtimeBadge.ready {
   color: #248a3d;
 }
-.accountTag,
 .tierBadge {
   display: inline-flex;
   align-items: center;
@@ -799,13 +799,6 @@ onBeforeUnmount(() => {
   font-size: 11px;
   line-height: 1.3;
   white-space: nowrap;
-}
-.accountTag {
-  font-weight: 500;
-  background: rgba(15, 23, 42, 0.06);
-  color: var(--settings-secondary);
-}
-.tierBadge {
   font-weight: 600;
   background: rgba(0, 122, 255, 0.12);
   color: var(--settings-tint);

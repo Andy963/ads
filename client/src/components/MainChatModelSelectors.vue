@@ -4,6 +4,7 @@ import { computed, ref, watch } from "vue";
 import type { ModelConfig } from "../api/types";
 import { normalizeReasoningEffort } from "../lib/chatPreferences";
 import { supportsAgentModel } from "../lib/model_agent";
+import HostDefaultIcon from "./HostDefaultIcon.vue";
 import SettingsSheet from "./SettingsSheet.vue";
 import ReasoningEffortSlider from "./ReasoningEffortSlider.vue";
 
@@ -139,8 +140,15 @@ function runtimeBadgeLabel(agent: AgentOption | null): string {
 function agyAccountTitle(agent: AgentOption): string {
   const email = typeof agent.accountEmail === "string" ? agent.accountEmail.trim() : "";
   if (email) return email;
-  if (agent.id === "agy") return "Host default";
-  return agent.name || "Antigravity account";
+  if (agent.id === "agy") return "Antigravity";
+  return String(agent.name ?? "").trim() || "Antigravity account";
+}
+
+function formatSingleAgyRuntimeDetail(agent: AgentOption): string {
+  const email = typeof agent.accountEmail === "string" ? agent.accountEmail.trim() : "";
+  if (email) return email;
+  const name = String(agent.name ?? "").trim();
+  return name && name !== "Antigravity" ? name : "";
 }
 
 function formatReadyAgentDetail(agent: AgentOption): string {
@@ -462,7 +470,11 @@ defineExpose({
                 >{{ agyAgents[0].tier }}</small>
               </span>
               <small v-if="!agyAgents[0].ready" class="settingsDetail">{{ agyAgents[0].error || 'Unavailable' }}</small>
-              <small v-else class="settingsDetail" :data-testid="`agent-picker-detail-${agyAgents[0].id}`">{{ formatReadyAgentDetail(agyAgents[0]) }}</small>
+              <small
+                v-else-if="formatSingleAgyRuntimeDetail(agyAgents[0])"
+                class="settingsDetail"
+                :data-testid="`agent-picker-detail-${agyAgents[0].id}`"
+              >{{ formatSingleAgyRuntimeDetail(agyAgents[0]) }}</small>
             </span>
             <span class="settingsCheckmark" aria-hidden="true">{{ agyAgents[0].id === selectedAgentId ? '✓' : '' }}</span>
           </button>
@@ -503,9 +515,9 @@ defineExpose({
             @click="selectAgent(agent.id)"
           >
             <span class="settingsRowContent">
-              <span>
-                {{ agyAccountTitle(agent) }}
-                <small v-if="agent.id === 'agy' && agent.accountEmail" class="accountTag">Host default</small>
+              <span class="agyAccountRowTitle">
+                <span>{{ agyAccountTitle(agent) }}</span>
+                <HostDefaultIcon v-if="agent.id === 'agy'" />
                 <small
                   v-if="agent.ready && agent.tier"
                   class="agentTierBadge"
@@ -513,7 +525,6 @@ defineExpose({
                 >{{ agent.tier }}</small>
               </span>
               <small v-if="!agent.ready" class="settingsDetail">{{ agent.error || 'Unavailable' }}</small>
-              <small v-else class="settingsDetail" :data-testid="`agent-picker-detail-${agent.id}`">{{ formatReadyAgentDetail(agent) }}</small>
             </span>
             <span class="settingsCheckmark" aria-hidden="true">{{ agent.id === selectedAgentId ? '✓' : '' }}</span>
           </button>
@@ -591,14 +602,11 @@ defineExpose({
   color: var(--text);
 }
 
-.accountTag {
-  margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 500;
-  background: rgba(15, 23, 42, 0.06);
-  color: var(--settings-secondary, #64748b);
+.settingsRowContent > .agyAccountRowTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .agentTierBadge {
@@ -609,6 +617,10 @@ defineExpose({
   font-weight: 600;
   background: rgba(0, 122, 255, 0.12);
   color: var(--settings-tint, #007aff);
+}
+
+.settingsRowContent > .agyAccountRowTitle .agentTierBadge {
+  margin-left: 0;
 }
 
 .modelCapsuleEffort { flex: 0 0 auto; font-size: 11px; opacity: .8; }
