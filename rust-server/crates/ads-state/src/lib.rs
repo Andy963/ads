@@ -102,8 +102,9 @@ pub use review_queue_lease_store::{
     release_review_queue_lease, renew_review_queue_lease,
 };
 pub use role_profile_store::{
-    REASONING_EFFORTS, ROLE_ACOPILOT, ROLE_REVIEWER, SaveRoleProfile, get_default_role_profile,
-    get_role_profile_by_id, list_role_profiles, save_role_profile,
+    REASONING_EFFORTS, ROLE_ACOPILOT, ROLE_PROFILE_AGENT_NAMESPACE, ROLE_REVIEWER,
+    SaveRoleProfile, get_default_role_profile, get_role_profile_agent, get_role_profile_by_id,
+    list_role_profiles, save_role_profile, save_role_profile_agent, save_role_profile_with_agent,
 };
 pub use schedule_store::{
     CreateSchedule, InsertScheduleRun, ScheduleRunStatus, ScheduleStore, StoredSchedule,

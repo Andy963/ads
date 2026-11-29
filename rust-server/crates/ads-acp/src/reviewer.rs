@@ -323,11 +323,23 @@ pub async fn run_acp_review_with_retry(
                 .to_string(),
         ));
     }
-    let saved_model = match get_model_config(&connection, profile.model_id.trim())
+    let explicit_acp_agent = profile
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|agent| agent == "codex" || agent == "agy" || agent.starts_with("agy:"));
+    let trimmed_model = profile.model_id.trim();
+    let saved_model = match get_model_config(&connection, trimmed_model)
         .map_err(|error| ReviewerError::Execution(error.to_string()))?
     {
         Some(saved) => Some(saved),
-        None => resolve_conversation_model(&connection, profile.model_id.trim()).ok(),
+        None if explicit_acp_agent
+            || trimmed_model.starts_with("codex:")
+            || trimmed_model.starts_with("agy:") =>
+        {
+            None
+        }
+        None => resolve_conversation_model(&connection, trimmed_model).ok(),
     };
     let resolved_model_id = match saved_model {
         Some(saved) => {

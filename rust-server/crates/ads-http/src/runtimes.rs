@@ -19,6 +19,7 @@ use ads_actions::{
     resolve_reviewer_idle_timeout, resolve_reviewer_max_duration,
 };
 use ads_contract::models::ModelConfig;
+use ads_contract::role_profiles::RoleProfile;
 use ads_contract::time::now_unix_millis;
 use ads_runtime::scheduler::{ScheduleExecuteFuture, ScheduleExecutor, SchedulerExecutionInput};
 use ads_runtime::{
@@ -26,9 +27,11 @@ use ads_runtime::{
     PromptQueueRunner, PromptRunContext,
 };
 use ads_state::{
-    ROLE_REVIEWER, StateDb, StateError, StateResult, UpstreamCredentialStore, UpstreamCredentials,
+    CONVERSATION_SERVICE, REASONING_EFFORTS, ROLE_REVIEWER, SaveRoleProfile, StateDb, StateError,
+    StateResult, UpstreamCredentialStore, UpstreamCredentials, WEB_ACTIONS_NAMESPACE,
     get_default_role_profile, get_model_config, get_model_config_by_agent_model_id,
-    get_role_profile_by_id, resolve_conversation_model,
+    get_role_profile_by_id, initialize_model_services, list_service_models,
+    resolve_conversation_model, save_role_profile_with_agent,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -546,8 +549,352 @@ impl RuntimeRegistry {
         self.default_active_agent_id()
     }
 
+    pub fn resolve_active_agent_for_namespace(
+        &self,
+        lane_namespace: &str,
+        logical_history_key: &str,
+    ) -> String {
+        if lane_namespace.trim() == WEB_ACTIONS_NAMESPACE {
+            if let Ok(connection) = self.db.connect()
+                && let Ok(Some(profile)) = get_default_role_profile(&connection, ROLE_REVIEWER)
+            {
+                if let Some(saved_agent) = profile
+                    .agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    if self.is_agent_ready(saved_agent).is_ok() {
+                        return saved_agent.to_string();
+                    }
+                    // Explicit Reviewer runtime is currently unavailable/probing: never
+                    // substitute a stale per-lane preference or another ACP account.
+                    return self.default_active_agent_id();
+                }
+                let model_ref = profile.model_id.trim();
+                if !model_ref.is_empty() && !is_legacy_seeded_reviewer_model(model_ref) {
+                    if let Ok(Some(acp_agent)) = self.resolve_reviewer_acp_agent(model_ref)
+                        && self.is_agent_ready(&acp_agent).is_ok()
+                    {
+                        return acp_agent;
+                    }
+                    if let Ok(Some(saved_model)) =
+                        find_model_config_for_reference(&connection, model_ref)
+                        && matches!(
+                            classify_db_model_for_reviewer(&saved_model),
+                            ReviewerModelRoute::Native
+                        )
+                        && self.is_agent_ready(NATIVE_AGENT_ID).is_ok()
+                    {
+                        return NATIVE_AGENT_ID.to_string();
+                    }
+                }
+                if let Ok(Some(saved_lane)) = load_lane_agent(&self.db, logical_history_key)
+                    && self.is_agent_ready(&saved_lane).is_ok()
+                {
+                    return saved_lane;
+                }
+            }
+            return self.resolve_active_agent_for_lane(logical_history_key);
+        }
+        self.resolve_active_agent_for_lane(logical_history_key)
+    }
+
     pub fn save_lane_agent(&self, logical_history_key: &str, agent_id: &str) -> StateResult<()> {
         save_lane_agent(&self.db, logical_history_key, agent_id)
+    }
+
+    /// Resolves a model candidate strictly for `agent_id`, returning `(catalog_id, display_name)`
+    /// matching the identifiers exposed by `GET /api/models`.
+    pub fn resolve_catalog_model_for_agent(
+        &self,
+        connection: &rusqlite::Connection,
+        agent_id: &str,
+        candidate: &str,
+    ) -> StateResult<Option<(String, String)>> {
+        let target = agent_id.trim();
+        let trimmed = candidate.trim();
+        if target.is_empty() || trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(None);
+        }
+
+        if target == NATIVE_AGENT_ID {
+            let Ok(model) = resolve_conversation_model(connection, trimmed) else {
+                return Ok(None);
+            };
+            if !Self::is_native_compatible_model(&model) {
+                return Ok(None);
+            }
+            return Ok(Some((model.id.clone(), display_name_for_model(&model))));
+        }
+
+        let existing = list_service_models(connection, CONVERSATION_SERVICE)?;
+        let mut combined_existing = collect_model_collision_ids(&existing);
+
+        if target == CODEX_AGENT_ID {
+            if let Some(resolved_model_id) =
+                self.resolve_acp_model_for_agent(CODEX_AGENT_ID, trimmed)
+            {
+                let discovered = self.discovered_codex_models(&combined_existing);
+                if let Some(entry) = discovered
+                    .into_iter()
+                    .find(|model| model.model_id.eq_ignore_ascii_case(&resolved_model_id))
+                {
+                    let label = display_name_for_model(&entry);
+                    return Ok(Some((entry.id, label)));
+                }
+            }
+            if let Ok(model) = resolve_conversation_model(connection, trimmed)
+                && matches!(
+                    classify_db_model_for_reviewer(&model),
+                    ReviewerModelRoute::Acp(ref rt) if rt == CODEX_AGENT_ID
+                )
+            {
+                let label = display_name_for_model(&model);
+                return Ok(Some((model.id, label)));
+            }
+            return Ok(None);
+        }
+
+        if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
+            let codex_models = self.discovered_codex_models(&combined_existing);
+            for model in &codex_models {
+                combined_existing.insert(model.id.clone());
+                combined_existing.insert(model.model_id.clone());
+            }
+            if let Some(resolved_model_id) = self.resolve_acp_model_for_agent(target, trimmed) {
+                let discovered = self.discovered_agy_models(&combined_existing);
+                if let Some(entry) = discovered
+                    .into_iter()
+                    .find(|model| model.model_id.eq_ignore_ascii_case(&resolved_model_id))
+                {
+                    let label = display_name_for_model(&entry);
+                    return Ok(Some((entry.id, label)));
+                }
+            }
+            return Ok(None);
+        }
+
+        Ok(None)
+    }
+
+    /// Selects the default compatible `(catalog_id, display_name)` for `agent_id`.
+    pub fn default_catalog_model_for_agent(
+        &self,
+        connection: &rusqlite::Connection,
+        agent_id: &str,
+    ) -> StateResult<Option<(String, String)>> {
+        let target = agent_id.trim();
+        if target == NATIVE_AGENT_ID {
+            let models = list_service_models(connection, CONVERSATION_SERVICE)?;
+            let compatible: Vec<&ModelConfig> = models
+                .iter()
+                .filter(|model| model.is_enabled && Self::is_native_compatible_model(model))
+                .collect();
+            let picked = compatible
+                .iter()
+                .copied()
+                .find(|model| model.is_default)
+                .or_else(|| compatible.first().copied());
+            return Ok(picked.map(|model| (model.id.clone(), display_name_for_model(model))));
+        }
+
+        if target == CODEX_AGENT_ID {
+            let existing = list_service_models(connection, CONVERSATION_SERVICE)?;
+            let existing_ids = collect_model_collision_ids(&existing);
+            let first = self
+                .discovered_codex_models(&existing_ids)
+                .into_iter()
+                .next();
+            return Ok(first.map(|model| {
+                let label = display_name_for_model(&model);
+                (model.id, label)
+            }));
+        }
+
+        if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
+            let first_value = {
+                let entries = self.agy_entries.read().expect("agy entries read lock");
+                entries
+                    .get(target)
+                    .filter(|entry| entry.probe.status == AgyProbeStatus::Ready)
+                    .and_then(|entry| {
+                        entry
+                            .probe
+                            .models
+                            .iter()
+                            .map(|opt| opt.value.trim())
+                            .find(|value| !value.is_empty())
+                            .map(str::to_string)
+                    })
+            };
+            if let Some(value) = first_value {
+                return self.resolve_catalog_model_for_agent(connection, target, &value);
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Synchronizes the default Reviewer role profile (`role_profiles` + `role_profile_agent`)
+    /// with an Actions lane runtime/model/effort selection.
+    pub fn sync_reviewer_profile_selection(
+        &self,
+        agent_id: &str,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
+        strict_model: bool,
+    ) -> Result<(RoleProfile, Option<String>), String> {
+        let target_agent = agent_id.trim();
+        self.is_agent_ready(target_agent)?;
+
+        let mut connection = self.db.connect().map_err(|error| error.to_string())?;
+        initialize_model_services(&connection).map_err(|error| error.to_string())?;
+        let existing = get_default_role_profile(&connection, ROLE_REVIEWER)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "Reviewer role profile not found.".to_string())?;
+
+        let requested_model = requested_model
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"));
+
+        let (next_model_id, display_name) = if let Some(candidate) = requested_model {
+            match self
+                .resolve_catalog_model_for_agent(&connection, target_agent, candidate)
+                .map_err(|error| error.to_string())?
+            {
+                Some((id, label)) => (id, Some(label)),
+                None if strict_model => {
+                    return Err(format!(
+                        "Model '{candidate}' is not available for runtime '{target_agent}'."
+                    ));
+                }
+                None => self
+                    .reconcile_model_for_agent(&connection, target_agent, &existing.model_id)
+                    .map_err(|error| error.to_string())?,
+            }
+        } else {
+            self.reconcile_model_for_agent(&connection, target_agent, &existing.model_id)
+                .map_err(|error| error.to_string())?
+        };
+
+        let next_effort = match requested_effort
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => {
+                let normalized = raw.to_ascii_lowercase();
+                if REASONING_EFFORTS.contains(&normalized.as_str()) {
+                    normalized
+                } else if strict_model {
+                    return Err(format!("Unsupported reasoning effort '{raw}'."));
+                } else {
+                    existing.reasoning_effort.clone()
+                }
+            }
+            None => existing.reasoning_effort.clone(),
+        };
+
+        let saved = save_role_profile_with_agent(
+            &mut connection,
+            SaveRoleProfile {
+                id: &existing.id,
+                role: &existing.role,
+                name: &existing.name,
+                model_id: &next_model_id,
+                reasoning_effort: &next_effort,
+                system_prompt: &existing.system_prompt,
+                is_enabled: existing.is_enabled != 0,
+                is_default: existing.is_default != 0,
+            },
+            Some(Some(target_agent)),
+            now_unix_millis(),
+        )
+        .map_err(|error| error.to_string())?;
+
+        Ok((saved, display_name))
+    }
+
+    fn reconcile_model_for_agent(
+        &self,
+        connection: &rusqlite::Connection,
+        agent_id: &str,
+        existing_model_id: &str,
+    ) -> StateResult<(String, Option<String>)> {
+        if let Some((id, label)) =
+            self.resolve_catalog_model_for_agent(connection, agent_id, existing_model_id)?
+        {
+            return Ok((id, Some(label)));
+        }
+        if let Some((id, label)) = self.default_catalog_model_for_agent(connection, agent_id)? {
+            return Ok((id, Some(label)));
+        }
+        Ok((existing_model_id.to_string(), None))
+    }
+
+    /// Computes `(active_agent_id, effective_model, effective_reasoning_effort)` for the
+    /// default Reviewer role profile so Actions lane frames and Settings stay consistent.
+    pub fn resolve_effective_reviewer_state(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> (String, Option<String>, Option<String>) {
+        let Ok(Some(profile)) = get_default_role_profile(connection, ROLE_REVIEWER) else {
+            return (self.default_active_agent_id(), None, None);
+        };
+        let explicit_agent = profile
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let active_agent_id = match explicit_agent {
+            Some(agent) => {
+                if self.is_agent_ready(agent).is_ok() {
+                    agent.to_string()
+                } else {
+                    // Explicit Reviewer runtime is unavailable/probing: do not silently
+                    // substitute another ACP account (such as host-default `agy`).
+                    return (self.default_active_agent_id(), None, None);
+                }
+            }
+            None => {
+                let model_ref = profile.model_id.trim();
+                let inferred = if model_ref.is_empty() || is_legacy_seeded_reviewer_model(model_ref)
+                {
+                    None
+                } else {
+                    self.infer_reviewer_agent_for_model(model_ref, None)
+                        .ok()
+                        .filter(|agent| self.is_agent_ready(agent).is_ok())
+                };
+                inferred.unwrap_or_else(|| self.default_active_agent_id())
+            }
+        };
+
+        if profile.is_enabled == 0 || profile.model_id.trim().is_empty() {
+            return (active_agent_id, None, None);
+        }
+
+        let effective_model = self
+            .resolve_catalog_model_for_agent(connection, &active_agent_id, &profile.model_id)
+            .ok()
+            .flatten()
+            .map(|(id, _)| id)
+            .or_else(|| {
+                if active_agent_id == NATIVE_AGENT_ID {
+                    resolve_conversation_model(connection, profile.model_id.trim())
+                        .ok()
+                        .map(|model| model.id)
+                } else {
+                    let trimmed = profile.model_id.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+            });
+        let effective_effort = if profile.reasoning_effort.trim().is_empty() {
+            Some("high".to_string())
+        } else {
+            Some(profile.reasoning_effort.trim().to_string())
+        };
+        (active_agent_id, effective_model, effective_effort)
     }
 
     pub fn is_agent_ready(&self, agent_id: &str) -> Result<(), String> {
@@ -1675,17 +2022,26 @@ impl RuntimeRegistry {
         Ok(Arc::new(AgyDriver::new(entry.driver_config.clone())))
     }
 
-    /// Selects a ready `agy*` agent ID (default `agy` preferred, else any ready account),
-    /// preferring entries whose cached catalog advertises `model_hint`.
+    /// Selects a ready `agy*` agent ID (preferred account if ready and compatible, else default
+    /// `agy` preferred, else any ready account), preferring entries whose cached catalog
+    /// advertises `model_hint`.
     fn select_ready_agy_agent(
         &self,
         preferred_agent: Option<&str>,
         model_hint: Option<&str>,
     ) -> String {
         let entries = self.agy_entries.read().expect("agy entries read lock");
+        let hint = model_hint.map(str::trim).filter(|value| !value.is_empty());
         if let Some(preferred) = preferred_agent
             && let Some(entry) = entries.get(preferred)
             && entry.probe.status == AgyProbeStatus::Ready
+            && hint.is_none_or(|candidate| {
+                entry.probe.models.is_empty()
+                    || entry.probe.models.iter().any(|model| {
+                        model.value.trim().eq_ignore_ascii_case(candidate)
+                            || model.name.trim().eq_ignore_ascii_case(candidate)
+                    })
+            })
         {
             return entry.agent_id.clone();
         }
@@ -1700,7 +2056,7 @@ impl RuntimeRegistry {
             }
         }
 
-        if let Some(hint) = model_hint.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(hint) = hint {
             for agent_id in &ordered_keys {
                 if let Some(entry) = entries.get(agent_id)
                     && entry.probe.status == AgyProbeStatus::Ready
@@ -1730,6 +2086,30 @@ impl RuntimeRegistry {
     /// Classifies a configured Reviewer role `model_id` into either Native execution (`Ok(None)`)
     /// or an ACP target agent ID (`Ok(Some("codex" | "agy" | "agy:<account>"))`).
     pub fn resolve_reviewer_acp_agent(&self, model_ref: &str) -> Result<Option<String>, String> {
+        self.resolve_reviewer_acp_agent_with_preference(model_ref, None)
+    }
+
+    /// Infers the active Reviewer runtime agent ID (`native`, `codex`, `agy`, or `agy:<account>`)
+    /// for `model_ref`, preserving `preferred_agent` when it is compatible with `model_ref`.
+    pub fn infer_reviewer_agent_for_model(
+        &self,
+        model_ref: &str,
+        preferred_agent: Option<&str>,
+    ) -> Result<String, String> {
+        match self.resolve_reviewer_acp_agent_with_preference(model_ref, preferred_agent)? {
+            Some(agent) => Ok(agent),
+            None => Ok(NATIVE_AGENT_ID.to_string()),
+        }
+    }
+
+    fn resolve_reviewer_acp_agent_with_preference(
+        &self,
+        model_ref: &str,
+        preferred_agent: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let preferred_agy = preferred_agent
+            .map(str::trim)
+            .filter(|value| *value == AGY_DEFAULT_AGENT_ID || value.starts_with("agy:"));
         let trimmed = model_ref.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -1739,7 +2119,7 @@ impl RuntimeRegistry {
         }
         if let Some(inner) = trimmed.strip_prefix("agy:") {
             return Ok(Some(
-                self.select_ready_agy_agent(None, Some(inner.trim())),
+                self.select_ready_agy_agent(preferred_agy, Some(inner.trim())),
             ));
         }
 
@@ -1754,9 +2134,12 @@ impl RuntimeRegistry {
                 ReviewerModelRoute::Acp(agent) if agent == CODEX_AGENT_ID => {
                     Ok(Some(CODEX_AGENT_ID.to_string()))
                 }
-                ReviewerModelRoute::Acp(agent) => Ok(Some(
-                    self.select_ready_agy_agent(Some(&agent), Some(&saved.model_id)),
-                )),
+                ReviewerModelRoute::Acp(agent) => {
+                    let preferred = preferred_agy.or(Some(agent.as_str()));
+                    Ok(Some(
+                        self.select_ready_agy_agent(preferred, Some(&saved.model_id)),
+                    ))
+                }
             };
         }
 
@@ -1774,6 +2157,16 @@ impl RuntimeRegistry {
 
         {
             let entries = self.agy_entries.read().expect("agy entries read lock");
+            if let Some(preferred) = preferred_agy
+                && let Some(entry) = entries.get(preferred)
+                && entry.probe.status == AgyProbeStatus::Ready
+                && entry.probe.models.iter().any(|option| {
+                    option.value.trim().eq_ignore_ascii_case(trimmed)
+                        || option.name.trim().eq_ignore_ascii_case(trimmed)
+                })
+            {
+                return Ok(Some(entry.agent_id.clone()));
+            }
             if let Some(default_entry) = entries.get(AGY_DEFAULT_AGENT_ID)
                 && default_entry.probe.status == AgyProbeStatus::Ready
                 && default_entry.probe.models.iter().any(|option| {
@@ -1808,17 +2201,75 @@ impl RuntimeRegistry {
         build_deferred_reviewer_runner(self.db.clone(), cell)
     }
 
+    fn build_ready_actions_reviewer_sync(
+        &self,
+        agents: &[RuntimeAgentDescriptor],
+    ) -> Option<(String, Value)> {
+        let connection = self.db.connect().ok()?;
+        let profile = get_default_role_profile(&connection, ROLE_REVIEWER).ok()??;
+        let explicit_agent = profile
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let should_sync = match explicit_agent {
+            Some(agent) => self.is_agent_ready(agent).is_ok(),
+            None => {
+                !profile.model_id.trim().is_empty()
+                    && !is_legacy_seeded_reviewer_model(&profile.model_id)
+            }
+        };
+        if !should_sync {
+            return None;
+        }
+        let (active_agent_id, effective_model, effective_effort) =
+            self.resolve_effective_reviewer_state(&connection);
+        if active_agent_id.trim().is_empty()
+            || self.is_agent_ready(&active_agent_id).is_err()
+            || (effective_model.is_none() && effective_effort.is_none())
+        {
+            return None;
+        }
+        let mut sync_frame = serde_json::Map::new();
+        sync_frame.insert("type".to_string(), json!("agents"));
+        sync_frame.insert("agents".to_string(), json!(agents));
+        sync_frame.insert("activeAgentId".to_string(), json!(active_agent_id));
+        if let Some(model) = effective_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            sync_frame.insert("effectiveModel".to_string(), json!(model));
+        }
+        if let Some(effort) = effective_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            sync_frame.insert("effectiveModelReasoningEffort".to_string(), json!(effort));
+        }
+        sync_frame.insert("authoritative".to_string(), json!(true));
+        Some((active_agent_id, Value::Object(sync_frame)))
+    }
+
     fn broadcast_agents_snapshot(&self) {
         let hub = self.ws_hub.read().expect("runtime ws hub lock").clone();
         if let Some(hub) = hub {
             let agents = self.list_agents();
-            // Leave `activeAgentId` empty so live clients update availability without
-            // overwriting a user's active runtime unless it became unavailable.
+            // Leave `activeAgentId` empty for general lanes so live clients update availability
+            // without overwriting an active runtime unless it became unavailable, while syncing
+            // connected Actions lanes to the authoritative Reviewer config once ready.
             let frame = json!({
                 "type": "agents",
                 "agents": agents,
             });
-            hub.broadcast_agents(&frame);
+            let actions_sync = self.build_ready_actions_reviewer_sync(&agents);
+            hub.broadcast_agents_with_actions_sync(
+                &frame,
+                actions_sync
+                    .as_ref()
+                    .map(|(agent_id, sync_frame)| (agent_id.as_str(), sync_frame)),
+            );
         }
     }
 }
@@ -1830,7 +2281,26 @@ enum ReviewerModelRoute {
 
 enum ReviewerRouteHint {
     NativeDirect,
+    ExplicitAcp(String),
     Inspect(String),
+}
+
+fn is_legacy_seeded_reviewer_model(model_ref: &str) -> bool {
+    matches!(
+        model_ref.trim(),
+        "gpt-5.5" | "model-seed-codex-gpt-5-5" | "model-seed-codex-gpt-5-6"
+    )
+}
+
+fn display_name_for_model(model: &ModelConfig) -> String {
+    let display = model.display_name.trim();
+    if !display.is_empty() {
+        display.to_string()
+    } else if !model.model_id.trim().is_empty() {
+        model.model_id.trim().to_string()
+    } else {
+        model.id.clone()
+    }
 }
 
 fn codex_option_matches(value: &str, name: &str, candidate: &str) -> bool {
@@ -1930,6 +2400,20 @@ fn inspect_reviewer_route_hint(
         return Ok(ReviewerRouteHint::NativeDirect);
     }
 
+    if let Some(explicit_agent) = profile
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if explicit_agent == NATIVE_AGENT_ID {
+            return Ok(ReviewerRouteHint::NativeDirect);
+        }
+        if RuntimeRegistry::is_acp_agent_id(explicit_agent) {
+            return Ok(ReviewerRouteHint::ExplicitAcp(explicit_agent.to_string()));
+        }
+    }
+
     let model_ref = profile.model_id.trim();
     if model_ref.starts_with("codex:") || model_ref.starts_with("agy:") {
         return Ok(ReviewerRouteHint::Inspect(model_ref.to_string()));
@@ -1948,9 +2432,10 @@ fn inspect_reviewer_route_hint(
 }
 
 /// Builds a `ReviewerRunner` that dynamically routes each review job based on the active
-/// Reviewer role profile's configured model (`Native` for provider-backed/Native models,
-/// `codex`/`agy*` ACP via `run_acp_review` for ACP models). Using `OnceLock<Weak<RuntimeRegistry>>`
-/// lets `ReviewQueue` be constructed before `RuntimeRegistry` without creating an `Arc` cycle.
+/// Reviewer role profile's configured runtime (`agent_id`) and model (`Native` for
+/// provider-backed/Native models, `codex`/`agy`/`agy:<account>` ACP via `run_acp_review`).
+/// Using `OnceLock<Weak<RuntimeRegistry>>` lets `ReviewQueue` be constructed before
+/// `RuntimeRegistry` without creating an `Arc` cycle.
 pub fn build_deferred_reviewer_runner(
     db: StateDb,
     registry_cell: Arc<OnceLock<Weak<RuntimeRegistry>>>,
@@ -1976,21 +2461,30 @@ pub fn build_deferred_reviewer_runner(
             .await
             .map_err(|error| ReviewError::Other(error.to_string()))??;
 
-            let model_ref = match hint {
+            let (registry, agent_id) = match hint {
                 ReviewerRouteHint::NativeDirect => return native_runner(request).await,
-                ReviewerRouteHint::Inspect(model_ref) => model_ref,
-            };
-
-            let Some(registry) = registry_cell.get().and_then(Weak::upgrade) else {
-                return native_runner(request).await;
-            };
-
-            registry.ensure_probed().await;
-            let acp_agent = registry
-                .resolve_reviewer_acp_agent(&model_ref)
-                .map_err(ReviewError::Other)?;
-            let Some(agent_id) = acp_agent else {
-                return native_runner(request).await;
+                ReviewerRouteHint::ExplicitAcp(agent_id) => {
+                    let Some(registry) = registry_cell.get().and_then(Weak::upgrade) else {
+                        return Err(ReviewError::Other(format!(
+                            "Reviewer ACP runtime '{agent_id}' is unavailable."
+                        )));
+                    };
+                    registry.ensure_probed().await;
+                    (registry, agent_id)
+                }
+                ReviewerRouteHint::Inspect(model_ref) => {
+                    let Some(registry) = registry_cell.get().and_then(Weak::upgrade) else {
+                        return native_runner(request).await;
+                    };
+                    registry.ensure_probed().await;
+                    let acp_agent = registry
+                        .resolve_reviewer_acp_agent(&model_ref)
+                        .map_err(ReviewError::Other)?;
+                    let Some(agent_id) = acp_agent else {
+                        return native_runner(request).await;
+                    };
+                    (registry, agent_id)
+                }
             };
 
             let driver = registry
@@ -2076,7 +2570,7 @@ impl RoutingPromptRunner {
             return explicit.to_string();
         }
         self.registry
-            .resolve_active_agent_for_lane(&entry.logical_history_key)
+            .resolve_active_agent_for_namespace(&entry.lane_namespace, &entry.logical_history_key)
     }
 }
 

@@ -6,6 +6,8 @@ pub struct RoleProfile {
     pub role: String,
     pub name: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub reasoning_effort: String,
     pub system_prompt: String,
     pub is_enabled: i64,
@@ -26,6 +28,11 @@ pub struct UpdateRoleProfileRequest {
         deserialize_with = "crate::serde_support::deserialize_present_option"
     )]
     pub model_id: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::serde_support::deserialize_present_option"
+    )]
+    pub agent_id: Option<Option<String>>,
     #[serde(
         default,
         deserialize_with = "crate::serde_support::deserialize_present_option"

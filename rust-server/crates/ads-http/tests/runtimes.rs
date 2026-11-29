@@ -146,6 +146,9 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
+current_model = "gemini-2.5-pro"
+current_thought = "medium"
+
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -172,6 +175,8 @@ for raw in sys.stdin:
                 "error": {{"code": -32000, "message": "Authentication required"}}
             }})
             continue
+        current_model = "gemini-2.5-pro"
+        current_thought = "medium"
         send({{
             "jsonrpc": "2.0",
             "id": req_id,
@@ -191,7 +196,7 @@ for raw in sys.stdin:
                         "name": "Model",
                         "category": "model",
                         "type": "select",
-                        "currentValue": "gemini-2.5-pro",
+                        "currentValue": current_model,
                         "options": [
                             {{"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}},
                             {{"value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"}}
@@ -202,7 +207,7 @@ for raw in sys.stdin:
                         "name": "Thinking",
                         "category": "thought_level",
                         "type": "select",
-                        "currentValue": "medium",
+                        "currentValue": current_thought,
                         "options": [
                             {{"value": "low", "name": "Low"}},
                             {{"value": "medium", "name": "Medium"}},
@@ -216,13 +221,17 @@ for raw in sys.stdin:
         params = msg.get("params") or {{}}
         cid = params.get("configId")
         val = params.get("value")
-        if cid == "model" and val not in ("gemini-2.5-pro", "gemini-2.5-flash"):
-            send({{
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {{"code": -32602, "message": f"Invalid params: unknown model {{val}}"}}
-            }})
-            continue
+        if cid == "model":
+            if val not in ("gemini-2.5-pro", "gemini-2.5-flash"):
+                send({{
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {{"code": -32602, "message": f"Invalid params: unknown model {{val}}"}}
+                }})
+                continue
+            current_model = val
+        elif cid == "thought_level":
+            current_thought = str(val)
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": []}}}})
     elif method == "session/set_mode":
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
@@ -231,8 +240,18 @@ for raw in sys.stdin:
         session_id = params.get("sessionId", "agy-sess-1")
         blocks = params.get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        home = os.environ.get("GEMINI_HOME", "").strip()
+        profile_tag = (
+            os.path.basename(home.rstrip(os.sep))
+            if home and home.startswith(ISOLATED_ROOT)
+            else "host-default"
+        )
         reply = (
-            json.dumps({{"status": "PASS", "summary": "Mock Agy reviewer pass", "defects": []}})
+            json.dumps({{
+                "status": "PASS",
+                "summary": f"Mock Agy reviewer pass (profile={{profile_tag}}, model={{current_model}}, thought={{current_thought}})",
+                "defects": []
+            }})
             if "Review runtime protocol:" in text
             else f"{{text}} [via-mock-agy]"
         )
@@ -1513,6 +1532,7 @@ struct ReviewerRoutingFixture {
     registry: Arc<RuntimeRegistry>,
     cookie: String,
     workspace: PathBuf,
+    state_dir: PathBuf,
     _dir: TempDir,
 }
 
@@ -1578,7 +1598,7 @@ async fn setup_reviewer_routing_fixture() -> ReviewerRoutingFixture {
         workspace_db,
         workspace.clone(),
     )
-    .with_workspace_state_dir(state_dir)
+    .with_workspace_state_dir(state_dir.clone())
     .with_prompt_queue_runner(Arc::new(RoutingPromptRunner::new(Arc::clone(&registry))))
     .with_runtime_registry(Arc::clone(&registry));
     let app = build_router(auth, config);
@@ -1590,6 +1610,7 @@ async fn setup_reviewer_routing_fixture() -> ReviewerRoutingFixture {
         registry,
         cookie,
         workspace,
+        state_dir,
         _dir: dir,
     }
 }
@@ -3353,4 +3374,495 @@ async fn conversation_models_and_role_profiles_unify_acp_collision_ids_with_nati
     .await;
     assert_eq!(status, StatusCode::OK, "{prefixed_codex_again}");
     assert_eq!(prefixed_codex_again["model_id"], json!("codex:gpt-4.1"));
+}
+
+#[tokio::test]
+async fn actions_lane_runtime_and_model_switches_route_reviewer_to_exact_account_and_sync_role_settings()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::routing::post;
+
+    let fixture = setup_reviewer_routing_fixture().await;
+    let head_commit = init_git_repo_for_review(&fixture.workspace);
+
+    // 1. Provision a mock Native CPA upstream + provider + model so Native Reviewer is executable.
+    let native_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_chat = Arc::clone(&native_hits);
+    let hits_for_resp = Arc::clone(&native_hits);
+    let verdict_json = r#"{"status":"REJECT","summary":"Native CPA reviewer reject","defects":[{"file":"README.md","line":1,"severity":"blocker","description":"native path verified"}]}"#;
+    let sse_body = format!(
+        "data: {{\"type\":\"response.content_part.added\",\"item_id\":\"msg-1\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}}}\n\n\
+         data: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-1\",\"output_index\":0,\"content_index\":0,\"delta\":{delta}}}\n\n\
+         data: {{\"type\":\"response.content_part.done\",\"item_id\":\"msg-1\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":{delta},\"annotations\":[]}}}}\n\n\
+         data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"msg-1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":{delta},\"annotations\":[]}}]}}}}\n\n\
+         data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp-1\",\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"id\":\"msg-1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{{\"type\":\"output_text\",\"text\":{delta},\"annotations\":[]}}]}}],\"usage\":{{\"input_tokens\":5,\"output_tokens\":5,\"total_tokens\":10}}}}}}\n\n",
+        delta = serde_json::to_string(verdict_json).expect("json string")
+    );
+    let sse_arc = Arc::new(sse_body);
+    let upstream_router = Router::new()
+        .route(
+            "/v1/responses",
+            post(move || {
+                let hits = Arc::clone(&hits_for_resp);
+                let body = Arc::clone(&sse_arc);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        body.as_str().to_string(),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let hits = Arc::clone(&hits_for_chat);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": verdict_json },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10 }
+                    }))
+                }
+            }),
+        );
+    let cpa_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock cpa");
+    let cpa_addr = cpa_listener.local_addr().expect("cpa addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(cpa_listener, upstream_router).await;
+    });
+
+    let (status, cpa_provider) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-providers",
+        &fixture.cookie,
+        Some(json!({
+            "name": "CPA",
+            "baseUrl": format!("http://{cpa_addr}/v1"),
+            "apiKey": "cpa-secret-key",
+            "wireApi": "responses"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cpa_provider}");
+    let provider_id = cpa_provider["id"].as_str().expect("provider id");
+
+    let (status, cpa_model) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-configs",
+        &fixture.cookie,
+        Some(json!({
+            "modelId": "gpt-5.6-luna",
+            "displayName": "GPT-5.6 Luna",
+            "provider": "cpa",
+            "providerId": provider_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cpa_model}");
+    let cpa_model_id = cpa_model["id"].as_str().expect("cpa model id").to_string();
+
+    let (status, _) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/model-services/conversation",
+        &fixture.cookie,
+        Some(json!({ "modelIds": [cpa_model_id], "defaultModelId": cpa_model_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Configure Reviewer initially to Native CPA (reproducing the pre-#773 stale Native setup).
+    let (status, initial_profile) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-reviewer",
+        &fixture.cookie,
+        Some(json!({ "model_id": cpa_model_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{initial_profile}");
+    assert_eq!(initial_profile["agent_id"], json!(NATIVE_AGENT_ID));
+
+    // 2. Add & authenticate an isolated Antigravity account (`agy:<acct_id>`) alongside host-default `agy`.
+    let (status, created_acct) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts",
+        &fixture.cookie,
+        Some(json!({ "label": "Work 519", "authMethod": "oauth-personal" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created_acct}");
+    let account_id = created_acct["id"].as_str().expect("account id").to_string();
+    let isolated_agent_id = created_acct["agentId"]
+        .as_str()
+        .expect("isolated agent id")
+        .to_string();
+    assert_eq!(isolated_agent_id, format!("agy:{account_id}"));
+
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/start"),
+        &fixture.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, completed_acct) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/complete"),
+        &fixture.cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed_acct}");
+    assert_eq!(completed_acct["ready"], json!(true));
+
+    // 3. Start HTTP/WS server and connect an Actions lane WS + Acopilot lane WS.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let addr = listener.local_addr().expect("ws addr");
+    let app_for_server = fixture.app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_for_server).await;
+    });
+
+    let connect_lane = |chat_session_id: &str| {
+        let ws_url = format!("ws://{addr}/ws?session=proj-773&chat_session_id={chat_session_id}");
+        let req = Request::builder()
+            .method("GET")
+            .uri(&ws_url)
+            .header(header::HOST, addr.to_string())
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .header(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                format!("ads-session.proj-773, ads-chat.{chat_session_id}"),
+            )
+            .header(header::COOKIE, &fixture.cookie)
+            .header(header::ORIGIN, "http://localhost")
+            .body(())
+            .expect("ws req");
+        connect_async(req)
+    };
+
+    // Simulate a pre-#773 upgraded DB: Reviewer has a configured Native model with no saved
+    // `role_profile_agent` yet, while stale `web_lane_agent` points at `agy:<account_id>`.
+    // Connecting the Actions lane must resolve cleanly to Native (matching Settings and
+    // ReviewQueue) rather than sending a split-brain `agy:<id>` + Native model welcome frame.
+    {
+        let conn = fixture.db.connect().expect("db conn");
+        ads_state::save_role_profile_agent(&conn, "profile-default-reviewer", None, 1)
+            .expect("clear role_profile_agent");
+    }
+    fixture
+        .registry
+        .save_lane_agent("user-1::proj-773::main", &isolated_agent_id)
+        .expect("seed stale web_lane_agent");
+
+    let (mut actions_ws, _) = connect_lane("main").await.expect("actions ws");
+    let actions_welcome = recv_frame_of_type(&mut actions_ws, "welcome").await;
+    assert_eq!(actions_welcome["activeAgentId"], json!(NATIVE_AGENT_ID));
+    assert_eq!(actions_welcome["effectiveModel"], json!(cpa_model_id));
+    assert_eq!(actions_welcome["authoritative"], json!(true));
+    let _ = recv_frame_of_type(&mut actions_ws, "agents").await;
+
+    let (mut acopilot_ws, _) = connect_lane("acopilot").await.expect("acopilot ws");
+    let acopilot_welcome = recv_frame_of_type(&mut acopilot_ws, "welcome").await;
+    assert_eq!(acopilot_welcome["activeAgentId"], json!(NATIVE_AGENT_ID));
+    let _ = recv_frame_of_type(&mut acopilot_ws, "agents").await;
+
+    let runner = fixture.registry.reviewer_runner();
+
+    // 4. Switch Actions lane runtime to specific `agy:<account_id>` via WS `set_agent`.
+    actions_ws
+        .send(Message::Text(
+            json!({
+                "type": "set_agent",
+                "payload": { "agentId": isolated_agent_id }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send set_agent agy:<id>");
+    let switched_agy = recv_frame_of_type(&mut actions_ws, "agents").await;
+    assert_eq!(switched_agy["activeAgentId"], json!(isolated_agent_id));
+    assert_eq!(switched_agy["effectiveModel"], json!("gemini-2.5-pro"));
+    assert_eq!(switched_agy["authoritative"], json!(true));
+
+    // Settings -> Roles -> Reviewer immediately reflects the exact `agy:<account_id>` & model.
+    let (status, profiles) =
+        authed_request(&fixture.app, "GET", "/api/role-profiles", &fixture.cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let reviewer_profile = profiles
+        .as_array()
+        .expect("profiles array")
+        .iter()
+        .find(|item| item["role"] == "reviewer")
+        .expect("reviewer profile");
+    assert_eq!(reviewer_profile["agent_id"], json!(isolated_agent_id));
+    assert_eq!(reviewer_profile["model_id"], json!("gemini-2.5-pro"));
+
+    let expected_profile_tag = ads_acp::resolve_agy_profile_dir(&fixture.state_dir, &account_id)
+        .file_name()
+        .expect("isolated profile dir name")
+        .to_string_lossy()
+        .to_string();
+    assert_ne!(expected_profile_tag, "host-default");
+
+    // Next ReviewQueue / ReviewerRunner job executes on THAT EXACT isolated `agy:<account_id>` profile!
+    let agy_verdict = runner(make_reviewer_request(
+        &fixture.workspace,
+        &head_commit,
+        "job-773-agy-account",
+    ))
+    .await
+    .expect("isolated agy account reviewer must succeed");
+    assert_eq!(agy_verdict.status, ads_reviewer::ReviewVerdictStatus::Pass);
+    assert!(
+        agy_verdict
+            .summary
+            .contains(&format!("profile={expected_profile_tag}")),
+        "expected isolated profile '{expected_profile_tag}', got: {}",
+        agy_verdict.summary
+    );
+    assert!(
+        agy_verdict.summary.contains("model=gemini-2.5-pro"),
+        "expected model=gemini-2.5-pro, got: {}",
+        agy_verdict.summary
+    );
+    assert_eq!(native_hits.load(Ordering::SeqCst), 0);
+
+    // 5. Switch model & reasoning effort via Actions lane WS `model_override`.
+    actions_ws
+        .send(Message::Text(
+            json!({
+                "type": "model_override",
+                "client_message_id": "cm-773-override",
+                "payload": {
+                    "model": "gemini-2.5-flash",
+                    "model_reasoning_effort": "low"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send model_override");
+    let override_res = recv_frame_of_type(&mut actions_ws, "result").await;
+    assert_eq!(override_res["ok"], json!(true));
+    assert_eq!(override_res["kind"], json!("model_override"));
+    assert_eq!(override_res["model"], json!("gemini-2.5-flash"));
+    assert_eq!(override_res["model_reasoning_effort"], json!("low"));
+    assert_eq!(override_res["activeAgentId"], json!(isolated_agent_id));
+    assert_eq!(override_res["authoritative"], json!(true));
+
+    let flash_verdict = runner(make_reviewer_request(
+        &fixture.workspace,
+        &head_commit,
+        "job-773-agy-flash",
+    ))
+    .await
+    .expect("flash reviewer must succeed");
+    assert!(
+        flash_verdict
+            .summary
+            .contains(&format!("profile={expected_profile_tag}")),
+        "expected isolated profile '{expected_profile_tag}', got: {}",
+        flash_verdict.summary
+    );
+    assert!(
+        flash_verdict
+            .summary
+            .contains("model=gemini-2.5-flash, thought=low"),
+        "expected flash+low, got: {}",
+        flash_verdict.summary
+    );
+
+    // 6. Switch Actions lane to `codex` -> Reviewer executes on Codex ACP.
+    actions_ws
+        .send(Message::Text(
+            json!({ "type": "set_agent", "payload": { "agentId": CODEX_AGENT_ID } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send set_agent codex");
+    let switched_codex = recv_frame_of_type(&mut actions_ws, "agents").await;
+    assert_eq!(switched_codex["activeAgentId"], json!(CODEX_AGENT_ID));
+    assert_eq!(switched_codex["effectiveModel"], json!("gpt-5.3-codex"));
+
+    let codex_verdict = runner(make_reviewer_request(
+        &fixture.workspace,
+        &head_commit,
+        "job-773-codex",
+    ))
+    .await
+    .expect("codex reviewer must succeed");
+    assert_eq!(codex_verdict.status, ads_reviewer::ReviewVerdictStatus::Pass);
+    assert!(codex_verdict.summary.contains("Mock Codex reviewer pass"));
+    assert_eq!(native_hits.load(Ordering::SeqCst), 0);
+
+    // 7. Switch Actions lane to `native` -> Reviewer executes on Native CPA.
+    actions_ws
+        .send(Message::Text(
+            json!({ "type": "set_agent", "payload": { "agentId": NATIVE_AGENT_ID } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send set_agent native");
+    let switched_native = recv_frame_of_type(&mut actions_ws, "agents").await;
+    assert_eq!(switched_native["activeAgentId"], json!(NATIVE_AGENT_ID));
+    assert_eq!(switched_native["effectiveModel"], json!(cpa_model_id));
+
+    let native_verdict = runner(make_reviewer_request(
+        &fixture.workspace,
+        &head_commit,
+        "job-773-native",
+    ))
+    .await
+    .expect("native reviewer must succeed");
+    assert_eq!(
+        native_verdict.status,
+        ads_reviewer::ReviewVerdictStatus::Reject
+    );
+    assert!(native_verdict.summary.contains("Native CPA reviewer reject"));
+    assert_eq!(native_hits.load(Ordering::SeqCst), 1);
+
+    // 8. Updating Settings -> Roles -> Reviewer pushes an authoritative update to the connected
+    //    Actions lane WS without touching the Acopilot lane.
+    let (status, updated_via_settings) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-reviewer",
+        &fixture.cookie,
+        Some(json!({
+            "agent_id": isolated_agent_id,
+            "model_id": "gemini-2.5-flash",
+            "reasoning_effort": "medium"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_via_settings}");
+    assert_eq!(updated_via_settings["agent_id"], json!(isolated_agent_id));
+    assert_eq!(updated_via_settings["model_id"], json!("gemini-2.5-flash"));
+    assert_eq!(updated_via_settings["reasoning_effort"], json!("medium"));
+
+    let pushed_sync = recv_frame_of_type(&mut actions_ws, "agents").await;
+    assert_eq!(pushed_sync["activeAgentId"], json!(isolated_agent_id));
+    assert_eq!(pushed_sync["effectiveModel"], json!("gemini-2.5-flash"));
+    assert_eq!(pushed_sync["effectiveModelReasoningEffort"], json!("medium"));
+    assert_eq!(pushed_sync["authoritative"], json!(true));
+
+    // Reconnecting the Actions lane WS boots directly with the synced Reviewer config.
+    let (mut actions_ws2, _) = connect_lane("main").await.expect("actions ws2");
+    let welcome2 = recv_frame_of_type(&mut actions_ws2, "welcome").await;
+    assert_eq!(welcome2["activeAgentId"], json!(isolated_agent_id));
+    assert_eq!(welcome2["effectiveModel"], json!("gemini-2.5-flash"));
+    assert_eq!(welcome2["effectiveModelReasoningEffort"], json!("medium"));
+    assert_eq!(welcome2["authoritative"], json!(true));
+
+    // Acopilot lane remains independent (still Native).
+    assert_eq!(
+        fixture
+            .registry
+            .resolve_active_agent_for_namespace(
+                ads_state::WEB_ACOPILOT_NAMESPACE,
+                "user-1::proj-773::acopilot"
+            ),
+        NATIVE_AGENT_ID
+    );
+
+    // 9. Logging out the selected isolated account fails explicitly instead of silently falling
+    //    back to host-default `agy` or Native CPA.
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/logout"),
+        &fixture.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let err = runner(make_reviewer_request(
+        &fixture.workspace,
+        &head_commit,
+        "job-773-logged-out-account",
+    ))
+    .await
+    .expect_err("logged-out explicit agy:<account_id> must not silently fall back");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected descriptive error for logged-out account"
+    );
+    assert_eq!(native_hits.load(Ordering::SeqCst), 1);
+
+    // While the explicit `agy:<account_id>` is logged out, `resolve_effective_reviewer_state`
+    // and newly connected Actions lanes must not silently substitute host-default `agy`.
+    {
+        let conn = fixture.db.connect().expect("db conn");
+        let (eff_agent, eff_model, eff_effort) =
+            fixture.registry.resolve_effective_reviewer_state(&conn);
+        assert_ne!(eff_agent, AGY_DEFAULT_AGENT_ID);
+        assert!(eff_model.is_none(), "unexpected fallback model: {eff_model:?}");
+        assert!(eff_effort.is_none(), "unexpected fallback effort: {eff_effort:?}");
+    }
+    let (mut actions_ws3, _) = connect_lane("main").await.expect("actions ws3");
+    let welcome3 = recv_frame_of_type(&mut actions_ws3, "welcome").await;
+    assert_eq!(welcome3["activeAgentId"], json!(NATIVE_AGENT_ID));
+    assert!(welcome3.get("effectiveModel").is_none());
+    let _ = recv_frame_of_type(&mut actions_ws3, "agents").await;
+
+    // 10. Once the explicit `agy:<account_id>` becomes ready again (mirroring startup probe
+    //     completion or re-login), `broadcast_agents_snapshot` automatically pushes an
+    //     authoritative sync frame to connected Actions lanes.
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/start"),
+        &fixture.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, relogged_acct) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/complete"),
+        &fixture.cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{relogged_acct}");
+    assert_eq!(relogged_acct["ready"], json!(true));
+
+    let synced_after_ready = recv_frame_of_type(&mut actions_ws3, "agents").await;
+    assert_eq!(synced_after_ready["activeAgentId"], json!(isolated_agent_id));
+    assert_eq!(synced_after_ready["effectiveModel"], json!("gemini-2.5-flash"));
+    assert_eq!(
+        synced_after_ready["effectiveModelReasoningEffort"],
+        json!("medium")
+    );
+    assert_eq!(synced_after_ready["authoritative"], json!(true));
+
+    drop(actions_ws);
+    drop(actions_ws2);
+    drop(actions_ws3);
+    drop(acopilot_ws);
+    server.abort();
 }
