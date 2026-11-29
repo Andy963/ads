@@ -1582,7 +1582,7 @@ fn load_bootstrap_for_lane(
     let latest_seq = store.get_latest_seq(connection, &lane.namespace, &lane.history_key)?;
     initialize_model_services(connection)?;
     let (effective_model, effective_model_reasoning_effort) =
-        effective_model_for_lane(connection, registry, &lane.namespace);
+        effective_model_for_lane(connection, registry, &lane.namespace, &lane.logical_history_key);
     let authoritative = lane.namespace == WEB_ACTIONS_NAMESPACE
         && (effective_model.is_some() || effective_model_reasoning_effort.is_some());
     let history_store = HistoryStore::new(
@@ -5157,6 +5157,7 @@ fn effective_model_for_lane(
     connection: &rusqlite::Connection,
     registry: Option<&crate::runtimes::RuntimeRegistry>,
     lane_namespace: &str,
+    logical_history_key: &str,
 ) -> (Option<String>, Option<String>) {
     if lane_namespace == WEB_ACTIONS_NAMESPACE {
         if let Some(registry) = registry {
@@ -5178,6 +5179,10 @@ fn effective_model_for_lane(
             profile.reasoning_effort
         };
         return (Some(model), Some(effort));
+    }
+
+    if let Some(registry) = registry {
+        return registry.resolve_effective_acopilot_model_for_lane(connection, logical_history_key);
     }
 
     let Ok(Some(profile)) = get_default_role_profile(connection, ROLE_ACOPILOT) else {

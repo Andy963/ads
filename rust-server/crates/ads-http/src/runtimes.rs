@@ -27,7 +27,8 @@ use ads_runtime::{
     PromptQueueRunner, PromptRunContext,
 };
 use ads_state::{
-    CONVERSATION_SERVICE, REASONING_EFFORTS, ROLE_REVIEWER, SaveRoleProfile, StateDb, StateError,
+    CONVERSATION_SERVICE, REASONING_EFFORTS, ROLE_ACOPILOT, ROLE_REVIEWER, SaveRoleProfile,
+    StateDb, StateError,
     StateResult, UpstreamCredentialStore, UpstreamCredentials, WEB_ACTIONS_NAMESPACE,
     get_default_role_profile, get_model_config, get_model_config_by_agent_model_id,
     get_role_profile_by_id, initialize_model_services, list_service_models,
@@ -549,6 +550,44 @@ impl RuntimeRegistry {
         self.default_active_agent_id()
     }
 
+    fn resolve_role_profile_active_agent(
+        &self,
+        connection: &rusqlite::Connection,
+        profile: &RoleProfile,
+    ) -> Option<String> {
+        if let Some(saved_agent) = profile
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if self.is_agent_ready(saved_agent).is_ok() {
+                return Some(saved_agent.to_string());
+            }
+            // Explicit role runtime is currently unavailable/probing: never
+            // silently substitute a stale per-lane preference or another ACP account.
+            return Some(self.default_active_agent_id());
+        }
+        let model_ref = profile.model_id.trim();
+        if !model_ref.is_empty() && !is_legacy_seeded_role_model(model_ref) {
+            if let Ok(Some(acp_agent)) = self.resolve_reviewer_acp_agent(model_ref)
+                && self.is_agent_ready(&acp_agent).is_ok()
+            {
+                return Some(acp_agent);
+            }
+            if let Ok(Some(saved_model)) = find_model_config_for_reference(connection, model_ref)
+                && matches!(
+                    classify_db_model_for_reviewer(&saved_model),
+                    ReviewerModelRoute::Native
+                )
+                && self.is_agent_ready(NATIVE_AGENT_ID).is_ok()
+            {
+                return Some(NATIVE_AGENT_ID.to_string());
+            }
+        }
+        None
+    }
+
     pub fn resolve_active_agent_for_namespace(
         &self,
         lane_namespace: &str,
@@ -558,36 +597,8 @@ impl RuntimeRegistry {
             if let Ok(connection) = self.db.connect()
                 && let Ok(Some(profile)) = get_default_role_profile(&connection, ROLE_REVIEWER)
             {
-                if let Some(saved_agent) = profile
-                    .agent_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    if self.is_agent_ready(saved_agent).is_ok() {
-                        return saved_agent.to_string();
-                    }
-                    // Explicit Reviewer runtime is currently unavailable/probing: never
-                    // substitute a stale per-lane preference or another ACP account.
-                    return self.default_active_agent_id();
-                }
-                let model_ref = profile.model_id.trim();
-                if !model_ref.is_empty() && !is_legacy_seeded_reviewer_model(model_ref) {
-                    if let Ok(Some(acp_agent)) = self.resolve_reviewer_acp_agent(model_ref)
-                        && self.is_agent_ready(&acp_agent).is_ok()
-                    {
-                        return acp_agent;
-                    }
-                    if let Ok(Some(saved_model)) =
-                        find_model_config_for_reference(&connection, model_ref)
-                        && matches!(
-                            classify_db_model_for_reviewer(&saved_model),
-                            ReviewerModelRoute::Native
-                        )
-                        && self.is_agent_ready(NATIVE_AGENT_ID).is_ok()
-                    {
-                        return NATIVE_AGENT_ID.to_string();
-                    }
+                if let Some(agent) = self.resolve_role_profile_active_agent(&connection, &profile) {
+                    return agent;
                 }
                 if let Ok(Some(saved_lane)) = load_lane_agent(&self.db, logical_history_key)
                     && self.is_agent_ready(&saved_lane).is_ok()
@@ -597,7 +608,22 @@ impl RuntimeRegistry {
             }
             return self.resolve_active_agent_for_lane(logical_history_key);
         }
-        self.resolve_active_agent_for_lane(logical_history_key)
+
+        // Acopilot lanes allow per-project/lane runtime overrides: honor an explicit ready
+        // `web_lane_agent` first, then fall back to the default `ROLE_ACOPILOT` profile.
+        if let Ok(Some(saved_lane)) = load_lane_agent(&self.db, logical_history_key)
+            && self.is_agent_ready(&saved_lane).is_ok()
+        {
+            return saved_lane;
+        }
+        if let Ok(connection) = self.db.connect()
+            && let Ok(Some(profile)) = get_default_role_profile(&connection, ROLE_ACOPILOT)
+            && profile.is_enabled != 0
+            && let Some(agent) = self.resolve_role_profile_active_agent(&connection, &profile)
+        {
+            return agent;
+        }
+        self.default_active_agent_id()
     }
 
     pub fn save_lane_agent(&self, logical_history_key: &str, agent_id: &str) -> StateResult<()> {
@@ -832,13 +858,14 @@ impl RuntimeRegistry {
         Ok((existing_model_id.to_string(), None))
     }
 
-    /// Computes `(active_agent_id, effective_model, effective_reasoning_effort)` for the
-    /// default Reviewer role profile so Actions lane frames and Settings stay consistent.
-    pub fn resolve_effective_reviewer_state(
+    /// Computes `(active_agent_id, effective_model, effective_reasoning_effort)` for a
+    /// default role profile (`ROLE_REVIEWER` or `ROLE_ACOPILOT`).
+    pub fn resolve_effective_role_state(
         &self,
         connection: &rusqlite::Connection,
+        role: &str,
     ) -> (String, Option<String>, Option<String>) {
-        let Ok(Some(profile)) = get_default_role_profile(connection, ROLE_REVIEWER) else {
+        let Ok(Some(profile)) = get_default_role_profile(connection, role) else {
             return (self.default_active_agent_id(), None, None);
         };
         let explicit_agent = profile
@@ -851,18 +878,17 @@ impl RuntimeRegistry {
                 if self.is_agent_ready(agent).is_ok() {
                     agent.to_string()
                 } else {
-                    // Explicit Reviewer runtime is unavailable/probing: do not silently
+                    // Explicit role runtime is unavailable/probing: do not silently
                     // substitute another ACP account (such as host-default `agy`).
                     return (self.default_active_agent_id(), None, None);
                 }
             }
             None => {
                 let model_ref = profile.model_id.trim();
-                let inferred = if model_ref.is_empty() || is_legacy_seeded_reviewer_model(model_ref)
-                {
+                let inferred = if model_ref.is_empty() || is_legacy_seeded_role_model(model_ref) {
                     None
                 } else {
-                    self.infer_reviewer_agent_for_model(model_ref, None)
+                    self.infer_role_agent_for_model(model_ref, None)
                         .ok()
                         .filter(|agent| self.is_agent_ready(agent).is_ok())
                 };
@@ -886,7 +912,11 @@ impl RuntimeRegistry {
                         .map(|model| model.id)
                 } else {
                     let trimmed = profile.model_id.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    let is_native_db_model = find_model_config_for_reference(connection, trimmed)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|model| Self::is_native_compatible_model(&model));
+                    (!trimmed.is_empty() && !is_native_db_model).then(|| trimmed.to_string())
                 }
             });
         let effective_effort = if profile.reasoning_effort.trim().is_empty() {
@@ -895,6 +925,70 @@ impl RuntimeRegistry {
             Some(profile.reasoning_effort.trim().to_string())
         };
         (active_agent_id, effective_model, effective_effort)
+    }
+
+    /// Computes `(active_agent_id, effective_model, effective_reasoning_effort)` for the
+    /// default Reviewer role profile so Actions lane frames and Settings stay consistent.
+    pub fn resolve_effective_reviewer_state(
+        &self,
+        connection: &rusqlite::Connection,
+    ) -> (String, Option<String>, Option<String>) {
+        self.resolve_effective_role_state(connection, ROLE_REVIEWER)
+    }
+
+    /// Resolves `(effective_model, effective_reasoning_effort)` for an Acopilot lane,
+    /// honoring an explicit ready per-lane `web_lane_agent` override when present and
+    /// falling back to the `ROLE_ACOPILOT` profile otherwise.
+    pub fn resolve_effective_acopilot_model_for_lane(
+        &self,
+        connection: &rusqlite::Connection,
+        logical_history_key: &str,
+    ) -> (Option<String>, Option<String>) {
+        let lane_override = load_lane_agent(&self.db, logical_history_key)
+            .ok()
+            .flatten()
+            .filter(|agent| self.is_agent_ready(agent).is_ok());
+        let Some(lane_agent) = lane_override else {
+            let (_, model, effort) = self.resolve_effective_role_state(connection, ROLE_ACOPILOT);
+            return (model, effort);
+        };
+
+        let Ok(Some(profile)) = get_default_role_profile(connection, ROLE_ACOPILOT) else {
+            return (None, None);
+        };
+        if profile.is_enabled == 0 {
+            return (None, None);
+        }
+        let effective_effort = if profile.reasoning_effort.trim().is_empty() {
+            Some("high".to_string())
+        } else {
+            Some(profile.reasoning_effort.trim().to_string())
+        };
+        let effective_model = if !profile.model_id.trim().is_empty() {
+            self.resolve_catalog_model_for_agent(connection, &lane_agent, &profile.model_id)
+                .ok()
+                .flatten()
+                .map(|(id, _)| id)
+                .or_else(|| {
+                    if lane_agent == NATIVE_AGENT_ID {
+                        resolve_conversation_model(connection, profile.model_id.trim())
+                            .ok()
+                            .filter(Self::is_native_compatible_model)
+                            .map(|model| model.id)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.default_catalog_model_for_agent(connection, &lane_agent)
+                .ok()
+                .flatten()
+                .map(|(id, _)| id)
+        });
+        (effective_model, effective_effort)
     }
 
     pub fn is_agent_ready(&self, agent_id: &str) -> Result<(), String> {
@@ -2089,9 +2183,9 @@ impl RuntimeRegistry {
         self.resolve_reviewer_acp_agent_with_preference(model_ref, None)
     }
 
-    /// Infers the active Reviewer runtime agent ID (`native`, `codex`, `agy`, or `agy:<account>`)
+    /// Infers the active role runtime agent ID (`native`, `codex`, `agy`, or `agy:<account>`)
     /// for `model_ref`, preserving `preferred_agent` when it is compatible with `model_ref`.
-    pub fn infer_reviewer_agent_for_model(
+    pub fn infer_role_agent_for_model(
         &self,
         model_ref: &str,
         preferred_agent: Option<&str>,
@@ -2100,6 +2194,14 @@ impl RuntimeRegistry {
             Some(agent) => Ok(agent),
             None => Ok(NATIVE_AGENT_ID.to_string()),
         }
+    }
+
+    pub fn infer_reviewer_agent_for_model(
+        &self,
+        model_ref: &str,
+        preferred_agent: Option<&str>,
+    ) -> Result<String, String> {
+        self.infer_role_agent_for_model(model_ref, preferred_agent)
     }
 
     fn resolve_reviewer_acp_agent_with_preference(
@@ -2216,7 +2318,7 @@ impl RuntimeRegistry {
             Some(agent) => self.is_agent_ready(agent).is_ok(),
             None => {
                 !profile.model_id.trim().is_empty()
-                    && !is_legacy_seeded_reviewer_model(&profile.model_id)
+                    && !is_legacy_seeded_role_model(&profile.model_id)
             }
         };
         if !should_sync {
@@ -2285,7 +2387,7 @@ enum ReviewerRouteHint {
     Inspect(String),
 }
 
-fn is_legacy_seeded_reviewer_model(model_ref: &str) -> bool {
+fn is_legacy_seeded_role_model(model_ref: &str) -> bool {
     matches!(
         model_ref.trim(),
         "gpt-5.5" | "model-seed-codex-gpt-5-5" | "model-seed-codex-gpt-5-6"
@@ -2556,9 +2658,10 @@ impl RoutingPromptRunner {
         // field from `ReviewVerdictHandoff::to_payload_map()`; always route handoffs to the
         // lane's active ready runtime (falling back to the default ready runtime).
         if entry.kind == LaneTurnKind::AgentHandoff {
-            return self
-                .registry
-                .resolve_active_agent_for_lane(&entry.logical_history_key);
+            return self.registry.resolve_active_agent_for_namespace(
+                &entry.lane_namespace,
+                &entry.logical_history_key,
+            );
         }
         if let Some(explicit) = entry
             .payload

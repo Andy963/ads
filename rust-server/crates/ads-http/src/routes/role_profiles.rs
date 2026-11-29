@@ -1,9 +1,9 @@
 use ads_contract::role_profiles::{RoleProfile, UpdateRoleProfileRequest};
 use ads_contract::time::now_unix_millis;
 use ads_state::{
-    REASONING_EFFORTS, ROLE_REVIEWER, SaveRoleProfile, StateError, get_role_profile_by_id,
-    initialize_model_services, list_role_profiles, resolve_conversation_model,
-    save_role_profile_with_agent,
+    REASONING_EFFORTS, ROLE_ACOPILOT, ROLE_REVIEWER, SaveRoleProfile, StateError,
+    get_role_profile_by_id, initialize_model_services, list_role_profiles,
+    resolve_conversation_model, save_role_profile_with_agent,
 };
 use axum::Json;
 use axum::extract::{Path, Request, State};
@@ -26,9 +26,11 @@ pub(super) async fn list(
         let mut profiles = list_role_profiles(&connection, None)?;
         if let Some(registry) = registry.as_deref() {
             for profile in &mut profiles {
-                if profile.role == ROLE_REVIEWER && profile.agent_id.is_none() {
+                if matches!(profile.role.as_str(), ROLE_REVIEWER | ROLE_ACOPILOT)
+                    && profile.agent_id.is_none()
+                {
                     let (effective_agent, _, _) =
-                        registry.resolve_effective_reviewer_state(&connection);
+                        registry.resolve_effective_role_state(&connection, &profile.role);
                     profile.agent_id = Some(effective_agent);
                 }
             }
@@ -218,15 +220,16 @@ pub(super) async fn update(
                 let resolved =
                     resolve_role_profile_model(&connection, registry.as_deref(), reference)
                         .map_err(ProfileRouteError::State)?;
-                let inferred_agent = if existing.role == ROLE_REVIEWER {
-                    registry.as_deref().and_then(|reg| {
-                        reg.infer_reviewer_agent_for_model(&resolved, existing.agent_id.as_deref())
-                            .ok()
-                            .map(Some)
-                    })
-                } else {
-                    None
-                };
+                let inferred_agent =
+                    if matches!(existing.role.as_str(), ROLE_REVIEWER | ROLE_ACOPILOT) {
+                        registry.as_deref().and_then(|reg| {
+                            reg.infer_role_agent_for_model(&resolved, existing.agent_id.as_deref())
+                                .ok()
+                                .map(Some)
+                        })
+                    } else {
+                        None
+                    };
                 (resolved, inferred_agent)
             }
             (None, None) => (existing.model_id.clone(), None),
@@ -258,11 +261,12 @@ pub(super) async fn update(
         )
         .map_err(ProfileRouteError::State)?;
 
-        let effective_reviewer_state = if saved.role == ROLE_REVIEWER
-            && (saved.agent_id.is_none() || broadcast_reviewer_config)
+        let effective_role_state = if matches!(saved.role.as_str(), ROLE_REVIEWER | ROLE_ACOPILOT)
+            && (saved.agent_id.is_none()
+                || (saved.role == ROLE_REVIEWER && broadcast_reviewer_config))
         {
             Some(match registry.as_deref() {
-                Some(registry) => registry.resolve_effective_reviewer_state(&connection),
+                Some(registry) => registry.resolve_effective_role_state(&connection, &saved.role),
                 None => (
                     saved.agent_id.clone().unwrap_or_default(),
                     (!saved.model_id.trim().is_empty()).then(|| saved.model_id.clone()),
@@ -273,15 +277,15 @@ pub(super) async fn update(
         } else {
             None
         };
-        if saved.role == ROLE_REVIEWER
+        if matches!(saved.role.as_str(), ROLE_REVIEWER | ROLE_ACOPILOT)
             && saved.agent_id.is_none()
-            && let Some((ref effective_agent, _, _)) = effective_reviewer_state
+            && let Some((ref effective_agent, _, _)) = effective_role_state
             && !effective_agent.trim().is_empty()
         {
             saved.agent_id = Some(effective_agent.clone());
         }
-        let reviewer_sync = if broadcast_reviewer_config {
-            effective_reviewer_state
+        let reviewer_sync = if saved.role == ROLE_REVIEWER && broadcast_reviewer_config {
+            effective_role_state
         } else {
             None
         };

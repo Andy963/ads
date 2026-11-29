@@ -53,7 +53,7 @@ function updateKeyboard(): void {
 }
 const current = computed(() => profiles.value.find((profile) => profile.role === selected.value));
 const dirty = computed(() => current.value && current.value.system_prompt !== baselines.value[current.value.id]?.system_prompt);
-const showRuntimeControl = computed(() => selected.value === "reviewer" && runtimes.value.length > 0);
+const showRuntimeControl = computed(() => runtimes.value.length > 0);
 function isAgyAgentId(agentId: string): boolean {
   return agentId === "agy" || agentId.startsWith("agy:");
 }
@@ -135,17 +135,20 @@ const efforts = computed(() => {
     return (ai === -1 ? EFFORT_ORDER.length : ai) - (bi === -1 ? EFFORT_ORDER.length : bi);
   });
 });
-const sheetTitle = computed(() =>
-  picker.value === "runtime"
-    ? "Reviewer runtime"
-    : picker.value === "model"
-      ? "Role model"
-      : "Reasoning effort",
-);
 const roles = [
   { id: "acopilot", label: "Acopilot" },
   { id: "reviewer", label: "Reviewer" },
 ] as const;
+const currentRoleLabel = computed(
+  () => roles.find((role) => role.id === selected.value)?.label ?? "Role",
+);
+const sheetTitle = computed(() =>
+  picker.value === "runtime"
+    ? `${currentRoleLabel.value} runtime`
+    : picker.value === "model"
+      ? "Role model"
+      : "Reasoning effort",
+);
 let swipe: { identifier: number; x: number; y: number; role: StoredRoleProfileValue; horizontal: boolean } | null = null;
 let suppressClickUntil = 0;
 watch([busy, picker, selected], () => { swipe = null; });
