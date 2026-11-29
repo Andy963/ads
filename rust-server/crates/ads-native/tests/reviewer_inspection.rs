@@ -526,7 +526,209 @@ async fn verification_runs_with_process_limits_or_fails_closed() {
     let output = command.output.as_deref().expect("verification output");
     assert!(output.contains("ads-review-snapshot-"));
     assert!(output.contains("1800"));
-    assert!(output.contains("4294967296"));
+    assert!(output.contains("68719476736"));
+    assert!(!inspection.has_unavailable_verification());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn verification_resolves_gitignored_node_modules_and_venv_bins_against_committed_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().to_path_buf();
+    fs::create_dir_all(path.join("client/src")).expect("client src");
+    fs::write(path.join(".gitignore"), "node_modules/\n.venv/\n").expect("gitignore");
+    fs::write(
+        path.join("client/package.json"),
+        json!({
+            "name": "snapshot-client",
+            "version": "1.0.0",
+            "scripts": {
+                "lint": "eslint src/index.js",
+                "test": "vitest run",
+                "build": "vite build"
+            }
+        })
+        .to_string(),
+    )
+    .expect("package.json");
+    fs::write(path.join("client/src/index.js"), "export const state = 'committed';\n")
+        .expect("committed src");
+
+    git(&path, &["init", "-q"]);
+    git(&path, &["add", "-A"]);
+    git(
+        &path,
+        &[
+            "-c",
+            "user.name=Reviewer Test",
+            "-c",
+            "user.email=reviewer@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "client package",
+        ],
+    );
+    let commit = git(&path, &["rev-parse", "HEAD"]);
+
+    // Modify tracked file in the working tree to ensure verification ignores dirty edits.
+    fs::write(path.join("client/src/index.js"), "export const state = 'dirty';\n")
+        .expect("dirty src");
+
+    // Populate gitignored client/node_modules/.bin/{eslint,vitest,vite} and root .venv/bin/pytest.
+    let bin_dir = path.join("client/node_modules/.bin");
+    fs::create_dir_all(&bin_dir).expect("node_modules/.bin");
+    let write_script = |file: PathBuf, body: &str| {
+        fs::write(&file, body).expect("write script");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).expect("chmod");
+    };
+    write_script(
+        bin_dir.join("eslint"),
+        "#!/bin/sh\nset -eu\ngrep -F -q 'committed' src/index.js\necho 'local-eslint-ok'\n",
+    );
+    write_script(
+        bin_dir.join("vitest"),
+        "#!/bin/sh\nset -eu\ngrep -F -q 'committed' src/index.js\nmkdir -p node_modules/.vite/vitest\necho 'ephemeral' > node_modules/.vite/vitest/cache.txt\necho 'local-vitest-ok'\n",
+    );
+    write_script(
+        bin_dir.join("vite"),
+        "#!/bin/sh\nset -eu\ngrep -F -q 'committed' src/index.js\nmkdir -p dist\necho 'built' > dist/bundle.js\necho 'local-vite-ok'\n",
+    );
+
+    let venv_bin = path.join(".venv/bin");
+    fs::create_dir_all(&venv_bin).expect("venv bin");
+    write_script(
+        venv_bin.join("pytest"),
+        "#!/bin/sh\nset -eu\ntest -n \"${VIRTUAL_ENV:-}\"\necho \"local-pytest-ok:${VIRTUAL_ENV}\"\n",
+    );
+
+    let repo = Repo {
+        _directory: directory,
+        path: path.clone(),
+        commit,
+    };
+    let report = Arc::new(Mutex::new(ads_reviewer::ReviewVerificationReport::default()));
+    let mut inspection = tools(&repo, None).with_verification_report(report.clone());
+
+    // Direct project-local binary invocation prefers client/node_modules/.bin/eslint over any
+    // global /usr/bin/eslint on the host PATH.
+    let direct_eslint = inspection
+        .execute(&call(
+            "run_verification",
+            json!({
+                "executable": "eslint",
+                "args": ["src/index.js"],
+                "working_directory": "client"
+            }),
+        ))
+        .await
+        .expect("direct eslint");
+    let direct_eslint: Value = serde_json::from_str(&direct_eslint).expect("json");
+    assert_eq!(direct_eslint["started"].as_bool(), Some(true));
+    assert_eq!(direct_eslint["exitCode"].as_i64(), Some(0));
+    assert!(
+        direct_eslint["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("local-eslint-ok"),
+        "expected project-local eslint, got: {direct_eslint}"
+    );
+
+    // Direct venv binary invocation resolves .venv/bin/pytest and sets VIRTUAL_ENV.
+    let direct_pytest = inspection
+        .execute(&call(
+            "run_verification",
+            json!({
+                "executable": "pytest",
+                "args": []
+            }),
+        ))
+        .await
+        .expect("direct pytest");
+    let direct_pytest: Value = serde_json::from_str(&direct_pytest).expect("json");
+    assert_eq!(direct_pytest["started"].as_bool(), Some(true));
+    assert_eq!(direct_pytest["exitCode"].as_i64(), Some(0));
+    assert!(
+        direct_pytest["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("local-pytest-ok:"),
+        "expected venv pytest, got: {direct_pytest}"
+    );
+
+    // If npm is installed on the test host, also verify `npm --prefix client run {lint,test,build}`
+    // end-to-end against the exact commit snapshot without mutating live workspace caches/dist.
+    if Command::new("npm").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        for (script, expected_marker) in [
+            ("lint", "local-eslint-ok"),
+            ("test", "local-vitest-ok"),
+            ("build", "local-vite-ok"),
+        ] {
+            let output = inspection
+                .execute(&call(
+                    "run_verification",
+                    json!({
+                        "executable": "npm",
+                        "args": ["--prefix", "client", "run", script]
+                    }),
+                ))
+                .await
+                .expect("npm verification");
+            let output: Value = serde_json::from_str(&output).expect("json");
+            assert_eq!(
+                output["started"].as_bool(),
+                Some(true),
+                "npm {script} did not start: {output}"
+            );
+            assert_eq!(
+                output["exitCode"].as_i64(),
+                Some(0),
+                "npm {script} failed: {output}"
+            );
+            assert!(
+                output["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(expected_marker),
+                "npm {script} missing marker {expected_marker}: {output}"
+            );
+        }
+        assert!(
+            !path.join("client/node_modules/.vite/vitest/cache.txt").exists(),
+            "snapshot vitest cache writes must not mutate live workspace node_modules"
+        );
+        assert!(
+            !path.join("client/dist/bundle.js").exists(),
+            "snapshot vite build outputs must stay confined to the disposable snapshot"
+        );
+    }
+
+    // If Node.js is installed on the test host, confirm WebAssembly memory instantiation succeeds
+    // under the configured prlimit address-space ceiling (regression test for Vite/Vitest Wasm OOM).
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let wasm = inspection
+            .execute(&call(
+                "run_verification",
+                json!({
+                    "executable": "node",
+                    "args": ["-e", "new WebAssembly.Memory({ initial: 1 }); console.log('wasm-ok');"]
+                }),
+            ))
+            .await
+            .expect("node wasm check");
+        let wasm: Value = serde_json::from_str(&wasm).expect("json");
+        assert_eq!(wasm["started"].as_bool(), Some(true));
+        assert_eq!(wasm["exitCode"].as_i64(), Some(0), "wasm failed: {wasm}");
+        assert!(
+            wasm["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("wasm-ok"),
+            "unexpected wasm output: {wasm}"
+        );
+    }
     assert!(!inspection.has_unavailable_verification());
 }
 

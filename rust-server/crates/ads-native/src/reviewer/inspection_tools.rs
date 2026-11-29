@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -31,13 +32,19 @@ const MAX_VERIFICATION_COMMAND_UNITS: usize = 1_024;
 const MAX_VERIFICATION_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_VERIFICATION_TREE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_VERIFICATION_CPU_SECONDS: u64 = 30 * 60;
-const MAX_VERIFICATION_ADDRESS_SPACE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+// 64 GiB virtual address space cap (RLIMIT_AS): allows runtimes that reserve large PROT_NONE
+// virtual guard cages (such as Node/V8 WebAssembly for Vite/Vitest, Rust/LLVM, and Go) to run
+// while keeping virtual address space bounded.
+const MAX_VERIFICATION_ADDRESS_SPACE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_VERIFICATION_PROCESS_COUNT: u64 = 512;
 const MAX_VERIFICATION_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const VERIFICATION_STARTED_MARKER: &str = "ADS_VERIFICATION_STARTED";
 const VERIFICATION_BOOTSTRAP: &str = "set -eu; executable_path=$(command -v \"$1\" 2>/dev/null) || exit 127; case \"$executable_path\" in /*) ;; *) exit 127 ;; esac; printf '%s\\n' 'ADS_VERIFICATION_STARTED'; exec \"$@\"";
+const LINKABLE_DEPENDENCY_DIRS: &[&str] = &["node_modules", ".venv", "venv"];
+const EPHEMERAL_NODE_MODULES_ENTRIES: &[&str] =
+    &[".vite", ".cache", ".tmp", ".eslintcache", ".turbo"];
 
 #[derive(Debug, Clone)]
 struct VerificationPrograms {
@@ -70,6 +77,15 @@ struct VerificationFile {
 }
 
 #[derive(Debug)]
+struct VerificationWorkspace {
+    _temporary: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    tmp: PathBuf,
+    linked_dependency_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
 pub struct ReviewerInspectionTools {
     workspace: PathBuf,
     commit: String,
@@ -78,7 +94,7 @@ pub struct ReviewerInspectionTools {
     entries: Option<Vec<SnapshotEntry>>,
     diff_read_through: usize,
     snapshot_unavailable: bool,
-    verification_workspace: Option<(tempfile::TempDir, PathBuf)>,
+    verification_workspace: Option<VerificationWorkspace>,
     verification_report: Arc<Mutex<ReviewVerificationReport>>,
     verification_unavailable: bool,
     verification_programs: VerificationPrograms,
@@ -466,15 +482,16 @@ impl ReviewerInspectionTools {
         args: &[String],
         working_directory: &str,
     ) -> NativeResult<(i64, String, Option<String>, bool)> {
-        let snapshot = self.materialize_verification_snapshot().await?;
+        let workspace = self.ensure_verification_workspace().await?;
+        let snapshot_root = workspace.root.clone();
+        let home_directory = workspace.home.clone();
+        let temp_directory = workspace.tmp.clone();
+        let linked_dependency_dirs = workspace.linked_dependency_dirs.clone();
         let cwd = if working_directory == "." {
-            snapshot.clone()
+            snapshot_root.clone()
         } else {
-            snapshot.join(working_directory)
+            snapshot_root.join(working_directory)
         };
-        let snapshot_root = snapshot.canonicalize().map_err(|error| {
-            NativeError::Configuration(format!("Verification snapshot is unavailable: {error}"))
-        })?;
         let cwd = cwd.canonicalize().map_err(|error| {
             NativeError::Configuration(format!("Verification directory is unavailable: {error}"))
         })?;
@@ -483,9 +500,24 @@ impl ReviewerInspectionTools {
                 "Verification directory escaped its snapshot.".to_string(),
             ));
         }
+        if linked_dependency_dirs
+            .iter()
+            .any(|dir| cwd == *dir || cwd.starts_with(dir))
+        {
+            return Err(NativeError::Configuration(
+                "Verification directory cannot target a linked dependency directory.".to_string(),
+            ));
+        }
 
-        let mut command =
-            verification_command(&cwd, executable, args, &self.verification_programs)?;
+        let mut command = verification_command(
+            &snapshot_root,
+            &cwd,
+            &home_directory,
+            &temp_directory,
+            executable,
+            args,
+            &self.verification_programs,
+        )?;
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -577,21 +609,120 @@ impl ReviewerInspectionTools {
         ))
     }
 
-    async fn materialize_verification_snapshot(&mut self) -> NativeResult<PathBuf> {
-        if let Some((_, root)) = self.verification_workspace.as_ref() {
-            return Ok(root.clone());
+    async fn ensure_verification_workspace(&mut self) -> NativeResult<&VerificationWorkspace> {
+        if self.verification_workspace.is_none() {
+            let temporary = tempfile::Builder::new()
+                .prefix("ads-review-snapshot-")
+                .tempdir()
+                .map_err(|error| NativeError::Io(error.to_string()))?;
+            let root = temporary.path().join("workspace");
+            let home = temporary.path().join("home");
+            let tmp = temporary.path().join("tmp");
+            fs::create_dir(&root).map_err(|error| NativeError::Io(error.to_string()))?;
+            fs::create_dir_all(home.join(".cache"))
+                .map_err(|error| NativeError::Io(error.to_string()))?;
+            fs::create_dir(&tmp).map_err(|error| NativeError::Io(error.to_string()))?;
+            let files = self.verification_files().await?;
+            self.materialize_verification_files(&root, &files).await?;
+            let snapshot_root = root.canonicalize().map_err(|error| {
+                NativeError::Configuration(format!("Verification snapshot is unavailable: {error}"))
+            })?;
+            let linked_dependency_dirs =
+                self.link_workspace_dependency_dirs(&snapshot_root, &files)?;
+            self.verification_workspace = Some(VerificationWorkspace {
+                _temporary: temporary,
+                root: snapshot_root,
+                home,
+                tmp,
+                linked_dependency_dirs,
+            });
         }
-        let temporary = tempfile::Builder::new()
-            .prefix("ads-review-snapshot-")
-            .tempdir()
-            .map_err(|error| NativeError::Io(error.to_string()))?;
-        let root = temporary.path().join("workspace");
-        fs::create_dir(&root).map_err(|error| NativeError::Io(error.to_string()))?;
-        let files = self.verification_files().await?;
-        self.materialize_verification_files(&root, &files).await?;
-        let result = root.clone();
-        self.verification_workspace = Some((temporary, root));
-        Ok(result)
+        Ok(self
+            .verification_workspace
+            .as_ref()
+            .expect("verification workspace initialized"))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    async fn materialize_verification_snapshot(&mut self) -> NativeResult<PathBuf> {
+        Ok(self.ensure_verification_workspace().await?.root.clone())
+    }
+
+    fn link_workspace_dependency_dirs(
+        &self,
+        snapshot_root: &Path,
+        files: &[VerificationFile],
+    ) -> NativeResult<Vec<PathBuf>> {
+        let Ok(canonical_workspace) = self.workspace.canonicalize() else {
+            return Ok(Vec::new());
+        };
+        let mut tracked_dirs = BTreeSet::new();
+        tracked_dirs.insert(PathBuf::new());
+        for file in files {
+            if let Some(parent) = file.path.parent() {
+                insert_ancestor_dirs(&mut tracked_dirs, parent);
+            }
+        }
+
+        let mut candidates = Vec::new();
+        for dir in tracked_dirs {
+            if path_contains_dependency_dir(&dir) {
+                continue;
+            }
+            let snapshot_parent = if dir.as_os_str().is_empty() {
+                snapshot_root.to_path_buf()
+            } else {
+                snapshot_root.join(&dir)
+            };
+            if !fs::symlink_metadata(&snapshot_parent)
+                .is_ok_and(|metadata| metadata.file_type().is_dir())
+            {
+                continue;
+            }
+            for dep_name in LINKABLE_DEPENDENCY_DIRS {
+                let rel = if dir.as_os_str().is_empty() {
+                    PathBuf::from(dep_name)
+                } else {
+                    dir.join(dep_name)
+                };
+                let snapshot_target = snapshot_root.join(&rel);
+                // Never shadow or merge with paths that are tracked in the reviewed commit.
+                if fs::symlink_metadata(&snapshot_target).is_ok() {
+                    continue;
+                }
+                let Some(canonical_dep_dir) =
+                    resolve_safe_workspace_dir(&canonical_workspace, &rel)
+                else {
+                    continue;
+                };
+                candidates.push((*dep_name, canonical_dep_dir, snapshot_target));
+            }
+        }
+
+        let safe_node_modules_dirs: Vec<PathBuf> = candidates
+            .iter()
+            .filter(|(dep_name, _, _)| *dep_name == "node_modules")
+            .map(|(_, canonical_dep_dir, _)| canonical_dep_dir.clone())
+            .collect();
+
+        let mut linked = Vec::new();
+        for (dep_name, canonical_dep_dir, snapshot_target) in candidates {
+            let materialized = if dep_name == "node_modules" {
+                link_node_modules_dir(
+                    &canonical_workspace,
+                    &canonical_dep_dir,
+                    &safe_node_modules_dirs,
+                    snapshot_root,
+                    &snapshot_target,
+                )?
+            } else {
+                create_dependency_symlink(&canonical_dep_dir, &snapshot_target)?
+            };
+            if materialized {
+                linked.push(snapshot_target);
+            }
+        }
+        Ok(linked)
     }
 
     async fn verification_files(&self) -> NativeResult<Vec<VerificationFile>> {
@@ -1073,45 +1204,72 @@ pub fn reviewer_tools() -> Vec<NativeToolDefinition> {
 }
 
 fn verification_command(
+    snapshot_root: &Path,
     working_directory: &Path,
+    home_directory: &Path,
+    temp_directory: &Path,
     executable: &str,
     args: &[String],
     programs: &VerificationPrograms,
 ) -> NativeResult<Command> {
     let mut command = Command::new(&programs.resource_limiter);
     command.env_clear();
-    let mut path_value =
-        std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
-    command.env("HOME", working_directory);
-    command.env("TMPDIR", working_directory);
+    command.env("HOME", home_directory);
+    command.env("TMPDIR", temp_directory);
+    command.env("XDG_CACHE_HOME", home_directory.join(".cache"));
     command.env("CARGO_NET_OFFLINE", "true");
     command.env("NPM_CONFIG_OFFLINE", "true");
+    command.env("NPM_CONFIG_UPDATE_NOTIFIER", "false");
+    command.env("NPM_CONFIG_CACHE", home_directory.join(".npm"));
     command.env("GOPROXY", "off");
     command.env("GOSUMDB", "off");
+    command.env("GOCACHE", home_directory.join(".cache").join("go-build"));
     command.env("PIP_NO_INDEX", "1");
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let cargo_home = std::env::var_os("CARGO_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".cargo"));
-        if cargo_home.is_dir() {
-            let cargo_bin = cargo_home.join("bin");
-            if cargo_bin.is_dir() {
-                let mut paths: Vec<PathBuf> = std::env::split_paths(&path_value).collect();
-                if !paths.iter().any(|entry| entry == &cargo_bin) {
-                    paths.insert(0, cargo_bin);
-                    if let Ok(joined) = std::env::join_paths(paths) {
-                        path_value = joined;
-                    }
-                }
-            }
-            command.env("CARGO_HOME", cargo_home);
+    command.env("PYTHONDONTWRITEBYTECODE", "1");
+
+    let host_home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut cargo_bin = None;
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| host_home.as_ref().map(|home| home.join(".cargo")));
+    if let Some(cargo_home) = cargo_home.filter(|path| path.is_dir()) {
+        let bin = cargo_home.join("bin");
+        if bin.is_dir() {
+            cargo_bin = Some(bin);
         }
-        let rustup_home = std::env::var_os("RUSTUP_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".rustup"));
-        if rustup_home.is_dir() {
-            command.env("RUSTUP_HOME", rustup_home);
-        }
+        command.env("CARGO_HOME", cargo_home);
+    }
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| host_home.as_ref().map(|home| home.join(".rustup")));
+    if let Some(rustup_home) = rustup_home.filter(|path| path.is_dir()) {
+        command.env("RUSTUP_HOME", rustup_home);
+    }
+    let go_mod_cache = std::env::var_os("GOMODCACHE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("GOPATH")
+                .map(PathBuf::from)
+                .map(|gopath| gopath.join("pkg").join("mod"))
+        })
+        .or_else(|| {
+            host_home
+                .as_ref()
+                .map(|home| home.join("go").join("pkg").join("mod"))
+        });
+    if let Some(go_mod_cache) = go_mod_cache.filter(|path| path.is_dir()) {
+        command.env("GOMODCACHE", go_mod_cache);
+    }
+
+    let existing_path = std::env::var_os("PATH");
+    let (path_value, virtual_env) = build_verification_path(
+        snapshot_root,
+        working_directory,
+        existing_path.as_deref(),
+        cargo_bin.as_deref(),
+    );
+    if let Some(virtual_env) = virtual_env {
+        command.env("VIRTUAL_ENV", virtual_env);
     }
     command.env("PATH", path_value);
     command.args([
@@ -1132,6 +1290,263 @@ fn verification_command(
     #[cfg(unix)]
     command.process_group(0);
     Ok(command)
+}
+
+fn build_verification_path(
+    snapshot_root: &Path,
+    working_directory: &Path,
+    existing_path: Option<&OsStr>,
+    cargo_bin: Option<&Path>,
+) -> (OsString, Option<PathBuf>) {
+    let mut paths = Vec::new();
+    let mut virtual_env = None;
+
+    let mut cursor = Some(working_directory);
+    while let Some(dir) = cursor {
+        if !dir.starts_with(snapshot_root) {
+            break;
+        }
+        let node_bin = dir.join("node_modules").join(".bin");
+        if node_bin.is_dir() && !paths.iter().any(|entry| entry == &node_bin) {
+            paths.push(node_bin);
+        }
+        for venv_name in [".venv", "venv"] {
+            let venv_root = dir.join(venv_name);
+            let venv_bin = venv_root.join("bin");
+            if venv_bin.is_dir() {
+                if !paths.iter().any(|entry| entry == &venv_bin) {
+                    paths.push(venv_bin);
+                }
+                if virtual_env.is_none() {
+                    virtual_env = Some(venv_root);
+                }
+            }
+        }
+        if dir == snapshot_root {
+            break;
+        }
+        cursor = dir.parent();
+    }
+
+    let fallback = OsStr::new("/usr/local/bin:/usr/bin:/bin");
+    let host_paths: Vec<PathBuf> = std::env::split_paths(
+        existing_path
+            .filter(|value| !value.is_empty())
+            .unwrap_or(fallback),
+    )
+    .collect();
+
+    if let Some(cargo_bin) = cargo_bin.filter(|dir| dir.is_dir())
+        && !paths.iter().any(|entry| entry == cargo_bin)
+        && !host_paths.iter().any(|entry| entry == cargo_bin)
+    {
+        paths.push(cargo_bin.to_path_buf());
+    }
+    for entry in host_paths {
+        if !paths.iter().any(|existing| existing == &entry) {
+            paths.push(entry);
+        }
+    }
+
+    let joined = std::env::join_paths(&paths).unwrap_or_else(|_| {
+        existing_path
+            .filter(|value| !value.is_empty())
+            .unwrap_or(fallback)
+            .to_os_string()
+    });
+    (joined, virtual_env)
+}
+
+fn insert_ancestor_dirs(dirs: &mut BTreeSet<PathBuf>, dir: &Path) {
+    let mut current = dir;
+    while !current.as_os_str().is_empty() {
+        dirs.insert(current.to_path_buf());
+        match current.parent() {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+}
+
+fn path_contains_dependency_dir(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(name) => name
+            .to_str()
+            .is_some_and(|segment| LINKABLE_DEPENDENCY_DIRS.contains(&segment)),
+        _ => false,
+    })
+}
+
+fn resolve_safe_workspace_dir(canonical_workspace: &Path, relative: &Path) -> Option<PathBuf> {
+    let mut cursor = canonical_workspace.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return None;
+        };
+        cursor.push(segment);
+        let metadata = fs::symlink_metadata(&cursor).ok()?;
+        if !metadata.file_type().is_dir() {
+            return None;
+        }
+    }
+    let canonical = cursor.canonicalize().ok()?;
+    canonical.starts_with(canonical_workspace).then_some(canonical)
+}
+
+fn link_node_modules_dir(
+    canonical_workspace: &Path,
+    canonical_dep_dir: &Path,
+    safe_node_modules_dirs: &[PathBuf],
+    snapshot_root: &Path,
+    snapshot_target: &Path,
+) -> NativeResult<bool> {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            canonical_workspace,
+            canonical_dep_dir,
+            safe_node_modules_dirs,
+            snapshot_root,
+            snapshot_target,
+        );
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    {
+        let Ok(entries) = fs::read_dir(canonical_dep_dir) else {
+            return Ok(false);
+        };
+        fs::create_dir(snapshot_target).map_err(|error| NativeError::Io(error.to_string()))?;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|value| EPHEMERAL_NODE_MODULES_ENTRIES.contains(&value))
+            {
+                continue;
+            }
+            let src = entry.path();
+            let dst = snapshot_target.join(&name);
+            let Ok(meta) = fs::symlink_metadata(&src) else {
+                continue;
+            };
+            let is_container = meta.file_type().is_dir()
+                && (name == OsStr::new(".bin")
+                    || name.to_string_lossy().starts_with('@'));
+            if is_container {
+                if !dir_needs_shallow_linking(safe_node_modules_dirs, &src) {
+                    let _ = create_dependency_symlink(&src, &dst)?;
+                    continue;
+                }
+                fs::create_dir(&dst).map_err(|error| NativeError::Io(error.to_string()))?;
+                if let Ok(children) = fs::read_dir(&src) {
+                    for child in children.flatten() {
+                        let child_src = child.path();
+                        let child_dst = dst.join(child.file_name());
+                        link_node_modules_entry(
+                            canonical_workspace,
+                            safe_node_modules_dirs,
+                            snapshot_root,
+                            &child_src,
+                            &child_dst,
+                        )?;
+                    }
+                }
+                continue;
+            }
+            link_node_modules_entry(
+                canonical_workspace,
+                safe_node_modules_dirs,
+                snapshot_root,
+                &src,
+                &dst,
+            )?;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+fn is_within_safe_node_modules(safe_node_modules_dirs: &[PathBuf], resolved: &Path) -> bool {
+    safe_node_modules_dirs
+        .iter()
+        .any(|dep_dir| resolved.starts_with(dep_dir))
+}
+
+#[cfg(unix)]
+fn dir_needs_shallow_linking(safe_node_modules_dirs: &[PathBuf], dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return true;
+        };
+        if meta.file_type().is_symlink() {
+            let Ok(resolved) = path.canonicalize() else {
+                return true;
+            };
+            if !is_within_safe_node_modules(safe_node_modules_dirs, &resolved) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn link_node_modules_entry(
+    canonical_workspace: &Path,
+    safe_node_modules_dirs: &[PathBuf],
+    snapshot_root: &Path,
+    src: &Path,
+    dst: &Path,
+) -> NativeResult<()> {
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return Ok(());
+    };
+    if !meta.file_type().is_symlink() {
+        let _ = create_dependency_symlink(src, dst)?;
+        return Ok(());
+    }
+    let Ok(resolved) = src.canonicalize() else {
+        return Ok(());
+    };
+    if is_within_safe_node_modules(safe_node_modules_dirs, &resolved) {
+        let _ = create_dependency_symlink(&resolved, dst)?;
+        return Ok(());
+    }
+    if let Ok(rel_in_workspace) = resolved.strip_prefix(canonical_workspace)
+        && !rel_in_workspace.as_os_str().is_empty()
+    {
+        let snapshot_pkg = snapshot_root.join(rel_in_workspace);
+        if let Ok(canonical_pkg) = snapshot_pkg.canonicalize()
+            && canonical_pkg.starts_with(snapshot_root)
+        {
+            let _ = create_dependency_symlink(&canonical_pkg, dst)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_dependency_symlink(target: &Path, link_path: &Path) -> NativeResult<bool> {
+    std::os::unix::fs::symlink(target, link_path)
+        .map_err(|error| NativeError::Io(error.to_string()))?;
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn create_dependency_symlink(_target: &Path, _link_path: &Path) -> NativeResult<bool> {
+    Ok(false)
 }
 
 async fn read_output_tail<R>(mut reader: R, limit: usize, capture_markers: bool) -> (String, bool)
@@ -1494,9 +1909,15 @@ mod tests {
 
     #[test]
     fn verification_command_applies_process_limits() {
+        let snapshot_root = Path::new("/tmp/ads-review-test/workspace");
         let working_directory = Path::new("/tmp/ads-review-test/workspace");
+        let home_directory = Path::new("/tmp/ads-review-test/home");
+        let temp_directory = Path::new("/tmp/ads-review-test/tmp");
         let command = verification_command(
+            snapshot_root,
             working_directory,
+            home_directory,
+            temp_directory,
             "cargo",
             &[],
             &VerificationPrograms::default(),
@@ -1513,7 +1934,7 @@ mod tests {
             window
                 == [
                     "--cpu=1800:1800",
-                    "--as=4294967296:4294967296",
+                    "--as=68719476736:68719476736",
                     "--nproc=512:512",
                     "--fsize=1073741824:1073741824",
                     "--",
@@ -1526,6 +1947,69 @@ mod tests {
                 .iter()
                 .any(|argument| argument.starts_with("--unshare"))
         );
+
+        let envs = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            envs.get("HOME").map(String::as_str),
+            Some("/tmp/ads-review-test/home")
+        );
+        assert_eq!(
+            envs.get("TMPDIR").map(String::as_str),
+            Some("/tmp/ads-review-test/tmp")
+        );
+        assert_eq!(
+            envs.get("NPM_CONFIG_OFFLINE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            envs.get("NPM_CONFIG_UPDATE_NOTIFIER").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            envs.get("PYTHONDONTWRITEBYTECODE").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn build_verification_path_prepends_package_and_ancestor_local_bins_before_host() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let snapshot_root = dir.path().join("workspace");
+        let client_dir = snapshot_root.join("client");
+        let root_node_bin = snapshot_root.join("node_modules/.bin");
+        let client_node_bin = client_dir.join("node_modules/.bin");
+        let client_venv_bin = client_dir.join(".venv/bin");
+        let cargo_bin = dir.path().join("cargo/bin");
+        fs::create_dir_all(&root_node_bin).expect("root node bin");
+        fs::create_dir_all(&client_node_bin).expect("client node bin");
+        fs::create_dir_all(&client_venv_bin).expect("client venv bin");
+        fs::create_dir_all(&cargo_bin).expect("cargo bin");
+
+        let host_path = std::env::join_paths([Path::new("/usr/local/bin"), Path::new("/usr/bin")])
+            .expect("host path");
+        let (path_value, virtual_env) = build_verification_path(
+            &snapshot_root,
+            &client_dir,
+            Some(host_path.as_os_str()),
+            Some(&cargo_bin),
+        );
+        let entries: Vec<PathBuf> = std::env::split_paths(&path_value).collect();
+        assert_eq!(entries[0], client_node_bin);
+        assert_eq!(entries[1], client_venv_bin);
+        assert_eq!(entries[2], root_node_bin);
+        assert_eq!(entries[3], cargo_bin);
+        assert_eq!(entries[4], PathBuf::from("/usr/local/bin"));
+        assert_eq!(entries[5], PathBuf::from("/usr/bin"));
+        assert_eq!(virtual_env, Some(client_dir.join(".venv")));
     }
 
     #[tokio::test]
@@ -1589,7 +2073,7 @@ mod tests {
                 .output
                 .as_deref()
                 .unwrap_or_default()
-                .contains("4294967296")
+                .contains("68719476736")
         );
         assert!(
             command
@@ -1670,6 +2154,186 @@ mod tests {
         assert_eq!(
             fs::read_to_string(snapshot.join("link.txt")).expect("symbolic link"),
             "pinned source\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn links_untracked_node_modules_with_cache_isolation_and_blocks_escapes() {
+        let outer = tempfile::tempdir().expect("outer dir");
+        let outside = outer.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("secret.txt"), "outside-secret\n").expect("outside secret");
+
+        let repository = outer.path().join("repo");
+        fs::create_dir_all(repository.join("client/src")).expect("client src");
+        fs::create_dir_all(repository.join("packages/shared")).expect("shared pkg");
+        fs::create_dir_all(repository.join("tracked-pkg/node_modules/pinned")).expect("tracked nm");
+        fs::create_dir_all(repository.join("escape-pkg")).expect("escape pkg");
+        fs::write(repository.join(".gitignore"), "client/node_modules/\nescape-pkg/node_modules/\n")
+            .expect("gitignore");
+        fs::write(repository.join("client/src/app.js"), "export const v = 'committed';\n")
+            .expect("app.js");
+        fs::write(
+            repository.join("packages/shared/index.js"),
+            "export const shared = 'committed-shared';\n",
+        )
+        .expect("shared index");
+        fs::write(
+            repository.join("tracked-pkg/node_modules/pinned/index.js"),
+            "module.exports = 'pinned';\n",
+        )
+        .expect("pinned nm");
+        fs::write(repository.join("escape-pkg/package.json"), "{}\n").expect("escape pkg json");
+
+        git(&repository, &["init", "-q"]);
+        git(&repository, &["config", "user.name", "Reviewer Test"]);
+        git(
+            &repository,
+            &["config", "user.email", "reviewer@example.com"],
+        );
+        git(&repository, &["add", "-A"]);
+        git(&repository, &["commit", "-q", "-m", "initial"]);
+        let commit = git(&repository, &["rev-parse", "HEAD"]);
+
+        // Dirty working-tree edits to tracked files must never leak into the snapshot.
+        fs::write(repository.join("client/src/app.js"), "export const v = 'dirty';\n")
+            .expect("dirty app");
+        fs::write(
+            repository.join("packages/shared/index.js"),
+            "export const shared = 'dirty-shared';\n",
+        )
+        .expect("dirty shared");
+
+        // Untracked gitignored client/node_modules with regular dep, pnpm-style root store
+        // symlink, workspace symlink, escaping symlink, and ephemeral .vite cache.
+        fs::create_dir_all(repository.join("node_modules/.pnpm/vue@3/node_modules/vue"))
+            .expect("pnpm store");
+        fs::write(
+            repository.join("node_modules/.pnpm/vue@3/node_modules/vue/index.js"),
+            "export const vue = 'pnpm-root-store';\n",
+        )
+        .expect("pnpm vue");
+        fs::create_dir_all(repository.join("client/node_modules/dep")).expect("dep dir");
+        fs::write(
+            repository.join("client/node_modules/dep/index.js"),
+            "module.exports = 42;\n",
+        )
+        .expect("dep index");
+        std::os::unix::fs::symlink(
+            "../../node_modules/.pnpm/vue@3/node_modules/vue",
+            repository.join("client/node_modules/vue"),
+        )
+        .expect("pnpm workspace symlink");
+        fs::create_dir_all(repository.join("client/node_modules/.vite")).expect("vite cache");
+        fs::write(
+            repository.join("client/node_modules/.vite/host.txt"),
+            "host-cache\n",
+        )
+        .expect("host vite cache");
+        fs::create_dir_all(repository.join("client/node_modules/@ads")).expect("scope dir");
+        std::os::unix::fs::symlink(
+            repository.join("packages/shared"),
+            repository.join("client/node_modules/@ads/shared"),
+        )
+        .expect("workspace symlink");
+        std::os::unix::fs::symlink(
+            &outside,
+            repository.join("client/node_modules/escape-dep"),
+        )
+        .expect("escape dep symlink");
+        std::os::unix::fs::symlink(
+            &outside,
+            repository.join("client/node_modules/@ads/escape-scoped"),
+        )
+        .expect("escape scoped symlink");
+
+        // Extra untracked file under a tracked node_modules dir must NOT be linked/merged.
+        fs::write(
+            repository.join("tracked-pkg/node_modules/dirty.js"),
+            "dirty\n",
+        )
+        .expect("dirty tracked nm");
+
+        // Top-level node_modules symlink escaping workspace must NOT be linked.
+        std::os::unix::fs::symlink(&outside, repository.join("escape-pkg/node_modules"))
+            .expect("escape pkg nm symlink");
+
+        let mut inspection =
+            ReviewerInspectionTools::new(&repository, commit, Cancellation::new(), None)
+                .expect("inspection tools");
+        let snapshot = inspection
+            .materialize_verification_snapshot()
+            .await
+            .expect("snapshot");
+
+        // Exact committed files are preserved.
+        assert_eq!(
+            fs::read_to_string(snapshot.join("client/src/app.js")).expect("snap app"),
+            "export const v = 'committed';\n"
+        );
+        // Untracked third-party dep and pnpm root-store symlink are available.
+        assert_eq!(
+            fs::read_to_string(snapshot.join("client/node_modules/dep/index.js")).expect("dep"),
+            "module.exports = 42;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(snapshot.join("client/node_modules/vue/index.js")).expect("pnpm dep"),
+            "export const vue = 'pnpm-root-store';\n"
+        );
+        // Ephemeral .vite cache is NOT linked from the host workspace, and writes stay disposable.
+        assert!(!snapshot.join("client/node_modules/.vite").exists());
+        fs::create_dir_all(snapshot.join("client/node_modules/.vite")).expect("snap vite");
+        fs::write(
+            snapshot.join("client/node_modules/.vite/snap-only.txt"),
+            "ephemeral\n",
+        )
+        .expect("write snap vite");
+        assert!(!repository.join("client/node_modules/.vite/snap-only.txt").exists());
+        assert!(repository.join("client/node_modules/.vite/host.txt").exists());
+
+        // Scoped workspace symlink redirects to the committed snapshot copy, not dirty checkout.
+        assert_eq!(
+            fs::read_to_string(snapshot.join("client/node_modules/@ads/shared/index.js"))
+                .expect("redirected workspace dep"),
+            "export const shared = 'committed-shared';\n"
+        );
+        // Escaping symlinks are never exposed in the snapshot.
+        assert!(fs::symlink_metadata(snapshot.join("client/node_modules/escape-dep")).is_err());
+        assert!(
+            fs::symlink_metadata(snapshot.join("client/node_modules/@ads/escape-scoped")).is_err()
+        );
+        assert!(fs::symlink_metadata(snapshot.join("escape-pkg/node_modules")).is_err());
+
+        // Tracked node_modules is never shadowed or merged with untracked disk files.
+        assert_eq!(
+            fs::read_to_string(snapshot.join("tracked-pkg/node_modules/pinned/index.js"))
+                .expect("pinned"),
+            "module.exports = 'pinned';\n"
+        );
+        assert!(!snapshot.join("tracked-pkg/node_modules/dirty.js").exists());
+
+        // Attempting to use a linked dependency directory as working_directory is rejected.
+        let output = inspection
+            .execute(&NativeToolCall::new(
+                "escape-cwd",
+                "run_verification",
+                json!({
+                    "executable": "true",
+                    "args": [],
+                    "working_directory": "client/node_modules"
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("tool response");
+        let output: Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(output["started"].as_bool(), Some(false));
+        assert!(
+            output["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("linked dependency directory")
         );
     }
 }

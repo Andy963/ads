@@ -368,8 +368,9 @@ pub async fn run_acp_review_with_retry(
     let existing_path = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-    if let Some(augmented) = augment_path_with_cargo_bin(
+    if let Some(augmented) = augment_path_for_reviewer(
         existing_path.as_deref(),
+        &request.repo_path,
         home.as_deref(),
         cargo_home.as_deref(),
     ) {
@@ -768,6 +769,83 @@ pub fn augment_path_with_cargo_bin(
         return None;
     }
     paths.insert(0, cargo_bin);
+    std::env::join_paths(paths)
+        .ok()
+        .map(|joined| joined.to_string_lossy().into_owned())
+}
+
+/// Prepends safe workspace-root local binary directories (`node_modules/.bin`, `.venv/bin`,
+/// `venv/bin`) and `$CARGO_HOME/bin` to `PATH` so ACP Reviewer sessions resolve project-local
+/// tools before incompatible host-global binaries, matching Native Reviewer verification.
+pub fn augment_path_for_reviewer(
+    existing_path: Option<&OsStr>,
+    repo_path: &Path,
+    home: Option<&Path>,
+    cargo_home: Option<&Path>,
+) -> Option<String> {
+    let mut prepended = Vec::new();
+    if let Ok(canonical_repo) = repo_path.canonicalize() {
+        for segments in [
+            ["node_modules", ".bin"],
+            [".venv", "bin"],
+            ["venv", "bin"],
+        ] {
+            let mut cursor = canonical_repo.clone();
+            let mut safe = true;
+            for segment in segments {
+                cursor.push(segment);
+                if !std::fs::symlink_metadata(&cursor)
+                    .is_ok_and(|metadata| metadata.file_type().is_dir())
+                {
+                    safe = false;
+                    break;
+                }
+            }
+            if safe
+                && let Ok(canonical_bin) = cursor.canonicalize()
+                && canonical_bin.starts_with(&canonical_repo)
+                && !prepended.iter().any(|entry| entry == &canonical_bin)
+            {
+                prepended.push(canonical_bin);
+            }
+        }
+    }
+
+    let fallback = OsStr::new("/usr/local/bin:/usr/bin:/bin");
+    let existing_entries: Vec<PathBuf> = std::env::split_paths(
+        existing_path
+            .filter(|value| !value.is_empty())
+            .unwrap_or(fallback),
+    )
+    .collect();
+    let cargo_bin = cargo_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|home| home.join(".cargo")))
+        .map(|dir| dir.join("bin"))
+        .filter(|dir| dir.is_dir());
+
+    if let Some(cargo_bin) = cargo_bin
+        && !prepended.iter().any(|entry| entry == &cargo_bin)
+        && !existing_entries.iter().any(|entry| entry == &cargo_bin)
+    {
+        prepended.push(cargo_bin);
+    }
+
+    if prepended.is_empty() {
+        return None;
+    }
+
+    let mut paths = prepended;
+    for entry in existing_entries {
+        if !paths.iter().any(|existing| existing == &entry) {
+            paths.push(entry);
+        }
+    }
+    if existing_path.is_some_and(|existing| {
+        std::env::split_paths(existing).collect::<Vec<_>>() == paths
+    }) {
+        return None;
+    }
     std::env::join_paths(paths)
         .ok()
         .map(|joined| joined.to_string_lossy().into_owned())
@@ -1454,21 +1532,46 @@ fn segment_is_verification(program: &str, args: &[String]) -> bool {
                 "test" | "run" | "exec" | "check" | "typecheck" | "lint" | "build"
             )
         }),
-        "npx" => args.first().is_some_and(|tool| {
-            matches!(
-                tool.as_str(),
-                "tsc"
-                    | "vue-tsc"
-                    | "eslint"
-                    | "vitest"
-                    | "jest"
-                    | "mocha"
-                    | "playwright"
-                    | "prettier"
-                    | "biome"
-                    | "svelte-check"
-            )
-        }),
+        "npx" => {
+            let mut idx = 0usize;
+            while idx < args.len() {
+                let arg = args[idx].as_str();
+                if arg == "--" {
+                    idx += 1;
+                    break;
+                }
+                if matches!(arg, "--prefix" | "-p" | "--package" | "-w" | "--workspace") {
+                    idx = (idx + 2).min(args.len());
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            args.get(idx).is_some_and(|tool| {
+                let rest = &args[idx + 1..];
+                let tool_name = Path::new(tool)
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .unwrap_or(tool.as_str());
+                matches!(
+                    tool_name,
+                    "tsc"
+                        | "vue-tsc"
+                        | "eslint"
+                        | "vitest"
+                        | "jest"
+                        | "mocha"
+                        | "playwright"
+                        | "prettier"
+                        | "biome"
+                        | "svelte-check"
+                ) || (tool_name == "vite" && rest.iter().any(|arg| arg == "build"))
+            })
+        }
+        "vite" => args.iter().any(|arg| arg == "build"),
         "tsc" | "vue-tsc" | "eslint" | "vitest" | "jest" | "mocha" | "biome" | "ruff" | "mypy"
         | "flake8" | "pyright" | "pytest" | "ctest" | "rspec" | "phpunit" | "shellcheck" => true,
         "node" => args.iter().any(|arg| {
@@ -1860,6 +1963,17 @@ mod tests {
         assert!(is_verification_command(
             r#"bash -lc "npm --prefix client test""#
         ));
+        assert!(is_verification_command("npm --prefix client run lint"));
+        assert!(is_verification_command("npm --prefix client run test"));
+        assert!(is_verification_command("npm --prefix client run build"));
+        assert!(is_verification_command("vite build --config vite.config.ts"));
+        assert!(is_verification_command(
+            "./client/node_modules/.bin/vite build"
+        ));
+        assert!(is_verification_command("npx --no-install eslint src"));
+        assert!(is_verification_command("npx --prefix client vitest run"));
+        assert!(is_verification_command("npx vite build"));
+        assert!(!is_verification_command("vite --version"));
         assert!(is_verification_command("cargo clippy --all-targets"));
         assert!(is_verification_command("cargo fmt --check"));
         assert!(is_verification_command("pytest tests/"));
@@ -2013,5 +2127,59 @@ mod tests {
             augment_path_with_cargo_bin(Some(OsStr::new(&augmented)), Some(dir.path()), None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn augments_reviewer_path_with_safe_workspace_local_bins_and_cargo_bin() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let node_bin = repo.join("node_modules/.bin");
+        let venv_bin = repo.join(".venv/bin");
+        let cargo_bin = dir.path().join(".cargo/bin");
+        std::fs::create_dir_all(&node_bin).expect("node_modules/.bin");
+        std::fs::create_dir_all(&venv_bin).expect(".venv/bin");
+        std::fs::create_dir_all(&cargo_bin).expect("cargo bin");
+
+        let augmented = augment_path_for_reviewer(
+            Some(OsStr::new("/usr/local/bin:/usr/bin:/bin")),
+            &repo,
+            Some(dir.path()),
+            None,
+        )
+        .expect("augmented reviewer path");
+        let entries: Vec<PathBuf> = std::env::split_paths(&augmented).collect();
+        assert_eq!(entries[0], node_bin.canonicalize().expect("canon node_bin"));
+        assert_eq!(entries[1], venv_bin.canonicalize().expect("canon venv_bin"));
+        assert_eq!(entries[2], cargo_bin);
+        assert_eq!(entries[3], PathBuf::from("/usr/local/bin"));
+        assert!(
+            augment_path_for_reviewer(Some(OsStr::new(&augmented)), &repo, Some(dir.path()), None)
+                .is_none()
+        );
+        let from_missing_env =
+            augment_path_for_reviewer(None, &repo, None, None).expect("fallback system PATH");
+        let fallback_entries: Vec<PathBuf> = std::env::split_paths(&from_missing_env).collect();
+        assert_eq!(fallback_entries[0], node_bin.canonicalize().expect("canon"));
+        assert!(fallback_entries.contains(&PathBuf::from("/usr/bin")));
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(outside.join(".bin")).expect("outside bin");
+            let escape_repo = dir.path().join("escape-repo");
+            std::fs::create_dir_all(&escape_repo).expect("escape repo");
+            std::os::unix::fs::symlink(&outside, escape_repo.join("node_modules"))
+                .expect("escape symlink");
+            let escaped = augment_path_for_reviewer(
+                Some(OsStr::new("/usr/local/bin:/usr/bin:/bin")),
+                &escape_repo,
+                None,
+                None,
+            );
+            assert!(
+                escaped.is_none(),
+                "symlinked node_modules escaping repo must not be added to PATH"
+            );
+        }
     }
 }

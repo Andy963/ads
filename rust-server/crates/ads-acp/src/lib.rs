@@ -58,9 +58,10 @@ pub use review_handoff::{
 };
 pub use reviewer::{
     AcpReviewRequest, DEFAULT_REVIEWER_IDLE_TIMEOUT, REVIEWER_IDLE_TIMEOUT_ENV,
-    REVIEWER_MAX_DURATION_ENV, ReviewVerificationPermissionHandler, augment_path_with_cargo_bin,
-    is_mutating_review_command, is_verification_command, resolve_reviewer_idle_timeout,
-    resolve_reviewer_max_duration, run_acp_review, run_acp_review_with_retry,
+    REVIEWER_MAX_DURATION_ENV, ReviewVerificationPermissionHandler, augment_path_for_reviewer,
+    augment_path_with_cargo_bin, is_mutating_review_command, is_verification_command,
+    resolve_reviewer_idle_timeout, resolve_reviewer_max_duration, run_acp_review,
+    run_acp_review_with_retry,
 };
 pub use session::{
     AcpPromptRequest, AcpSession, AcpSessionConfig, AcpSessionLifecycle, AcpTurnLiveness,
