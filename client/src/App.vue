@@ -59,6 +59,7 @@ const {
   api,
   models,
   loadModels,
+  syncActionsReviewerProfile,
   openProjectDialog,
   projects,
   activeProjectId,
@@ -1524,6 +1525,7 @@ async function handlePromoteNote(note: { projectId: string; content: string }): 
 async function onSettingsChanged(): Promise<void> {
   try {
     await loadModels();
+    await syncActionsReviewerProfile();
   } catch (error) {
     apiError.value = error instanceof Error ? error.message : String(error);
   }

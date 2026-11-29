@@ -1,8 +1,9 @@
 use ads_contract::role_profiles::{RoleProfile, UpdateRoleProfileRequest};
 use ads_contract::time::now_unix_millis;
 use ads_state::{
-    REASONING_EFFORTS, SaveRoleProfile, StateError, get_role_profile_by_id,
-    initialize_model_services, list_role_profiles, resolve_conversation_model, save_role_profile,
+    REASONING_EFFORTS, ROLE_REVIEWER, SaveRoleProfile, StateError, get_role_profile_by_id,
+    initialize_model_services, list_role_profiles, resolve_conversation_model,
+    save_role_profile_with_agent,
 };
 use axum::Json;
 use axum::extract::{Path, Request, State};
@@ -11,6 +12,7 @@ use axum::http::HeaderMap;
 use super::{JsonDecodeError, read_json, require_session};
 use crate::AppState;
 use crate::error::ApiError;
+use crate::runtimes::{AGY_DEFAULT_AGENT_ID, CODEX_AGENT_ID, NATIVE_AGENT_ID};
 
 pub(super) async fn list(
     State(state): State<AppState>,
@@ -18,9 +20,20 @@ pub(super) async fn list(
 ) -> Result<Json<Vec<RoleProfile>>, ApiError> {
     let _session = require_session(&state, &headers).await?;
     let db = state.auth.db().clone();
+    let registry = state.runtime_registry.clone();
     let profiles = tokio::task::spawn_blocking(move || {
         let connection = db.connect()?;
-        list_role_profiles(&connection, None)
+        let mut profiles = list_role_profiles(&connection, None)?;
+        if let Some(registry) = registry.as_deref() {
+            for profile in &mut profiles {
+                if profile.role == ROLE_REVIEWER && profile.agent_id.is_none() {
+                    let (effective_agent, _, _) =
+                        registry.resolve_effective_reviewer_state(&connection);
+                    profile.agent_id = Some(effective_agent);
+                }
+            }
+        }
+        Ok::<Vec<RoleProfile>, StateError>(profiles)
     })
     .await
     .map_err(|error| {
@@ -95,6 +108,23 @@ fn resolve_role_profile_model(
     }
 }
 
+fn validate_agent_id_without_registry(agent_id: &str) -> Result<(), StateError> {
+    let trimmed = agent_id.trim();
+    if trimmed == NATIVE_AGENT_ID
+        || trimmed == CODEX_AGENT_ID
+        || trimmed == AGY_DEFAULT_AGENT_ID
+        || trimmed
+            .strip_prefix("agy:")
+            .is_some_and(|suffix| !suffix.trim().is_empty())
+    {
+        Ok(())
+    } else {
+        Err(StateError::InvalidInput(format!(
+            "Unknown runtime agent '{trimmed}'."
+        )))
+    }
+}
+
 pub(super) async fn update(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -112,10 +142,12 @@ pub(super) async fn update(
             }
         })?;
     let patch = validate_patch(request)?;
+    let broadcast_reviewer_config =
+        patch.agent_id.is_some() || patch.model_id.is_some() || patch.reasoning_effort.is_some();
 
     let db = state.auth.db().clone();
     let registry = state.runtime_registry.clone();
-    if patch.model_id.is_some()
+    if (patch.model_id.is_some() || patch.agent_id.is_some())
         && let Some(registry) = registry.as_ref()
     {
         registry.ensure_probed().await;
@@ -128,14 +160,82 @@ pub(super) async fn update(
         else {
             return Err(ProfileRouteError::NotFound);
         };
-        let model_id = match patch.model_id.as_deref() {
-            Some(reference) => {
-                resolve_role_profile_model(&connection, registry.as_deref(), reference)
-                    .map_err(ProfileRouteError::State)?
+
+        if let Some(target_agent) = patch.agent_id.as_deref() {
+            match registry.as_deref() {
+                Some(registry) => registry
+                    .is_agent_ready(target_agent)
+                    .map_err(|message| ProfileRouteError::State(StateError::InvalidInput(message)))?,
+                None => validate_agent_id_without_registry(target_agent)
+                    .map_err(ProfileRouteError::State)?,
             }
-            None => existing.model_id,
+        }
+
+        let (model_id, next_agent_id) = match (patch.agent_id.as_deref(), patch.model_id.as_deref())
+        {
+            (Some(target_agent), Some(reference)) => {
+                let resolved = match registry.as_deref() {
+                    Some(registry) => registry
+                        .resolve_catalog_model_for_agent(&connection, target_agent, reference)
+                        .map_err(ProfileRouteError::State)?
+                        .map(|(id, _)| id)
+                        .ok_or_else(|| {
+                            ProfileRouteError::State(StateError::InvalidInput(format!(
+                                "Model '{reference}' is not compatible with runtime '{target_agent}'."
+                            )))
+                        })?,
+                    None => resolve_role_profile_model(&connection, None, reference)
+                        .map_err(ProfileRouteError::State)?,
+                };
+                (resolved, Some(Some(target_agent.to_string())))
+            }
+            (Some(target_agent), None) => {
+                let resolved = match registry.as_deref() {
+                    Some(registry) => {
+                        if let Some((id, _)) = registry
+                            .resolve_catalog_model_for_agent(
+                                &connection,
+                                target_agent,
+                                &existing.model_id,
+                            )
+                            .map_err(ProfileRouteError::State)?
+                        {
+                            id
+                        } else if let Some((id, _)) = registry
+                            .default_catalog_model_for_agent(&connection, target_agent)
+                            .map_err(ProfileRouteError::State)?
+                        {
+                            id
+                        } else {
+                            existing.model_id.clone()
+                        }
+                    }
+                    None => existing.model_id.clone(),
+                };
+                (resolved, Some(Some(target_agent.to_string())))
+            }
+            (None, Some(reference)) => {
+                let resolved =
+                    resolve_role_profile_model(&connection, registry.as_deref(), reference)
+                        .map_err(ProfileRouteError::State)?;
+                let inferred_agent = if existing.role == ROLE_REVIEWER {
+                    registry.as_deref().and_then(|reg| {
+                        reg.infer_reviewer_agent_for_model(&resolved, existing.agent_id.as_deref())
+                            .ok()
+                            .map(Some)
+                    })
+                } else {
+                    None
+                };
+                (resolved, inferred_agent)
+            }
+            (None, None) => (existing.model_id.clone(), None),
         };
-        save_role_profile(
+
+        let next_agent_ref = next_agent_id
+            .as_ref()
+            .map(|inner| inner.as_deref());
+        let mut saved = save_role_profile_with_agent(
             &mut connection,
             SaveRoleProfile {
                 id: &existing.id,
@@ -153,9 +253,40 @@ pub(super) async fn update(
                 is_enabled: patch.is_enabled.unwrap_or(existing.is_enabled != 0),
                 is_default: patch.is_default.unwrap_or(existing.is_default != 0),
             },
+            next_agent_ref,
             now_unix_millis(),
         )
-        .map_err(ProfileRouteError::State)
+        .map_err(ProfileRouteError::State)?;
+
+        let effective_reviewer_state = if saved.role == ROLE_REVIEWER
+            && (saved.agent_id.is_none() || broadcast_reviewer_config)
+        {
+            Some(match registry.as_deref() {
+                Some(registry) => registry.resolve_effective_reviewer_state(&connection),
+                None => (
+                    saved.agent_id.clone().unwrap_or_default(),
+                    (!saved.model_id.trim().is_empty()).then(|| saved.model_id.clone()),
+                    (!saved.reasoning_effort.trim().is_empty())
+                        .then(|| saved.reasoning_effort.clone()),
+                ),
+            })
+        } else {
+            None
+        };
+        if saved.role == ROLE_REVIEWER
+            && saved.agent_id.is_none()
+            && let Some((ref effective_agent, _, _)) = effective_reviewer_state
+            && !effective_agent.trim().is_empty()
+        {
+            saved.agent_id = Some(effective_agent.clone());
+        }
+        let reviewer_sync = if broadcast_reviewer_config {
+            effective_reviewer_state
+        } else {
+            None
+        };
+
+        Ok((saved, reviewer_sync))
     })
     .await
     .map_err(|error| {
@@ -163,12 +294,26 @@ pub(super) async fn update(
         ApiError::internal()
     })?;
 
-    Ok(Json(result.map_err(ProfileRouteError::into_api_error)?))
+    let (saved, reviewer_sync) = result.map_err(ProfileRouteError::into_api_error)?;
+    if let Some((active_agent_id, effective_model, effective_effort)) = reviewer_sync {
+        let frame = crate::ws::build_actions_reviewer_sync_frame(
+            &state,
+            &active_agent_id,
+            effective_model.as_deref(),
+            effective_effort.as_deref(),
+        );
+        state
+            .ws
+            .broadcast_actions_reviewer_config(&active_agent_id, &frame, None);
+    }
+
+    Ok(Json(saved))
 }
 
 struct RoleProfilePatch {
     name: Option<String>,
     model_id: Option<String>,
+    agent_id: Option<String>,
     reasoning_effort: Option<String>,
     system_prompt: Option<String>,
     is_enabled: Option<bool>,
@@ -179,6 +324,7 @@ fn validate_patch(request: UpdateRoleProfileRequest) -> Result<RoleProfilePatch,
     let invalid = || ApiError::bad_request("Invalid payload");
     if request.name.as_ref().is_some_and(Option::is_none)
         || request.model_id.as_ref().is_some_and(Option::is_none)
+        || request.agent_id.as_ref().is_some_and(Option::is_none)
         || request
             .reasoning_effort
             .as_ref()
@@ -190,7 +336,21 @@ fn validate_patch(request: UpdateRoleProfileRequest) -> Result<RoleProfilePatch,
         return Err(invalid());
     }
 
-    let reasoning_effort = request.reasoning_effort.flatten();
+    let agent_id = match request.agent_id.flatten() {
+        Some(value) => {
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(invalid());
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let reasoning_effort = request
+        .reasoning_effort
+        .flatten()
+        .map(|value| value.trim().to_ascii_lowercase());
     if reasoning_effort
         .as_deref()
         .is_some_and(|value| !REASONING_EFFORTS.contains(&value))
@@ -212,6 +372,7 @@ fn validate_patch(request: UpdateRoleProfileRequest) -> Result<RoleProfilePatch,
     Ok(RoleProfilePatch {
         name: request.name.flatten(),
         model_id: request.model_id.flatten(),
+        agent_id,
         reasoning_effort,
         system_prompt,
         is_enabled: request.is_enabled.flatten(),

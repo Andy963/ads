@@ -985,14 +985,16 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     // The payload's effective model/effort is the server's configured default
     // for this lane+agent. A selection already stored locally is the user's
     // explicit choice: handshake (welcome) and turn echo (result) frames must
-    // not overwrite it, otherwise a reconnect silently reverts the selector.
+    // not overwrite it unless the server marks the update as authoritative
+    // (such as the unified Actions / Reviewer role profile sync).
+    const authoritative = payload.authoritative === true;
     const sessionId = String(rt.projectSessionId ?? "").trim();
     const chatSessionId = String(rt.chatSessionId ?? "").trim() || "main";
     const preferenceAgentId = String(rt.activeAgentId.value ?? "").trim();
-    const storedModelId = sessionId
+    const storedModelId = !authoritative && sessionId
       ? readModelIdPreference(sessionId, chatSessionId, preferenceAgentId)
       : null;
-    const storedReasoningEffort = sessionId
+    const storedReasoningEffort = !authoritative && sessionId
       ? readReasoningEffortPreference(sessionId, preferenceLane, preferenceAgentId, chatSessionId)
       : null;
     const effectiveModel = String(payload.effectiveModel ?? "").trim();
@@ -1314,6 +1316,12 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         const threadId = String((msg as { threadId?: unknown }).threadId ?? "").trim();
         clearThreadWarningIfCurrent(threadId);
         rt.activeThreadId.value = threadId || null;
+      }
+      if (
+        String(rec.effectiveModel ?? "").trim() ||
+        String(rec.effectiveModelReasoningEffort ?? "").trim()
+      ) {
+        applyEffectiveState(rec);
       }
       return;
     }

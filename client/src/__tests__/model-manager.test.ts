@@ -568,11 +568,11 @@ describe("service selection", () => {
 });
 
 describe("single-copy role settings", () => {
-  it("loads only role profiles and enabled conversation models, with no history controls", async () => {
+  it("loads role profiles, enabled conversation models, and runtimes with no history controls", async () => {
     const { api } = fixture();
     const wrapper = mount(RoleSettings, { props: { api: api as any } });
     await flushPromises();
-    expect(api.get.mock.calls.map(([url]) => url).sort()).toEqual(["/api/models", "/api/role-profiles"]);
+    expect(api.get.mock.calls.map(([url]) => url).sort()).toEqual(["/api/models", "/api/role-profiles", "/api/runtimes"]);
     expect(wrapper.find('[data-testid="lane-prompt-version-select"]').exists()).toBe(false);
     await wrapper.get('[data-testid="role-model-select"]').trigger("click");
     expect(wrapper.get('[data-testid="role-model-m1"]').text()).toContain("Provider One");
