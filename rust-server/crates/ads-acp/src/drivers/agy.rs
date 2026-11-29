@@ -1427,6 +1427,7 @@ impl AcpDriver for AgyDriver {
         modes: Option<&SessionModeState>,
         mut desired: DesiredConfigAlignment,
     ) -> DesiredConfigAlignment {
+        let mut extracted_from_model_suffix = false;
         if let Some(raw_model) = desired
             .model
             .take()
@@ -1468,6 +1469,7 @@ impl AcpDriver for AgyDriver {
                                 .is_none_or(|value| value.trim().is_empty())
                             {
                                 desired.thought_level = Some(suffix_lower);
+                                extracted_from_model_suffix = true;
                             }
                         }
                     }
@@ -1492,15 +1494,18 @@ impl AcpDriver for AgyDriver {
             .map(|value| self.map_thought_level(&value))
             .filter(|value| !value.is_empty())
         {
-            if switching_model {
-                desired.thought_level = Some(raw_thought);
-            } else if let Some(thought_option) = config_options.resolve_thought_level() {
+            if let Some(thought_option) = config_options.resolve_thought_level() {
                 let flattened = thought_option.flattened_values();
                 if let Some(exact) = flattened.iter().find(|entry| {
                     entry.value.trim().eq_ignore_ascii_case(&raw_thought)
                         || entry.name.trim().eq_ignore_ascii_case(&raw_thought)
                 }) {
                     desired.thought_level = Some(exact.value.clone());
+                } else if switching_model && extracted_from_model_suffix && !flattened.is_empty() {
+                    // Preserve a known thought suffix extracted from `<model>-<effort>` across
+                    // pass 1 so `AcpSession::align_config` can re-validate it against the target
+                    // model's refreshed `thought_level` catalog in pass 2.
+                    desired.thought_level = Some(raw_thought);
                 }
             }
         }
