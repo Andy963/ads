@@ -103,14 +103,12 @@ pub fn list_model_services(connection: &Connection) -> StateResult<Vec<ModelServ
         .collect()
 }
 
-pub fn save_model_service(
-    connection: &mut Connection,
+pub fn save_model_service_in_tx(
+    connection: &Connection,
     service: &str,
     model_ids: &[String],
     default_model_id: Option<&str>,
 ) -> StateResult<ModelServiceSelection> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
     let mut ids = Vec::new();
     for id in model_ids {
         if !ids.contains(id) {
@@ -133,7 +131,7 @@ pub fn save_model_service(
     }
 
     for id in &ids {
-        let Some(model) = get_model_config(&transaction, id)? else {
+        let Some(model) = get_model_config(connection, id)? else {
             return Err(StateError::InvalidInput(
                 "Unknown model configuration.".to_string(),
             ));
@@ -144,7 +142,7 @@ pub fn save_model_service(
             ));
         }
         if let Some(provider_id) = model.provider_id.as_deref() {
-            let provider = get_model_provider(&transaction, provider_id)?;
+            let provider = get_model_provider(connection, provider_id)?;
             if !provider.is_some_and(|provider| provider.is_enabled) {
                 return Err(StateError::InvalidInput(
                     "The model provider is disabled or missing.".to_string(),
@@ -157,12 +155,12 @@ pub fn save_model_service(
         }
     }
 
-    transaction.execute(
+    connection.execute(
         "DELETE FROM model_service_members WHERE service = ?1",
         params![service],
     )?;
     for id in &ids {
-        transaction.execute(
+        connection.execute(
             "INSERT INTO model_service_members (service, model_config_id, is_default)
              VALUES (?1, ?2, ?3)",
             params![
@@ -172,9 +170,20 @@ pub fn save_model_service(
             ],
         )?;
     }
-    transaction.commit()?;
 
     get_model_service(connection, service)
+}
+
+pub fn save_model_service(
+    connection: &mut Connection,
+    service: &str,
+    model_ids: &[String],
+    default_model_id: Option<&str>,
+) -> StateResult<ModelServiceSelection> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let selection = save_model_service_in_tx(&transaction, service, model_ids, default_model_id)?;
+    transaction.commit()?;
+    Ok(selection)
 }
 
 pub fn list_service_models(

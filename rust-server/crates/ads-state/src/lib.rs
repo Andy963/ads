@@ -64,7 +64,7 @@ pub use lane_generation_store::{bump_lane_generation, get_lane_generation};
 pub use model_config_store::{
     delete_model_config, ensure_model_config_tables, get_model_config,
     get_model_config_by_agent_model_id, list_model_configs, reconcile_provider_models,
-    sanitize_model_config_json, upsert_model_config,
+    sanitize_model_config_json, upsert_model_config, upsert_model_config_in_tx,
 };
 pub use model_provider_store::{
     delete_model_provider, delete_model_provider_with_references, ensure_model_provider_tables,
@@ -74,7 +74,7 @@ pub use model_service_store::{
     CONVERSATION_SERVICE, MODEL_SERVICES, ensure_model_service_tables, get_model_service,
     initialize_model_services, list_model_services, list_service_models,
     remove_model_service_references, remove_provider_service_references,
-    resolve_conversation_model, save_model_service,
+    resolve_conversation_model, save_model_service, save_model_service_in_tx,
 };
 pub use native_transcript_store::{
     AppendNativeTurn, BeginNativeTurn, NativeTranscriptStore, UpdateNativeTurn,

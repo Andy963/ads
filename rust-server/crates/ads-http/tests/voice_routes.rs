@@ -829,3 +829,175 @@ async fn voice_migrates_legacy_v1_record_and_rejects_upstream_redirects() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{resp}");
     server.abort();
 }
+
+#[tokio::test]
+async fn voice_concurrent_stage_saves_unsupported_wire_api_and_invalid_urls_fail_closed() {
+    let app = test_app();
+    let cookie = login(&app.router).await;
+
+    let chat_hits = Arc::new(AtomicUsize::new(0));
+    let chat_hits_ref = Arc::clone(&chat_hits);
+    let upstream = Router::new()
+        .route(
+            "/v1/audio/transcriptions",
+            post(|| async { (StatusCode::OK, json!({ "text": "raw transcript" }).to_string()) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let hits = Arc::clone(&chat_hits_ref);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "choices": [{ "message": { "role": "assistant", "content": "should not run" }, "finish_reason": "stop" }]
+                        })
+                        .to_string(),
+                    )
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+    let base_url = format!("http://{addr}/v1");
+
+    setup_provider_and_model(
+        &app.router,
+        &cookie,
+        "MockASR",
+        &base_url,
+        "asr-key",
+        "chat",
+        "whisper-1",
+        "transcription",
+    )
+    .await;
+    let (corr_provider_id, _) = setup_provider_and_model(
+        &app.router,
+        &cookie,
+        "UnsupportedCorr",
+        &base_url,
+        "corr-key",
+        "chat",
+        "gpt-corr",
+        "correction",
+    )
+    .await;
+
+    // 1. Concurrent PUT /api/voice/settings and PUT /api/voice/correction must not clobber each other.
+    let (_, initial, _) = send_json(&app.router, "GET", "/api/voice/settings", &cookie, None).await;
+    let mut asr_cfg = initial["config"]["transcription"].clone();
+    asr_cfg["language"] = json!("ja");
+    asr_cfg["prompt"] = json!("concurrent asr prompt");
+    let mut corr_cfg = initial["config"]["correction"].clone();
+    corr_cfg["enabled"] = json!(true);
+    corr_cfg["systemPrompt"] = json!("concurrent correction prompt");
+
+    let (res_asr, res_corr) = tokio::join!(
+        send_json(
+            &app.router,
+            "PUT",
+            "/api/voice/settings",
+            &cookie,
+            Some(json!({
+                "config": {
+                    "enabled": true,
+                    "transcription": asr_cfg,
+                    "totalTimeoutMs": 70_000
+                }
+            })),
+        ),
+        send_json(
+            &app.router,
+            "PUT",
+            "/api/voice/correction",
+            &cookie,
+            Some(json!({ "config": corr_cfg })),
+        ),
+    );
+    assert_eq!(res_asr.0, StatusCode::OK, "{}", res_asr.1);
+    assert_eq!(res_corr.0, StatusCode::OK, "{}", res_corr.1);
+
+    let (status, merged, _) =
+        send_json(&app.router, "GET", "/api/voice/settings", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    assert_eq!(merged["config"]["transcription"]["language"], json!("ja"));
+    assert_eq!(
+        merged["config"]["transcription"]["prompt"],
+        json!("concurrent asr prompt")
+    );
+    assert_eq!(merged["config"]["correction"]["enabled"], json!(true));
+    assert_eq!(
+        merged["config"]["correction"]["systemPrompt"],
+        json!("concurrent correction prompt")
+    );
+
+    // 2. Unsupported `wire_api` on correction provider fails closed into `correction.status = "failed"`
+    //    with warning and NEVER sends credentials to `/v1/chat/completions`.
+    {
+        let conn = app.db.connect().expect("conn");
+        conn.execute(
+            "UPDATE model_providers SET wire_api = 'anthropic-messages' WHERE id = ?1",
+            rusqlite::params![corr_provider_id],
+        )
+        .expect("set unsupported wire_api");
+    }
+    let (status, resp, _) =
+        send_audio(&app.router, &cookie, "audio/webm", b"fake-audio".to_vec()).await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["text"], json!("raw transcript"));
+    assert_eq!(resp["corrected"], json!(false));
+    assert_eq!(resp["correction"]["status"], json!("failed"));
+    assert!(resp["correction"]["warning"].as_str().is_some());
+    assert_eq!(
+        chat_hits.load(Ordering::SeqCst),
+        0,
+        "unsupported wire_api must not fall back to /v1/chat/completions"
+    );
+
+    // 3. Invalid/unparseable base_url in BOTH provider and credential metadata fails closed (`hasKey = false`).
+    {
+        let conn = app.db.connect().expect("conn");
+        conn.execute(
+            "UPDATE model_providers SET base_url = 'not-a-valid-url' WHERE id = ?1",
+            rusqlite::params![corr_provider_id],
+        )
+        .expect("corrupt provider url");
+        let rows: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT key, value FROM kv_state WHERE namespace = 'web_upstream_credentials'",
+                )
+                .expect("prep");
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("map")
+                .map(|r| r.expect("row"))
+                .collect()
+        };
+        for (key, value) in rows {
+            if key.ends_with(&format!("::{corr_provider_id}")) {
+                let mut envelope: Value = serde_json::from_str(&value).expect("envelope");
+                envelope["baseUrl"] = json!("not-a-valid-url");
+                conn.execute(
+                    "UPDATE kv_state SET value = ?1 WHERE namespace = 'web_upstream_credentials' AND key = ?2",
+                    rusqlite::params![envelope.to_string(), key],
+                )
+                .expect("corrupt cred url");
+            }
+        }
+    }
+    let (status, after_corrupt_url, _) =
+        send_json(&app.router, "GET", "/api/voice/settings", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{after_corrupt_url}");
+    assert_eq!(
+        after_corrupt_url["correctionHasApiKey"],
+        json!(false),
+        "invalid base_url on both provider and credential must fail closed"
+    );
+
+    server.abort();
+}

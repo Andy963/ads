@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use ads_contract::models::{ModelConfig, ModelProvider};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -118,22 +118,30 @@ pub fn get_model_config_by_agent_model_id(
     Ok(matches.into_iter().next())
 }
 
+pub fn upsert_model_config_in_tx(
+    connection: &Connection,
+    config: &ModelConfig,
+    now: i64,
+) -> StateResult<ModelConfig> {
+    let id = config.id.trim().to_string();
+    upsert_model_config_tx(connection, config, now)?;
+    get_model_config(connection, &id)?
+        .ok_or_else(|| StateError::InvalidInput("failed to load saved model config".to_string()))
+}
+
 pub fn upsert_model_config(
     connection: &mut Connection,
     config: &ModelConfig,
     now: i64,
 ) -> StateResult<ModelConfig> {
-    let id = config.id.trim().to_string();
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    upsert_model_config_tx(&transaction, config, now)?;
+    let saved = upsert_model_config_in_tx(&transaction, config, now)?;
     transaction.commit()?;
-
-    get_model_config(connection, &id)?
-        .ok_or_else(|| StateError::InvalidInput("failed to load saved model config".to_string()))
+    Ok(saved)
 }
 
 fn upsert_model_config_tx(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     config: &ModelConfig,
     now: i64,
 ) -> StateResult<()> {

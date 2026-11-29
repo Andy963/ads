@@ -11,7 +11,7 @@ use ads_state::{
     StateDb, StateError, UpstreamCredentialStore, UpstreamCredentials, get_model_config,
     get_model_config_by_agent_model_id, get_model_provider, get_model_service,
     initialize_model_services, list_service_models, normalize_upstream_base_url,
-    save_model_service, upsert_model_config, upsert_model_provider,
+    save_model_service_in_tx, upsert_model_config_in_tx, upsert_model_provider,
 };
 use axum::Json;
 use axum::extract::{Request, State};
@@ -502,7 +502,7 @@ fn provider_credential_profile(provider: &ModelProvider) -> &str {
         .unwrap_or(&provider.id)
 }
 
-fn wire_api_for_provider(provider: &ModelProvider) -> WireApi {
+fn wire_api_for_provider(provider: &ModelProvider) -> Result<WireApi, VoiceStoreError> {
     match provider
         .wire_api
         .as_deref()
@@ -511,9 +511,19 @@ fn wire_api_for_provider(provider: &ModelProvider) -> WireApi {
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("responses") => WireApi::Responses,
-        _ => WireApi::Chat,
+        None | Some("chat") => Ok(WireApi::Chat),
+        Some("responses") => Ok(WireApi::Responses),
+        Some(other) => Err(VoiceStoreError::Invalid(format!(
+            "Unsupported provider wireApi '{other}'."
+        ))),
     }
+}
+
+fn normalized_base_urls_match(left: &str, right: &str) -> bool {
+    matches!(
+        (normalize_voice_base_url(left), normalize_voice_base_url(right)),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 fn with_service_models(
@@ -598,7 +608,7 @@ fn persist_voice_options(
 }
 
 fn import_legacy_stage(
-    connection: &mut Connection,
+    connection: &Connection,
     service: &str,
     provider_name: &str,
     provider_id: Option<&str>,
@@ -644,7 +654,7 @@ fn import_legacy_stage(
         Some(Some(provider.id.as_str())),
     )? {
         Some(existing) => existing,
-        None => upsert_model_config(
+        None => upsert_model_config_in_tx(
             connection,
             &ModelConfig {
                 id: format!("model-{}", Uuid::new_v4()),
@@ -669,15 +679,20 @@ fn import_legacy_stage(
             .as_deref()
             .unwrap_or(model.id.as_str())
             .to_string();
-        save_model_service(connection, service, &next_ids, Some(&next_default))?;
+        save_model_service_in_tx(connection, service, &next_ids, Some(&next_default))?;
     }
     Ok(())
 }
 
-fn read_record(
-    connection: &mut Connection,
+enum ParsedVoiceRow {
+    V2(VoiceConfig),
+    Legacy(LegacyV1Record),
+}
+
+fn parse_stored_voice_row(
+    connection: &Connection,
     owner: &str,
-) -> Result<Option<VoiceRecord>, VoiceStoreError> {
+) -> Result<Option<ParsedVoiceRow>, VoiceStoreError> {
     if owner.trim().is_empty() {
         return Err(VoiceStoreError::Invalid(
             "An authenticated owner is required.".to_string(),
@@ -740,14 +755,11 @@ fn read_record(
                 ..defaults.correction
             },
         };
-        return Ok(Some(VoiceRecord {
-            config: with_service_models(connection, config)?,
-            credential_profile: None,
-            correction_credential_profile: None,
-        }));
+        return Ok(Some(ParsedVoiceRow::V2(with_service_models(
+            connection, config,
+        )?)));
     }
 
-    // Legacy v1 record migration (matching retired TS `readRecord`).
     let legacy_record: LegacyV1Record =
         if let Ok(pre) = serde_json::from_value::<LegacyPreCorrectionRecord>(value.clone()) {
             if Uuid::parse_str(&pre.credential_profile).is_err() {
@@ -784,6 +796,14 @@ fn read_record(
             v1
         };
 
+    Ok(Some(ParsedVoiceRow::Legacy(legacy_record)))
+}
+
+fn migrate_legacy_row_in_tx(
+    tx: &Connection,
+    owner: &str,
+    legacy_record: LegacyV1Record,
+) -> Result<VoiceRecord, VoiceStoreError> {
     let mut config =
         validate_voice_config(legacy_record.config).map_err(|_| VoiceStoreError::Corrupt)?;
     config.transcription.base_url = normalize_voice_base_url(&config.transcription.base_url)
@@ -794,7 +814,7 @@ fn read_record(
     }
 
     import_legacy_stage(
-        connection,
+        tx,
         TRANSCRIPTION_SERVICE,
         &config.transcription.provider,
         config.transcription.provider_id.as_deref(),
@@ -804,7 +824,7 @@ fn read_record(
     )
     .map_err(|_| VoiceStoreError::Corrupt)?;
     import_legacy_stage(
-        connection,
+        tx,
         CORRECTION_SERVICE,
         &config.correction.provider,
         config.correction.provider_id.as_deref(),
@@ -813,13 +833,27 @@ fn read_record(
         legacy_record.correction_credential_profile.as_deref(),
     )
     .map_err(|_| VoiceStoreError::Corrupt)?;
-    persist_voice_options(connection, owner, &config)?;
+    persist_voice_options(tx, owner, &config)?;
 
-    Ok(Some(VoiceRecord {
-        config: with_service_models(connection, config)?,
+    Ok(VoiceRecord {
+        config: with_service_models(tx, config)?,
         credential_profile: None,
         correction_credential_profile: None,
-    }))
+    })
+}
+
+fn read_record_in_tx(tx: &Connection, owner: &str) -> Result<Option<VoiceRecord>, VoiceStoreError> {
+    match parse_stored_voice_row(tx, owner)? {
+        None => Ok(None),
+        Some(ParsedVoiceRow::V2(config)) => Ok(Some(VoiceRecord {
+            config,
+            credential_profile: None,
+            correction_credential_profile: None,
+        })),
+        Some(ParsedVoiceRow::Legacy(legacy)) => {
+            Ok(Some(migrate_legacy_row_in_tx(tx, owner, legacy)?))
+        }
+    }
 }
 
 fn provider_for_stage(
@@ -855,8 +889,7 @@ fn has_key(
             return false;
         };
         return metadata.has_api_key
-            && normalize_voice_base_url(&metadata.base_url).ok()
-                == normalize_voice_base_url(&provider.base_url).ok();
+            && normalized_base_urls_match(&metadata.base_url, &provider.base_url);
     }
     let Some(profile) = profile else {
         return false;
@@ -866,34 +899,17 @@ fn has_key(
     };
     metadata.has_api_key
         && metadata.provider == provider_name
-        && normalize_voice_base_url(&metadata.base_url).ok()
-            == normalize_voice_base_url(base_url).ok()
+        && normalized_base_urls_match(&metadata.base_url, base_url)
 }
 
-fn load_voice_settings_response(
-    connection: &mut Connection,
+fn build_voice_settings_response(
+    connection: &Connection,
     cred_store: &UpstreamCredentialStore,
     owner: &str,
+    saved: Option<&VoiceRecord>,
 ) -> Result<VoiceSettingsResponse, VoiceStoreError> {
-    initialize_model_services(connection)?;
-    let saved = match read_record(connection, owner) {
-        Ok(record) => record,
-        Err(VoiceStoreError::Corrupt) => {
-            let config = with_service_models(connection, default_voice_config())?;
-            return Ok(VoiceSettingsResponse {
-                config,
-                configured: false,
-                has_api_key: false,
-                correction_has_api_key: false,
-                source: "defaults",
-                recovery_required: Some(true),
-            });
-        }
-        Err(other) => return Err(other),
-    };
     let source = if saved.is_some() { "saved" } else { "defaults" };
     let base_config = saved
-        .as_ref()
         .map(|record| record.config.clone())
         .unwrap_or_else(default_voice_config);
     let config = with_service_models(connection, base_config)?;
@@ -911,9 +927,7 @@ fn load_voice_settings_response(
         connection,
         cred_store,
         owner,
-        saved
-            .as_ref()
-            .and_then(|record| record.credential_profile.as_deref()),
+        saved.and_then(|record| record.credential_profile.as_deref()),
         config.transcription.provider_id.as_deref(),
         &config.transcription.provider,
         &config.transcription.base_url,
@@ -922,9 +936,7 @@ fn load_voice_settings_response(
         connection,
         cred_store,
         owner,
-        saved
-            .as_ref()
-            .and_then(|record| record.correction_credential_profile.as_deref()),
+        saved.and_then(|record| record.correction_credential_profile.as_deref()),
         config.correction.provider_id.as_deref(),
         &config.correction.provider,
         &config.correction.base_url,
@@ -940,12 +952,73 @@ fn load_voice_settings_response(
     })
 }
 
-fn record_for_save(
+fn corrupt_settings_response(
+    connection: &Connection,
+) -> Result<VoiceSettingsResponse, VoiceStoreError> {
+    let config = with_service_models(connection, default_voice_config())?;
+    Ok(VoiceSettingsResponse {
+        config,
+        configured: false,
+        has_api_key: false,
+        correction_has_api_key: false,
+        source: "defaults",
+        recovery_required: Some(true),
+    })
+}
+
+fn load_voice_settings_response(
     connection: &mut Connection,
+    cred_store: &UpstreamCredentialStore,
+    owner: &str,
+) -> Result<VoiceSettingsResponse, VoiceStoreError> {
+    initialize_model_services(connection)?;
+    let needs_migration = {
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        match parse_stored_voice_row(&tx, owner) {
+            Ok(Some(ParsedVoiceRow::Legacy(_))) => true,
+            Ok(Some(ParsedVoiceRow::V2(config))) => {
+                let record = VoiceRecord {
+                    config,
+                    credential_profile: None,
+                    correction_credential_profile: None,
+                };
+                let response =
+                    build_voice_settings_response(&tx, cred_store, owner, Some(&record))?;
+                tx.commit()?;
+                return Ok(response);
+            }
+            Ok(None) => {
+                let response = build_voice_settings_response(&tx, cred_store, owner, None)?;
+                tx.commit()?;
+                return Ok(response);
+            }
+            Err(VoiceStoreError::Corrupt) => {
+                let response = corrupt_settings_response(&tx)?;
+                tx.commit()?;
+                return Ok(response);
+            }
+            Err(other) => return Err(other),
+        }
+    };
+    debug_assert!(needs_migration);
+
+    // Run legacy v1 -> v2 migration atomically inside a single IMMEDIATE transaction.
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let response = match read_record_in_tx(&tx, owner) {
+        Ok(record) => build_voice_settings_response(&tx, cred_store, owner, record.as_ref())?,
+        Err(VoiceStoreError::Corrupt) => corrupt_settings_response(&tx)?,
+        Err(other) => return Err(other),
+    };
+    tx.commit()?;
+    Ok(response)
+}
+
+fn record_for_save(
+    tx: &Connection,
     owner: &str,
     reset_requested: bool,
 ) -> Result<VoiceRecord, VoiceStoreError> {
-    match read_record(connection, owner) {
+    match read_record_in_tx(tx, owner) {
         Ok(Some(record)) => Ok(record),
         Ok(None) => Ok(VoiceRecord {
             config: default_voice_config(),
@@ -1029,11 +1102,12 @@ fn save_voice_settings_inner(
     let total_timeout_ms = validate_timeout(request.config.total_timeout_ms)?;
     let parsed_stage = validate_transcription_stage(request.config.transcription)?;
 
-    let mut saved = record_for_save(connection, owner, reset_options || api_key.is_some())?;
-    let transcription_service = get_model_service(connection, TRANSCRIPTION_SERVICE)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut saved = record_for_save(&tx, owner, reset_options || api_key.is_some())?;
+    let transcription_service = get_model_service(&tx, TRANSCRIPTION_SERVICE)?;
     let mut stage = if transcription_service.default_model_id.is_some() {
         with_service_models(
-            connection,
+            &tx,
             VoiceConfig {
                 enabled: request.config.enabled,
                 transcription: parsed_stage.clone(),
@@ -1046,7 +1120,7 @@ fn save_voice_settings_inner(
         parsed_stage.clone()
     };
 
-    let provider = provider_for_stage(connection, stage.provider_id.as_deref())?;
+    let provider = provider_for_stage(&tx, stage.provider_id.as_deref())?;
     if let Some(ref provider) = provider {
         if !parsed_stage.base_url.is_empty()
             && normalize_voice_base_url(&parsed_stage.base_url)?
@@ -1059,7 +1133,7 @@ fn save_voice_settings_inner(
         }
         if let Some(ref key) = api_key {
             cred_store.save(
-                connection,
+                &tx,
                 owner,
                 &UpstreamCredentials {
                     base_url: provider.base_url.clone(),
@@ -1079,7 +1153,7 @@ fn save_voice_settings_inner(
     } else if request.config.enabled || api_key.is_some() || saved.credential_profile.is_some() {
         stage.base_url = normalize_voice_base_url(&stage.base_url)?;
         let next_profile = save_legacy_connection(
-            connection,
+            &tx,
             cred_store,
             owner,
             LegacyConnectionTarget {
@@ -1100,7 +1174,7 @@ fn save_voice_settings_inner(
         total_timeout_ms,
     };
     import_legacy_stage(
-        connection,
+        &tx,
         TRANSCRIPTION_SERVICE,
         &stage.provider,
         stage.provider_id.as_deref(),
@@ -1108,8 +1182,11 @@ fn save_voice_settings_inner(
         &stage.model,
         saved.credential_profile.as_deref(),
     )?;
-    persist_voice_options(connection, owner, &saved.config)?;
-    load_voice_settings_response(connection, cred_store, owner)
+    persist_voice_options(&tx, owner, &saved.config)?;
+    let refreshed = read_record_in_tx(&tx, owner)?;
+    let response = build_voice_settings_response(&tx, cred_store, owner, refreshed.as_ref())?;
+    tx.commit()?;
+    Ok(response)
 }
 
 fn save_correction_settings_inner(
@@ -1123,10 +1200,11 @@ fn save_correction_settings_inner(
     let reset_options = request.reset_options == Some(true);
     let parsed_correction = validate_correction_stage(request.config)?;
 
-    let correction_service = get_model_service(connection, CORRECTION_SERVICE)?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let correction_service = get_model_service(&tx, CORRECTION_SERVICE)?;
     let mut target = if correction_service.default_model_id.is_some() {
         with_service_models(
-            connection,
+            &tx,
             VoiceConfig {
                 correction: parsed_correction.clone(),
                 ..default_voice_config()
@@ -1137,7 +1215,7 @@ fn save_correction_settings_inner(
         parsed_correction.clone()
     };
 
-    let provider = provider_for_stage(connection, target.provider_id.as_deref())?;
+    let provider = provider_for_stage(&tx, target.provider_id.as_deref())?;
     if let Some(ref provider) = provider {
         if !parsed_correction.base_url.is_empty()
             && normalize_voice_base_url(&parsed_correction.base_url)?
@@ -1162,11 +1240,11 @@ fn save_correction_settings_inner(
         ));
     }
 
-    let mut saved = record_for_save(connection, owner, reset_options || api_key.is_some())?;
+    let mut saved = record_for_save(&tx, owner, reset_options || api_key.is_some())?;
     if let Some(ref provider) = provider {
         if let Some(ref key) = api_key {
             cred_store.save(
-                connection,
+                &tx,
                 owner,
                 &UpstreamCredentials {
                     base_url: provider.base_url.clone(),
@@ -1179,7 +1257,7 @@ fn save_correction_settings_inner(
         saved.correction_credential_profile = None;
     } else if target.enabled || api_key.is_some() || saved.correction_credential_profile.is_some() {
         let next_profile = save_legacy_connection(
-            connection,
+            &tx,
             cred_store,
             owner,
             LegacyConnectionTarget {
@@ -1195,7 +1273,7 @@ fn save_correction_settings_inner(
 
     saved.config.correction = target.clone();
     import_legacy_stage(
-        connection,
+        &tx,
         CORRECTION_SERVICE,
         &target.provider,
         target.provider_id.as_deref(),
@@ -1203,8 +1281,11 @@ fn save_correction_settings_inner(
         &target.model,
         saved.correction_credential_profile.as_deref(),
     )?;
-    persist_voice_options(connection, owner, &saved.config)?;
-    load_voice_settings_response(connection, cred_store, owner)
+    persist_voice_options(&tx, owner, &saved.config)?;
+    let refreshed = read_record_in_tx(&tx, owner)?;
+    let response = build_voice_settings_response(&tx, cred_store, owner, refreshed.as_ref())?;
+    tx.commit()?;
+    Ok(response)
 }
 
 fn resolve_provider_connection(
@@ -1265,64 +1346,82 @@ fn resolve_voice_execution(
     owner: &str,
 ) -> Result<ResolvedVoiceExecution, VoiceStoreError> {
     initialize_model_services(connection)?;
-    let saved_opt = read_record(connection, owner)?;
 
-    // Pin both stages in one synchronous SQLite transaction before any upstream I/O (ADR 0032).
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-    let base_config = saved_opt
-        .as_ref()
-        .map(|record| record.config.clone())
-        .unwrap_or_else(default_voice_config);
-    let _transcription_model = resolve_service_default_model(&tx, TRANSCRIPTION_SERVICE)?;
-    let config = with_service_models(&tx, base_config)?;
-    if !config.enabled {
-        return Err(VoiceStoreError::Invalid("语音输入已禁用。".to_string()));
-    }
-    let stage = &config.transcription;
-    let Some(provider) = provider_for_stage(&tx, stage.provider_id.as_deref())? else {
-        return Err(VoiceStoreError::Invalid(
-            "请先在模型配置中设置语音转写。".to_string(),
-        ));
-    };
-    let transcription_connection = resolve_provider_connection(&tx, cred_store, owner, &provider)?;
-
-    let mut correction_connection = None;
-    let mut correction_warning = None;
-    if config.correction.enabled {
-        match resolve_service_default_model(&tx, CORRECTION_SERVICE).and_then(|_| {
-            let target = &config.correction;
-            if target.model.trim().is_empty() {
-                return Err(VoiceStoreError::Invalid(
-                    "Missing correction model.".to_string(),
-                ));
+    for attempt in 0..2 {
+        // Pin `voice_settings` options, service defaults, providers, and encrypted credentials
+        // in one consistent SQLite transaction snapshot before any upstream I/O (ADR 0032).
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let base_config = match parse_stored_voice_row(&tx, owner)? {
+            Some(ParsedVoiceRow::Legacy(_)) if attempt == 0 => {
+                drop(tx);
+                let mig_tx =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let _ = read_record_in_tx(&mig_tx, owner)?;
+                mig_tx.commit()?;
+                continue;
             }
-            let Some(correction_provider) = provider_for_stage(&tx, target.provider_id.as_deref())?
-            else {
-                return Err(VoiceStoreError::Invalid(
-                    "Missing correction provider.".to_string(),
-                ));
-            };
-            let creds = resolve_provider_connection(&tx, cred_store, owner, &correction_provider)?;
-            Ok(ResolvedCorrectionConnection {
-                wire_api: wire_api_for_provider(&correction_provider),
-                base_url: creds.base_url,
-                api_key: creds.api_key,
-                model: target.model.clone(),
-                reasoning_effort: target.reasoning_effort.clone(),
-            })
-        }) {
-            Ok(resolved) => correction_connection = Some(resolved),
-            Err(_) => correction_warning = Some(CORRECTION_UNAVAILABLE_WARNING.to_string()),
-        }
-    }
-    tx.commit()?;
+            Some(ParsedVoiceRow::Legacy(_)) => return Err(VoiceStoreError::Corrupt),
+            Some(ParsedVoiceRow::V2(config)) => config,
+            None => default_voice_config(),
+        };
 
-    Ok(ResolvedVoiceExecution {
-        config,
-        transcription: transcription_connection,
-        correction: correction_connection,
-        correction_warning,
-    })
+        let _transcription_model = resolve_service_default_model(&tx, TRANSCRIPTION_SERVICE)?;
+        let config = with_service_models(&tx, base_config)?;
+        if !config.enabled {
+            return Err(VoiceStoreError::Invalid("语音输入已禁用。".to_string()));
+        }
+        let stage = &config.transcription;
+        let Some(provider) = provider_for_stage(&tx, stage.provider_id.as_deref())? else {
+            return Err(VoiceStoreError::Invalid(
+                "请先在模型配置中设置语音转写。".to_string(),
+            ));
+        };
+        let transcription_connection =
+            resolve_provider_connection(&tx, cred_store, owner, &provider)?;
+
+        let mut correction_connection = None;
+        let mut correction_warning = None;
+        if config.correction.enabled {
+            match resolve_service_default_model(&tx, CORRECTION_SERVICE).and_then(|_| {
+                let target = &config.correction;
+                if target.model.trim().is_empty() {
+                    return Err(VoiceStoreError::Invalid(
+                        "Missing correction model.".to_string(),
+                    ));
+                }
+                let Some(correction_provider) =
+                    provider_for_stage(&tx, target.provider_id.as_deref())?
+                else {
+                    return Err(VoiceStoreError::Invalid(
+                        "Missing correction provider.".to_string(),
+                    ));
+                };
+                let wire_api = wire_api_for_provider(&correction_provider)?;
+                let creds =
+                    resolve_provider_connection(&tx, cred_store, owner, &correction_provider)?;
+                Ok(ResolvedCorrectionConnection {
+                    wire_api,
+                    base_url: creds.base_url,
+                    api_key: creds.api_key,
+                    model: target.model.clone(),
+                    reasoning_effort: target.reasoning_effort.clone(),
+                })
+            }) {
+                Ok(resolved) => correction_connection = Some(resolved),
+                Err(_) => correction_warning = Some(CORRECTION_UNAVAILABLE_WARNING.to_string()),
+            }
+        }
+        tx.commit()?;
+
+        return Ok(ResolvedVoiceExecution {
+            config,
+            transcription: transcription_connection,
+            correction: correction_connection,
+            correction_warning,
+        });
+    }
+
+    Err(VoiceStoreError::Corrupt)
 }
 
 fn validate_audio<'a>(audio: &[u8], content_type: &str) -> Result<(&'a str, &'a str), AudioError> {
