@@ -295,7 +295,9 @@ pub(super) async fn update(
     })?;
 
     let (saved, reviewer_sync) = result.map_err(ProfileRouteError::into_api_error)?;
-    if let Some((active_agent_id, effective_model, effective_effort)) = reviewer_sync {
+    if let Some((active_agent_id, effective_model, effective_effort)) = reviewer_sync
+        && (effective_model.is_some() || effective_effort.is_some())
+    {
         let frame = crate::ws::build_actions_reviewer_sync_frame(
             &state,
             &active_agent_id,

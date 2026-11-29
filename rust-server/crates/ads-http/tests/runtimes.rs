@@ -3558,6 +3558,20 @@ async fn actions_lane_runtime_and_model_switches_route_reviewer_to_exact_account
         connect_async(req)
     };
 
+    // Simulate a pre-#773 upgraded DB: Reviewer has a configured Native model with no saved
+    // `role_profile_agent` yet, while stale `web_lane_agent` points at `agy:<account_id>`.
+    // Connecting the Actions lane must resolve cleanly to Native (matching Settings and
+    // ReviewQueue) rather than sending a split-brain `agy:<id>` + Native model welcome frame.
+    {
+        let conn = fixture.db.connect().expect("db conn");
+        ads_state::save_role_profile_agent(&conn, "profile-default-reviewer", None, 1)
+            .expect("clear role_profile_agent");
+    }
+    fixture
+        .registry
+        .save_lane_agent("user-1::proj-773::main", &isolated_agent_id)
+        .expect("seed stale web_lane_agent");
+
     let (mut actions_ws, _) = connect_lane("main").await.expect("actions ws");
     let actions_welcome = recv_frame_of_type(&mut actions_ws, "welcome").await;
     assert_eq!(actions_welcome["activeAgentId"], json!(NATIVE_AGENT_ID));
@@ -3798,8 +3812,57 @@ async fn actions_lane_runtime_and_model_switches_route_reviewer_to_exact_account
     );
     assert_eq!(native_hits.load(Ordering::SeqCst), 1);
 
+    // While the explicit `agy:<account_id>` is logged out, `resolve_effective_reviewer_state`
+    // and newly connected Actions lanes must not silently substitute host-default `agy`.
+    {
+        let conn = fixture.db.connect().expect("db conn");
+        let (eff_agent, eff_model, eff_effort) =
+            fixture.registry.resolve_effective_reviewer_state(&conn);
+        assert_ne!(eff_agent, AGY_DEFAULT_AGENT_ID);
+        assert!(eff_model.is_none(), "unexpected fallback model: {eff_model:?}");
+        assert!(eff_effort.is_none(), "unexpected fallback effort: {eff_effort:?}");
+    }
+    let (mut actions_ws3, _) = connect_lane("main").await.expect("actions ws3");
+    let welcome3 = recv_frame_of_type(&mut actions_ws3, "welcome").await;
+    assert_eq!(welcome3["activeAgentId"], json!(NATIVE_AGENT_ID));
+    assert!(welcome3.get("effectiveModel").is_none());
+    let _ = recv_frame_of_type(&mut actions_ws3, "agents").await;
+
+    // 10. Once the explicit `agy:<account_id>` becomes ready again (mirroring startup probe
+    //     completion or re-login), `broadcast_agents_snapshot` automatically pushes an
+    //     authoritative sync frame to connected Actions lanes.
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/start"),
+        &fixture.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, relogged_acct) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/complete"),
+        &fixture.cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{relogged_acct}");
+    assert_eq!(relogged_acct["ready"], json!(true));
+
+    let synced_after_ready = recv_frame_of_type(&mut actions_ws3, "agents").await;
+    assert_eq!(synced_after_ready["activeAgentId"], json!(isolated_agent_id));
+    assert_eq!(synced_after_ready["effectiveModel"], json!("gemini-2.5-flash"));
+    assert_eq!(
+        synced_after_ready["effectiveModelReasoningEffort"],
+        json!("medium")
+    );
+    assert_eq!(synced_after_ready["authoritative"], json!(true));
+
     drop(actions_ws);
     drop(actions_ws2);
+    drop(actions_ws3);
     drop(acopilot_ws);
     server.abort();
 }

@@ -300,7 +300,11 @@ onBeforeUnmount(() => {
                   <HostDefaultIcon v-if="selectedRuntime.id === 'agy'" />
                   <template v-if="!selectedRuntime.ready"> · {{ selectedRuntime.error || 'Unavailable' }}</template>
                 </template>
-                <template v-else-if="activeRuntimeId">{{ activeRuntimeId }} · Unavailable</template>
+                <template v-else-if="activeRuntimeId">
+                  <span>{{ activeRuntimeId === 'agy' ? 'Antigravity' : (isAgyAgentId(activeRuntimeId) ? 'Antigravity account' : activeRuntimeId) }}</span>
+                  <HostDefaultIcon v-if="activeRuntimeId === 'agy'" />
+                  <span> · Unavailable</span>
+                </template>
                 <template v-else>Choose a runtime</template>
               </small>
             </span>

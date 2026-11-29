@@ -331,4 +331,52 @@ describe("Reviewer runtime and Actions lane unification", () => {
     expect(readModelIdPreference("proj-1", "main", "agy:519")).toBe("gemini-3.1-pro-519");
     expect(readReasoningEffortPreference("proj-1", "actions", "agy:519", "main")).toBe("high");
   });
+
+  it("omits raw internal Antigravity account IDs when a saved Reviewer account is unavailable", async () => {
+    const models = makeModels();
+    const runtimes: RuntimesSnapshot = {
+      activeAgentId: "native",
+      agents: [{ id: "native", name: "Native", kind: "native", ready: true }],
+    };
+    const profiles: RoleProfile[] = [
+      {
+        id: "profile-default-acopilot",
+        role: "acopilot",
+        model_id: "model-native-cpa",
+        reasoning_effort: "high",
+        system_prompt: "acopilot prompt",
+      },
+      {
+        id: "profile-default-reviewer",
+        role: "reviewer",
+        model_id: "gemini-3.1-pro-519",
+        agent_id: "agy:519",
+        reasoning_effort: "high",
+        system_prompt: "reviewer prompt",
+      },
+    ];
+    const api = {
+      get: vi.fn(async (url: string) => {
+        if (url === "/api/role-profiles") return structuredClone(profiles);
+        if (url === "/api/models") return structuredClone(models);
+        if (url === "/api/runtimes") return structuredClone(runtimes);
+        return [];
+      }),
+      put: vi.fn(),
+    };
+
+    const wrapper = mount(RoleSettings, {
+      props: { api: api as any },
+      global: { stubs: { teleport: true } },
+    });
+    await flushPromises();
+    await wrapper.get('[data-testid="lane-prompt-lane-reviewer"]').trigger("click");
+
+    const summary = wrapper.get('[data-testid="role-runtime-select"]').text();
+    expect(summary).toContain("Antigravity account");
+    expect(summary).toContain("Unavailable");
+    expect(summary).not.toContain("agy:519");
+
+    wrapper.unmount();
+  });
 });

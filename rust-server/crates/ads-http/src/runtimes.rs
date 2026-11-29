@@ -563,14 +563,13 @@ impl RuntimeRegistry {
                     .as_deref()
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
-                    && self.is_agent_ready(saved_agent).is_ok()
                 {
-                    return saved_agent.to_string();
-                }
-                if let Ok(Some(saved_lane)) = load_lane_agent(&self.db, logical_history_key)
-                    && self.is_agent_ready(&saved_lane).is_ok()
-                {
-                    return saved_lane;
+                    if self.is_agent_ready(saved_agent).is_ok() {
+                        return saved_agent.to_string();
+                    }
+                    // Explicit Reviewer runtime is currently unavailable/probing: never
+                    // substitute a stale per-lane preference or another ACP account.
+                    return self.default_active_agent_id();
                 }
                 let model_ref = profile.model_id.trim();
                 if !model_ref.is_empty() && !is_legacy_seeded_reviewer_model(model_ref) {
@@ -581,14 +580,19 @@ impl RuntimeRegistry {
                     }
                     if let Ok(Some(saved_model)) =
                         find_model_config_for_reference(&connection, model_ref)
-                        && saved_model
-                            .provider_id
-                            .as_deref()
-                            .is_some_and(|value| !value.trim().is_empty())
+                        && matches!(
+                            classify_db_model_for_reviewer(&saved_model),
+                            ReviewerModelRoute::Native
+                        )
                         && self.is_agent_ready(NATIVE_AGENT_ID).is_ok()
                     {
                         return NATIVE_AGENT_ID.to_string();
                     }
+                }
+                if let Ok(Some(saved_lane)) = load_lane_agent(&self.db, logical_history_key)
+                    && self.is_agent_ready(&saved_lane).is_ok()
+                {
+                    return saved_lane;
                 }
             }
             return self.resolve_active_agent_for_lane(logical_history_key);
@@ -837,22 +841,34 @@ impl RuntimeRegistry {
         let Ok(Some(profile)) = get_default_role_profile(connection, ROLE_REVIEWER) else {
             return (self.default_active_agent_id(), None, None);
         };
-        let active_agent_id = profile
+        let explicit_agent = profile
             .agent_id
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty() && self.is_agent_ready(value).is_ok())
-            .map(str::to_string)
-            .or_else(|| {
-                let model_ref = profile.model_id.trim();
-                if model_ref.is_empty() || is_legacy_seeded_reviewer_model(model_ref) {
-                    return None;
+            .filter(|value| !value.is_empty());
+        let active_agent_id = match explicit_agent {
+            Some(agent) => {
+                if self.is_agent_ready(agent).is_ok() {
+                    agent.to_string()
+                } else {
+                    // Explicit Reviewer runtime is unavailable/probing: do not silently
+                    // substitute another ACP account (such as host-default `agy`).
+                    return (self.default_active_agent_id(), None, None);
                 }
-                self.infer_reviewer_agent_for_model(model_ref, None)
-                    .ok()
-                    .filter(|agent| self.is_agent_ready(agent).is_ok())
-            })
-            .unwrap_or_else(|| self.default_active_agent_id());
+            }
+            None => {
+                let model_ref = profile.model_id.trim();
+                let inferred = if model_ref.is_empty() || is_legacy_seeded_reviewer_model(model_ref)
+                {
+                    None
+                } else {
+                    self.infer_reviewer_agent_for_model(model_ref, None)
+                        .ok()
+                        .filter(|agent| self.is_agent_ready(agent).is_ok())
+                };
+                inferred.unwrap_or_else(|| self.default_active_agent_id())
+            }
+        };
 
         if profile.is_enabled == 0 || profile.model_id.trim().is_empty() {
             return (active_agent_id, None, None);
@@ -2185,17 +2201,75 @@ impl RuntimeRegistry {
         build_deferred_reviewer_runner(self.db.clone(), cell)
     }
 
+    fn build_ready_actions_reviewer_sync(
+        &self,
+        agents: &[RuntimeAgentDescriptor],
+    ) -> Option<(String, Value)> {
+        let connection = self.db.connect().ok()?;
+        let profile = get_default_role_profile(&connection, ROLE_REVIEWER).ok()??;
+        let explicit_agent = profile
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let should_sync = match explicit_agent {
+            Some(agent) => self.is_agent_ready(agent).is_ok(),
+            None => {
+                !profile.model_id.trim().is_empty()
+                    && !is_legacy_seeded_reviewer_model(&profile.model_id)
+            }
+        };
+        if !should_sync {
+            return None;
+        }
+        let (active_agent_id, effective_model, effective_effort) =
+            self.resolve_effective_reviewer_state(&connection);
+        if active_agent_id.trim().is_empty()
+            || self.is_agent_ready(&active_agent_id).is_err()
+            || (effective_model.is_none() && effective_effort.is_none())
+        {
+            return None;
+        }
+        let mut sync_frame = serde_json::Map::new();
+        sync_frame.insert("type".to_string(), json!("agents"));
+        sync_frame.insert("agents".to_string(), json!(agents));
+        sync_frame.insert("activeAgentId".to_string(), json!(active_agent_id));
+        if let Some(model) = effective_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            sync_frame.insert("effectiveModel".to_string(), json!(model));
+        }
+        if let Some(effort) = effective_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            sync_frame.insert("effectiveModelReasoningEffort".to_string(), json!(effort));
+        }
+        sync_frame.insert("authoritative".to_string(), json!(true));
+        Some((active_agent_id, Value::Object(sync_frame)))
+    }
+
     fn broadcast_agents_snapshot(&self) {
         let hub = self.ws_hub.read().expect("runtime ws hub lock").clone();
         if let Some(hub) = hub {
             let agents = self.list_agents();
-            // Leave `activeAgentId` empty so live clients update availability without
-            // overwriting a user's active runtime unless it became unavailable.
+            // Leave `activeAgentId` empty for general lanes so live clients update availability
+            // without overwriting an active runtime unless it became unavailable, while syncing
+            // connected Actions lanes to the authoritative Reviewer config once ready.
             let frame = json!({
                 "type": "agents",
                 "agents": agents,
             });
-            hub.broadcast_agents(&frame);
+            let actions_sync = self.build_ready_actions_reviewer_sync(&agents);
+            hub.broadcast_agents_with_actions_sync(
+                &frame,
+                actions_sync
+                    .as_ref()
+                    .map(|(agent_id, sync_frame)| (agent_id.as_str(), sync_frame)),
+            );
         }
     }
 }

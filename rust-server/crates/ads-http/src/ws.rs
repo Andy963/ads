@@ -460,6 +460,14 @@ impl WebSocketHub {
     }
 
     pub fn broadcast_agents(&self, frame: &Value) -> usize {
+        self.broadcast_agents_with_actions_sync(frame, None)
+    }
+
+    pub fn broadcast_agents_with_actions_sync(
+        &self,
+        default_frame: &Value,
+        actions_sync: Option<(&str, &Value)>,
+    ) -> usize {
         let targets = {
             let connections = self
                 .connections
@@ -469,13 +477,23 @@ impl WebSocketHub {
                 .values()
                 .filter(|connection| !connection.connector)
                 .map(|connection| {
+                    let event = if !is_acopilot_chat_session(&connection.chat_session_id)
+                        && let Some((active_agent_id, sync_frame)) = actions_sync
+                    {
+                        ControlEvent::SyncActiveAgent {
+                            active_agent_id: active_agent_id.to_string(),
+                            frame: sync_frame.clone(),
+                        }
+                    } else {
+                        ControlEvent::Frame(default_frame.clone())
+                    };
                     (
                         OutboundTarget {
                             lane_index: connection.lane_index,
                             sender: connection.sender.clone(),
                             overflow_notify: connection.overflow_notify.clone(),
                         },
-                        ControlEvent::Frame(frame.clone()),
+                        event,
                     )
                 })
                 .collect()
@@ -3203,6 +3221,7 @@ async fn handle_set_agent(
     }
 
     if let Some(registry) = connection.state.runtime_registry.as_ref() {
+        registry.ensure_probed().await;
         if let Err(message) = registry.is_agent_ready(&requested) {
             if !send_json(socket, json!({ "type": "error", "message": message })).await {
                 return false;
@@ -3337,6 +3356,9 @@ async fn handle_model_override(
     }
 
     let is_actions_lane = connection.lane.namespace == WEB_ACTIONS_NAMESPACE;
+    if let Some(registry) = connection.state.runtime_registry.as_ref() {
+        registry.ensure_probed().await;
+    }
     if is_actions_lane
         && let Some(registry) = connection.state.runtime_registry.as_ref()
     {
