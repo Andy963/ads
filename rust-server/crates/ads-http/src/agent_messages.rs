@@ -1251,8 +1251,12 @@ fn build_handoff_lane_turn_with_registry(
 ) -> LaneTurn {
     let mut payload = message.payload.clone();
     payload.insert("origin".to_string(), json!("agent"));
-    let target_agent = runtime_registry
-        .map(|registry| registry.resolve_active_agent_for_lane(&message.logical_history_key));
+    let target_agent = runtime_registry.map(|registry| {
+        registry.resolve_active_agent_for_namespace(
+            &message.lane_namespace,
+            &message.logical_history_key,
+        )
+    });
     if let Some(agent_id) = target_agent.as_deref() {
         payload.insert("agentId".to_string(), json!(agent_id));
     } else if !payload.contains_key("agentId") {
@@ -3343,6 +3347,134 @@ mod tests {
             dispatched["model"],
             "model-5bbcb8c9-4018-4225-9bd0-1678f1872abf"
         );
+    }
+
+    #[tokio::test]
+    async fn handoff_priority2_honors_acopilot_role_profile_runtime_and_model() {
+        use ads_contract::ws::HistoryEntry;
+        use ads_state::{PromptExecutionMetadata, build_client_message_history_kind};
+        use crate::RuntimeRegistryConfig;
+        use crate::ws::{WebSocketConfig, WebSocketHub};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+        let hub = WebSocketHub::new(WebSocketConfig::default());
+        let registry = RuntimeRegistry::new(RuntimeRegistryConfig::new(
+            db.clone(),
+            directory.path().join("state-778"),
+            directory.path().to_path_buf(),
+        ));
+        registry.seed_ready_agy_models_for_test("agy:acct-778", &["gemini-4-carbon"]);
+        registry.seed_ready_codex_models_for_test(&["gpt-5.3-codex"]);
+
+        // Configure `ROLE_ACOPILOT` to explicit `agy:acct-778` + `gemini-4-carbon` + `medium`.
+        {
+            let mut conn = db.connect().expect("conn");
+            let existing = get_default_role_profile(&conn, ROLE_ACOPILOT)
+                .expect("read acopilot")
+                .expect("default acopilot");
+            ads_state::save_role_profile_with_agent(
+                &mut conn,
+                ads_state::SaveRoleProfile {
+                    id: &existing.id,
+                    role: ROLE_ACOPILOT,
+                    name: &existing.name,
+                    model_id: "gemini-4-carbon",
+                    reasoning_effort: "medium",
+                    system_prompt: &existing.system_prompt,
+                    is_enabled: true,
+                    is_default: true,
+                },
+                Some(Some("agy:acct-778")),
+                ads_contract::time::now_unix_millis(),
+            )
+            .expect("save acopilot profile");
+            conn.execute(
+                "INSERT INTO action_jobs
+                   (id, project_id, job_kind, issue_title, status, created_at, updated_at,
+                    requires_agent_handoff, agent_handoff_ready)
+                 VALUES ('job-778', 'proj-778-uncustomized', 'pull_request_review',
+                         'Acopilot runtime default', 'completed', 1, 1, 1, 1)",
+                [],
+            )
+            .expect("seed action_job");
+        }
+
+        let enqueued = enqueue_review_verdict_message(
+            &db,
+            &hub,
+            ReviewVerdictMessage {
+                auth_user_id: "user-1",
+                project_id: "proj-778-uncustomized",
+                workspace_root: "/repo",
+                issue_id: 778,
+                issue_title: "Acopilot runtime default",
+                issue_url: Some("https://github.com/Andy963/ads/issues/778"),
+                pr_number: Some(778),
+                branch: Some("fix/778"),
+                base_sha: Some("base"),
+                head_sha: Some("head"),
+                status: "PASS",
+                job_id: "job-778",
+                source_created_at: 100,
+                lane_generation: 1,
+            },
+        )
+        .expect("enqueue");
+
+        // Uncustomized lane with no user history uses `ROLE_ACOPILOT` runtime + model + effort.
+        let turn = build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn.payload["agentId"], "agy:acct-778");
+        assert_eq!(turn.payload["model"], "gemini-4-carbon");
+        assert_eq!(turn.payload["modelReasoningEffort"], "medium");
+
+        // `RoutingPromptRunner::resolve_target_agent` also honors `ROLE_ACOPILOT` via namespace resolution.
+        assert_eq!(
+            registry.resolve_active_agent_for_namespace(
+                &turn.lane_namespace,
+                &turn.logical_history_key
+            ),
+            "agy:acct-778"
+        );
+
+        // Explicit per-lane override (`codex`) still takes precedence over `ROLE_ACOPILOT`.
+        let logical_key = &enqueued.message.logical_history_key;
+        registry
+            .save_lane_agent(logical_key, "codex")
+            .expect("save per-lane override");
+        {
+            let conn = db.connect().expect("conn");
+            let history = HistoryStore::new(
+                WEB_ACOPILOT_NAMESPACE,
+                DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+                DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+            );
+            history
+                .add(
+                    &conn,
+                    &enqueued.message.history_key,
+                    HistoryEntry {
+                        role: "user".to_string(),
+                        text: "Codex turn".to_string(),
+                        ts: 10,
+                        kind: Some(build_client_message_history_kind(
+                            "cm-778-codex",
+                            Some(&PromptExecutionMetadata {
+                                agent_id: Some("codex".to_string()),
+                                model: Some("gpt-5.3-codex".to_string()),
+                                model_reasoning_effort: Some("high".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            }),
+                        )),
+                    },
+                )
+                .expect("add codex history");
+        }
+        let overridden_turn =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(overridden_turn.payload["agentId"], "codex");
+        assert_eq!(overridden_turn.payload["model"], "gpt-5.3-codex");
+        assert_eq!(overridden_turn.payload["modelReasoningEffort"], "high");
     }
 
     #[tokio::test]

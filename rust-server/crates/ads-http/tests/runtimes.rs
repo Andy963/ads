@@ -3866,3 +3866,295 @@ async fn actions_lane_runtime_and_model_switches_route_reviewer_to_exact_account
     drop(acopilot_ws);
     server.abort();
 }
+
+#[tokio::test]
+async fn acopilot_role_profile_supports_runtime_first_selection_and_lane_defaults() {
+    let fixture = setup_reviewer_routing_fixture().await;
+
+    // 1. Provision a Native provider + conversation model so `native` has an enabled catalog entry.
+    let (status, provider) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-providers",
+        &fixture.cookie,
+        Some(json!({
+            "name": "NativeProvider",
+            "baseUrl": "https://api.native.invalid/v1",
+            "apiKey": "native-key",
+            "wireApi": "responses"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{provider}");
+    let provider_id = provider["id"].as_str().expect("provider id");
+
+    let (status, native_model) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-configs",
+        &fixture.cookie,
+        Some(json!({
+            "modelId": "gpt-5.6-luna",
+            "displayName": "GPT-5.6 Luna",
+            "provider": "native",
+            "providerId": provider_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{native_model}");
+    let native_model_id = native_model["id"].as_str().expect("native model id").to_string();
+
+    let (status, _) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/model-services/conversation",
+        &fixture.cookie,
+        Some(json!({ "modelIds": [native_model_id], "defaultModelId": native_model_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Add & authenticate an isolated Antigravity account (`agy:<account_id>`).
+    let (status, created_acct) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts",
+        &fixture.cookie,
+        Some(json!({ "label": "Acopilot 778", "authMethod": "oauth-personal" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created_acct}");
+    let account_id = created_acct["id"].as_str().expect("account id").to_string();
+    let isolated_agent_id = created_acct["agentId"]
+        .as_str()
+        .expect("isolated agent id")
+        .to_string();
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/start"),
+        &fixture.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, completed_acct) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/complete"),
+        &fixture.cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed_acct}");
+    assert_eq!(completed_acct["ready"], json!(true));
+
+    // 3. `GET /api/role-profiles` hydrates effective `agent_id` for Acopilot as well as Reviewer.
+    let (status, profiles) = authed_request(
+        &fixture.app,
+        "GET",
+        "/api/role-profiles",
+        &fixture.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profiles}");
+    let acopilot_initial = profiles
+        .as_array()
+        .expect("profiles array")
+        .iter()
+        .find(|p| p["role"] == json!("acopilot"))
+        .expect("acopilot profile");
+    assert_eq!(acopilot_initial["agent_id"], json!(NATIVE_AGENT_ID));
+
+    // 4. Runtime-first switching on Acopilot reconciles `model_id` across `agy:<id>`, `codex`, `native`,
+    //    rejects incompatible `(agent_id, model_id)` pairs, and infers `agent_id` on model-only patches.
+    let (status, switched_agy) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-acopilot",
+        &fixture.cookie,
+        Some(json!({ "agent_id": isolated_agent_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{switched_agy}");
+    assert_eq!(switched_agy["agent_id"], json!(isolated_agent_id));
+    assert_eq!(switched_agy["model_id"], json!("gemini-2.5-pro"));
+
+    let (status, bad_pair) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-acopilot",
+        &fixture.cookie,
+        Some(json!({ "agent_id": isolated_agent_id, "model_id": native_model_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_pair}");
+
+    let (status, switched_codex) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-acopilot",
+        &fixture.cookie,
+        Some(json!({ "agent_id": CODEX_AGENT_ID })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{switched_codex}");
+    assert_eq!(switched_codex["agent_id"], json!(CODEX_AGENT_ID));
+    assert_eq!(switched_codex["model_id"], json!("gpt-5.3-codex"));
+
+    let (status, inferred_native) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-acopilot",
+        &fixture.cookie,
+        Some(json!({ "model_id": native_model_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inferred_native}");
+    assert_eq!(inferred_native["agent_id"], json!(NATIVE_AGENT_ID));
+    assert_eq!(inferred_native["model_id"], json!(native_model_id));
+
+    // Set Acopilot to the isolated Antigravity account with `gemini-2.5-flash` + `medium`.
+    let (status, configured_acopilot) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/role-profiles/profile-default-acopilot",
+        &fixture.cookie,
+        Some(json!({
+            "agent_id": isolated_agent_id,
+            "model_id": "gemini-2.5-flash",
+            "reasoning_effort": "medium"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{configured_acopilot}");
+    assert_eq!(configured_acopilot["agent_id"], json!(isolated_agent_id));
+    assert_eq!(configured_acopilot["model_id"], json!("gemini-2.5-flash"));
+    assert_eq!(configured_acopilot["reasoning_effort"], json!("medium"));
+
+    // 5. Start WS server: uncustomized Acopilot lanes receive `ROLE_ACOPILOT`'s runtime + ACP model + effort,
+    //    while Reviewer/Actions stays isolated on Native.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
+    let addr = listener.local_addr().expect("ws addr");
+    let app_for_server = fixture.app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_for_server).await;
+    });
+
+    let connect_project_lane = |project_id: &str, chat_session_id: &str| {
+        let ws_url =
+            format!("ws://{addr}/ws?session={project_id}&chat_session_id={chat_session_id}");
+        let req = Request::builder()
+            .method("GET")
+            .uri(&ws_url)
+            .header(header::HOST, addr.to_string())
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(header::SEC_WEBSOCKET_VERSION, "13")
+            .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+            .header(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                format!("ads-session.{project_id}, ads-chat.{chat_session_id}"),
+            )
+            .header(header::COOKIE, &fixture.cookie)
+            .header(header::ORIGIN, "http://localhost")
+            .body(())
+            .expect("ws req");
+        connect_async(req)
+    };
+
+    let (mut actions_ws, _) = connect_project_lane("proj-778-a", "main")
+        .await
+        .expect("actions ws");
+    let actions_welcome = recv_frame_of_type(&mut actions_ws, "welcome").await;
+    assert_eq!(actions_welcome["activeAgentId"], json!(NATIVE_AGENT_ID));
+    let _ = recv_frame_of_type(&mut actions_ws, "agents").await;
+
+    let (mut acopilot_a, _) = connect_project_lane("proj-778-a", "acopilot")
+        .await
+        .expect("acopilot a ws");
+    let welcome_a = recv_frame_of_type(&mut acopilot_a, "welcome").await;
+    assert_eq!(welcome_a["activeAgentId"], json!(isolated_agent_id));
+    assert_eq!(welcome_a["effectiveModel"], json!("gemini-2.5-flash"));
+    assert_eq!(welcome_a["effectiveModelReasoningEffort"], json!("medium"));
+    assert_ne!(welcome_a.get("authoritative"), Some(&json!(true)));
+    let _ = recv_frame_of_type(&mut acopilot_a, "agents").await;
+
+    // 6. Per-project Acopilot override via `set_agent` stays scoped to `proj-778-a` and is preserved
+    //    on reconnect, while uncustomized `proj-778-b` still inherits `ROLE_ACOPILOT`.
+    acopilot_a
+        .send(Message::Text(
+            json!({
+                "type": "set_agent",
+                "payload": { "agentId": CODEX_AGENT_ID }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("set_agent codex");
+    let switched_lane = recv_frame_of_type(&mut acopilot_a, "agents").await;
+    assert_eq!(switched_lane["activeAgentId"], json!(CODEX_AGENT_ID));
+
+    let (mut acopilot_a_reconnected, _) = connect_project_lane("proj-778-a", "acopilot")
+        .await
+        .expect("acopilot a reconnect");
+    let welcome_a2 = recv_frame_of_type(&mut acopilot_a_reconnected, "welcome").await;
+    assert_eq!(welcome_a2["activeAgentId"], json!(CODEX_AGENT_ID));
+    assert_eq!(welcome_a2["effectiveModel"], json!("gpt-5.3-codex"));
+    assert_ne!(welcome_a2["effectiveModel"], json!("gemini-2.5-flash"));
+
+    let (mut acopilot_b, _) = connect_project_lane("proj-778-b", "acopilot")
+        .await
+        .expect("acopilot b ws");
+    let welcome_b = recv_frame_of_type(&mut acopilot_b, "welcome").await;
+    assert_eq!(welcome_b["activeAgentId"], json!(isolated_agent_id));
+    assert_eq!(welcome_b["effectiveModel"], json!("gemini-2.5-flash"));
+    assert_eq!(welcome_b["effectiveModelReasoningEffort"], json!("medium"));
+
+    // 7. Updating `ROLE_ACOPILOT` does not overwrite `ROLE_REVIEWER` or push Reviewer sync frames.
+    let (status, profiles_after) = authed_request(
+        &fixture.app,
+        "GET",
+        "/api/role-profiles",
+        &fixture.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{profiles_after}");
+    let reviewer_after = profiles_after
+        .as_array()
+        .expect("profiles array")
+        .iter()
+        .find(|p| p["role"] == json!("reviewer"))
+        .expect("reviewer profile");
+    assert_eq!(reviewer_after["agent_id"], json!(NATIVE_AGENT_ID));
+
+    // 8. Logging out the explicit `agy:<account_id>` configured on `ROLE_ACOPILOT` does NOT silently
+    //    substitute host-default `agy` on uncustomized Acopilot lanes.
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/logout"),
+        &fixture.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (mut acopilot_b_logged_out, _) = connect_project_lane("proj-778-b", "acopilot")
+        .await
+        .expect("acopilot b logged out");
+    let welcome_b_out = recv_frame_of_type(&mut acopilot_b_logged_out, "welcome").await;
+    assert_eq!(welcome_b_out["activeAgentId"], json!(NATIVE_AGENT_ID));
+    assert_ne!(welcome_b_out["activeAgentId"], json!(AGY_DEFAULT_AGENT_ID));
+    assert!(welcome_b_out.get("effectiveModel").is_none());
+
+    drop(actions_ws);
+    drop(acopilot_a);
+    drop(acopilot_a_reconnected);
+    drop(acopilot_b);
+    drop(acopilot_b_logged_out);
+    server.abort();
+}

@@ -670,4 +670,64 @@ describe("single-copy role settings", () => {
     expect(api.put).toHaveBeenCalledExactlyOnceWith("/api/role-profiles/acopilot", { system_prompt: "New instructions" });
     wrapper.unmount();
   });
+
+  it("filters Acopilot models by selected runtime and sends agent_id when runtimes are available", async () => {
+    const { api, models, profiles } = fixture();
+    models.push({
+      id: "agy:gemini-4-neon",
+      modelId: "gemini-4-neon",
+      displayName: "Gemini 4 Neon",
+      provider: "antigravity",
+      providerId: null,
+      isEnabled: true,
+      isDefault: false,
+      configJson: { runtime: "agy", allowedAgents: ["agy", "agy:acct-1"], reasoningEfforts: ["medium", "high"] },
+    });
+    profiles[0].agent_id = "native";
+    api.get.mockImplementation(async (url: string) => {
+      if (url === "/api/role-profiles") return structuredClone(profiles);
+      if (url === "/api/models") return structuredClone(models);
+      if (url === "/api/runtimes") {
+        return {
+          activeAgentId: "native",
+          agents: [
+            { id: "native", name: "Native", kind: "native", ready: true },
+            { id: "agy:acct-1", name: "Work", kind: "agy", ready: true, accountEmail: "work@example.com" },
+          ],
+        };
+      }
+      return [];
+    });
+    api.put.mockImplementation(async (url: string, body: Record<string, unknown>) => {
+      const target = profiles.find((profile) => url === `/api/role-profiles/${profile.id}`);
+      if (!target) throw new Error(`unexpected put ${url}`);
+      Object.assign(target, body);
+      if (body.agent_id === "agy:acct-1" && body.model_id === undefined) {
+        target.model_id = "agy:gemini-4-neon";
+      }
+      return structuredClone(target);
+    });
+
+    const wrapper = mount(RoleSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
+    await flushPromises();
+
+    // Native runtime hides Antigravity-only model.
+    expect(wrapper.get('[data-testid="role-runtime-select"]').text()).toContain("Native");
+    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
+    expect(wrapper.find('[data-testid="role-model-m1"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="role-model-agy:gemini-4-neon"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
+    await flushPromises();
+    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { model_id: "m2", agent_id: "native" });
+
+    // Switching Acopilot runtime to `agy:acct-1` filters models to Antigravity and saves `agent_id`.
+    await wrapper.get('[data-testid="role-runtime-select"]').trigger("click");
+    await wrapper.get('[data-testid="role-runtime-agy:acct-1"]').trigger("click");
+    await flushPromises();
+    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { agent_id: "agy:acct-1" });
+    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
+    expect(wrapper.find('[data-testid="role-model-m1"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="role-model-agy:gemini-4-neon"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
 });
