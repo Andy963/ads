@@ -685,6 +685,73 @@ async fn acp_reviewer_enforces_read_only_boundaries_and_captures_verification_co
         );
     }
 
+    // Allows non-mutating client/Rust verification commands while denying package installs.
+    for allowed_cmd in [
+        "npm --prefix client run lint",
+        "npm --prefix client run test",
+        "npm --prefix client run build",
+        "cargo test --manifest-path rust-server/Cargo.toml -p ads-native",
+    ] {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let outcome = handler
+            .request_permission(
+                PendingPermissionRequest {
+                    request_id: "perm-allow-cmd".to_string(),
+                    session_id: "s".to_string(),
+                    tool_call: ToolCallInfo {
+                        tool_call_id: "allow-cmd".to_string(),
+                        title: Some("Run verification".to_string()),
+                        kind: Some("execute".to_string()),
+                        status: None,
+                        content: Vec::new(),
+                        locations: Vec::new(),
+                        raw_input: Some(json!({ "command": allowed_cmd })),
+                        raw_output: None,
+                        extra: Map::new(),
+                    },
+                    options: options.clone(),
+                },
+                rx,
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            PermissionOutcome::Selected {
+                option_id: "allow".to_string()
+            },
+            "expected verification command to be allowed: {allowed_cmd}"
+        );
+    }
+    let (_tx_install, rx_install) = tokio::sync::watch::channel(false);
+    let denied_install = handler
+        .request_permission(
+            PendingPermissionRequest {
+                request_id: "perm-deny-install".to_string(),
+                session_id: "s".to_string(),
+                tool_call: ToolCallInfo {
+                    tool_call_id: "deny-install".to_string(),
+                    title: Some("Install deps".to_string()),
+                    kind: Some("execute".to_string()),
+                    status: None,
+                    content: Vec::new(),
+                    locations: Vec::new(),
+                    raw_input: Some(json!({ "command": "npm --prefix client install" })),
+                    raw_output: None,
+                    extra: Map::new(),
+                },
+                options: options.clone(),
+            },
+            rx_install,
+        )
+        .await;
+    assert_eq!(
+        denied_install,
+        PermissionOutcome::Selected {
+            option_id: "deny".to_string()
+        },
+        "npm install must remain denied in review mode"
+    );
+
     // End-to-end run_acp_review through CodexDriver + mock-codex-acp.
     let db = StateDb::open(temp.path().join("state.db")).expect("db");
     {
