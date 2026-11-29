@@ -390,11 +390,12 @@ fn start_agent_messages(state: &mut AppState, runner: Arc<dyn PromptQueueRunner>
     let Some(prompt_queue) = state.prompt_queue.as_ref().cloned() else {
         return;
     };
-    let service = crate::AgentMessageService::new(
+    let service = crate::AgentMessageService::new_with_runtime_registry(
         state.auth.db().clone(),
         Arc::clone(&state.ws),
         prompt_queue,
         runner,
+        state.runtime_registry.clone(),
     );
     service.start();
     state.agent_messages = Some(service);

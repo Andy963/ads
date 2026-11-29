@@ -568,6 +568,261 @@ impl RuntimeRegistry {
         }
     }
 
+    pub fn is_acp_agent_id(agent_id: &str) -> bool {
+        let trimmed = agent_id.trim();
+        trimmed == CODEX_AGENT_ID
+            || trimmed == AGY_DEFAULT_AGENT_ID
+            || trimmed.starts_with("agy:")
+    }
+
+    /// Returns `true` if a persisted SQLite `ModelConfig` row is compatible with the Native
+    /// runtime (excluding ACP-only rows tagged via `config_json.runtime`, `config_json.allowedAgents`,
+    /// or ACP-only `provider` names). Provider-backed rows (`provider_id` present) are always Native.
+    pub(crate) fn is_native_compatible_model(model: &ModelConfig) -> bool {
+        if model
+            .provider_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return true;
+        }
+        if let Some(cfg) = model.config_json.as_ref().and_then(Value::as_object) {
+            if let Some(runtime) = cfg.get("runtime").and_then(Value::as_str) {
+                let rt = runtime.trim().to_ascii_lowercase();
+                if rt == CODEX_AGENT_ID || rt == AGY_DEFAULT_AGENT_ID || rt.starts_with("agy:") {
+                    return false;
+                }
+            }
+            if let Some(allowed) = cfg.get("allowedAgents").and_then(Value::as_array) {
+                let agents: Vec<String> = allowed
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .collect();
+                if !agents.is_empty() && !agents.iter().any(|agent| agent == NATIVE_AGENT_ID) {
+                    return false;
+                }
+            }
+        }
+        !matches!(
+            model.provider.trim().to_ascii_lowercase().as_str(),
+            CODEX_AGENT_ID | "antigravity" | AGY_DEFAULT_AGENT_ID
+        )
+    }
+
+    /// Resolves a model reference (e.g. `gemini-4-hydrogen`, `agy:gemini-4-hydrogen`,
+    /// `codex:gpt-5.3-codex`, or display name) strictly against the specified ACP agent's
+    /// live-probed model catalog. Returns `None` for Native DB UUIDs or unknown models.
+    pub fn resolve_acp_model_for_agent(&self, agent_id: &str, candidate: &str) -> Option<String> {
+        let target = agent_id.trim();
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if target == CODEX_AGENT_ID {
+            let stripped = trimmed
+                .strip_prefix("codex:")
+                .unwrap_or(trimmed)
+                .trim();
+            if stripped.is_empty() {
+                return None;
+            }
+            let probe = self.codex_probe.read().expect("codex probe lock");
+            if probe.status != CodexProbeStatus::Ready {
+                return None;
+            }
+            if let Some(option) = probe
+                .models
+                .iter()
+                .find(|option| codex_option_matches(&option.value, &option.name, stripped))
+            {
+                return Some(option.value.trim().to_string());
+            }
+            let normalized = stripped.strip_prefix("openai/").unwrap_or(stripped).trim();
+            let mut families: Vec<&str> = probe
+                .models
+                .iter()
+                .map(|option| option.value.trim())
+                .filter(|value| !value.is_empty())
+                .filter(|family| {
+                    normalized.len() > family.len() + 1
+                        && normalized
+                            .get(..family.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(family))
+                        && normalized.as_bytes().get(family.len()) == Some(&b'-')
+                })
+                .collect();
+            families.sort_by_key(|family| std::cmp::Reverse(family.len()));
+            if let Some(family) = families.into_iter().next() {
+                let suffix = normalized[family.len() + 1..].to_ascii_lowercase();
+                if EFFORT_ORDER.contains(&suffix.as_str())
+                    || matches!(suffix.as_str(), "none" | "off" | "ultra")
+                {
+                    return Some(family.to_string());
+                }
+            }
+            return None;
+        }
+        if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
+            let stripped = trimmed.strip_prefix("agy:").unwrap_or(trimmed).trim();
+            if stripped.is_empty() {
+                return None;
+            }
+            let entries = self.agy_entries.read().expect("agy entries read lock");
+            let entry = entries.get(target)?;
+            if entry.probe.status != AgyProbeStatus::Ready {
+                return None;
+            }
+            if let Some(option) = entry.probe.models.iter().find(|option| {
+                option.value.trim().eq_ignore_ascii_case(stripped)
+                    || option.name.trim().eq_ignore_ascii_case(stripped)
+            }) {
+                return Some(option.value.trim().to_string());
+            }
+            let mut families: Vec<&str> = entry
+                .probe
+                .models
+                .iter()
+                .map(|option| option.value.trim())
+                .filter(|value| !value.is_empty())
+                .filter(|family| {
+                    stripped.len() > family.len() + 1
+                        && stripped
+                            .get(..family.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(family))
+                        && stripped.as_bytes().get(family.len()) == Some(&b'-')
+                })
+                .collect();
+            families.sort_by_key(|family| std::cmp::Reverse(family.len()));
+            if let Some(family) = families.into_iter().next() {
+                let suffix = stripped[family.len() + 1..].to_ascii_lowercase();
+                if EFFORT_ORDER.contains(&suffix.as_str())
+                    || matches!(suffix.as_str(), "none" | "off" | "ultra")
+                    || entry
+                        .probe
+                        .thought_levels
+                        .iter()
+                        .any(|opt| opt.value.trim().eq_ignore_ascii_case(&suffix))
+                {
+                    return Some(family.to_string());
+                }
+            }
+            return None;
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_ready_agy_models_for_test(&self, agent_id: &str, models: &[&str]) {
+        let mut entries = self.agy_entries.write().expect("agy entries write lock");
+        if let Some(entry) = entries.get_mut(agent_id) {
+            entry.probe.status = AgyProbeStatus::Ready;
+            entry.probe.models = models
+                .iter()
+                .map(|value| ads_acp::ConfigOptionValue {
+                    value: (*value).to_string(),
+                    name: (*value).to_string(),
+                    description: None,
+                })
+                .collect();
+            entry.probe.thought_levels = ["low", "medium", "high", "xhigh"]
+                .iter()
+                .map(|value| ads_acp::ConfigOptionValue {
+                    value: (*value).to_string(),
+                    name: (*value).to_string(),
+                    description: None,
+                })
+                .collect();
+            return;
+        }
+        if let Some(account_id) = agent_id.strip_prefix("agy:") {
+            let record = AgyAccountRecord {
+                id: account_id.to_string(),
+                label: account_id.to_string(),
+                auth_method: AgyAuthMethod::OAuthPersonal,
+                gcp_project: None,
+                gcp_location: None,
+                profile_dir: resolve_agy_profile_dir(&self.state_dir, account_id)
+                    .to_string_lossy()
+                    .to_string(),
+                created_at: now_unix_millis(),
+                updated_at: now_unix_millis(),
+            };
+            let driver_cfg = build_isolated_agy_driver_config(
+                &self.agy_binary,
+                self.agy_probe_timeout,
+                &record,
+                None,
+            );
+            let runner = build_agy_runner(
+                self.db.clone(),
+                driver_cfg.clone(),
+                agent_id,
+                Some(account_id),
+                self.action_tools_factory.clone(),
+            );
+            let mut probe = initial_agy_probe_state(&driver_cfg, false);
+            probe.status = AgyProbeStatus::Ready;
+            probe.models = models
+                .iter()
+                .map(|value| ads_acp::ConfigOptionValue {
+                    value: (*value).to_string(),
+                    name: (*value).to_string(),
+                    description: None,
+                })
+                .collect();
+            probe.thought_levels = ["low", "medium", "high", "xhigh"]
+                .iter()
+                .map(|value| ads_acp::ConfigOptionValue {
+                    value: (*value).to_string(),
+                    name: (*value).to_string(),
+                    description: None,
+                })
+                .collect();
+            let generation = self.alloc_generation();
+            entries.insert(
+                agent_id.to_string(),
+                ManagedAgyRuntime {
+                    generation,
+                    account_id: account_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    label: account_id.to_string(),
+                    is_default: false,
+                    auth_method: AgyAuthMethod::OAuthPersonal,
+                    gcp_project: None,
+                    gcp_location: None,
+                    has_api_key: false,
+                    driver_config: driver_cfg,
+                    runner,
+                    probe,
+                },
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_ready_codex_models_for_test(&self, models: &[&str]) {
+        let mut probe = self.codex_probe.write().expect("codex probe lock");
+        probe.status = CodexProbeStatus::Ready;
+        probe.models = models
+            .iter()
+            .map(|value| ads_acp::ConfigOptionValue {
+                value: (*value).to_string(),
+                name: (*value).to_string(),
+                description: None,
+            })
+            .collect();
+        probe.thought_levels = ["low", "medium", "high", "xhigh"]
+            .iter()
+            .map(|value| ads_acp::ConfigOptionValue {
+                value: (*value).to_string(),
+                name: (*value).to_string(),
+                description: None,
+            })
+            .collect();
+    }
+
     pub fn is_codex_ready(&self) -> bool {
         self.codex_probe.read().expect("codex probe lock").status == CodexProbeStatus::Ready
     }
@@ -1791,6 +2046,17 @@ impl RoutingPromptRunner {
         &self.registry
     }
 
+    pub(crate) fn reconcile_handoff_turn(&self, target: &str, entry: &mut LaneTurn) {
+        crate::agent_messages::reconcile_handoff_payload_for_agent(
+            &self.registry.db,
+            &entry.lane_namespace,
+            &entry.history_key,
+            target,
+            &self.registry,
+            &mut entry.payload,
+        );
+    }
+
     fn resolve_target_agent(&self, entry: &LaneTurn) -> String {
         // Reviewer → Acopilot handoff wakes historically carry a legacy `"agentId": "codex"`
         // field from `ReviewVerdictHandoff::to_payload_map()`; always route handoffs to the
@@ -1834,6 +2100,7 @@ impl PromptQueueRunner for RoutingPromptRunner {
         context: PromptRunContext,
     ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
         Box::pin(async move {
+            let mut entry = entry;
             let target = self.resolve_target_agent(&entry);
             let runner = match self.registry.runner_for(&target) {
                 Ok(runner) => runner,
@@ -1855,6 +2122,9 @@ impl PromptQueueRunner for RoutingPromptRunner {
                     return Ok(PromptQueueRunOutcome::failure(message));
                 }
             };
+            if entry.kind == LaneTurnKind::AgentHandoff {
+                self.reconcile_handoff_turn(&target, &mut entry);
+            }
             let key = entry.key.clone();
             {
                 self.active_routes

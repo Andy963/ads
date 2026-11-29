@@ -495,6 +495,122 @@ fn agy_driver_hooks_handle_meta_auth_errors_alignment_and_update_normalization()
     assert_eq!(exact_hyphenated.thought_level, None);
     assert_eq!(exact_hyphenated.mode, Some(SessionMode::AcceptEdits));
 
+    let unknown_native_uuid = driver.resolve_alignment(
+        &config_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-5bbcb8c9-4018-4225-9bd0-1678f1872abf".to_string()),
+            thought_level: Some("unsupported-effort".to_string()),
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(
+        unknown_native_uuid.model, None,
+        "unknown model outside agy catalog must be omitted to avoid -32602 Unknown model ID"
+    );
+    assert_eq!(
+        unknown_native_uuid.thought_level, None,
+        "unsupported thought level outside agy catalog must be omitted"
+    );
+
+    let empty_catalog_state = ConfigOptionsState::from_vec(vec![ConfigOption {
+        id: "model".to_string(),
+        name: "Model".to_string(),
+        description: None,
+        category: Some("model".to_string()),
+        option_type: "select".to_string(),
+        current_value: "model-alpha".to_string(),
+        options: Vec::new(),
+        extra: Map::new(),
+    }]);
+    let empty_catalog_alignment = driver.resolve_alignment(
+        &empty_catalog_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-5bbcb8c9-4018-4225-9bd0-1678f1872abf".to_string()),
+            thought_level: None,
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(
+        empty_catalog_alignment.model, None,
+        "unverified model must be omitted when agy model option advertises an empty catalog"
+    );
+
+    // Switching models with a stale/unsupported explicit thought_level must omit it rather than
+    // forwarding an unverified value.
+    let switch_with_bad_effort = driver.resolve_alignment(
+        &config_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-beta".to_string()),
+            thought_level: Some("unsupported-effort".to_string()),
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(switch_with_bad_effort.model.as_deref(), Some("model-beta"));
+    assert_eq!(
+        switch_with_bad_effort.thought_level, None,
+        "unverified explicit thought_level must be omitted even while switching models"
+    );
+
+    // Switching models when the thought_level option advertises an empty catalog must omit
+    // thought_level (including suffix-extracted levels).
+    let empty_thought_catalog_state = ConfigOptionsState::from_vec(vec![
+        ConfigOption {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            description: None,
+            category: Some("model".to_string()),
+            option_type: "select".to_string(),
+            current_value: "model-alpha".to_string(),
+            options: vec![
+                ConfigOptionChoice::Value(ConfigOptionValue {
+                    value: "model-alpha".to_string(),
+                    name: "Model Alpha".to_string(),
+                    description: None,
+                }),
+                ConfigOptionChoice::Value(ConfigOptionValue {
+                    value: "model-beta".to_string(),
+                    name: "Model Beta".to_string(),
+                    description: None,
+                }),
+            ],
+            extra: Map::new(),
+        },
+        ConfigOption {
+            id: "thought_level".to_string(),
+            name: "Thinking".to_string(),
+            description: None,
+            category: Some("thought_level".to_string()),
+            option_type: "select".to_string(),
+            current_value: "high".to_string(),
+            options: Vec::new(),
+            extra: Map::new(),
+        },
+    ]);
+    let switch_with_empty_thought_catalog = driver.resolve_alignment(
+        &empty_thought_catalog_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-beta-xhigh".to_string()),
+            thought_level: None,
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(
+        switch_with_empty_thought_catalog.model.as_deref(),
+        Some("model-beta")
+    );
+    assert_eq!(
+        switch_with_empty_thought_catalog.thought_level, None,
+        "thought_level must be omitted when thought_level option advertises an empty catalog"
+    );
+
     let steps_update = driver.normalize_session_update(
         "sess-1",
         SessionUpdate::ToolCall(ToolCallInfo {
