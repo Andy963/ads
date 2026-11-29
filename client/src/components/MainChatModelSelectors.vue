@@ -141,7 +141,7 @@ function agyAccountTitle(agent: AgentOption): string {
   const email = typeof agent.accountEmail === "string" ? agent.accountEmail.trim() : "";
   if (email) return email;
   if (agent.id === "agy") return "Antigravity";
-  return agent.name || "Antigravity account";
+  return String(agent.name ?? "").trim() || "Antigravity account";
 }
 
 function formatSingleAgyRuntimeDetail(agent: AgentOption): string {
@@ -602,8 +602,8 @@ defineExpose({
   color: var(--text);
 }
 
-.agyAccountRowTitle {
-  display: inline-flex;
+.settingsRowContent > .agyAccountRowTitle {
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
@@ -619,7 +619,7 @@ defineExpose({
   color: var(--settings-tint, #007aff);
 }
 
-.agyAccountRowTitle .agentTierBadge {
+.settingsRowContent > .agyAccountRowTitle .agentTierBadge {
   margin-left: 0;
 }
 
