@@ -1065,60 +1065,23 @@ fn resolve_enabled_ads_model_id(
     }
     if let Ok(model) = resolve_conversation_model(connection, reference)
         && model.is_enabled
+        && RuntimeRegistry::is_native_compatible_model(&model)
     {
         return Some(model.id);
     }
     if let Ok(Some(model)) = get_model_config(connection, reference)
         && model.is_enabled
+        && RuntimeRegistry::is_native_compatible_model(&model)
     {
         return Some(model.id);
     }
     if let Ok(Some(model)) = get_model_config_by_agent_model_id(connection, reference, None)
         && model.is_enabled
+        && RuntimeRegistry::is_native_compatible_model(&model)
     {
         return Some(model.id);
     }
     None
-}
-
-fn is_native_db_model_id(connection: &rusqlite::Connection, reference: &str) -> bool {
-    let reference = reference.trim();
-    if reference.is_empty() {
-        return false;
-    }
-    matches!(get_model_config(connection, reference), Ok(Some(_)))
-}
-
-fn same_acp_runtime_family(recorded: &str, target: &str) -> bool {
-    let recorded = recorded.trim();
-    let target = target.trim();
-    if target == "codex" {
-        recorded == "codex"
-    } else if target == "agy" || target.starts_with("agy:") {
-        recorded == "agy" || recorded.starts_with("agy:")
-    } else {
-        false
-    }
-}
-
-fn strip_acp_runtime_prefix(target: &str, candidate: &str) -> String {
-    let target = target.trim();
-    let candidate = candidate.trim();
-    if target == "codex" {
-        candidate
-            .strip_prefix("codex:")
-            .unwrap_or(candidate)
-            .trim()
-            .to_string()
-    } else if target == "agy" || target.starts_with("agy:") {
-        candidate
-            .strip_prefix("agy:")
-            .unwrap_or(candidate)
-            .trim()
-            .to_string()
-    } else {
-        candidate.to_string()
-    }
 }
 
 fn resolve_handoff_model_selection_for_runtime(
@@ -1175,20 +1138,6 @@ fn resolve_handoff_model_selection_for_runtime(
                 {
                     return (Some(resolved_id), effort);
                 }
-                if !runtime_registry.is_some_and(|r| r.has_probed_models_for_agent(target)) {
-                    let recorded_agent = meta
-                        .agent_id
-                        .as_deref()
-                        .or(meta.effective_agent_id.as_deref());
-                    let stripped = strip_acp_runtime_prefix(target, candidate);
-                    if !stripped.is_empty()
-                        && recorded_agent.is_some_and(|agent| same_acp_runtime_family(agent, target))
-                        && !is_native_db_model_id(&connection, candidate)
-                        && !is_native_db_model_id(&connection, &stripped)
-                    {
-                        return (Some(stripped), effort);
-                    }
-                }
                 break;
             }
         }
@@ -1200,8 +1149,8 @@ fn resolve_handoff_model_selection_for_runtime(
             return (Some(resolved_id), default_effort);
         }
 
-        // Never fall back to a Native SQLite `model-<uuid>` on an ACP target lane; omit `model`
-        // so the ACP session keeps its active/default model cleanly.
+        // Never inject an unprobed ACP model or a Native SQLite `model-<uuid>` on an ACP target
+        // lane; omit `model` so the ACP session safely retains its active/default model.
         return (None, default_effort);
     }
 
@@ -1249,7 +1198,9 @@ fn resolve_handoff_model_selection_for_runtime(
             return (Some(resolved_id), default_effort);
         }
         if let Ok(models) = list_service_models(&connection, CONVERSATION_SERVICE)
-            && let Some(first) = models.into_iter().find(|model| model.is_enabled)
+            && let Some(first) = models
+                .into_iter()
+                .find(|model| model.is_enabled && RuntimeRegistry::is_native_compatible_model(model))
         {
             return (Some(first.id), default_effort);
         }
@@ -2785,8 +2736,16 @@ mod tests {
         let now = ads_contract::time::now_unix_millis();
         let mut connection = db.connect().expect("connection");
 
-        // Seed Native provider-backed models in SQLite, including one whose `model_id` collides
-        // with the ACP `agy` model `gemini-4-hydrogen`.
+        // Seed enabled Native providers and provider-backed models in SQLite, including one whose
+        // `model_id` collides with the ACP `agy` model `gemini-4-hydrogen`.
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO model_providers (id, name, base_url, is_enabled, updated_at)
+                 VALUES ('provider-web', 'web', 'https://example.invalid/web', 1, ?1),
+                        ('provider-cpa', 'cpa', 'https://example.invalid/cpa', 1, ?1)",
+                params![now],
+            )
+            .expect("seed model providers");
         for (id, model_id, provider, provider_id) in [
             (
                 "model-5bbcb8c9-4018-4225-9bd0-1678f1872abf",
@@ -2993,6 +2952,145 @@ mod tests {
             "model-5bbcb8c9-4018-4225-9bd0-1678f1872abf"
         );
         assert_eq!(turn_native.payload["modelReasoningEffort"], "medium");
+
+        // Case 5: When the target ACP runtime has an empty/unprobed live catalog, do NOT inject
+        // an unverified recorded ACP model (e.g. from another agy account or stale entry).
+        {
+            let connection = db.connect().expect("connection");
+            connection
+                .execute(
+                    "UPDATE role_profiles SET model_id = 'model-c34e43fd-8bf9-4223-8cfe-868e47edc560' WHERE role = 'acopilot'",
+                    [],
+                )
+                .expect("restore native role profile");
+            history
+                .add(
+                    &connection,
+                    logical_key,
+                    HistoryEntry {
+                        role: "user".to_string(),
+                        text: "Cross-account agy turn".to_string(),
+                        ts: 30,
+                        kind: Some(build_client_message_history_kind(
+                            "cm-agy-other-acct",
+                            Some(&PromptExecutionMetadata {
+                                agent_id: Some("agy:other-account".to_string()),
+                                model: Some("stale-cross-account-model".to_string()),
+                                model_reasoning_effort: Some("high".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            }),
+                        )),
+                    },
+                )
+                .expect("cross-account agy history");
+        }
+        registry.seed_ready_agy_models_for_test("agy", &[]);
+        registry
+            .save_lane_agent(logical_key, "agy")
+            .expect("save agy lane agent");
+        let turn_unprobed_acp =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_unprobed_acp.payload["agentId"], "agy");
+        assert!(
+            turn_unprobed_acp.payload.get("model").is_none(),
+            "ACP handoff must omit model when target agent has no live catalog match: {:?}",
+            turn_unprobed_acp.payload.get("model")
+        );
+
+        // Case 6: On a Native target lane, ACP-only SQLite `model_configs` rows (tagged via
+        // `config_json.runtime`, `config_json.allowedAgents`, or ACP `provider`) must be skipped
+        // across history, role profile, and conversation service fallbacks.
+        {
+            let mut connection = db.connect().expect("connection");
+            for (id, model_id, provider, cfg) in [
+                (
+                    "model-acp-runtime",
+                    "acp-only-runtime",
+                    "custom",
+                    Some(json!({ "runtime": "agy" })),
+                ),
+                (
+                    "model-acp-allowed",
+                    "acp-only-allowed",
+                    "custom",
+                    Some(json!({ "allowedAgents": ["codex"] })),
+                ),
+                (
+                    "model-acp-provider",
+                    "acp-only-provider",
+                    "antigravity",
+                    None,
+                ),
+            ] {
+                upsert_model_config(
+                    &mut connection,
+                    &ModelConfig {
+                        id: id.to_string(),
+                        model_id: model_id.to_string(),
+                        display_name: model_id.to_string(),
+                        provider: provider.to_string(),
+                        provider_id: None,
+                        is_enabled: true,
+                        is_default: false,
+                        config_json: cfg,
+                        updated_at: Some(now),
+                    },
+                    now,
+                )
+                .expect("upsert acp-only db model");
+            }
+            connection
+                .execute(
+                    "DELETE FROM model_service_members WHERE service = 'conversation'",
+                    [],
+                )
+                .expect("clear conversation service");
+            connection
+                .execute(
+                    "INSERT INTO model_service_members (service, model_config_id, is_default)
+                     VALUES ('conversation', 'model-acp-provider', 1),
+                            ('conversation', 'model-acp-allowed', 0),
+                            ('conversation', 'model-c34e43fd-8bf9-4223-8cfe-868e47edc560', 0)",
+                    [],
+                )
+                .expect("seed mixed conversation service");
+            connection
+                .execute(
+                    "UPDATE role_profiles SET model_id = 'model-acp-allowed' WHERE role = 'acopilot'",
+                    [],
+                )
+                .expect("set acp-only role profile");
+            history
+                .add(
+                    &connection,
+                    logical_key,
+                    HistoryEntry {
+                        role: "user".to_string(),
+                        text: "Turn referencing acp-only db row".to_string(),
+                        ts: 40,
+                        kind: Some(build_client_message_history_kind(
+                            "cm-acp-only-row",
+                            Some(&PromptExecutionMetadata {
+                                agent_id: Some("agy".to_string()),
+                                model: Some("acp-only-runtime".to_string()),
+                                model_reasoning_effort: Some("low".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            }),
+                        )),
+                    },
+                )
+                .expect("acp-only row history");
+        }
+        registry
+            .save_lane_agent(logical_key, "native")
+            .expect("switch lane back to native");
+        let turn_native_filtered =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_native_filtered.payload["agentId"], "native");
+        assert_eq!(
+            turn_native_filtered.payload["model"],
+            "model-c34e43fd-8bf9-4223-8cfe-868e47edc560"
+        );
     }
 
     #[tokio::test]

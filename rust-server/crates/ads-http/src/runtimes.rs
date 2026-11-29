@@ -575,19 +575,40 @@ impl RuntimeRegistry {
             || trimmed.starts_with("agy:")
     }
 
-    pub fn has_probed_models_for_agent(&self, agent_id: &str) -> bool {
-        let target = agent_id.trim();
-        if target == CODEX_AGENT_ID {
-            let probe = self.codex_probe.read().expect("codex probe lock");
-            return probe.status == CodexProbeStatus::Ready && !probe.models.is_empty();
+    /// Returns `true` if a persisted SQLite `ModelConfig` row is compatible with the Native
+    /// runtime (excluding ACP-only rows tagged via `config_json.runtime`, `config_json.allowedAgents`,
+    /// or ACP-only `provider` names). Provider-backed rows (`provider_id` present) are always Native.
+    pub(crate) fn is_native_compatible_model(model: &ModelConfig) -> bool {
+        if model
+            .provider_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return true;
         }
-        if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
-            let entries = self.agy_entries.read().expect("agy entries read lock");
-            return entries.get(target).is_some_and(|entry| {
-                entry.probe.status == AgyProbeStatus::Ready && !entry.probe.models.is_empty()
-            });
+        if let Some(cfg) = model.config_json.as_ref().and_then(Value::as_object) {
+            if let Some(runtime) = cfg.get("runtime").and_then(Value::as_str) {
+                let rt = runtime.trim().to_ascii_lowercase();
+                if rt == CODEX_AGENT_ID || rt == AGY_DEFAULT_AGENT_ID || rt.starts_with("agy:") {
+                    return false;
+                }
+            }
+            if let Some(allowed) = cfg.get("allowedAgents").and_then(Value::as_array) {
+                let agents: Vec<String> = allowed
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .collect();
+                if !agents.is_empty() && !agents.iter().any(|agent| agent == NATIVE_AGENT_ID) {
+                    return false;
+                }
+            }
         }
-        false
+        !matches!(
+            model.provider.trim().to_ascii_lowercase().as_str(),
+            CODEX_AGENT_ID | "antigravity" | AGY_DEFAULT_AGENT_ID
+        )
     }
 
     /// Resolves a model reference (e.g. `gemini-4-hydrogen`, `agy:gemini-4-hydrogen`,
