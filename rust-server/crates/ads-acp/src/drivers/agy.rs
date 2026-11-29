@@ -1435,14 +1435,12 @@ impl AcpDriver for AgyDriver {
         {
             if let Some(model_option) = config_options.resolve_model() {
                 let flattened = model_option.flattened_values();
-                if flattened.is_empty() {
-                    desired.model = Some(raw_model);
-                } else if let Some(exact) = flattened.iter().find(|entry| {
+                if let Some(exact) = flattened.iter().find(|entry| {
                     entry.value.trim().eq_ignore_ascii_case(&raw_model)
                         || entry.name.trim().eq_ignore_ascii_case(&raw_model)
                 }) {
                     desired.model = Some(exact.value.clone());
-                } else {
+                } else if !flattened.is_empty() {
                     let mut candidates: Vec<&str> = flattened
                         .iter()
                         .map(|entry| entry.value.as_str())
@@ -1473,10 +1471,10 @@ impl AcpDriver for AgyDriver {
                             }
                         }
                     }
-                    // If the live model catalog is populated and the requested model does not
-                    // match any entry (for example a Native DB UUID or stale model), leave
-                    // `desired.model` as `None` so `session/set_config_option` keeps the active
-                    // session model instead of failing with `-32602 Unknown model ID`.
+                    // If the live model catalog is empty or the requested model does not match any
+                    // advertised entry (for example a Native DB UUID or stale/cross-account model),
+                    // leave `desired.model` as `None` so `session/set_config_option` keeps the
+                    // active session model instead of failing with `-32602 Unknown model ID`.
                 }
             } else {
                 desired.model = Some(raw_model);
@@ -1498,16 +1496,12 @@ impl AcpDriver for AgyDriver {
                 desired.thought_level = Some(raw_thought);
             } else if let Some(thought_option) = config_options.resolve_thought_level() {
                 let flattened = thought_option.flattened_values();
-                if flattened.is_empty() {
-                    desired.thought_level = Some(raw_thought);
-                } else if let Some(exact) = flattened.iter().find(|entry| {
+                if let Some(exact) = flattened.iter().find(|entry| {
                     entry.value.trim().eq_ignore_ascii_case(&raw_thought)
                         || entry.name.trim().eq_ignore_ascii_case(&raw_thought)
                 }) {
                     desired.thought_level = Some(exact.value.clone());
                 }
-            } else {
-                desired.thought_level = Some(raw_thought);
             }
         }
 

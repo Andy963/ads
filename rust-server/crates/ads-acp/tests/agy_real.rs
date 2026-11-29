@@ -514,6 +514,31 @@ fn agy_driver_hooks_handle_meta_auth_errors_alignment_and_update_normalization()
         "unsupported thought level outside agy catalog must be omitted"
     );
 
+    let empty_catalog_state = ConfigOptionsState::from_vec(vec![ConfigOption {
+        id: "model".to_string(),
+        name: "Model".to_string(),
+        description: None,
+        category: Some("model".to_string()),
+        option_type: "select".to_string(),
+        current_value: "model-alpha".to_string(),
+        options: Vec::new(),
+        extra: Map::new(),
+    }]);
+    let empty_catalog_alignment = driver.resolve_alignment(
+        &empty_catalog_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-5bbcb8c9-4018-4225-9bd0-1678f1872abf".to_string()),
+            thought_level: None,
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(
+        empty_catalog_alignment.model, None,
+        "unverified model must be omitted when agy model option advertises an empty catalog"
+    );
+
     let steps_update = driver.normalize_session_update(
         "sess-1",
         SessionUpdate::ToolCall(ToolCallInfo {

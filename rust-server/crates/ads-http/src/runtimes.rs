@@ -734,7 +734,93 @@ impl RuntimeRegistry {
                     description: None,
                 })
                 .collect();
+            return;
         }
+        if let Some(account_id) = agent_id.strip_prefix("agy:") {
+            let record = AgyAccountRecord {
+                id: account_id.to_string(),
+                label: account_id.to_string(),
+                auth_method: AgyAuthMethod::OAuthPersonal,
+                gcp_project: None,
+                gcp_location: None,
+                profile_dir: resolve_agy_profile_dir(&self.state_dir, account_id)
+                    .to_string_lossy()
+                    .to_string(),
+                created_at: now_unix_millis(),
+                updated_at: now_unix_millis(),
+            };
+            let driver_cfg = build_isolated_agy_driver_config(
+                &self.agy_binary,
+                self.agy_probe_timeout,
+                &record,
+                None,
+            );
+            let runner = build_agy_runner(
+                self.db.clone(),
+                driver_cfg.clone(),
+                agent_id,
+                Some(account_id),
+                self.action_tools_factory.clone(),
+            );
+            let mut probe = initial_agy_probe_state(&driver_cfg, false);
+            probe.status = AgyProbeStatus::Ready;
+            probe.models = models
+                .iter()
+                .map(|value| ads_acp::ConfigOptionValue {
+                    value: (*value).to_string(),
+                    name: (*value).to_string(),
+                    description: None,
+                })
+                .collect();
+            probe.thought_levels = ["low", "medium", "high", "xhigh"]
+                .iter()
+                .map(|value| ads_acp::ConfigOptionValue {
+                    value: (*value).to_string(),
+                    name: (*value).to_string(),
+                    description: None,
+                })
+                .collect();
+            let generation = self.alloc_generation();
+            entries.insert(
+                agent_id.to_string(),
+                ManagedAgyRuntime {
+                    generation,
+                    account_id: account_id.to_string(),
+                    agent_id: agent_id.to_string(),
+                    label: account_id.to_string(),
+                    is_default: false,
+                    auth_method: AgyAuthMethod::OAuthPersonal,
+                    gcp_project: None,
+                    gcp_location: None,
+                    has_api_key: false,
+                    driver_config: driver_cfg,
+                    runner,
+                    probe,
+                },
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_ready_codex_models_for_test(&self, models: &[&str]) {
+        let mut probe = self.codex_probe.write().expect("codex probe lock");
+        probe.status = CodexProbeStatus::Ready;
+        probe.models = models
+            .iter()
+            .map(|value| ads_acp::ConfigOptionValue {
+                value: (*value).to_string(),
+                name: (*value).to_string(),
+                description: None,
+            })
+            .collect();
+        probe.thought_levels = ["low", "medium", "high", "xhigh"]
+            .iter()
+            .map(|value| ads_acp::ConfigOptionValue {
+                value: (*value).to_string(),
+                name: (*value).to_string(),
+                description: None,
+            })
+            .collect();
     }
 
     pub fn is_codex_ready(&self) -> bool {
@@ -1960,6 +2046,17 @@ impl RoutingPromptRunner {
         &self.registry
     }
 
+    pub(crate) fn reconcile_handoff_turn(&self, target: &str, entry: &mut LaneTurn) {
+        crate::agent_messages::reconcile_handoff_payload_for_agent(
+            &self.registry.db,
+            &entry.lane_namespace,
+            &entry.history_key,
+            target,
+            &self.registry,
+            &mut entry.payload,
+        );
+    }
+
     fn resolve_target_agent(&self, entry: &LaneTurn) -> String {
         // Reviewer → Acopilot handoff wakes historically carry a legacy `"agentId": "codex"`
         // field from `ReviewVerdictHandoff::to_payload_map()`; always route handoffs to the
@@ -2003,6 +2100,7 @@ impl PromptQueueRunner for RoutingPromptRunner {
         context: PromptRunContext,
     ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
         Box::pin(async move {
+            let mut entry = entry;
             let target = self.resolve_target_agent(&entry);
             let runner = match self.registry.runner_for(&target) {
                 Ok(runner) => runner,
@@ -2024,6 +2122,9 @@ impl PromptQueueRunner for RoutingPromptRunner {
                     return Ok(PromptQueueRunOutcome::failure(message));
                 }
             };
+            if entry.kind == LaneTurnKind::AgentHandoff {
+                self.reconcile_handoff_turn(&target, &mut entry);
+            }
             let key = entry.key.clone();
             {
                 self.active_routes

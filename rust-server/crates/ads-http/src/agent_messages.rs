@@ -1084,9 +1084,10 @@ fn resolve_enabled_ads_model_id(
     None
 }
 
-fn resolve_handoff_model_selection_for_runtime(
+fn resolve_handoff_model_selection_for_lane(
     db: &StateDb,
-    message: &AgentMessageRecord,
+    lane_namespace: &str,
+    history_key: &str,
     target_agent: Option<&str>,
     runtime_registry: Option<&RuntimeRegistry>,
 ) -> (Option<String>, Option<String>) {
@@ -1103,13 +1104,13 @@ fn resolve_handoff_model_selection_for_runtime(
         .filter(|value| !value.is_empty());
 
     let history_store = HistoryStore::new(
-        &message.lane_namespace,
+        lane_namespace,
         DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
         DEFAULT_HISTORY_MAX_TEXT_LENGTH,
     );
 
     if let Some(target) = target_agent.filter(|agent| RuntimeRegistry::is_acp_agent_id(agent)) {
-        if let Ok(entries) = history_store.get(&connection, &message.history_key) {
+        if let Ok(entries) = history_store.get(&connection, history_key) {
             for entry in entries.iter().rev() {
                 if entry.role != "user" {
                     continue;
@@ -1154,7 +1155,7 @@ fn resolve_handoff_model_selection_for_runtime(
         return (None, default_effort);
     }
 
-    if let Ok(entries) = history_store.get(&connection, &message.history_key) {
+    if let Ok(entries) = history_store.get(&connection, history_key) {
         for entry in entries.iter().rev() {
             if entry.role != "user" {
                 continue;
@@ -1209,6 +1210,35 @@ fn resolve_handoff_model_selection_for_runtime(
     (None, default_effort)
 }
 
+/// Atomically reconciles an `AgentHandoff` turn payload's `agentId`, `model`, and
+/// `modelReasoningEffort` against the exact `target_agent` selected at runner dispatch time.
+pub(crate) fn reconcile_handoff_payload_for_agent(
+    db: &StateDb,
+    lane_namespace: &str,
+    history_key: &str,
+    target_agent: &str,
+    runtime_registry: &RuntimeRegistry,
+    payload: &mut serde_json::Map<String, Value>,
+) {
+    payload.insert("agentId".to_string(), json!(target_agent));
+    payload.remove("model");
+    payload.remove("modelReasoningEffort");
+    payload.remove("model_reasoning_effort");
+    let (resolved_model, resolved_effort) = resolve_handoff_model_selection_for_lane(
+        db,
+        lane_namespace,
+        history_key,
+        Some(target_agent),
+        Some(runtime_registry),
+    );
+    if let Some(model) = resolved_model {
+        payload.insert("model".to_string(), json!(model));
+    }
+    if let Some(effort) = resolved_effort {
+        payload.insert("modelReasoningEffort".to_string(), json!(effort));
+    }
+}
+
 #[cfg(test)]
 fn build_handoff_lane_turn(db: &StateDb, message: &AgentMessageRecord) -> LaneTurn {
     build_handoff_lane_turn_with_registry(db, message, None)
@@ -1231,9 +1261,10 @@ fn build_handoff_lane_turn_with_registry(
     payload.remove("model");
     payload.remove("modelReasoningEffort");
     payload.remove("model_reasoning_effort");
-    let (resolved_model, resolved_effort) = resolve_handoff_model_selection_for_runtime(
+    let (resolved_model, resolved_effort) = resolve_handoff_model_selection_for_lane(
         db,
-        message,
+        &message.lane_namespace,
+        &message.history_key,
         target_agent.as_deref(),
         runtime_registry,
     );
@@ -3090,6 +3121,227 @@ mod tests {
         assert_eq!(
             turn_native_filtered.payload["model"],
             "model-c34e43fd-8bf9-4223-8cfe-868e47edc560"
+        );
+
+        // Case 7: Isolated `agy:<account_id>` target preserves colliding ACP model ID and omits
+        // cross-account incompatible models.
+        registry.seed_ready_agy_models_for_test("agy:acct-519", &["gemini-4-hydrogen", "gemini-4-neon"]);
+        registry.seed_ready_agy_models_for_test("agy:acct-other", &["gemini-4-carbon"]);
+        {
+            let connection = db.connect().expect("connection");
+            connection
+                .execute(
+                    "UPDATE role_profiles SET model_id = 'model-c34e43fd-8bf9-4223-8cfe-868e47edc560' WHERE role = 'acopilot'",
+                    [],
+                )
+                .expect("restore native role profile");
+            history
+                .add(
+                    &connection,
+                    logical_key,
+                    HistoryEntry {
+                        role: "user".to_string(),
+                        text: "Isolated agy account turn".to_string(),
+                        ts: 50,
+                        kind: Some(build_client_message_history_kind(
+                            "cm-agy-519",
+                            Some(&PromptExecutionMetadata {
+                                agent_id: Some("agy:acct-519".to_string()),
+                                model: Some("gemini-4-hydrogen".to_string()),
+                                model_reasoning_effort: Some("xhigh".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            }),
+                        )),
+                    },
+                )
+                .expect("isolated agy history");
+        }
+        registry
+            .save_lane_agent(logical_key, "agy:acct-519")
+            .expect("save agy:acct-519 lane agent");
+        let turn_isolated_agy =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_isolated_agy.payload["agentId"], "agy:acct-519");
+        assert_eq!(turn_isolated_agy.payload["model"], "gemini-4-hydrogen");
+        assert_eq!(turn_isolated_agy.payload["modelReasoningEffort"], "xhigh");
+
+        // Switching to a different isolated account whose catalog does not advertise
+        // `gemini-4-hydrogen` omits `model` instead of sending an incompatible cross-account ID.
+        registry
+            .save_lane_agent(logical_key, "agy:acct-other")
+            .expect("save agy:acct-other lane agent");
+        let turn_other_account =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_other_account.payload["agentId"], "agy:acct-other");
+        assert!(
+            turn_other_account.payload.get("model").is_none(),
+            "cross-account agy handoff must omit unsupported model: {:?}",
+            turn_other_account.payload.get("model")
+        );
+
+        // Case 8: `codex` ACP target resolves colliding Codex models, skips Native DB UUIDs, and
+        // honors Codex role-profile fallback.
+        registry.seed_ready_codex_models_for_test(&["gpt-5.3-codex"]);
+        {
+            let mut connection = db.connect().expect("connection");
+            upsert_model_config(
+                &mut connection,
+                &ModelConfig {
+                    id: "model-codex-collision".to_string(),
+                    model_id: "gpt-5.3-codex".to_string(),
+                    display_name: "gpt-5.3-codex".to_string(),
+                    provider: "cpa".to_string(),
+                    provider_id: Some("provider-cpa".to_string()),
+                    is_enabled: true,
+                    is_default: false,
+                    config_json: None,
+                    updated_at: Some(now),
+                },
+                now,
+            )
+            .expect("upsert colliding codex db model");
+            history
+                .add(
+                    &connection,
+                    logical_key,
+                    HistoryEntry {
+                        role: "user".to_string(),
+                        text: "Codex user turn".to_string(),
+                        ts: 60,
+                        kind: Some(build_client_message_history_kind(
+                            "cm-codex-1",
+                            Some(&PromptExecutionMetadata {
+                                agent_id: Some("codex".to_string()),
+                                model: Some("codex:gpt-5.3-codex-high".to_string()),
+                                model_reasoning_effort: Some("high".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            }),
+                        )),
+                    },
+                )
+                .expect("codex history");
+        }
+        registry
+            .save_lane_agent(logical_key, "codex")
+            .expect("save codex lane agent");
+        let turn_codex =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_codex.payload["agentId"], "codex");
+        assert_eq!(turn_codex.payload["model"], "gpt-5.3-codex");
+        assert_eq!(turn_codex.payload["modelReasoningEffort"], "high");
+
+        // When latest history is a Native UUID and role profile is also Native, `codex` omits model.
+        {
+            let connection = db.connect().expect("connection");
+            history
+                .add(
+                    &connection,
+                    logical_key,
+                    HistoryEntry {
+                        role: "user".to_string(),
+                        text: "Native turn before codex switch".to_string(),
+                        ts: 70,
+                        kind: Some(build_client_message_history_kind(
+                            "cm-native-before-codex",
+                            Some(&PromptExecutionMetadata {
+                                agent_id: Some("native".to_string()),
+                                model: Some(
+                                    "model-5bbcb8c9-4018-4225-9bd0-1678f1872abf".to_string(),
+                                ),
+                                model_reasoning_effort: Some("medium".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            }),
+                        )),
+                    },
+                )
+                .expect("native before codex history");
+        }
+        let turn_codex_omitted =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_codex_omitted.payload["agentId"], "codex");
+        assert!(turn_codex_omitted.payload.get("model").is_none());
+
+        // Case 9: Atomic reconciliation in `RoutingPromptRunner::run_lane_turn` prevents a TOCTOU
+        // lane-switch race between handoff turn creation and runner execution.
+        let captured_payload = Arc::new(Mutex::new(None::<serde_json::Map<String, Value>>));
+        struct CapturingPromptRunner {
+            captured: Arc<Mutex<Option<serde_json::Map<String, Value>>>>,
+        }
+        impl PromptQueueRunner for CapturingPromptRunner {
+            fn run_lane_turn<'a>(
+                &'a self,
+                entry: LaneTurn,
+                _context: PromptRunContext,
+            ) -> ads_runtime::PromptQueueFuture<
+                'a,
+                ads_state::StateResult<ads_runtime::PromptQueueRunOutcome>,
+            > {
+                *self.captured.lock().expect("capture lock") = Some(entry.payload);
+                Box::pin(async { Ok(ads_runtime::PromptQueueRunOutcome::success()) })
+            }
+
+            fn abort_lane_turn(&self, _entry: &LaneTurn) {}
+        }
+
+        let mut race_cfg = RuntimeRegistryConfig::new(
+            db.clone(),
+            directory.path().join("state-race"),
+            directory.path().to_path_buf(),
+        );
+        race_cfg.native_runner = Some(Arc::new(CapturingPromptRunner {
+            captured: Arc::clone(&captured_payload),
+        }));
+        let race_registry = RuntimeRegistry::new(race_cfg);
+        race_registry.seed_ready_agy_models_for_test("agy:acct-other", &["gemini-4-carbon"]);
+        race_registry.seed_ready_codex_models_for_test(&["gpt-5.3-codex"]);
+        let routing = crate::runtimes::RoutingPromptRunner::new(Arc::clone(&race_registry));
+
+        // 9a: Turn built while lane was `native` (carrying Native UUID), then switched to
+        // `agy:acct-other` before dispatch -> atomic reconciliation strips Native UUID.
+        race_registry
+            .save_lane_agent(logical_key, "native")
+            .expect("save native before race");
+        let mut race_to_acp =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&race_registry));
+        assert_eq!(race_to_acp.payload["agentId"], "native");
+        assert_eq!(
+            race_to_acp.payload["model"],
+            "model-5bbcb8c9-4018-4225-9bd0-1678f1872abf"
+        );
+        race_registry
+            .save_lane_agent(logical_key, "agy:acct-other")
+            .expect("switch to agy:acct-other mid-flight");
+        routing.reconcile_handoff_turn("agy:acct-other", &mut race_to_acp);
+        assert_eq!(race_to_acp.payload["agentId"], "agy:acct-other");
+        assert!(
+            race_to_acp.payload.get("model").is_none(),
+            "mid-flight switch to ACP must strip Native UUID before runner execution"
+        );
+
+        // 9b: Turn built while lane was `agy:acct-other` (omitting model), then switched to
+        // `native` right before `RoutingPromptRunner::run_lane_turn` executes -> runner receives
+        // Native `agentId` and resolved Native DB model atomically.
+        let race_to_native =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&race_registry));
+        assert_eq!(race_to_native.payload["agentId"], "agy:acct-other");
+        assert!(race_to_native.payload.get("model").is_none());
+        race_registry
+            .save_lane_agent(logical_key, "native")
+            .expect("switch to native mid-flight");
+        let outcome = routing
+            .run_lane_turn(race_to_native, PromptRunContext::new(Arc::new(|_| {})))
+            .await
+            .expect("routing run_lane_turn");
+        assert!(outcome.ok);
+        let dispatched = captured_payload
+            .lock()
+            .expect("capture lock")
+            .clone()
+            .expect("captured native payload");
+        assert_eq!(dispatched["agentId"], "native");
+        assert_eq!(
+            dispatched["model"],
+            "model-5bbcb8c9-4018-4225-9bd0-1678f1872abf"
         );
     }
 
