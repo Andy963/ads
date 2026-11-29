@@ -1429,30 +1429,39 @@ impl AcpDriver for AgyDriver {
     ) -> DesiredConfigAlignment {
         if let Some(raw_model) = desired
             .model
-            .as_deref()
-            .map(|value| self.map_model_id(value))
+            .take()
+            .map(|value| self.map_model_id(&value))
             .filter(|value| !value.is_empty())
         {
-            desired.model = Some(raw_model.clone());
             if let Some(model_option) = config_options.resolve_model() {
-                let option_values: Vec<&str> = model_option
-                    .flattened_values()
-                    .into_iter()
-                    .map(|entry| entry.value.as_str())
-                    .collect();
-                if !option_values.is_empty() && !option_values.contains(&raw_model.as_str()) {
-                    let mut candidates: Vec<&str> = option_values
+                let flattened = model_option.flattened_values();
+                if flattened.is_empty() {
+                    desired.model = Some(raw_model);
+                } else if let Some(exact) = flattened.iter().find(|entry| {
+                    entry.value.trim().eq_ignore_ascii_case(&raw_model)
+                        || entry.name.trim().eq_ignore_ascii_case(&raw_model)
+                }) {
+                    desired.model = Some(exact.value.clone());
+                } else {
+                    let mut candidates: Vec<&str> = flattened
                         .iter()
-                        .copied()
-                        .filter(|family| raw_model.starts_with(&format!("{family}-")))
+                        .map(|entry| entry.value.as_str())
+                        .filter(|family| {
+                            raw_model.len() > family.len() + 1
+                                && raw_model
+                                    .get(..family.len())
+                                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(family))
+                                && raw_model.as_bytes().get(family.len()) == Some(&b'-')
+                        })
                         .collect();
                     candidates.sort_by_key(|family| std::cmp::Reverse(family.len()));
                     if let Some(family) = candidates.into_iter().next() {
                         let suffix = &raw_model[family.len() + 1..];
-                        let suffix_supported = KNOWN_THOUGHT_LEVELS.contains(&suffix)
+                        let suffix_lower = suffix.to_ascii_lowercase();
+                        let suffix_supported = KNOWN_THOUGHT_LEVELS.contains(&suffix_lower.as_str())
                             || config_options
                                 .resolve_thought_level()
-                                .is_some_and(|opt| opt.supports_value(suffix));
+                                .is_some_and(|opt| opt.supports_value(&suffix_lower));
                         if suffix_supported {
                             desired.model = Some(family.to_string());
                             if desired
@@ -1460,11 +1469,45 @@ impl AcpDriver for AgyDriver {
                                 .as_deref()
                                 .is_none_or(|value| value.trim().is_empty())
                             {
-                                desired.thought_level = Some(suffix.to_string());
+                                desired.thought_level = Some(suffix_lower);
                             }
                         }
                     }
+                    // If the live model catalog is populated and the requested model does not
+                    // match any entry (for example a Native DB UUID or stale model), leave
+                    // `desired.model` as `None` so `session/set_config_option` keeps the active
+                    // session model instead of failing with `-32602 Unknown model ID`.
                 }
+            } else {
+                desired.model = Some(raw_model);
+            }
+        }
+
+        let switching_model = desired.model.as_deref().is_some_and(|next_model| {
+            config_options
+                .resolve_model()
+                .is_none_or(|opt| !opt.current_value.trim().eq_ignore_ascii_case(next_model))
+        });
+        if let Some(raw_thought) = desired
+            .thought_level
+            .take()
+            .map(|value| self.map_thought_level(&value))
+            .filter(|value| !value.is_empty())
+        {
+            if switching_model {
+                desired.thought_level = Some(raw_thought);
+            } else if let Some(thought_option) = config_options.resolve_thought_level() {
+                let flattened = thought_option.flattened_values();
+                if flattened.is_empty() {
+                    desired.thought_level = Some(raw_thought);
+                } else if let Some(exact) = flattened.iter().find(|entry| {
+                    entry.value.trim().eq_ignore_ascii_case(&raw_thought)
+                        || entry.name.trim().eq_ignore_ascii_case(&raw_thought)
+                }) {
+                    desired.thought_level = Some(exact.value.clone());
+                }
+            } else {
+                desired.thought_level = Some(raw_thought);
             }
         }
 

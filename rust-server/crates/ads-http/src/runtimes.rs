@@ -568,6 +568,154 @@ impl RuntimeRegistry {
         }
     }
 
+    pub fn is_acp_agent_id(agent_id: &str) -> bool {
+        let trimmed = agent_id.trim();
+        trimmed == CODEX_AGENT_ID
+            || trimmed == AGY_DEFAULT_AGENT_ID
+            || trimmed.starts_with("agy:")
+    }
+
+    pub fn has_probed_models_for_agent(&self, agent_id: &str) -> bool {
+        let target = agent_id.trim();
+        if target == CODEX_AGENT_ID {
+            let probe = self.codex_probe.read().expect("codex probe lock");
+            return probe.status == CodexProbeStatus::Ready && !probe.models.is_empty();
+        }
+        if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
+            let entries = self.agy_entries.read().expect("agy entries read lock");
+            return entries.get(target).is_some_and(|entry| {
+                entry.probe.status == AgyProbeStatus::Ready && !entry.probe.models.is_empty()
+            });
+        }
+        false
+    }
+
+    /// Resolves a model reference (e.g. `gemini-4-hydrogen`, `agy:gemini-4-hydrogen`,
+    /// `codex:gpt-5.3-codex`, or display name) strictly against the specified ACP agent's
+    /// live-probed model catalog. Returns `None` for Native DB UUIDs or unknown models.
+    pub fn resolve_acp_model_for_agent(&self, agent_id: &str, candidate: &str) -> Option<String> {
+        let target = agent_id.trim();
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if target == CODEX_AGENT_ID {
+            let stripped = trimmed
+                .strip_prefix("codex:")
+                .unwrap_or(trimmed)
+                .trim();
+            if stripped.is_empty() {
+                return None;
+            }
+            let probe = self.codex_probe.read().expect("codex probe lock");
+            if probe.status != CodexProbeStatus::Ready {
+                return None;
+            }
+            if let Some(option) = probe
+                .models
+                .iter()
+                .find(|option| codex_option_matches(&option.value, &option.name, stripped))
+            {
+                return Some(option.value.trim().to_string());
+            }
+            let normalized = stripped.strip_prefix("openai/").unwrap_or(stripped).trim();
+            let mut families: Vec<&str> = probe
+                .models
+                .iter()
+                .map(|option| option.value.trim())
+                .filter(|value| !value.is_empty())
+                .filter(|family| {
+                    normalized.len() > family.len() + 1
+                        && normalized
+                            .get(..family.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(family))
+                        && normalized.as_bytes().get(family.len()) == Some(&b'-')
+                })
+                .collect();
+            families.sort_by_key(|family| std::cmp::Reverse(family.len()));
+            if let Some(family) = families.into_iter().next() {
+                let suffix = normalized[family.len() + 1..].to_ascii_lowercase();
+                if EFFORT_ORDER.contains(&suffix.as_str())
+                    || matches!(suffix.as_str(), "none" | "off" | "ultra")
+                {
+                    return Some(family.to_string());
+                }
+            }
+            return None;
+        }
+        if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
+            let stripped = trimmed.strip_prefix("agy:").unwrap_or(trimmed).trim();
+            if stripped.is_empty() {
+                return None;
+            }
+            let entries = self.agy_entries.read().expect("agy entries read lock");
+            let entry = entries.get(target)?;
+            if entry.probe.status != AgyProbeStatus::Ready {
+                return None;
+            }
+            if let Some(option) = entry.probe.models.iter().find(|option| {
+                option.value.trim().eq_ignore_ascii_case(stripped)
+                    || option.name.trim().eq_ignore_ascii_case(stripped)
+            }) {
+                return Some(option.value.trim().to_string());
+            }
+            let mut families: Vec<&str> = entry
+                .probe
+                .models
+                .iter()
+                .map(|option| option.value.trim())
+                .filter(|value| !value.is_empty())
+                .filter(|family| {
+                    stripped.len() > family.len() + 1
+                        && stripped
+                            .get(..family.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(family))
+                        && stripped.as_bytes().get(family.len()) == Some(&b'-')
+                })
+                .collect();
+            families.sort_by_key(|family| std::cmp::Reverse(family.len()));
+            if let Some(family) = families.into_iter().next() {
+                let suffix = stripped[family.len() + 1..].to_ascii_lowercase();
+                if EFFORT_ORDER.contains(&suffix.as_str())
+                    || matches!(suffix.as_str(), "none" | "off" | "ultra")
+                    || entry
+                        .probe
+                        .thought_levels
+                        .iter()
+                        .any(|opt| opt.value.trim().eq_ignore_ascii_case(&suffix))
+                {
+                    return Some(family.to_string());
+                }
+            }
+            return None;
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_ready_agy_models_for_test(&self, agent_id: &str, models: &[&str]) {
+        let mut entries = self.agy_entries.write().expect("agy entries write lock");
+        if let Some(entry) = entries.get_mut(agent_id) {
+            entry.probe.status = AgyProbeStatus::Ready;
+            entry.probe.models = models
+                .iter()
+                .map(|value| ads_acp::ConfigOptionValue {
+                    value: (*value).to_string(),
+                    name: (*value).to_string(),
+                    description: None,
+                })
+                .collect();
+            entry.probe.thought_levels = ["low", "medium", "high", "xhigh"]
+                .iter()
+                .map(|value| ads_acp::ConfigOptionValue {
+                    value: (*value).to_string(),
+                    name: (*value).to_string(),
+                    description: None,
+                })
+                .collect();
+        }
+    }
+
     pub fn is_codex_ready(&self) -> bool {
         self.codex_probe.read().expect("codex probe lock").status == CodexProbeStatus::Ready
     }

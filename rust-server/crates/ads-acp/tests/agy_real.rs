@@ -495,6 +495,25 @@ fn agy_driver_hooks_handle_meta_auth_errors_alignment_and_update_normalization()
     assert_eq!(exact_hyphenated.thought_level, None);
     assert_eq!(exact_hyphenated.mode, Some(SessionMode::AcceptEdits));
 
+    let unknown_native_uuid = driver.resolve_alignment(
+        &config_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-5bbcb8c9-4018-4225-9bd0-1678f1872abf".to_string()),
+            thought_level: Some("unsupported-effort".to_string()),
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(
+        unknown_native_uuid.model, None,
+        "unknown model outside agy catalog must be omitted to avoid -32602 Unknown model ID"
+    );
+    assert_eq!(
+        unknown_native_uuid.thought_level, None,
+        "unsupported thought level outside agy catalog must be omitted"
+    );
+
     let steps_update = driver.normalize_session_update(
         "sess-1",
         SessionUpdate::ToolCall(ToolCallInfo {

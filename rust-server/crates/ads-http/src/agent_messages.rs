@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
+use crate::runtimes::RuntimeRegistry;
 use crate::ws::{WebSocketHub, emit_lane_turn_event_with};
 
 const ACOPILOT_CHAT_SESSION_ID: &str = "acopilot";
@@ -464,6 +465,7 @@ pub struct AgentMessageService {
     hub: Arc<WebSocketHub>,
     prompt_queue: Arc<PromptQueueService>,
     runner: Arc<dyn PromptQueueRunner>,
+    runtime_registry: Option<Arc<RuntimeRegistry>>,
     worker_id: String,
     stopped: AtomicBool,
     active: Mutex<HashMap<String, LaneTurn>>,
@@ -476,11 +478,22 @@ impl AgentMessageService {
         prompt_queue: Arc<PromptQueueService>,
         runner: Arc<dyn PromptQueueRunner>,
     ) -> Arc<Self> {
+        Self::new_with_runtime_registry(db, hub, prompt_queue, runner, None)
+    }
+
+    pub fn new_with_runtime_registry(
+        db: StateDb,
+        hub: Arc<WebSocketHub>,
+        prompt_queue: Arc<PromptQueueService>,
+        runner: Arc<dyn PromptQueueRunner>,
+        runtime_registry: Option<Arc<RuntimeRegistry>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             db,
             hub,
             prompt_queue,
             runner,
+            runtime_registry,
             worker_id: format!(
                 "agent-messages-{}-{}",
                 std::process::id(),
@@ -722,7 +735,11 @@ impl AgentMessageService {
             self.prompt_queue.release_reserved_lane(&lane);
             return;
         };
-        let turn = build_handoff_lane_turn(&self.db, &claimed);
+        let turn = build_handoff_lane_turn_with_registry(
+            &self.db,
+            &claimed,
+            self.runtime_registry.as_deref(),
+        );
         self.active
             .lock()
             .expect("agent message active lock")
@@ -1064,9 +1081,51 @@ fn resolve_enabled_ads_model_id(
     None
 }
 
-fn resolve_handoff_model_selection(
+fn is_native_db_model_id(connection: &rusqlite::Connection, reference: &str) -> bool {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return false;
+    }
+    matches!(get_model_config(connection, reference), Ok(Some(_)))
+}
+
+fn same_acp_runtime_family(recorded: &str, target: &str) -> bool {
+    let recorded = recorded.trim();
+    let target = target.trim();
+    if target == "codex" {
+        recorded == "codex"
+    } else if target == "agy" || target.starts_with("agy:") {
+        recorded == "agy" || recorded.starts_with("agy:")
+    } else {
+        false
+    }
+}
+
+fn strip_acp_runtime_prefix(target: &str, candidate: &str) -> String {
+    let target = target.trim();
+    let candidate = candidate.trim();
+    if target == "codex" {
+        candidate
+            .strip_prefix("codex:")
+            .unwrap_or(candidate)
+            .trim()
+            .to_string()
+    } else if target == "agy" || target.starts_with("agy:") {
+        candidate
+            .strip_prefix("agy:")
+            .unwrap_or(candidate)
+            .trim()
+            .to_string()
+    } else {
+        candidate.to_string()
+    }
+}
+
+fn resolve_handoff_model_selection_for_runtime(
     db: &StateDb,
     message: &AgentMessageRecord,
+    target_agent: Option<&str>,
+    runtime_registry: Option<&RuntimeRegistry>,
 ) -> (Option<String>, Option<String>) {
     let Ok(connection) = db.connect() else {
         return (None, None);
@@ -1085,6 +1144,67 @@ fn resolve_handoff_model_selection(
         DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
         DEFAULT_HISTORY_MAX_TEXT_LENGTH,
     );
+
+    if let Some(target) = target_agent.filter(|agent| RuntimeRegistry::is_acp_agent_id(agent)) {
+        if let Ok(entries) = history_store.get(&connection, &message.history_key) {
+            for entry in entries.iter().rev() {
+                if entry.role != "user" {
+                    continue;
+                }
+                let meta = parse_prompt_execution_metadata(entry.kind.as_deref());
+                if matches!(meta.origin.as_deref(), Some("agent") | Some("system")) {
+                    continue;
+                }
+                let candidate = meta
+                    .model
+                    .as_deref()
+                    .or(meta.effective_model.as_deref())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(candidate) = candidate else {
+                    continue;
+                };
+                let effort = meta
+                    .model_reasoning_effort
+                    .or(meta.effective_model_reasoning_effort)
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| default_effort.clone());
+                if let Some(resolved_id) =
+                    runtime_registry.and_then(|r| r.resolve_acp_model_for_agent(target, candidate))
+                {
+                    return (Some(resolved_id), effort);
+                }
+                if !runtime_registry.is_some_and(|r| r.has_probed_models_for_agent(target)) {
+                    let recorded_agent = meta
+                        .agent_id
+                        .as_deref()
+                        .or(meta.effective_agent_id.as_deref());
+                    let stripped = strip_acp_runtime_prefix(target, candidate);
+                    if !stripped.is_empty()
+                        && recorded_agent.is_some_and(|agent| same_acp_runtime_family(agent, target))
+                        && !is_native_db_model_id(&connection, candidate)
+                        && !is_native_db_model_id(&connection, &stripped)
+                    {
+                        return (Some(stripped), effort);
+                    }
+                }
+                break;
+            }
+        }
+
+        if let Some(profile) = role_profile.as_ref()
+            && let Some(resolved_id) = runtime_registry
+                .and_then(|r| r.resolve_acp_model_for_agent(target, &profile.model_id))
+        {
+            return (Some(resolved_id), default_effort);
+        }
+
+        // Never fall back to a Native SQLite `model-<uuid>` on an ACP target lane; omit `model`
+        // so the ACP session keeps its active/default model cleanly.
+        return (None, default_effort);
+    }
+
     if let Ok(entries) = history_store.get(&connection, &message.history_key) {
         for entry in entries.iter().rev() {
             if entry.role != "user" {
@@ -1138,16 +1258,34 @@ fn resolve_handoff_model_selection(
     (None, default_effort)
 }
 
+#[cfg(test)]
 fn build_handoff_lane_turn(db: &StateDb, message: &AgentMessageRecord) -> LaneTurn {
+    build_handoff_lane_turn_with_registry(db, message, None)
+}
+
+fn build_handoff_lane_turn_with_registry(
+    db: &StateDb,
+    message: &AgentMessageRecord,
+    runtime_registry: Option<&RuntimeRegistry>,
+) -> LaneTurn {
     let mut payload = message.payload.clone();
     payload.insert("origin".to_string(), json!("agent"));
-    if !payload.contains_key("agentId") {
+    let target_agent = runtime_registry
+        .map(|registry| registry.resolve_active_agent_for_lane(&message.logical_history_key));
+    if let Some(agent_id) = target_agent.as_deref() {
+        payload.insert("agentId".to_string(), json!(agent_id));
+    } else if !payload.contains_key("agentId") {
         payload.insert("agentId".to_string(), json!("codex"));
     }
     payload.remove("model");
     payload.remove("modelReasoningEffort");
     payload.remove("model_reasoning_effort");
-    let (resolved_model, resolved_effort) = resolve_handoff_model_selection(db, message);
+    let (resolved_model, resolved_effort) = resolve_handoff_model_selection_for_runtime(
+        db,
+        message,
+        target_agent.as_deref(),
+        runtime_registry,
+    );
     if let Some(model) = resolved_model {
         payload.insert("model".to_string(), json!(model));
     }
@@ -2629,6 +2767,232 @@ mod tests {
         let turn_service = build_handoff_lane_turn(&db, &enqueued.message);
         assert_eq!(turn_service.payload["model"], "model-svc");
         assert_eq!(turn_service.payload["modelReasoningEffort"], "medium");
+    }
+
+    #[tokio::test]
+    async fn handoff_lane_turn_for_active_acp_lane_avoids_native_db_uuid_collision_and_fallback() {
+        use ads_contract::models::ModelConfig;
+        use ads_contract::ws::HistoryEntry;
+        use ads_state::{
+            PromptExecutionMetadata, build_client_message_history_kind, upsert_model_config,
+        };
+
+        use crate::runtimes::{RuntimeRegistry, RuntimeRegistryConfig};
+
+        let directory = tempdir().expect("temp dir");
+        let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+        let hub = WebSocketHub::new(crate::WebSocketConfig::default());
+        let now = ads_contract::time::now_unix_millis();
+        let mut connection = db.connect().expect("connection");
+
+        // Seed Native provider-backed models in SQLite, including one whose `model_id` collides
+        // with the ACP `agy` model `gemini-4-hydrogen`.
+        for (id, model_id, provider, provider_id) in [
+            (
+                "model-5bbcb8c9-4018-4225-9bd0-1678f1872abf",
+                "gemini-4-hydrogen",
+                "web",
+                Some("provider-web"),
+            ),
+            (
+                "model-c34e43fd-8bf9-4223-8cfe-868e47edc560",
+                "gpt-5.6-luna",
+                "cpa",
+                Some("provider-cpa"),
+            ),
+        ] {
+            upsert_model_config(
+                &mut connection,
+                &ModelConfig {
+                    id: id.to_string(),
+                    model_id: model_id.to_string(),
+                    display_name: model_id.to_string(),
+                    provider: provider.to_string(),
+                    provider_id: provider_id.map(str::to_string),
+                    is_enabled: true,
+                    is_default: false,
+                    config_json: None,
+                    updated_at: Some(now),
+                },
+                now,
+            )
+            .expect("upsert model");
+        }
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO model_service_members (service, model_config_id, is_default)
+                 VALUES ('conversation', 'model-c34e43fd-8bf9-4223-8cfe-868e47edc560', 1),
+                        ('conversation', 'model-5bbcb8c9-4018-4225-9bd0-1678f1872abf', 0)",
+                [],
+            )
+            .expect("service members");
+        connection
+            .execute(
+                "UPDATE role_profiles SET model_id = 'model-c34e43fd-8bf9-4223-8cfe-868e47edc560', reasoning_effort = 'high', is_enabled = 1 WHERE role = 'acopilot'",
+                [],
+            )
+            .expect("role profile");
+        connection
+            .execute(
+                "INSERT INTO action_jobs
+                   (id, project_id, job_kind, issue_title, status, created_at, updated_at,
+                    requires_agent_handoff, agent_handoff_ready)
+                 VALUES ('job-acp-handoff', 'project-1', 'pull_request_review',
+                         'ACP handoff model resolution', 'completed', 1, 1, 1, 1)",
+                [],
+            )
+            .expect("review job");
+
+        let history = HistoryStore::new(
+            WEB_ACOPILOT_NAMESPACE,
+            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        let logical_key = "user-1::project-1::acopilot";
+        history
+            .add(
+                &connection,
+                logical_key,
+                HistoryEntry {
+                    role: "user".to_string(),
+                    text: "Run on agy".to_string(),
+                    ts: 10,
+                    kind: Some(build_client_message_history_kind(
+                        "cm-agy-1",
+                        Some(&PromptExecutionMetadata {
+                            agent_id: Some("agy".to_string()),
+                            model: Some("gemini-4-hydrogen".to_string()),
+                            model_reasoning_effort: Some("high".to_string()),
+                            ..PromptExecutionMetadata::default()
+                        }),
+                    )),
+                },
+            )
+            .expect("agy user history");
+        drop(connection);
+
+        struct NoopPromptRunner;
+        impl PromptQueueRunner for NoopPromptRunner {
+            fn run_lane_turn<'a>(
+                &'a self,
+                _entry: LaneTurn,
+                _context: PromptRunContext,
+            ) -> ads_runtime::PromptQueueFuture<'a, ads_state::StateResult<ads_runtime::PromptQueueRunOutcome>>
+            {
+                Box::pin(async { Ok(ads_runtime::PromptQueueRunOutcome::success()) })
+            }
+
+            fn abort_lane_turn(&self, _entry: &LaneTurn) {}
+        }
+
+        let mut cfg = RuntimeRegistryConfig::new(
+            db.clone(),
+            directory.path().join("state"),
+            directory.path().to_path_buf(),
+        );
+        cfg.native_runner = Some(Arc::new(NoopPromptRunner));
+        let registry = RuntimeRegistry::new(cfg);
+        registry.seed_ready_agy_models_for_test("agy", &["gemini-4-hydrogen", "gemini-4-neon"]);
+        registry
+            .save_lane_agent(logical_key, "agy")
+            .expect("save agy lane agent");
+
+        let enqueued = enqueue_review_verdict_message(
+            &db,
+            &hub,
+            ReviewVerdictMessage {
+                auth_user_id: "user-1",
+                project_id: "project-1",
+                workspace_root: "/repo",
+                issue_id: 772,
+                issue_title: "ACP handoff model resolution",
+                issue_url: Some("https://github.com/Andy963/ads/issues/772"),
+                pr_number: Some(774),
+                branch: Some("fix/772-handoff-acp-model"),
+                base_sha: Some("base"),
+                head_sha: Some("head"),
+                status: "PASS",
+                job_id: "job-acp-handoff",
+                source_created_at: 100,
+                lane_generation: 1,
+            },
+        )
+        .expect("enqueue");
+
+        // Case 1: Active `agy` lane with colliding Native DB `model_id` preserves ACP model ID
+        // rather than rewriting it to Native UUID `model-5bbcb8c9-...`.
+        let turn_collision =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_collision.payload["agentId"], "agy");
+        assert_eq!(turn_collision.payload["model"], "gemini-4-hydrogen");
+        assert_eq!(turn_collision.payload["modelReasoningEffort"], "high");
+
+        // Case 2: If the latest user turn ran on Native with a Native DB UUID and role profile is
+        // also a Native DB UUID, an active `agy` lane must omit `model` rather than passing a
+        // Native UUID into ACP.
+        {
+            let connection = db.connect().expect("connection");
+            history
+                .add(
+                    &connection,
+                    logical_key,
+                    HistoryEntry {
+                        role: "user".to_string(),
+                        text: "Older native turn".to_string(),
+                        ts: 20,
+                        kind: Some(build_client_message_history_kind(
+                            "cm-native-1",
+                            Some(&PromptExecutionMetadata {
+                                agent_id: Some("native".to_string()),
+                                model: Some(
+                                    "model-5bbcb8c9-4018-4225-9bd0-1678f1872abf".to_string(),
+                                ),
+                                model_reasoning_effort: Some("medium".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            }),
+                        )),
+                    },
+                )
+                .expect("native history");
+        }
+        let turn_no_native_uuid =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_no_native_uuid.payload["agentId"], "agy");
+        assert!(
+            turn_no_native_uuid.payload.get("model").is_none(),
+            "ACP handoff must never inject Native SQLite model-<uuid>: {:?}",
+            turn_no_native_uuid.payload.get("model")
+        );
+        assert_eq!(turn_no_native_uuid.payload["modelReasoningEffort"], "high");
+
+        // Case 3: If Acopilot role profile is configured with an ACP model (`agy:gemini-4-neon`),
+        // ACP fallback resolves it cleanly.
+        {
+            let connection = db.connect().expect("connection");
+            connection
+                .execute(
+                    "UPDATE role_profiles SET model_id = 'agy:gemini-4-neon' WHERE role = 'acopilot'",
+                    [],
+                )
+                .expect("update role profile to agy model");
+        }
+        let turn_acp_role =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_acp_role.payload["agentId"], "agy");
+        assert_eq!(turn_acp_role.payload["model"], "gemini-4-neon");
+
+        // Case 4: Switching the lane back to `native` resolves the enabled Native DB model ID.
+        registry
+            .save_lane_agent(logical_key, "native")
+            .expect("save native lane agent");
+        let turn_native =
+            build_handoff_lane_turn_with_registry(&db, &enqueued.message, Some(&registry));
+        assert_eq!(turn_native.payload["agentId"], "native");
+        assert_eq!(
+            turn_native.payload["model"],
+            "model-5bbcb8c9-4018-4225-9bd0-1678f1872abf"
+        );
+        assert_eq!(turn_native.payload["modelReasoningEffort"], "medium");
     }
 
     #[tokio::test]
