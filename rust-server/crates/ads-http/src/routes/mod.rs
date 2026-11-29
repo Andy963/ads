@@ -1,5 +1,6 @@
 mod actions;
 mod attachments;
+mod audio;
 mod auth;
 mod models;
 mod notes;
@@ -43,6 +44,7 @@ use crate::ws::{WebSocketConfig, WebSocketHub};
 
 const JSON_BODY_LIMIT: usize = 1_000_000;
 const ATTACHMENT_BODY_LIMIT: usize = 25 * 1024 * 1024 + 512 * 1024;
+const AUDIO_BODY_LIMIT: usize = 25 * 1024 * 1024;
 
 pub struct RouterConfig {
     pub cookie_secure: CookieSecureMode,
@@ -289,6 +291,11 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
             post(schedules::disable),
         )
         .route("/api/schedules/{schedule_id}/runs", get(schedules::runs))
+        .route(
+            "/api/voice/settings",
+            get(audio::get_settings).put(audio::save_settings),
+        )
+        .route("/api/voice/correction", put(audio::save_correction))
         .route("/api/actions/jobs", get(actions::list))
         .route("/api/actions/dispatch", post(actions::retired_dispatch))
         .route("/api/actions/queue/start", post(actions::retired_queue))
@@ -305,8 +312,16 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
             get(attachments::raw),
         )
         .layer(DefaultBodyLimit::max(ATTACHMENT_BODY_LIMIT));
+    let audio_api = Router::new()
+        .route("/api/audio/transcriptions", post(audio::transcribe))
+        .layer(DefaultBodyLimit::max(AUDIO_BODY_LIMIT))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ));
     let api = json_api
         .merge(attachment_api)
+        .merge(audio_api)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_origin,
