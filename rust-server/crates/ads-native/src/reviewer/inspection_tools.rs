@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -45,6 +45,10 @@ const VERIFICATION_BOOTSTRAP: &str = "set -eu; executable_path=$(command -v \"$1
 const LINKABLE_DEPENDENCY_DIRS: &[&str] = &["node_modules", ".venv", "venv"];
 const EPHEMERAL_NODE_MODULES_ENTRIES: &[&str] =
     &[".vite", ".cache", ".tmp", ".eslintcache", ".turbo"];
+#[cfg(unix)]
+const MAX_DEPENDENCY_SCAN_ENTRIES: usize = 500_000;
+#[cfg(unix)]
+const MAX_DEPENDENCY_DIR_DEPTH: usize = 64;
 
 #[derive(Debug, Clone)]
 struct VerificationPrograms {
@@ -704,6 +708,10 @@ impl ReviewerInspectionTools {
             .filter(|(dep_name, _, _)| *dep_name == "node_modules")
             .map(|(_, canonical_dep_dir, _)| canonical_dep_dir.clone())
             .collect();
+        let candidate_snapshot_targets: Vec<PathBuf> = candidates
+            .iter()
+            .map(|(_, _, snapshot_target)| snapshot_target.clone())
+            .collect();
 
         let mut linked = Vec::new();
         for (dep_name, canonical_dep_dir, snapshot_target) in candidates {
@@ -712,11 +720,18 @@ impl ReviewerInspectionTools {
                     &canonical_workspace,
                     &canonical_dep_dir,
                     &safe_node_modules_dirs,
+                    &candidate_snapshot_targets,
                     snapshot_root,
                     &snapshot_target,
                 )?
             } else {
-                create_dependency_symlink(&canonical_dep_dir, &snapshot_target)?
+                link_venv_dir(
+                    &canonical_workspace,
+                    &canonical_dep_dir,
+                    &candidate_snapshot_targets,
+                    snapshot_root,
+                    &snapshot_target,
+                )?
             };
             if materialized {
                 linked.push(snapshot_target);
@@ -1203,6 +1218,84 @@ pub fn reviewer_tools() -> Vec<NativeToolDefinition> {
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerificationResourceLimits {
+    cpu_seconds: u64,
+    address_space_bytes: u64,
+    process_count: u64,
+    file_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct InheritedHardLimits {
+    cpu_seconds: Option<u64>,
+    address_space_bytes: Option<u64>,
+    process_count: Option<u64>,
+    file_bytes: Option<u64>,
+}
+
+#[cfg(unix)]
+macro_rules! read_hard_rlimit {
+    ($resource:expr) => {{
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let rc = unsafe { libc::getrlimit($resource, &mut rlim) };
+        if rc != 0 || rlim.rlim_max == libc::RLIM_INFINITY {
+            None
+        } else {
+            Some(rlim.rlim_max as u64)
+        }
+    }};
+}
+
+impl InheritedHardLimits {
+    fn current() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                cpu_seconds: read_hard_rlimit!(libc::RLIMIT_CPU),
+                address_space_bytes: read_hard_rlimit!(libc::RLIMIT_AS),
+                process_count: read_hard_rlimit!(libc::RLIMIT_NPROC),
+                file_bytes: read_hard_rlimit!(libc::RLIMIT_FSIZE),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self::default()
+        }
+    }
+}
+
+impl VerificationResourceLimits {
+    const fn desired() -> Self {
+        Self {
+            cpu_seconds: MAX_VERIFICATION_CPU_SECONDS,
+            address_space_bytes: MAX_VERIFICATION_ADDRESS_SPACE_BYTES,
+            process_count: MAX_VERIFICATION_PROCESS_COUNT,
+            file_bytes: MAX_VERIFICATION_FILE_BYTES,
+        }
+    }
+
+    fn resolve() -> Self {
+        Self::desired().clamp_to(InheritedHardLimits::current())
+    }
+
+    fn clamp_to(self, hard: InheritedHardLimits) -> Self {
+        let clamp = |desired: u64, hard: Option<u64>| match hard {
+            Some(limit) => desired.min(limit),
+            None => desired,
+        };
+        Self {
+            cpu_seconds: clamp(self.cpu_seconds, hard.cpu_seconds),
+            address_space_bytes: clamp(self.address_space_bytes, hard.address_space_bytes),
+            process_count: clamp(self.process_count, hard.process_count),
+            file_bytes: clamp(self.file_bytes, hard.file_bytes),
+        }
+    }
+}
+
 fn verification_command(
     snapshot_root: &Path,
     working_directory: &Path,
@@ -1211,6 +1304,29 @@ fn verification_command(
     executable: &str,
     args: &[String],
     programs: &VerificationPrograms,
+) -> NativeResult<Command> {
+    verification_command_with_limits(
+        snapshot_root,
+        working_directory,
+        home_directory,
+        temp_directory,
+        executable,
+        args,
+        programs,
+        VerificationResourceLimits::resolve(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verification_command_with_limits(
+    snapshot_root: &Path,
+    working_directory: &Path,
+    home_directory: &Path,
+    temp_directory: &Path,
+    executable: &str,
+    args: &[String],
+    programs: &VerificationPrograms,
+    limits: VerificationResourceLimits,
 ) -> NativeResult<Command> {
     let mut command = Command::new(&programs.resource_limiter);
     command.env_clear();
@@ -1273,12 +1389,13 @@ fn verification_command(
     }
     command.env("PATH", path_value);
     command.args([
-        format!("--cpu={MAX_VERIFICATION_CPU_SECONDS}:{MAX_VERIFICATION_CPU_SECONDS}"),
+        format!("--cpu={}:{}", limits.cpu_seconds, limits.cpu_seconds),
         format!(
-            "--as={MAX_VERIFICATION_ADDRESS_SPACE_BYTES}:{MAX_VERIFICATION_ADDRESS_SPACE_BYTES}"
+            "--as={}:{}",
+            limits.address_space_bytes, limits.address_space_bytes
         ),
-        format!("--nproc={MAX_VERIFICATION_PROCESS_COUNT}:{MAX_VERIFICATION_PROCESS_COUNT}"),
-        format!("--fsize={MAX_VERIFICATION_FILE_BYTES}:{MAX_VERIFICATION_FILE_BYTES}"),
+        format!("--nproc={}:{}", limits.process_count, limits.process_count),
+        format!("--fsize={}:{}", limits.file_bytes, limits.file_bytes),
         "--".to_string(),
         "/bin/sh".to_string(),
         "-c".to_string(),
@@ -1393,10 +1510,41 @@ fn resolve_safe_workspace_dir(canonical_workspace: &Path, relative: &Path) -> Op
     canonical.starts_with(canonical_workspace).then_some(canonical)
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum DependencyTreeKind<'a> {
+    NodeModules {
+        safe_roots: &'a [PathBuf],
+    },
+    VirtualEnv {
+        venv_root: &'a Path,
+        bin_dir: &'a Path,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubtreeScan {
+    Clean,
+    NeedsSanitize,
+    BudgetExceeded,
+}
+
+#[cfg(unix)]
+struct DependencyLinker<'a> {
+    canonical_workspace: &'a Path,
+    snapshot_root: &'a Path,
+    candidate_snapshot_targets: &'a [PathBuf],
+    kind: DependencyTreeKind<'a>,
+    scan_cache: HashMap<PathBuf, SubtreeScan>,
+    scan_budget: usize,
+}
+
 fn link_node_modules_dir(
     canonical_workspace: &Path,
     canonical_dep_dir: &Path,
     safe_node_modules_dirs: &[PathBuf],
+    candidate_snapshot_targets: &[PathBuf],
     snapshot_root: &Path,
     snapshot_target: &Path,
 ) -> NativeResult<bool> {
@@ -1406,6 +1554,7 @@ fn link_node_modules_dir(
             canonical_workspace,
             canonical_dep_dir,
             safe_node_modules_dirs,
+            candidate_snapshot_targets,
             snapshot_root,
             snapshot_target,
         );
@@ -1417,7 +1566,19 @@ fn link_node_modules_dir(
         let Ok(entries) = fs::read_dir(canonical_dep_dir) else {
             return Ok(false);
         };
+        let mut linker = DependencyLinker {
+            canonical_workspace,
+            snapshot_root,
+            candidate_snapshot_targets,
+            kind: DependencyTreeKind::NodeModules {
+                safe_roots: safe_node_modules_dirs,
+            },
+            scan_cache: HashMap::new(),
+            scan_budget: MAX_DEPENDENCY_SCAN_ENTRIES,
+        };
         fs::create_dir(snapshot_target).map_err(|error| NativeError::Io(error.to_string()))?;
+        let mut materializing = BTreeSet::new();
+        materializing.insert(canonical_dep_dir.to_path_buf());
         for entry in entries {
             let Ok(entry) = entry else {
                 continue;
@@ -1431,110 +1592,290 @@ fn link_node_modules_dir(
             }
             let src = entry.path();
             let dst = snapshot_target.join(&name);
-            let Ok(meta) = fs::symlink_metadata(&src) else {
-                continue;
-            };
-            let is_container = meta.file_type().is_dir()
-                && (name == OsStr::new(".bin")
-                    || name.to_string_lossy().starts_with('@'));
-            if is_container {
-                if !dir_needs_shallow_linking(safe_node_modules_dirs, &src) {
-                    let _ = create_dependency_symlink(&src, &dst)?;
-                    continue;
-                }
-                fs::create_dir(&dst).map_err(|error| NativeError::Io(error.to_string()))?;
-                if let Ok(children) = fs::read_dir(&src) {
-                    for child in children.flatten() {
-                        let child_src = child.path();
-                        let child_dst = dst.join(child.file_name());
-                        link_node_modules_entry(
-                            canonical_workspace,
-                            safe_node_modules_dirs,
-                            snapshot_root,
-                            &child_src,
-                            &child_dst,
-                        )?;
-                    }
-                }
-                continue;
-            }
-            link_node_modules_entry(
-                canonical_workspace,
-                safe_node_modules_dirs,
-                snapshot_root,
-                &src,
-                &dst,
-            )?;
+            linker.link_node(&src, &dst, MAX_DEPENDENCY_DIR_DEPTH, &mut materializing)?;
         }
         Ok(true)
     }
 }
 
-#[cfg(unix)]
-fn is_within_safe_node_modules(safe_node_modules_dirs: &[PathBuf], resolved: &Path) -> bool {
-    safe_node_modules_dirs
-        .iter()
-        .any(|dep_dir| resolved.starts_with(dep_dir))
+fn link_venv_dir(
+    canonical_workspace: &Path,
+    canonical_venv_dir: &Path,
+    candidate_snapshot_targets: &[PathBuf],
+    snapshot_root: &Path,
+    snapshot_target: &Path,
+) -> NativeResult<bool> {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            canonical_workspace,
+            canonical_venv_dir,
+            candidate_snapshot_targets,
+            snapshot_root,
+            snapshot_target,
+        );
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    {
+        let bin_dir = canonical_venv_dir.join("bin");
+        let mut linker = DependencyLinker {
+            canonical_workspace,
+            snapshot_root,
+            candidate_snapshot_targets,
+            kind: DependencyTreeKind::VirtualEnv {
+                venv_root: canonical_venv_dir,
+                bin_dir: &bin_dir,
+            },
+            scan_cache: HashMap::new(),
+            scan_budget: MAX_DEPENDENCY_SCAN_ENTRIES,
+        };
+        let mut visiting = BTreeSet::new();
+        match linker.scan_subtree(canonical_venv_dir, MAX_DEPENDENCY_DIR_DEPTH, &mut visiting) {
+            SubtreeScan::Clean => create_dependency_symlink(canonical_venv_dir, snapshot_target),
+            SubtreeScan::NeedsSanitize => {
+                let mut materializing = BTreeSet::new();
+                linker.materialize_sanitized_dir(
+                    canonical_venv_dir,
+                    snapshot_target,
+                    MAX_DEPENDENCY_DIR_DEPTH,
+                    &mut materializing,
+                )?;
+                Ok(true)
+            }
+            SubtreeScan::BudgetExceeded => Ok(false),
+        }
+    }
 }
 
 #[cfg(unix)]
-fn dir_needs_shallow_linking(safe_node_modules_dirs: &[PathBuf], dir: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return true;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return true;
-        };
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            return true;
-        };
-        if meta.file_type().is_symlink() {
-            let Ok(resolved) = path.canonicalize() else {
-                return true;
-            };
-            if !is_within_safe_node_modules(safe_node_modules_dirs, &resolved) {
-                return true;
+impl DependencyLinker<'_> {
+    fn is_safe_internal_symlink(&self, link_path: &Path, resolved: &Path) -> bool {
+        match self.kind {
+            DependencyTreeKind::NodeModules { safe_roots } => safe_roots
+                .iter()
+                .any(|dep_dir| resolved != dep_dir && resolved.starts_with(dep_dir)),
+            DependencyTreeKind::VirtualEnv { venv_root, bin_dir } => {
+                if resolved != venv_root && resolved.starts_with(venv_root) {
+                    return true;
+                }
+                // Python virtualenvs legitimately symlink `<venv>/bin/python*` to the host
+                // Python interpreter executable outside the workspace.
+                if !resolved.starts_with(self.canonical_workspace)
+                    && link_path.parent() == Some(bin_dir)
+                    && link_path
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|name| name.starts_with("python"))
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = fs::metadata(resolved) {
+                        return meta.file_type().is_file()
+                            && (meta.permissions().mode() & 0o111) != 0;
+                    }
+                }
+                false
             }
         }
     }
-    false
-}
 
-#[cfg(unix)]
-fn link_node_modules_entry(
-    canonical_workspace: &Path,
-    safe_node_modules_dirs: &[PathBuf],
-    snapshot_root: &Path,
-    src: &Path,
-    dst: &Path,
-) -> NativeResult<()> {
-    let Ok(meta) = fs::symlink_metadata(src) else {
-        return Ok(());
-    };
-    if !meta.file_type().is_symlink() {
-        let _ = create_dependency_symlink(src, dst)?;
-        return Ok(());
-    }
-    let Ok(resolved) = src.canonicalize() else {
-        return Ok(());
-    };
-    if is_within_safe_node_modules(safe_node_modules_dirs, &resolved) {
-        let _ = create_dependency_symlink(&resolved, dst)?;
-        return Ok(());
-    }
-    if let Ok(rel_in_workspace) = resolved.strip_prefix(canonical_workspace)
-        && !rel_in_workspace.as_os_str().is_empty()
-    {
-        let snapshot_pkg = snapshot_root.join(rel_in_workspace);
-        if let Ok(canonical_pkg) = snapshot_pkg.canonicalize()
-            && canonical_pkg.starts_with(snapshot_root)
-        {
-            let _ = create_dependency_symlink(&canonical_pkg, dst)?;
+    fn scan_subtree(
+        &mut self,
+        dir: &Path,
+        depth: usize,
+        visiting: &mut BTreeSet<PathBuf>,
+    ) -> SubtreeScan {
+        if let Some(&cached) = self.scan_cache.get(dir) {
+            return cached;
         }
+        if depth == 0 || self.scan_budget == 0 {
+            return SubtreeScan::BudgetExceeded;
+        }
+        if !visiting.insert(dir.to_path_buf()) {
+            return SubtreeScan::NeedsSanitize;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            visiting.remove(dir);
+            return SubtreeScan::NeedsSanitize;
+        };
+
+        let mut verdict = SubtreeScan::Clean;
+        for entry in entries {
+            if self.scan_budget == 0 {
+                verdict = SubtreeScan::BudgetExceeded;
+                break;
+            }
+            self.scan_budget -= 1;
+            let Ok(entry) = entry else {
+                verdict = SubtreeScan::NeedsSanitize;
+                break;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                verdict = SubtreeScan::NeedsSanitize;
+                break;
+            };
+            if file_type.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                match self.scan_subtree(&path, depth - 1, visiting) {
+                    SubtreeScan::Clean => continue,
+                    SubtreeScan::NeedsSanitize => {
+                        verdict = SubtreeScan::NeedsSanitize;
+                        break;
+                    }
+                    SubtreeScan::BudgetExceeded => {
+                        verdict = SubtreeScan::BudgetExceeded;
+                        break;
+                    }
+                }
+            }
+            if file_type.is_symlink() {
+                let Ok(resolved) = path.canonicalize() else {
+                    verdict = SubtreeScan::NeedsSanitize;
+                    break;
+                };
+                if !self.is_safe_internal_symlink(&path, &resolved) {
+                    verdict = SubtreeScan::NeedsSanitize;
+                    break;
+                }
+                let Ok(target_meta) = fs::metadata(&resolved) else {
+                    verdict = SubtreeScan::NeedsSanitize;
+                    break;
+                };
+                if target_meta.file_type().is_dir() {
+                    match self.scan_subtree(&resolved, depth - 1, visiting) {
+                        SubtreeScan::Clean => continue,
+                        SubtreeScan::NeedsSanitize => {
+                            verdict = SubtreeScan::NeedsSanitize;
+                            break;
+                        }
+                        SubtreeScan::BudgetExceeded => {
+                            verdict = SubtreeScan::BudgetExceeded;
+                            break;
+                        }
+                    }
+                }
+                if !target_meta.file_type().is_file() {
+                    verdict = SubtreeScan::NeedsSanitize;
+                    break;
+                }
+                continue;
+            }
+            // Reject sockets, FIFOs, device nodes, or unknown file types from wholesale linking.
+            verdict = SubtreeScan::NeedsSanitize;
+            break;
+        }
+
+        visiting.remove(dir);
+        if verdict != SubtreeScan::BudgetExceeded {
+            self.scan_cache.insert(dir.to_path_buf(), verdict);
+        }
+        verdict
     }
-    Ok(())
+
+    fn materialize_sanitized_dir(
+        &mut self,
+        src_dir: &Path,
+        dst_dir: &Path,
+        depth: usize,
+        materializing: &mut BTreeSet<PathBuf>,
+    ) -> NativeResult<()> {
+        if depth == 0 || !materializing.insert(src_dir.to_path_buf()) {
+            return Ok(());
+        }
+        let Ok(entries) = fs::read_dir(src_dir) else {
+            materializing.remove(src_dir);
+            return Ok(());
+        };
+        fs::create_dir(dst_dir).map_err(|error| NativeError::Io(error.to_string()))?;
+        for entry in entries.flatten() {
+            let child_src = entry.path();
+            let child_dst = dst_dir.join(entry.file_name());
+            self.link_node(&child_src, &child_dst, depth - 1, materializing)?;
+        }
+        materializing.remove(src_dir);
+        Ok(())
+    }
+
+    fn link_node(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        depth: usize,
+        materializing: &mut BTreeSet<PathBuf>,
+    ) -> NativeResult<()> {
+        if depth == 0 {
+            return Ok(());
+        }
+        let Ok(meta) = fs::symlink_metadata(src) else {
+            return Ok(());
+        };
+        let file_type = meta.file_type();
+        if file_type.is_file() {
+            let _ = create_dependency_symlink(src, dst)?;
+            return Ok(());
+        }
+        if file_type.is_dir() {
+            let mut visiting = BTreeSet::new();
+            match self.scan_subtree(src, depth, &mut visiting) {
+                SubtreeScan::Clean => {
+                    let _ = create_dependency_symlink(src, dst)?;
+                }
+                SubtreeScan::NeedsSanitize => {
+                    self.materialize_sanitized_dir(src, dst, depth, materializing)?;
+                }
+                SubtreeScan::BudgetExceeded => {}
+            }
+            return Ok(());
+        }
+        if !file_type.is_symlink() {
+            return Ok(());
+        }
+
+        let Ok(resolved) = src.canonicalize() else {
+            return Ok(());
+        };
+        if self.is_safe_internal_symlink(src, &resolved) {
+            let Ok(target_meta) = fs::metadata(&resolved) else {
+                return Ok(());
+            };
+            if target_meta.file_type().is_file() {
+                let _ = create_dependency_symlink(&resolved, dst)?;
+                return Ok(());
+            }
+            if target_meta.file_type().is_dir() {
+                let mut visiting = BTreeSet::new();
+                match self.scan_subtree(&resolved, depth, &mut visiting) {
+                    SubtreeScan::Clean => {
+                        let _ = create_dependency_symlink(&resolved, dst)?;
+                    }
+                    SubtreeScan::NeedsSanitize => {
+                        self.materialize_sanitized_dir(&resolved, dst, depth, materializing)?;
+                    }
+                    SubtreeScan::BudgetExceeded => {}
+                }
+            }
+            return Ok(());
+        }
+        if let Ok(rel_in_workspace) = resolved.strip_prefix(self.canonical_workspace)
+            && !rel_in_workspace.as_os_str().is_empty()
+        {
+            let snapshot_pkg = self.snapshot_root.join(rel_in_workspace);
+            if let Ok(canonical_pkg) = snapshot_pkg.canonicalize()
+                && canonical_pkg.starts_with(self.snapshot_root)
+                && !self
+                    .candidate_snapshot_targets
+                    .iter()
+                    .any(|dep| canonical_pkg == *dep || canonical_pkg.starts_with(dep))
+            {
+                let _ = create_dependency_symlink(&canonical_pkg, dst)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(unix)]
@@ -1913,7 +2254,7 @@ mod tests {
         let working_directory = Path::new("/tmp/ads-review-test/workspace");
         let home_directory = Path::new("/tmp/ads-review-test/home");
         let temp_directory = Path::new("/tmp/ads-review-test/tmp");
-        let command = verification_command(
+        let command = verification_command_with_limits(
             snapshot_root,
             working_directory,
             home_directory,
@@ -1921,6 +2262,7 @@ mod tests {
             "cargo",
             &[],
             &VerificationPrograms::default(),
+            VerificationResourceLimits::desired(),
         )
         .expect("verification command");
         let arguments = command
@@ -1978,6 +2320,61 @@ mod tests {
             envs.get("PYTHONDONTWRITEBYTECODE").map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn verification_resource_limits_clamp_to_inherited_hard_limits() {
+        let clamped = VerificationResourceLimits::desired().clamp_to(InheritedHardLimits {
+            cpu_seconds: Some(600),
+            address_space_bytes: Some(4 * 1024 * 1024 * 1024),
+            process_count: Some(256),
+            file_bytes: Some(64 * 1024 * 1024),
+        });
+        assert_eq!(
+            clamped,
+            VerificationResourceLimits {
+                cpu_seconds: 600,
+                address_space_bytes: 4 * 1024 * 1024 * 1024,
+                process_count: 256,
+                file_bytes: 64 * 1024 * 1024,
+            }
+        );
+
+        let unclamped = VerificationResourceLimits::desired().clamp_to(InheritedHardLimits {
+            cpu_seconds: Some(3600),
+            address_space_bytes: None,
+            process_count: Some(4096),
+            file_bytes: None,
+        });
+        assert_eq!(unclamped, VerificationResourceLimits::desired());
+
+        let snapshot_root = Path::new("/tmp/ads-review-test/workspace");
+        let command = verification_command_with_limits(
+            snapshot_root,
+            snapshot_root,
+            Path::new("/tmp/ads-review-test/home"),
+            Path::new("/tmp/ads-review-test/tmp"),
+            "true",
+            &[],
+            &VerificationPrograms::default(),
+            clamped,
+        )
+        .expect("clamped verification command");
+        let arguments = command
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(arguments.windows(5).any(|window| {
+            window
+                == [
+                    "--cpu=600:600",
+                    "--as=4294967296:4294967296",
+                    "--nproc=256:256",
+                    "--fsize=67108864:67108864",
+                    "--",
+                ]
+        }));
     }
 
     #[test]
@@ -2061,33 +2458,34 @@ mod tests {
         let command = report.commands.first().expect("verification command");
         assert!(command.started, "selected executable started: {output}");
         assert_eq!(command.exit_code, 0, "command output: {:?}", command.output);
+        let expected = VerificationResourceLimits::resolve();
         assert!(
             command
                 .output
                 .as_deref()
                 .unwrap_or_default()
-                .contains("1800")
+                .contains(&expected.cpu_seconds.to_string())
         );
         assert!(
             command
                 .output
                 .as_deref()
                 .unwrap_or_default()
-                .contains("68719476736")
+                .contains(&expected.address_space_bytes.to_string())
         );
         assert!(
             command
                 .output
                 .as_deref()
                 .unwrap_or_default()
-                .contains("512")
+                .contains(&expected.process_count.to_string())
         );
         assert!(
             command
                 .output
                 .as_deref()
                 .unwrap_or_default()
-                .contains("1073741824")
+                .contains(&expected.file_bytes.to_string())
         );
         assert!(!inspection.has_unavailable_verification());
         assert_eq!(output["exitCode"].as_i64(), Some(0));
@@ -2334,6 +2732,174 @@ mod tests {
                 .as_str()
                 .unwrap_or_default()
                 .contains("linked dependency directory")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sanitizes_nested_and_transitive_symlinks_inside_node_modules_and_venvs() {
+        let outer = tempfile::tempdir().expect("outer dir");
+        let outside = outer.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        fs::write(outside.join("secret.txt"), "outside-secret\n").expect("outside secret");
+
+        let repository = outer.path().join("repo");
+        fs::create_dir_all(repository.join("client/src")).expect("client src");
+        fs::create_dir_all(repository.join("src")).expect("src");
+        fs::write(repository.join(".gitignore"), "node_modules/\n.venv/\n").expect("gitignore");
+        fs::write(
+            repository.join("client/src/app.js"),
+            "export const v = 'committed';\n",
+        )
+        .expect("committed app");
+        fs::write(repository.join("src/app.py"), "VALUE = 'committed-py'\n")
+            .expect("committed py");
+
+        git(&repository, &["init", "-q"]);
+        git(&repository, &["config", "user.name", "Reviewer Test"]);
+        git(
+            &repository,
+            &["config", "user.email", "reviewer@example.com"],
+        );
+        git(&repository, &["add", "-A"]);
+        git(&repository, &["commit", "-q", "-m", "initial"]);
+        let commit = git(&repository, &["rev-parse", "HEAD"]);
+
+        // Dirty working-tree edits and untracked workspace files must never be exposed.
+        fs::write(
+            repository.join("client/src/app.js"),
+            "export const v = 'dirty';\n",
+        )
+        .expect("dirty app");
+        fs::write(repository.join("src/app.py"), "VALUE = 'dirty-py'\n").expect("dirty py");
+        fs::write(repository.join("client/untracked.js"), "untracked\n").expect("untracked");
+
+        // Regular package directory with deeply nested escaping, dirty-source, untracked,
+        // .git, dangling, and transitive-alias symlinks.
+        let pkg_nested = repository.join("client/node_modules/nested-pkg/lib/deep");
+        fs::create_dir_all(&pkg_nested).expect("pkg nested");
+        fs::create_dir_all(repository.join("client/node_modules/nested-pkg/clean"))
+            .expect("pkg clean");
+        fs::write(
+            repository.join("client/node_modules/nested-pkg/clean/ok.js"),
+            "module.exports = 'ok';\n",
+        )
+        .expect("clean file");
+        fs::write(pkg_nested.join("safe.js"), "module.exports = 'safe';\n").expect("safe file");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), pkg_nested.join("escape.txt"))
+            .expect("nested escape symlink");
+        std::os::unix::fs::symlink(
+            repository.join("client/src/app.js"),
+            pkg_nested.join("dirty-tracked.js"),
+        )
+        .expect("nested dirty tracked symlink");
+        std::os::unix::fs::symlink(
+            repository.join("client/untracked.js"),
+            pkg_nested.join("untracked-link.js"),
+        )
+        .expect("nested untracked symlink");
+        std::os::unix::fs::symlink(
+            repository.join(".git/config"),
+            pkg_nested.join("git-config"),
+        )
+        .expect("nested git config symlink");
+        std::os::unix::fs::symlink("does-not-exist", pkg_nested.join("dangling"))
+            .expect("nested dangling symlink");
+        std::os::unix::fs::symlink(
+            repository.join("client/node_modules"),
+            pkg_nested.join("root-loop"),
+        )
+        .expect("root loop symlink");
+
+        // Transitive alias package pointing to `nested-pkg` must also be sanitized.
+        let alias_sub = repository.join("client/node_modules/alias-pkg/sub");
+        fs::create_dir_all(&alias_sub).expect("alias sub");
+        std::os::unix::fs::symlink(
+            repository.join("client/node_modules/nested-pkg"),
+            alias_sub.join("target"),
+        )
+        .expect("transitive alias symlink");
+
+        // Virtualenv with legitimate host interpreter symlink + nested escaping & dirty symlinks.
+        let venv_bin = repository.join(".venv/bin");
+        let venv_site = repository.join(".venv/lib/python3/site-packages/demo");
+        fs::create_dir_all(&venv_bin).expect("venv bin");
+        fs::create_dir_all(&venv_site).expect("venv site");
+        fs::write(venv_site.join("__init__.py"), "OK = True\n").expect("site init");
+        std::os::unix::fs::symlink("/bin/sh", venv_bin.join("python3"))
+            .expect("interpreter symlink");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), venv_bin.join("evil"))
+            .expect("venv bin escape");
+        std::os::unix::fs::symlink(outside.join("secret.txt"), venv_site.join("escape.txt"))
+            .expect("venv site escape");
+        std::os::unix::fs::symlink(
+            repository.join("src/app.py"),
+            venv_site.join("dirty_app.py"),
+        )
+        .expect("venv site dirty symlink");
+
+        let mut inspection =
+            ReviewerInspectionTools::new(&repository, commit, Cancellation::new(), None)
+                .expect("inspection tools");
+        let snapshot = inspection
+            .materialize_verification_snapshot()
+            .await
+            .expect("snapshot");
+
+        // Safe sibling files remain accessible; clean subdirectories link directly.
+        assert_eq!(
+            fs::read_to_string(snapshot.join("client/node_modules/nested-pkg/clean/ok.js"))
+                .expect("clean ok"),
+            "module.exports = 'ok';\n"
+        );
+        assert_eq!(
+            fs::read_to_string(snapshot.join("client/node_modules/nested-pkg/lib/deep/safe.js"))
+                .expect("safe file"),
+            "module.exports = 'safe';\n"
+        );
+        // Nested escaping, untracked, .git, dangling, and root-loop symlinks are stripped.
+        for stripped in [
+            "client/node_modules/nested-pkg/lib/deep/escape.txt",
+            "client/node_modules/nested-pkg/lib/deep/untracked-link.js",
+            "client/node_modules/nested-pkg/lib/deep/git-config",
+            "client/node_modules/nested-pkg/lib/deep/dangling",
+            "client/node_modules/nested-pkg/lib/deep/root-loop",
+            "client/node_modules/alias-pkg/sub/target/lib/deep/escape.txt",
+            "client/node_modules/alias-pkg/sub/target/lib/deep/untracked-link.js",
+            ".venv/bin/evil",
+            ".venv/lib/python3/site-packages/demo/escape.txt",
+        ] {
+            assert!(
+                fs::symlink_metadata(snapshot.join(stripped)).is_err(),
+                "unsafe nested symlink must be stripped: {stripped}"
+            );
+        }
+        // Nested workspace-source symlinks redirect strictly to committed snapshot content.
+        assert_eq!(
+            fs::read_to_string(
+                snapshot.join("client/node_modules/nested-pkg/lib/deep/dirty-tracked.js")
+            )
+            .expect("redirected nested tracked"),
+            "export const v = 'committed';\n"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                snapshot.join("client/node_modules/alias-pkg/sub/target/lib/deep/dirty-tracked.js")
+            )
+            .expect("redirected transitive tracked"),
+            "export const v = 'committed';\n"
+        );
+        assert_eq!(
+            fs::read_to_string(snapshot.join(".venv/lib/python3/site-packages/demo/dirty_app.py"))
+                .expect("redirected venv tracked"),
+            "VALUE = 'committed-py'\n"
+        );
+        // Legitimate host interpreter symlink and clean venv packages remain usable.
+        assert!(snapshot.join(".venv/bin/python3").exists());
+        assert_eq!(
+            fs::read_to_string(snapshot.join(".venv/lib/python3/site-packages/demo/__init__.py"))
+                .expect("venv init"),
+            "OK = True\n"
         );
     }
 }

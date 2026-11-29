@@ -490,6 +490,23 @@ async fn verification_tool_records_an_exact_snapshot_attempt() {
 }
 
 #[cfg(target_os = "linux")]
+macro_rules! expected_clamped_limit {
+    ($resource:expr, $desired:expr) => {{
+        let desired: u64 = $desired;
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let rc = unsafe { libc::getrlimit($resource, &mut rlim) };
+        if rc != 0 || rlim.rlim_max == libc::RLIM_INFINITY {
+            desired
+        } else {
+            desired.min(rlim.rlim_max as u64)
+        }
+    }};
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn verification_runs_with_process_limits_or_fails_closed() {
     let repo = repository();
@@ -524,9 +541,11 @@ async fn verification_runs_with_process_limits_or_fails_closed() {
         command.output
     );
     let output = command.output.as_deref().expect("verification output");
+    let expected_cpu = expected_clamped_limit!(libc::RLIMIT_CPU, 30 * 60);
+    let expected_as = expected_clamped_limit!(libc::RLIMIT_AS, 64 * 1024 * 1024 * 1024);
     assert!(output.contains("ads-review-snapshot-"));
-    assert!(output.contains("1800"));
-    assert!(output.contains("68719476736"));
+    assert!(output.contains(&expected_cpu.to_string()));
+    assert!(output.contains(&expected_as.to_string()));
     assert!(!inspection.has_unavailable_verification());
 }
 
@@ -705,9 +724,21 @@ async fn verification_resolves_gitignored_node_modules_and_venv_bins_against_com
         );
     }
 
-    // If Node.js is installed on the test host, confirm WebAssembly memory instantiation succeeds
-    // under the configured prlimit address-space ceiling (regression test for Vite/Vitest Wasm OOM).
-    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    // If Node.js is installed and the inherited hard RLIMIT_AS permits at least 16 GiB (i.e. not
+    // nested inside a stricter 4 GiB parent sandbox), confirm WebAssembly memory instantiation
+    // succeeds under the configured prlimit ceiling (regression test for Vite/Vitest Wasm OOM).
+    #[cfg(target_os = "linux")]
+    let wasm_headroom_available =
+        expected_clamped_limit!(libc::RLIMIT_AS, 64 * 1024 * 1024 * 1024)
+            >= 16 * 1024 * 1024 * 1024;
+    #[cfg(not(target_os = "linux"))]
+    let wasm_headroom_available = true;
+    if wasm_headroom_available
+        && Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
         let wasm = inspection
             .execute(&call(
                 "run_verification",
