@@ -978,8 +978,9 @@ async fn voice_concurrent_stage_saves_unsupported_wire_api_and_invalid_urls_fail
                 .map(|r| r.expect("row"))
                 .collect()
         };
+        let mut updated_cred_rows = 0usize;
         for (key, value) in rows {
-            if key.ends_with(&format!("::{corr_provider_id}")) {
+            if key.ends_with(&format!("\0profile:{corr_provider_id}")) {
                 let mut envelope: Value = serde_json::from_str(&value).expect("envelope");
                 envelope["baseUrl"] = json!("not-a-valid-url");
                 conn.execute(
@@ -987,8 +988,13 @@ async fn voice_concurrent_stage_saves_unsupported_wire_api_and_invalid_urls_fail
                     rusqlite::params![envelope.to_string(), key],
                 )
                 .expect("corrupt cred url");
+                updated_cred_rows += 1;
             }
         }
+        assert_eq!(
+            updated_cred_rows, 1,
+            "must mutate the exact correction credential row"
+        );
     }
     let (status, after_corrupt_url, _) =
         send_json(&app.router, "GET", "/api/voice/settings", &cookie, None).await;
@@ -1000,4 +1006,169 @@ async fn voice_concurrent_stage_saves_unsupported_wire_api_and_invalid_urls_fail
     );
 
     server.abort();
+}
+
+#[tokio::test]
+async fn failed_legacy_v1_migration_rolls_back_partial_writes_on_get_and_reset() {
+    let app = test_app();
+    let cookie = login(&app.router).await;
+    let (_, me, _) = send_json(&app.router, "GET", "/api/auth/me", &cookie, None).await;
+    let owner_id = me["id"].as_str().expect("owner id").to_string();
+
+    // Seed an existing provider + DISABLED model in the catalog so stage 2 (correction)
+    // fails `save_model_service_in_tx` AFTER stage 1 (transcription) inserts a legacy provider/model.
+    let (status, corr_provider, _) = send_json(
+        &app.router,
+        "POST",
+        "/api/model-providers",
+        &cookie,
+        Some(json!({
+            "name": "ExistingCorr",
+            "baseUrl": "https://api.corr.invalid/v1",
+            "apiKey": "corr-key",
+            "wireApi": "chat",
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{corr_provider}");
+    let corr_provider_id = corr_provider["id"]
+        .as_str()
+        .expect("provider id")
+        .to_string();
+
+    let (status, disabled_model, _) = send_json(
+        &app.router,
+        "POST",
+        "/api/model-configs",
+        &cookie,
+        Some(json!({
+            "modelId": "disabled-corr-model",
+            "displayName": "Disabled Corr",
+            "provider": "ExistingCorr",
+            "providerId": corr_provider_id,
+            "isEnabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{disabled_model}");
+
+    let asr_profile = uuid::Uuid::new_v4().to_string();
+    let legacy_v1 = json!({
+        "config": {
+            "enabled": true,
+            "transcription": {
+                "provider": "groq",
+                "providerId": null,
+                "baseUrl": "https://api.groq.com/openai/v1",
+                "model": "whisper-large-v3",
+                "language": "zh",
+                "prompt": "",
+                "timeoutMs": 90_000
+            },
+            "correction": {
+                "enabled": true,
+                "provider": "ExistingCorr",
+                "providerId": corr_provider_id,
+                "baseUrl": "https://api.corr.invalid/v1",
+                "model": "disabled-corr-model",
+                "systemPrompt": "Fix typos.",
+                "reasoningEffort": "high",
+                "timeoutMs": 15_000
+            },
+            "totalTimeoutMs": 105_000
+        },
+        "credentialProfile": asr_profile,
+        "correctionCredentialProfile": null
+    });
+    {
+        let conn = app.db.connect().expect("conn");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at)
+             VALUES ('voice_settings', ?1, ?2, 1)",
+            rusqlite::params![owner_id, legacy_v1.to_string()],
+        )
+        .expect("insert partially failing v1 record");
+    }
+
+    // 1. GET /api/voice/settings must report `recoveryRequired: true` AND roll back stage 1's
+    //    `voice-legacy-*` provider/model/service inserts completely.
+    let (status, body, _) =
+        send_json(&app.router, "GET", "/api/voice/settings", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["recoveryRequired"], json!(true));
+    assert_eq!(
+        body["config"]["transcription"]["provider"],
+        json!("unconfigured")
+    );
+    {
+        let conn = app.db.connect().expect("conn");
+        let legacy_providers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_providers WHERE id LIKE 'voice-legacy-%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count legacy providers");
+        let transcription_members: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_service_members WHERE service = 'transcription'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count transcription members");
+        assert_eq!(
+            legacy_providers, 0,
+            "GET rollback must leave no orphaned legacy providers"
+        );
+        assert_eq!(
+            transcription_members, 0,
+            "GET rollback must leave no orphaned transcription service members"
+        );
+    }
+
+    // 2. PUT /api/voice/settings with `resetOptions: true` must also roll back stage 1 via SAVEPOINT
+    //    before resetting `voice_settings` to clean v2 defaults.
+    let (status, reset_resp, _) = send_json(
+        &app.router,
+        "PUT",
+        "/api/voice/settings",
+        &cookie,
+        Some(json!({
+            "config": {
+                "enabled": false,
+                "transcription": body["config"]["transcription"],
+                "totalTimeoutMs": 135_000
+            },
+            "resetOptions": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reset_resp}");
+    assert!(reset_resp.get("recoveryRequired").is_none());
+    {
+        let conn = app.db.connect().expect("conn");
+        let legacy_providers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_providers WHERE id LIKE 'voice-legacy-%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count legacy providers after reset");
+        let transcription_members: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM model_service_members WHERE service = 'transcription'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count transcription members after reset");
+        assert_eq!(
+            legacy_providers, 0,
+            "resetOptions SAVEPOINT rollback must leave no orphaned legacy providers"
+        );
+        assert_eq!(
+            transcription_members, 0,
+            "resetOptions SAVEPOINT rollback must leave no orphaned transcription members"
+        );
+    }
 }

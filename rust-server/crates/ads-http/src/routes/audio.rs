@@ -799,47 +799,72 @@ fn parse_stored_voice_row(
     Ok(Some(ParsedVoiceRow::Legacy(legacy_record)))
 }
 
+fn map_legacy_migration_error(error: VoiceStoreError) -> VoiceStoreError {
+    match error {
+        VoiceStoreError::Corrupt
+        | VoiceStoreError::Invalid(_)
+        | VoiceStoreError::State(StateError::InvalidInput(_)) => VoiceStoreError::Corrupt,
+        other @ VoiceStoreError::State(_) => other,
+    }
+}
+
 fn migrate_legacy_row_in_tx(
     tx: &Connection,
     owner: &str,
     legacy_record: LegacyV1Record,
 ) -> Result<VoiceRecord, VoiceStoreError> {
-    let mut config =
-        validate_voice_config(legacy_record.config).map_err(|_| VoiceStoreError::Corrupt)?;
-    config.transcription.base_url = normalize_voice_base_url(&config.transcription.base_url)
-        .map_err(|_| VoiceStoreError::Corrupt)?;
-    if !config.correction.base_url.is_empty() {
-        config.correction.base_url = normalize_voice_base_url(&config.correction.base_url)
-            .map_err(|_| VoiceStoreError::Corrupt)?;
+    tx.execute_batch("SAVEPOINT voice_legacy_migrate")?;
+    let outcome = (|| -> Result<VoiceRecord, VoiceStoreError> {
+        let mut config =
+            validate_voice_config(legacy_record.config).map_err(map_legacy_migration_error)?;
+        config.transcription.base_url = normalize_voice_base_url(&config.transcription.base_url)
+            .map_err(map_legacy_migration_error)?;
+        if !config.correction.base_url.is_empty() {
+            config.correction.base_url = normalize_voice_base_url(&config.correction.base_url)
+                .map_err(map_legacy_migration_error)?;
+        }
+
+        import_legacy_stage(
+            tx,
+            TRANSCRIPTION_SERVICE,
+            &config.transcription.provider,
+            config.transcription.provider_id.as_deref(),
+            &config.transcription.base_url,
+            &config.transcription.model,
+            legacy_record.credential_profile.as_deref(),
+        )
+        .map_err(map_legacy_migration_error)?;
+        import_legacy_stage(
+            tx,
+            CORRECTION_SERVICE,
+            &config.correction.provider,
+            config.correction.provider_id.as_deref(),
+            &config.correction.base_url,
+            &config.correction.model,
+            legacy_record.correction_credential_profile.as_deref(),
+        )
+        .map_err(map_legacy_migration_error)?;
+        persist_voice_options(tx, owner, &config)?;
+
+        Ok(VoiceRecord {
+            config: with_service_models(tx, config)?,
+            credential_profile: None,
+            correction_credential_profile: None,
+        })
+    })();
+
+    match outcome {
+        Ok(record) => {
+            tx.execute_batch("RELEASE SAVEPOINT voice_legacy_migrate")?;
+            Ok(record)
+        }
+        Err(error) => {
+            let _ = tx.execute_batch(
+                "ROLLBACK TO SAVEPOINT voice_legacy_migrate; RELEASE SAVEPOINT voice_legacy_migrate;",
+            );
+            Err(error)
+        }
     }
-
-    import_legacy_stage(
-        tx,
-        TRANSCRIPTION_SERVICE,
-        &config.transcription.provider,
-        config.transcription.provider_id.as_deref(),
-        &config.transcription.base_url,
-        &config.transcription.model,
-        legacy_record.credential_profile.as_deref(),
-    )
-    .map_err(|_| VoiceStoreError::Corrupt)?;
-    import_legacy_stage(
-        tx,
-        CORRECTION_SERVICE,
-        &config.correction.provider,
-        config.correction.provider_id.as_deref(),
-        &config.correction.base_url,
-        &config.correction.model,
-        legacy_record.correction_credential_profile.as_deref(),
-    )
-    .map_err(|_| VoiceStoreError::Corrupt)?;
-    persist_voice_options(tx, owner, &config)?;
-
-    Ok(VoiceRecord {
-        config: with_service_models(tx, config)?,
-        credential_profile: None,
-        correction_credential_profile: None,
-    })
 }
 
 fn read_record_in_tx(tx: &Connection, owner: &str) -> Result<Option<VoiceRecord>, VoiceStoreError> {
@@ -1004,13 +1029,21 @@ fn load_voice_settings_response(
 
     // Run legacy v1 -> v2 migration atomically inside a single IMMEDIATE transaction.
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let response = match read_record_in_tx(&tx, owner) {
-        Ok(record) => build_voice_settings_response(&tx, cred_store, owner, record.as_ref())?,
-        Err(VoiceStoreError::Corrupt) => corrupt_settings_response(&tx)?,
-        Err(other) => return Err(other),
-    };
-    tx.commit()?;
-    Ok(response)
+    match read_record_in_tx(&tx, owner) {
+        Ok(record) => {
+            let response = build_voice_settings_response(&tx, cred_store, owner, record.as_ref())?;
+            tx.commit()?;
+            Ok(response)
+        }
+        Err(VoiceStoreError::Corrupt) => {
+            tx.rollback()?;
+            corrupt_settings_response(connection)
+        }
+        Err(other) => {
+            let _ = tx.rollback();
+            Err(other)
+        }
+    }
 }
 
 fn record_for_save(
