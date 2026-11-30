@@ -21,7 +21,7 @@ use ads_runtime::scheduler::{ScheduleExecutor, SchedulerExecutionInput, Schedule
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueRunner, PromptRunContext};
 use ads_state::{
     HistoryStore, SaveRoleProfile, StateDb, StoredSchedule, WEB_ACOPILOT_NAMESPACE,
-    WEB_ACTIONS_NAMESPACE, get_default_role_profile, save_role_profile,
+    get_default_role_profile, save_role_profile,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -964,41 +964,6 @@ async fn acp_prompt_runner_lifecycle_cancel_timeout_isolation_and_images() {
             .find(|e| e["type"] == "result")
             .and_then(|e| e["output"].as_str()),
         Some("ALLOWED:opt-allow-once")
-    );
-
-    let mut perm_actions_payload = Map::new();
-    perm_actions_payload.insert("text".to_string(), json!("need_permission"));
-    let evs_perm_r = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let evs_perm_r_h = Arc::clone(&evs_perm_r);
-    let perm_r_turn = build_lane_turn(
-        4,
-        "cm-perm-deny",
-        "user-1::proj-1::main",
-        "user-1::proj-1::main",
-        WEB_ACTIONS_NAMESPACE,
-        &workspace_str,
-        perm_actions_payload,
-    );
-    assert!(
-        runner
-            .run_lane_turn(
-                perm_r_turn,
-                PromptRunContext::new(Arc::new(move |ev| {
-                    evs_perm_r_h.lock().expect("evs").push(ev);
-                })),
-            )
-            .await
-            .expect("perm deny")
-            .ok
-    );
-    assert_eq!(
-        evs_perm_r
-            .lock()
-            .expect("evs")
-            .iter()
-            .find(|e| e["type"] == "result")
-            .and_then(|e| e["output"].as_str()),
-        Some("DENIED:opt-reject-once")
     );
 
     // 4. `abort_lane_turn` when server returns StopReason::Cancelled must fail, skip `result`, and record error status.

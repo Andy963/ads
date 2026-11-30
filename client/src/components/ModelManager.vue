@@ -15,7 +15,6 @@ import {
 import { clearPendingAgyLoginView, hasPendingAgyLoginView } from "../lib/agyPendingLogin";
 import AntigravityAccountsPanel from "./AntigravityAccountsPanel.vue";
 import ModelServicePicker from "./ModelServicePicker.vue";
-import ReviewerModelSettings from "./ReviewerModelSettings.vue";
 import VoiceSettings from "./VoiceSettings.vue";
 import WebPushSettings from "./WebPushSettings.vue";
 import SettingsSheet from "./SettingsSheet.vue";
@@ -32,7 +31,6 @@ const sections = [
   { id: "providers", label: "Providers", title: "Providers", icon: "M4 7h16M4 17h16M7 4v6m10 4v6" },
   { id: "runtimes", label: "Runtimes", title: "Runtimes", icon: "M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83" },
   { id: "conversation", label: "Chat", title: "Conversation", icon: "M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-1 1v-9.5A8.5 8.5 0 0 1 11.5 3h1a8.5 8.5 0 0 1 8.5 8.5Z" },
-  { id: "reviewer", label: "Reviewer", title: "Reviewer", icon: "M9 12l2 2 4-4m6 2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" },
   { id: "transcription", label: "Speech", title: "Transcription", icon: "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8" },
   { id: "correction", label: "Correction", title: "Correction", icon: "m4 13 5 5L20 6M4 5h6M4 9h3" },
 ];
@@ -366,7 +364,6 @@ onBeforeUnmount(() => {
         </div>
         <AntigravityAccountsPanel v-else-if="section === 'runtimes'" :api="api" :active-agent-id="props.agent" @changed="emit('changed')" />
         <ModelServicePicker v-else-if="section === 'conversation'" :api="api" service="conversation" @changed="emit('changed')" />
-        <ReviewerModelSettings v-else-if="section === 'reviewer'" :api="api" @changed="emit('changed')" />
         <VoiceSettings v-else :key="section" :api="api" :section="section === 'correction' ? 'correction' : 'transcription'" @changed="emit('changed')" />
       </div>
     </template>
@@ -423,7 +420,7 @@ onBeforeUnmount(() => {
       </div>
     </SettingsSheet>
     <SettingsSheet v-if="deleteTarget" title="Delete?" action-label="Delete" destructive :busy="busy" test-id="settings-delete-confirm" @close="deleteTarget = null; error = ''" @submit="confirmDelete">
-      <div class="settingsBlock"><p>Delete {{ deleteTarget.name }}?</p><p class="settingsNote">{{ deleteTarget.kind === 'model' ? 'This also removes it from enabled services. If it is a default, another enabled model becomes the default; an empty service has none. Reviewer settings using it follow the remaining conversation default. This cannot be undone.' : 'This also deletes all models associated with this provider and removes them from enabled services. If any was a default, another enabled model becomes the default; an empty service has none. Reviewer settings using them follow the remaining conversation default. This cannot be undone.' }}</p><p v-if="error" class="settingsFeedback" role="alert">{{ error }}</p></div>
+      <div class="settingsBlock"><p>Delete {{ deleteTarget.name }}?</p><p class="settingsNote">{{ deleteTarget.kind === 'model' ? 'This also removes it from enabled services. If it is a default, another enabled model becomes the default; an empty service has none. This cannot be undone.' : 'This also deletes all models associated with this provider and removes them from enabled services. If any was a default, another enabled model becomes the default; an empty service has none. This cannot be undone.' }}</p><p v-if="error" class="settingsFeedback" role="alert">{{ error }}</p></div>
     </SettingsSheet>
   </section>
 </template>

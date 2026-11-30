@@ -3,7 +3,6 @@ import { nextTick } from "vue";
 import { config, flushPromises, mount } from "@vue/test-utils";
 import ModelManager from "../components/ModelManager.vue";
 import ModelServicePicker from "../components/ModelServicePicker.vue";
-import ReviewerModelSettings from "../components/ReviewerModelSettings.vue";
 import {
   DEFAULT_MODEL_CONTEXT_WINDOW,
   DEFAULT_MODEL_OUTPUT_TOKENS,
@@ -567,140 +566,22 @@ describe("service selection", () => {
   });
 });
 
-describe("reviewer model settings", () => {
-  it("removes the Role instructions tab from Settings and renders Reviewer under Models", async () => {
+describe("settings tabs without role instructions or reviewer settings", () => {
+  it("exposes only Models and Notifications tabs and removes Role instructions and Reviewer sections", async () => {
     const { api } = fixture();
     const wrapper = mount(ModelManager, { props: { api: api as any }, global: { stubs: { teleport: true } } });
     await flushPromises();
     expect(wrapper.find('[data-testid="settings-tab-roles"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="reviewer-settings-tab"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="settings-tab-models"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="settings-tab-notifications"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="reviewer-settings-tab"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.find('[data-testid="reviewer-model-settings"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="lane-prompt-editor"]').exists()).toBe(false);
-    wrapper.unmount();
-  });
-
-  it("loads Reviewer profile, enabled conversation models, and runtimes without role instruction editors", async () => {
-    const { api } = fixture();
-    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
-    await flushPromises();
-    expect(api.get.mock.calls.map(([url]) => url).sort()).toEqual(["/api/models", "/api/role-profiles", "/api/runtimes"]);
-    expect(wrapper.find('[data-testid="lane-prompt-editor"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
-    expect(wrapper.get('[data-testid="reviewer-model-m1"]').text()).toContain("Provider One");
-    expect(wrapper.get('[data-testid="reviewer-model-m2"]').text()).toContain("Provider Two");
-    wrapper.unmount();
-  });
-
-  it("saves Reviewer model and reasoning effort automatically without sending system_prompt", async () => {
-    const { api } = fixture();
-    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
-    await flushPromises();
-    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
-    await wrapper.get('[data-testid="reviewer-model-m1"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/reviewer", { model_id: "m1" });
-    await wrapper.get('[data-testid="reviewer-effort-select"]').trigger("click");
-    await wrapper.get('[data-testid="reviewer-effort-medium"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/reviewer", { reasoning_effort: "medium" });
-    expect(api.put).toHaveBeenCalledTimes(2);
-    expect(api.post).not.toHaveBeenCalled();
-    wrapper.unmount();
-  });
-
-  it("persists a legacy name as a catalog ID even when reselecting the displayed model", async () => {
-    const { api, profiles, models } = fixture();
-    models[1].modelId = "legacy-upstream";
-    profiles[1].model_id = "legacy-upstream";
-    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
-    await flushPromises();
-    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
-    expect(wrapper.get('[data-testid="reviewer-model-m2"]').attributes("aria-pressed")).toBe("true");
-    await wrapper.get('[data-testid="reviewer-model-m2"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenCalledExactlyOnceWith("/api/role-profiles/reviewer", { model_id: "m2" });
-    expect(profiles[1].model_id).toBe("m2");
-    expect(wrapper.find('[data-testid="reviewer-selection-sheet"]').exists()).toBe(false);
-    wrapper.unmount();
-  });
-
-  it("retains the previous Reviewer model on failure and retries without duplication", async () => {
-    const { api } = fixture();
-    api.put.mockRejectedValueOnce(new Error("Model unavailable"));
-    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
-    await flushPromises();
-    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
-    await wrapper.get('[data-testid="reviewer-model-m2"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.get('[data-testid="reviewer-selection-sheet"]').text()).toContain("Model unavailable");
-    expect(wrapper.get('[data-testid="reviewer-model-m1"]').attributes("aria-pressed")).toBe("true");
-    await wrapper.get('[data-testid="reviewer-model-m2"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenCalledTimes(2);
-    expect(wrapper.find('[data-testid="reviewer-selection-sheet"]').exists()).toBe(false);
-    wrapper.unmount();
-  });
-
-  it("filters Reviewer models by selected runtime and sends agent_id when runtimes are available", async () => {
-    const { api, models, profiles } = fixture();
-    models.push({
-      id: "agy:gemini-4-neon",
-      modelId: "gemini-4-neon",
-      displayName: "Gemini 4 Neon",
-      provider: "antigravity",
-      providerId: null,
-      isEnabled: true,
-      isDefault: false,
-      configJson: { runtime: "agy", allowedAgents: ["agy", "agy:acct-1"], reasoningEfforts: ["medium", "high"] },
-    });
-    profiles[1].agent_id = "native";
-    api.get.mockImplementation(async (url: string) => {
-      if (url === "/api/role-profiles") return structuredClone(profiles);
-      if (url === "/api/models") return structuredClone(models);
-      if (url === "/api/runtimes") {
-        return {
-          activeAgentId: "native",
-          agents: [
-            { id: "native", name: "Native", kind: "native", ready: true },
-            { id: "agy:acct-1", name: "Work", kind: "agy", ready: true, accountEmail: "work@example.com" },
-          ],
-        };
-      }
-      return [];
-    });
-    api.put.mockImplementation(async (url: string, body: Record<string, unknown>) => {
-      const target = profiles.find((profile) => url === `/api/role-profiles/${profile.id}`);
-      if (!target) throw new Error(`unexpected put ${url}`);
-      Object.assign(target, body);
-      if (body.agent_id === "agy:acct-1" && body.model_id === undefined) {
-        target.model_id = "agy:gemini-4-neon";
-      }
-      return structuredClone(target);
-    });
-
-    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
-    await flushPromises();
-
-    // Native runtime hides Antigravity-only model.
-    expect(wrapper.get('[data-testid="reviewer-runtime-select"]').text()).toContain("Native");
-    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
-    expect(wrapper.find('[data-testid="reviewer-model-m1"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="reviewer-model-agy:gemini-4-neon"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="reviewer-model-m1"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/reviewer", { model_id: "m1", agent_id: "native" });
-
-    // Switching Reviewer runtime to `agy:acct-1` filters models to Antigravity and saves `agent_id`.
-    await wrapper.get('[data-testid="reviewer-runtime-select"]').trigger("click");
-    await wrapper.get('[data-testid="reviewer-runtime-agy:acct-1"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/reviewer", { agent_id: "agy:acct-1" });
-    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
-    expect(wrapper.find('[data-testid="reviewer-model-m1"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="reviewer-model-agy:gemini-4-neon"]').exists()).toBe(true);
+    expect(wrapper.findAll(".settingsDestinations button").map((button) => button.text().trim())).toEqual([
+      "Providers",
+      "Runtimes",
+      "Chat",
+      "Speech",
+      "Correction",
+    ]);
     wrapper.unmount();
   });
 });

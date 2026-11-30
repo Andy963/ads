@@ -1,4 +1,3 @@
-mod actions;
 mod attachments;
 mod audio;
 mod auth;
@@ -7,7 +6,6 @@ mod notes;
 mod projects;
 mod providers;
 pub mod pull_requests;
-mod role_profiles;
 mod runtimes;
 mod schedules;
 mod web_push;
@@ -231,11 +229,6 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
             "/api/models/upstream/discover",
             post(providers::discover_upstream),
         )
-        .route("/api/role-profiles", get(role_profiles::list))
-        .route(
-            "/api/role-profiles/{profile_id}",
-            put(role_profiles::update),
-        )
         .route("/api/runtimes", get(runtimes::list_runtimes))
         .route("/api/runtimes/refresh", post(runtimes::refresh_runtimes))
         .route(
@@ -293,10 +286,6 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
             get(audio::get_settings).put(audio::save_settings),
         )
         .route("/api/voice/correction", put(audio::save_correction))
-        .route("/api/actions/jobs", get(actions::retired_jobs))
-        .route("/api/actions/dispatch", post(actions::retired_dispatch))
-        .route("/api/actions/queue/start", post(actions::retired_queue))
-        .route("/api/actions/{*rest}", post(actions::retired))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,

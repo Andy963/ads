@@ -1,13 +1,11 @@
 use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::Arc;
 
-use ads_actions::{ReviewerSubagentOptions, review_subagent_tools_factory};
 use ads_auth::{AuthConfig, AuthService, InitAdminOutcome, ResetAdminOutcome};
 use ads_http::{
     CookieSecureMode, NATIVE_AGENT_ID, RouterConfig, RoutingPromptRunner, RuntimeRegistry,
-    RuntimeRegistryConfig, WebSocketConfig, WebSocketHub, WebSocketScheduleNotifier,
-    build_deferred_reviewer_runner, build_router, detect_workspace_root, parse_allowed_origins,
-    resolve_allowed_dirs, resolve_client_dir,
+    RuntimeRegistryConfig, WebSocketConfig, WebSocketHub, WebSocketScheduleNotifier, build_router,
+    detect_workspace_root, parse_allowed_origins, resolve_allowed_dirs, resolve_client_dir,
 };
 use ads_native::{
     ModelResolver, NativePromptRunner, NativePromptRunnerOptions, NativeScheduleCompiler,
@@ -59,21 +57,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let current_dir = std::env::current_dir()?;
     let fallback_allowed_dir = detect_workspace_root(&current_dir);
     let state_dir = resolve_ads_state_dir();
-    let reviewer_registry: Arc<OnceLock<Weak<RuntimeRegistry>>> = Arc::new(OnceLock::new());
-    let reviewer_runner =
-        build_deferred_reviewer_runner(state_db.clone(), Arc::clone(&reviewer_registry));
     let model_resolver = ModelResolver::new(state_db.clone());
     let mut native_options =
         NativePromptRunnerOptions::new(state_db.clone(), model_resolver.clone());
     native_options.agent_id = NATIVE_AGENT_ID.to_string();
-    let action_tools_factory = review_subagent_tools_factory(
-        state_db.clone(),
-        ReviewerSubagentOptions {
-            reviewer: Some(reviewer_runner),
-            ..ReviewerSubagentOptions::default()
-        },
-    );
-    native_options.action_tools_factory = Some(Arc::clone(&action_tools_factory));
     let native_runner = Arc::new(NativePromptRunner::new(native_options));
 
     let mut registry_config = RuntimeRegistryConfig::new(
@@ -83,9 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     registry_config.native_runner = Some(native_runner.clone());
     registry_config.native_scheduler = Some(native_runner);
-    registry_config.action_tools_factory = Some(action_tools_factory);
     let runtime_registry = RuntimeRegistry::new(registry_config);
-    let _ = reviewer_registry.set(Arc::downgrade(&runtime_registry));
     runtime_registry.attach_ws_hub(Arc::clone(&websocket_hub));
     let startup_probe = runtime_registry.spawn_startup_probe();
 

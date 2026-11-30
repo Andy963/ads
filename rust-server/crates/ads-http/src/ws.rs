@@ -12,10 +12,9 @@ use ads_state::{
     AppendSyncEvent, CancelPromptInput, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
     DEFAULT_HISTORY_MAX_TEXT_LENGTH, EnqueuePromptInput, HistoryStore, PromptQueueCancelReason,
     PromptQueueEntry, PromptQueueLane, PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS,
-    ROLE_ACOPILOT, ROLE_REVIEWER, ReconcilePromptIdentitiesInput, StateDb, StateError,
-    SyncEventStore, UpdateWebProject, WEB_ACTIONS_NAMESPACE, bump_lane_generation,
-    get_default_role_profile, get_lane_generation, get_web_project, history_client_message_id,
-    initialize_model_services, lane_history_keys, logical_history_key, resolve_conversation_model,
+    ReconcilePromptIdentitiesInput, StateDb, StateError, SyncEventStore, UpdateWebProject,
+    bump_lane_generation, get_lane_generation, get_web_project, history_client_message_id,
+    initialize_model_services, lane_history_keys, resolve_conversation_model,
     update_web_project,
 };
 use axum::body::Bytes;
@@ -226,10 +225,6 @@ enum ControlEvent {
     SwitchChat {
         chat_session_id: String,
         generation: i64,
-    },
-    SyncActiveAgent {
-        active_agent_id: String,
-        frame: Value,
     },
     Frame(Value),
 }
@@ -455,14 +450,6 @@ impl WebSocketHub {
     }
 
     pub fn broadcast_agents(&self, frame: &Value) -> usize {
-        self.broadcast_agents_with_actions_sync(frame, None)
-    }
-
-    pub fn broadcast_agents_with_actions_sync(
-        &self,
-        default_frame: &Value,
-        actions_sync: Option<(&str, &Value)>,
-    ) -> usize {
         let targets = {
             let connections = self
                 .connections
@@ -471,58 +458,13 @@ impl WebSocketHub {
             connections
                 .values()
                 .map(|connection| {
-                    let event = if !is_acopilot_chat_session(&connection.chat_session_id)
-                        && let Some((active_agent_id, sync_frame)) = actions_sync
-                    {
-                        ControlEvent::SyncActiveAgent {
-                            active_agent_id: active_agent_id.to_string(),
-                            frame: sync_frame.clone(),
-                        }
-                    } else {
-                        ControlEvent::Frame(default_frame.clone())
-                    };
                     (
                         OutboundTarget {
                             lane_index: connection.lane_index,
                             sender: connection.sender.clone(),
                             overflow_notify: connection.overflow_notify.clone(),
                         },
-                        event,
-                    )
-                })
-                .collect()
-        };
-        self.dispatch_targets(targets)
-    }
-
-    pub fn broadcast_actions_reviewer_config(
-        &self,
-        active_agent_id: &str,
-        frame: &Value,
-        exclude_connection_id: Option<u64>,
-    ) -> usize {
-        let targets = {
-            let connections = self
-                .connections
-                .lock()
-                .expect("websocket connection registry lock");
-            connections
-                .iter()
-                .filter(|(connection_id, connection)| {
-                    !is_acopilot_chat_session(&connection.chat_session_id)
-                        && exclude_connection_id != Some(**connection_id)
-                })
-                .map(|(_, connection)| {
-                    (
-                        OutboundTarget {
-                            lane_index: connection.lane_index,
-                            sender: connection.sender.clone(),
-                            overflow_notify: connection.overflow_notify.clone(),
-                        },
-                        ControlEvent::SyncActiveAgent {
-                            active_agent_id: active_agent_id.to_string(),
-                            frame: frame.clone(),
-                        },
+                        ControlEvent::Frame(frame.clone()),
                     )
                 })
                 .collect()
@@ -1496,19 +1438,6 @@ async fn serve(
                         }
                         lane_socket.rebind(&connection.lane.chat_session_id);
                     }
-                    ControlEvent::SyncActiveAgent {
-                        active_agent_id,
-                        frame,
-                    } => {
-                        if !active_agent_id.trim().is_empty() {
-                            connection.active_agent_id = active_agent_id;
-                        }
-                        let mut lane_socket =
-                            LaneSocket::new(&mut socket, meta, Some(overflow_rx.clone()));
-                        if !send_json(&mut lane_socket, frame).await {
-                            break;
-                        }
-                    }
                     ControlEvent::Frame(frame) => {
                         let mut lane_socket =
                             LaneSocket::new(&mut socket, meta, Some(overflow_rx.clone()));
@@ -1572,8 +1501,7 @@ fn load_bootstrap_for_lane(
     initialize_model_services(connection)?;
     let (effective_model, effective_model_reasoning_effort) =
         effective_model_for_lane(connection, registry, &lane.namespace, &lane.logical_history_key);
-    let authoritative = lane.namespace == WEB_ACTIONS_NAMESPACE
-        && (effective_model.is_some() || effective_model_reasoning_effort.is_some());
+    let authoritative = false;
     let history_store = HistoryStore::new(
         &lane.namespace,
         history_config.max_entries_per_session,
@@ -2118,7 +2046,10 @@ fn persist_terminal_subagent_history(db: &ads_state::StateDb, turn: &LaneTurn, f
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !matches!(status, "pass" | "reject" | "incomplete" | "failed" | "cancelled") {
+    if !matches!(
+        status,
+        "completed" | "failed" | "cancelled" | "pass" | "reject" | "incomplete"
+    ) {
         return;
     }
     let Some(subagent_id) = subagent
@@ -2161,109 +2092,6 @@ fn persist_terminal_subagent_history(db: &ads_state::StateDb, turn: &LaneTurn, f
             kind: Some(kind),
         },
     );
-}
-
-pub struct ActionsLaneMessage<'a> {
-    pub auth_user_id: &'a str,
-    pub project_id: &'a str,
-    pub chat_session_id: &'a str,
-    pub lane_generation: i64,
-    pub job_id: &'a str,
-    pub role: &'a str,
-    pub text: &'a str,
-    pub kind: &'a str,
-}
-
-pub fn publish_actions_lane_message(
-    db: &StateDb,
-    hub: &WebSocketHub,
-    message: &ActionsLaneMessage<'_>,
-) -> Result<(), String> {
-    let auth_user_id = message.auth_user_id.trim();
-    let project_id = message.project_id.trim();
-    let chat_session_id = message.chat_session_id.trim();
-    let job_id = message.job_id.trim();
-    let kind = message.kind.trim();
-    if auth_user_id.is_empty()
-        || project_id.is_empty()
-        || chat_session_id.is_empty()
-        || job_id.is_empty()
-        || kind.is_empty()
-        || message.lane_generation < 1
-    {
-        return Err("refusing unscoped Actions lane message".to_string());
-    }
-    let mut connection = db.connect().map_err(|error| error.to_string())?;
-    let logical_key = logical_history_key(auth_user_id, project_id, chat_session_id);
-    let now = ads_contract::time::now_unix_millis();
-    let current_generation =
-        get_lane_generation(&mut connection, ACTIONS_NAMESPACE, &logical_key, now)
-            .map_err(|error| error.to_string())?;
-    if current_generation != message.lane_generation {
-        return Err(format!(
-            "refusing stale Actions lane message generation={} current={current_generation}",
-            message.lane_generation
-        ));
-    }
-    let history_key = history_key_for_generation(&logical_key, message.lane_generation);
-    let role = message.role.trim();
-    let history_config = HistoryConfig::from_env();
-    HistoryStore::new(
-        ACTIONS_NAMESPACE,
-        history_config.max_entries_per_session,
-        history_config.max_text_length,
-    )
-    .add(
-        &connection,
-        &history_key,
-        HistoryEntry {
-            role: role.to_string(),
-            text: message.text.to_string(),
-            ts: now,
-            kind: Some(kind.to_string()),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    let event_id = format!("{job_id}:{kind}:{now}");
-    let payload = json!({
-        "type": "message",
-        "role": role,
-        "text": message.text,
-        "jobId": job_id,
-        "kind": kind,
-        "id": event_id,
-        "eventId": event_id,
-        "ts": now,
-    });
-    let seq = SyncEventStore::default()
-        .append(
-            &mut connection,
-            AppendSyncEvent {
-                namespace: ACTIONS_NAMESPACE,
-                lane_key: &history_key,
-                event_type: "message",
-                event_id: Some(&event_id),
-                revision: None,
-                payload: &payload,
-                ts: Some(now),
-                run_id: None,
-            },
-        )
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "failed to persist Actions lane message".to_string())?;
-    let mut framed = payload;
-    if let Some(record) = framed.as_object_mut() {
-        record.insert("seq".to_string(), json!(seq));
-    }
-    hub.broadcast_lane_frame(
-        auth_user_id,
-        project_id,
-        chat_session_id,
-        &logical_key,
-        message.lane_generation,
-        &framed,
-    );
-    Ok(())
 }
 
 fn prompt_queue_cancelled_payload(
@@ -2512,31 +2340,6 @@ fn build_agents(state: &AppState, active_agent_id: &str) -> Value {
         "agents": [{ "id": "codex", "name": "Codex", "ready": true }],
         "threadId": null,
     })
-}
-
-pub(crate) fn build_actions_reviewer_sync_frame(
-    state: &AppState,
-    active_agent_id: &str,
-    effective_model: Option<&str>,
-    effective_effort: Option<&str>,
-) -> Value {
-    let mut frame = build_agents(state, active_agent_id);
-    if let Some(object) = frame.as_object_mut() {
-        if let Some(model) = effective_model
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            object.insert("effectiveModel".to_string(), json!(model));
-        }
-        if let Some(effort) = effective_effort
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            object.insert("effectiveModelReasoningEffort".to_string(), json!(effort));
-        }
-        object.insert("authoritative".to_string(), json!(true));
-    }
-    frame
 }
 
 struct ConnectionContext<'a> {
@@ -3117,41 +2920,6 @@ async fn handle_prompt_message(
                 &effective_agent_id,
             )
             .await;
-            if connection.lane.namespace == WEB_ACTIONS_NAMESPACE {
-                let prompt_model = queue_payload
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let prompt_effort = queue_payload
-                    .get("model_reasoning_effort")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let registry_for_sync = Arc::clone(registry);
-                let agent_for_sync = effective_agent_id.clone();
-                if let Ok(Ok((saved, _))) = tokio::task::spawn_blocking(move || {
-                    registry_for_sync.sync_reviewer_profile_selection(
-                        &agent_for_sync,
-                        prompt_model.as_deref(),
-                        prompt_effort.as_deref(),
-                        false,
-                    )
-                })
-                .await
-                {
-                    let sync_frame = build_actions_reviewer_sync_frame(
-                        connection.state,
-                        &effective_agent_id,
-                        (!saved.model_id.trim().is_empty()).then_some(saved.model_id.as_str()),
-                        (!saved.reasoning_effort.trim().is_empty())
-                            .then_some(saved.reasoning_effort.as_str()),
-                    );
-                    connection.state.ws.broadcast_actions_reviewer_config(
-                        &effective_agent_id,
-                        &sync_frame,
-                        Some(connection.connection_id),
-                    );
-                }
-            }
         }
         queue_payload.insert("agentId".to_string(), json!(effective_agent_id));
     }
@@ -3217,24 +2985,6 @@ async fn handle_set_agent(
             .to_string(),
         _ => String::new(),
     };
-    let requested_model = payload
-        .and_then(Value::as_object)
-        .and_then(|map| map.get("model").or_else(|| map.get("modelId")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let requested_effort = payload
-        .and_then(Value::as_object)
-        .and_then(|map| {
-            map.get("model_reasoning_effort")
-                .or_else(|| map.get("modelReasoningEffort"))
-                .or_else(|| map.get("reasoning_effort"))
-        })
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
     if requested.is_empty() {
         if !send_json(
             socket,
@@ -3265,42 +3015,6 @@ async fn handle_set_agent(
         }
         connection.active_agent_id = requested.clone();
         save_lane_agent_async(registry, &connection.lane.logical_history_key, &requested).await;
-        if connection.lane.namespace == WEB_ACTIONS_NAMESPACE {
-            let registry_for_sync = Arc::clone(registry);
-            let agent_for_sync = requested.clone();
-            let synced = tokio::task::spawn_blocking(move || {
-                registry_for_sync.sync_reviewer_profile_selection(
-                    &agent_for_sync,
-                    requested_model.as_deref(),
-                    requested_effort.as_deref(),
-                    false,
-                )
-            })
-            .await;
-            match synced {
-                Ok(Ok((saved, _))) => {
-                    let sync_frame = build_actions_reviewer_sync_frame(
-                        connection.state,
-                        &connection.active_agent_id,
-                        (!saved.model_id.trim().is_empty()).then_some(saved.model_id.as_str()),
-                        (!saved.reasoning_effort.trim().is_empty())
-                            .then_some(saved.reasoning_effort.as_str()),
-                    );
-                    connection.state.ws.broadcast_actions_reviewer_config(
-                        &connection.active_agent_id,
-                        &sync_frame,
-                        Some(connection.connection_id),
-                    );
-                    return send_json(socket, sync_frame).await;
-                }
-                Ok(Err(error)) => {
-                    eprintln!("[ads-ws] failed to sync reviewer role profile on set_agent: {error}")
-                }
-                Err(error) => {
-                    eprintln!("[ads-ws] reviewer role profile sync worker failed: {error}")
-                }
-            }
-        }
         return send_json(
             socket,
             build_agents(connection.state, &connection.active_agent_id),
@@ -3386,87 +3100,8 @@ async fn handle_model_override(
         .await;
     }
 
-    let is_actions_lane = connection.lane.namespace == WEB_ACTIONS_NAMESPACE;
     if let Some(registry) = connection.state.runtime_registry.as_ref() {
         registry.ensure_probed().await;
-    }
-    if is_actions_lane
-        && let Some(registry) = connection.state.runtime_registry.as_ref()
-    {
-        let registry_for_sync = Arc::clone(registry);
-        let agent_id = connection.active_agent_id.clone();
-        let model_for_sync = requested_model.clone();
-        let effort_for_sync = requested_effort.clone();
-        let synced = tokio::task::spawn_blocking(move || {
-            registry_for_sync.sync_reviewer_profile_selection(
-                &agent_id,
-                Some(&model_for_sync),
-                effort_for_sync.as_deref(),
-                true,
-            )
-        })
-        .await;
-        match synced {
-            Ok(Ok((saved, display_name))) => {
-                let label = display_name.unwrap_or_else(|| saved.model_id.clone());
-                let sync_frame = build_actions_reviewer_sync_frame(
-                    connection.state,
-                    &connection.active_agent_id,
-                    Some(&saved.model_id),
-                    Some(&saved.reasoning_effort),
-                );
-                connection.state.ws.broadcast_actions_reviewer_config(
-                    &connection.active_agent_id,
-                    &sync_frame,
-                    Some(connection.connection_id),
-                );
-                let mut frame = Map::new();
-                frame.insert("type".to_string(), json!("result"));
-                frame.insert("ok".to_string(), json!(true));
-                frame.insert("kind".to_string(), json!("model_override"));
-                frame.insert("model".to_string(), json!(saved.model_id));
-                frame.insert("model_display_name".to_string(), json!(label));
-                frame.insert(
-                    "model_reasoning_effort".to_string(),
-                    json!(saved.reasoning_effort),
-                );
-                frame.insert(
-                    "activeAgentId".to_string(),
-                    json!(connection.active_agent_id),
-                );
-                frame.insert("effectiveModel".to_string(), json!(saved.model_id));
-                frame.insert(
-                    "effectiveModelReasoningEffort".to_string(),
-                    json!(saved.reasoning_effort),
-                );
-                frame.insert("authoritative".to_string(), json!(true));
-                frame.insert(
-                    "output".to_string(),
-                    json!(format!(
-                        "Model switched to {label} ({})",
-                        saved.reasoning_effort
-                    )),
-                );
-                if let Some(id) = client_message_id {
-                    frame.insert("client_message_id".to_string(), json!(id));
-                    frame.insert("clientMessageId".to_string(), json!(id));
-                }
-                return send_json(socket, Value::Object(frame)).await;
-            }
-            Ok(Err(message)) => {
-                return send_json(socket, build_failure(message, &requested_model)).await;
-            }
-            Err(error) => {
-                return send_json(
-                    socket,
-                    build_failure(
-                        format!("Model switch failed: {error}"),
-                        &requested_model,
-                    ),
-                )
-                .await;
-            }
-        }
     }
 
     let normalized_effort = match requested_effort.as_deref() {
@@ -3492,9 +3127,8 @@ async fn handle_model_override(
     let registry = connection.state.runtime_registry.clone();
     let agent_id = connection.active_agent_id.clone();
     let model_for_lookup = requested_model.clone();
-    let effort_for_db = normalized_effort.clone();
     let resolved = tokio::task::spawn_blocking(move || {
-        let mut conn = db.connect().map_err(|error| error.to_string())?;
+        let conn = db.connect().map_err(|error| error.to_string())?;
         initialize_model_services(&conn).map_err(|error| error.to_string())?;
         let (resolved_id, label) = if let Some(registry) = registry.as_deref() {
             registry
@@ -3513,26 +3147,6 @@ async fn handle_model_override(
             };
             (model.id, label)
         };
-        if is_actions_lane
-            && let Some(existing) =
-                get_default_role_profile(&conn, ROLE_REVIEWER).map_err(|error| error.to_string())?
-        {
-            ads_state::save_role_profile(
-                &mut conn,
-                ads_state::SaveRoleProfile {
-                    id: &existing.id,
-                    role: &existing.role,
-                    name: &existing.name,
-                    model_id: &resolved_id,
-                    reasoning_effort: &effort_for_db,
-                    system_prompt: &existing.system_prompt,
-                    is_enabled: existing.is_enabled != 0,
-                    is_default: existing.is_default != 0,
-                },
-                ads_contract::time::now_unix_millis(),
-            )
-            .map_err(|error| error.to_string())?;
-        }
         Ok::<(String, String), String>((resolved_id, label))
     })
     .await;
@@ -3558,9 +3172,6 @@ async fn handle_model_override(
                 "effectiveModelReasoningEffort".to_string(),
                 json!(normalized_effort),
             );
-            if is_actions_lane {
-                frame.insert("authoritative".to_string(), json!(true));
-            }
             frame.insert(
                 "output".to_string(),
                 json!(format!(
@@ -5126,52 +4737,13 @@ fn parse_non_negative_int(value: &str) -> Option<i64> {
 fn effective_model_for_lane(
     connection: &rusqlite::Connection,
     registry: Option<&crate::runtimes::RuntimeRegistry>,
-    lane_namespace: &str,
+    _lane_namespace: &str,
     logical_history_key: &str,
 ) -> (Option<String>, Option<String>) {
-    if lane_namespace == WEB_ACTIONS_NAMESPACE {
-        if let Some(registry) = registry {
-            let (_, model, effort) = registry.resolve_effective_reviewer_state(connection);
-            return (model, effort);
-        }
-        let Ok(Some(profile)) = get_default_role_profile(connection, ROLE_REVIEWER) else {
-            return (None, None);
-        };
-        if profile.is_enabled == 0 || profile.model_id.trim().is_empty() {
-            return (None, None);
-        }
-        let model = resolve_conversation_model(connection, profile.model_id.trim())
-            .map(|model| model.id)
-            .unwrap_or_else(|_| profile.model_id.trim().to_string());
-        let effort = if profile.reasoning_effort.trim().is_empty() {
-            "high".to_string()
-        } else {
-            profile.reasoning_effort
-        };
-        return (Some(model), Some(effort));
-    }
-
     if let Some(registry) = registry {
-        return registry.resolve_effective_acopilot_model_for_lane(connection, logical_history_key);
+        return registry.resolve_default_model_for_lane(connection, logical_history_key);
     }
-
-    let Ok(Some(profile)) = get_default_role_profile(connection, ROLE_ACOPILOT) else {
-        return (None, None);
-    };
-    if profile.is_enabled == 0 || profile.model_id.trim().is_empty() {
-        return (None, None);
-    }
-    match resolve_conversation_model(connection, profile.model_id.trim()) {
-        Ok(model) => (
-            Some(model.id),
-            Some(if profile.reasoning_effort.trim().is_empty() {
-                "high".to_string()
-            } else {
-                profile.reasoning_effort
-            }),
-        ),
-        Err(_) => (None, None),
-    }
+    (None, None)
 }
 
 fn workspace_state(workspace_root: &Path) -> Value {
@@ -5530,6 +5102,7 @@ fn normalize_env_integer(raw: Option<&str>, fallback: f64, minimum: f64) -> f64 
 
 #[cfg(test)]
 mod tests {
+    use ads_state::logical_history_key;
     use axum::http::HeaderValue;
     use tempfile::tempdir;
 
@@ -5539,32 +5112,6 @@ mod tests {
         let directory = tempdir().expect("temp dir");
         let db = StateDb::open(directory.path().join("state.db")).expect("state db");
         (db, directory)
-    }
-
-    fn register_hub_lane(
-        hub: &WebSocketHub,
-        auth_user_id: &str,
-        session_id: &str,
-        chat_session_id: &str,
-        generation: i64,
-    ) -> tokio::sync::mpsc::Receiver<(usize, ControlEvent)> {
-        let (sender, receiver) = tokio::sync::mpsc::channel(8);
-        let (overflow_notify, _) = tokio::sync::watch::channel(false);
-        let guard = hub.register_connection(ConnectionRegistration {
-            physical_id: uuid::Uuid::new_v4().to_string(),
-            auth_user_id: auth_user_id.to_string(),
-            session_id: session_id.to_string(),
-            chat_session_id: chat_session_id.to_string(),
-            logical_history_key: logical_history_key(auth_user_id, session_id, chat_session_id),
-            generation,
-            workspace_root: None,
-            workspace_cwd: PathBuf::from("/workspace"),
-            sender,
-            lane_index: 0,
-            overflow_notify,
-        });
-        std::mem::forget(guard);
-        receiver
     }
 
     fn protocol_headers(value: &str) -> HeaderMap {
@@ -5673,59 +5220,6 @@ mod tests {
             saved_thread_workspace(&db, &lane).as_deref(),
             Some("/saved/project")
         );
-    }
-
-    #[test]
-    fn publishes_actions_messages_as_replayable_lane_frames() {
-        let (db, _directory) = test_state();
-        let hub = WebSocketHub::new(WebSocketConfig::default());
-        let mut receiver = register_hub_lane(&hub, "user-1", "project-1", "main", 1);
-        publish_actions_lane_message(
-            &db,
-            &hub,
-            &ActionsLaneMessage {
-                auth_user_id: "user-1",
-                project_id: "project-1",
-                chat_session_id: "main",
-                lane_generation: 1,
-                job_id: "job-1",
-                role: "status",
-                text: "Review started.",
-                kind: "action_step:job-1:started",
-            },
-        )
-        .expect("publish message");
-
-        let (_, ControlEvent::Frame(frame)) = receiver.try_recv().expect("frame") else {
-            panic!("expected a frame");
-        };
-        assert_eq!(frame["type"], "message");
-        assert_eq!(frame["jobId"], "job-1");
-        assert_eq!(frame["role"], "status");
-        assert!(frame["seq"].as_i64().unwrap_or_default() > 0);
-
-        let connection = db.connect().expect("connection");
-        let history = HistoryStore::new(
-            ACTIONS_NAMESPACE,
-            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
-            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
-        )
-        .get(&connection, "user-1::project-1::main")
-        .expect("history");
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].text, "Review started.");
-        let replay = SyncEventStore::default()
-            .read_after(
-                &connection,
-                ACTIONS_NAMESPACE,
-                "user-1::project-1::main",
-                None,
-                None,
-            )
-            .expect("replay")
-            .events;
-        assert_eq!(replay.len(), 1);
-        assert_eq!(replay[0].event_type, "message");
     }
 
     #[test]

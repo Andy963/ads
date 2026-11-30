@@ -12,12 +12,12 @@ const props = withDefaults(
   { serverClockOffsetMs: 0 },
 );
 
-// Level 1: Outer subagent card collapse state (collapsed by default for clean single-lane flow,
-// auto-toggleable at any time).
+// Level 1: Outer subagent card collapse state (collapsed by default for clean single-lane flow).
 const expanded = ref(false);
-// Level 2: Per-step collapse state + Verdict/Findings section collapse state.
+// Level 2: Per-section & per-step collapse state.
+const promptExpanded = ref(false);
 const expandedStepIds = ref<Set<string>>(new Set());
-const verdictExpanded = ref(false);
+const outputExpanded = ref(false);
 
 const nowMs = ref(Date.now());
 let timer: ReturnType<typeof setInterval> | null = null;
@@ -40,10 +40,10 @@ function syncTimer(): void {
 
 watch(isRunning, syncTimer, { immediate: true });
 watch(
-  () => [props.subagent.status, props.subagent.defects?.length ?? 0] as const,
-  ([status, defectCount]) => {
-    if (status === "reject" && defectCount > 0) {
-      verdictExpanded.value = true;
+  () => props.subagent.status,
+  (status) => {
+    if (status === "failed") {
+      outputExpanded.value = true;
     }
   },
   { immediate: true },
@@ -57,24 +57,19 @@ onBeforeUnmount(() => {
   }
 });
 
-const roleLabel = computed(() => {
+const roleBadge = computed(() => {
   const role = String(props.subagent.role ?? "").trim();
-  if (!role) return "Subagent";
-  return role.charAt(0).toUpperCase() + role.slice(1);
+  if (!role || role.toLowerCase() === "subagent") return "Subagent";
+  const label = role.charAt(0).toUpperCase() + role.slice(1);
+  return `Subagent · ${label}`;
 });
 
 const statusLabel = computed(() => {
   switch (props.subagent.status) {
     case "running":
       return "Running";
-    case "pass":
-      return "PASS";
-    case "reject": {
-      const count = props.subagent.defects?.length ?? 0;
-      return count > 0 ? `REJECT · ${count}` : "REJECT";
-    }
-    case "incomplete":
-      return "INCOMPLETE";
+    case "completed":
+      return "Done";
     case "cancelled":
       return "Cancelled";
     case "failed":
@@ -84,7 +79,11 @@ const statusLabel = computed(() => {
 });
 
 const durationLabel = computed(() => {
-  if (typeof props.subagent.elapsedMs === "number" && Number.isFinite(props.subagent.elapsedMs) && props.subagent.elapsedMs >= 0) {
+  if (
+    typeof props.subagent.elapsedMs === "number" &&
+    Number.isFinite(props.subagent.elapsedMs) &&
+    props.subagent.elapsedMs >= 0
+  ) {
     return formatWorkDuration(props.subagent.elapsedMs);
   }
   if (isRunning.value && typeof props.subagent.startedAt === "number" && props.subagent.startedAt > 0) {
@@ -105,26 +104,28 @@ const modelBadge = computed(() => {
 });
 
 const steps = computed<SubagentStep[]>(() => (Array.isArray(props.subagent.steps) ? props.subagent.steps : []));
-const defects = computed(() => (Array.isArray(props.subagent.defects) ? props.subagent.defects : []));
 
-const hasVerdictSection = computed(() => {
+const promptText = computed(() => String(props.subagent.prompt ?? "").trim());
+
+const outputContent = computed(() => {
+  const output = String(props.subagent.output ?? "").trim();
+  if (output) return output;
+  return String(props.subagent.summary ?? "").trim();
+});
+
+const collapsedPreview = computed(() => {
+  const summary = String(props.subagent.summary ?? "").trim();
+  if (summary) return summary;
+  const output = String(props.subagent.output ?? "").trim();
+  if (output) return output.split("\n")[0]?.trim() ?? "";
+  if (promptText.value) return promptText.value.split("\n")[0]?.trim() ?? "";
+  return "";
+});
+
+const hasOutputSection = computed(() => {
   if (isRunning.value) return false;
-  return Boolean(String(props.subagent.summary ?? "").trim()) || defects.value.length > 0;
+  return Boolean(outputContent.value);
 });
-
-const safePrUrl = computed(() => {
-  const url = String(props.subagent.target?.prUrl ?? "").trim();
-  return /^https?:\/\//i.test(url) ? url : "";
-});
-
-const safeIssueUrl = computed(() => {
-  const url = String(props.subagent.target?.issueUrl ?? "").trim();
-  return /^https?:\/\//i.test(url) ? url : "";
-});
-
-function shortSha(sha: string | undefined): string {
-  return String(sha ?? "").trim().slice(0, 10);
-}
 
 function toggleOuter(): void {
   expanded.value = !expanded.value;
@@ -147,17 +148,23 @@ function toggleStep(step: SubagentStep): void {
 }
 
 function stepKindLabel(kind: string): string {
-  switch (kind) {
-    case "target":
-      return "Target";
+  switch (String(kind ?? "").trim().toLowerCase()) {
+    case "read":
     case "inspection":
-      return "Inspect";
-    case "verification":
-      return "Verify";
+      return "Read";
+    case "search":
+      return "Search";
+    case "edit":
+    case "write":
+      return "Edit";
     case "command":
+    case "execute":
+    case "shell":
       return "Cmd";
-    case "publish":
-      return "Issue";
+    case "thought":
+      return "Think";
+    case "tool":
+      return "Tool";
     default:
       return "Step";
   }
@@ -201,7 +208,7 @@ function chevronPath(open: boolean): string {
         </svg>
       </span>
       <span v-if="isRunning" class="subagentPulseDot" aria-hidden="true"></span>
-      <span class="subagentRoleTag">Subagent · {{ roleLabel }}</span>
+      <span class="subagentRoleTag">{{ roleBadge }}</span>
       <span class="subagentTitle" :title="subagent.title">{{ subagent.title }}</span>
       <span v-if="modelBadge" class="subagentModelBadge" :title="modelBadge">{{ modelBadge }}</span>
       <span class="subagentHeaderRight">
@@ -213,46 +220,36 @@ function chevronPath(open: boolean): string {
     </button>
 
     <!-- Collapsed 1-line summary bar -->
-    <div v-if="!expanded && (subagent.summary || steps.length > 0)" class="subagentCollapsedPreview">
-      <span v-if="subagent.summary" class="subagentPreviewText" :title="subagent.summary">{{ subagent.summary }}</span>
+    <div v-if="!expanded && (collapsedPreview || steps.length > 0)" class="subagentCollapsedPreview">
+      <span v-if="collapsedPreview" class="subagentPreviewText" :title="collapsedPreview">{{ collapsedPreview }}</span>
       <span v-if="steps.length > 0" class="subagentStepCountBadge">{{ steps.length }} 步</span>
     </div>
 
     <!-- Level 1 expanded body containing Level 2 collapsible items -->
     <div v-if="expanded" class="subagentCardBody" data-testid="subagent-card-body">
-      <!-- Target metadata strip -->
-      <div v-if="subagent.target" class="subagentMetaRow">
-        <a
-          v-if="subagent.target.prNumber && safePrUrl"
-          :href="safePrUrl"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="subagentMetaLink"
-        >PR #{{ subagent.target.prNumber }}</a>
-        <span v-else-if="subagent.target.prNumber" class="subagentMetaChip">PR #{{ subagent.target.prNumber }}</span>
+      <!-- Level 2: Collapsible Prompt / Task section -->
+      <div v-if="promptText" class="subagentSection" data-testid="subagent-prompt-section">
+        <button
+          type="button"
+          class="subagentSectionHeader"
+          :aria-expanded="promptExpanded"
+          data-testid="subagent-prompt-toggle"
+          @click="promptExpanded = !promptExpanded"
+        >
+          <span class="subagentStepChevron" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path :d="chevronPath(promptExpanded)" />
+            </svg>
+          </span>
+          <span class="subagentSectionTitle">任务指令</span>
+        </button>
 
-        <a
-          v-if="subagent.target.issueId && safeIssueUrl"
-          :href="safeIssueUrl"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="subagentMetaLink"
-        >Issue #{{ subagent.target.issueId }}</a>
-        <span v-else-if="subagent.target.issueId" class="subagentMetaChip">Issue #{{ subagent.target.issueId }}</span>
-
-        <span v-if="subagent.target.branch" class="subagentMetaChip subagentMetaChip--mono">{{ subagent.target.branch }}</span>
-        <span v-if="subagent.target.baseSha && subagent.target.headSha" class="subagentMetaChip subagentMetaChip--mono">
-          {{ shortSha(subagent.target.baseSha) }}..{{ shortSha(subagent.target.headSha) }}
-        </span>
-        <span v-if="subagent.issueCommentPublished === true" class="subagentMetaChip subagentMetaChip--ok">
-          Issue 评论已发布
-        </span>
-        <span v-else-if="subagent.issueCommentPublished === false" class="subagentMetaChip subagentMetaChip--warn" :title="subagent.issueCommentError">
-          Issue 评论失败
-        </span>
+        <div v-if="promptExpanded" class="subagentSectionBody" data-testid="subagent-prompt-body">
+          <pre class="subagentPromptPre">{{ promptText }}</pre>
+        </div>
       </div>
 
-      <!-- Level 2: Nested collapsible execution/verification step rows -->
+      <!-- Level 2: Nested collapsible tool/execution step rows -->
       <div v-if="steps.length > 0" class="subagentStepList" data-testid="subagent-step-list">
         <div
           v-for="step in steps"
@@ -280,7 +277,11 @@ function chevronPath(open: boolean): string {
             <span class="subagentStepRight">
               <span v-if="stepDurationLabel(step)" class="subagentStepDuration">{{ stepDurationLabel(step) }}</span>
               <span v-if="step.status === 'running'" class="subagentStepBadge subagentStepBadge--running">running</span>
-              <span v-else-if="typeof step.exitCode === 'number'" class="subagentStepBadge" :class="step.exitCode === 0 ? 'subagentStepBadge--ok' : 'subagentStepBadge--failed'">
+              <span
+                v-else-if="typeof step.exitCode === 'number'"
+                class="subagentStepBadge"
+                :class="step.exitCode === 0 ? 'subagentStepBadge--ok' : 'subagentStepBadge--failed'"
+              >
                 exit {{ step.exitCode }}
               </span>
               <span v-else class="subagentStepBadge" :class="step.status === 'failed' ? 'subagentStepBadge--failed' : 'subagentStepBadge--ok'">
@@ -300,41 +301,25 @@ function chevronPath(open: boolean): string {
         </div>
       </div>
 
-      <!-- Level 2: Collapsible Verdict & Findings section -->
-      <div v-if="hasVerdictSection" class="subagentVerdictSection" data-testid="subagent-verdict-section">
+      <!-- Level 2: Collapsible Output / Result section -->
+      <div v-if="hasOutputSection" class="subagentSection" data-testid="subagent-output-section">
         <button
           type="button"
           class="subagentSectionHeader"
-          :aria-expanded="verdictExpanded"
-          data-testid="subagent-verdict-toggle"
-          @click="verdictExpanded = !verdictExpanded"
+          :aria-expanded="outputExpanded"
+          data-testid="subagent-output-toggle"
+          @click="outputExpanded = !outputExpanded"
         >
           <span class="subagentStepChevron" aria-hidden="true">
             <svg width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path :d="chevronPath(verdictExpanded)" />
+              <path :d="chevronPath(outputExpanded)" />
             </svg>
           </span>
-          <span class="subagentSectionTitle">审查结论</span>
-          <span v-if="defects.length > 0" class="subagentDefectCount">{{ defects.length }} 项问题</span>
+          <span class="subagentSectionTitle">返回结果</span>
         </button>
 
-        <div v-if="verdictExpanded" class="subagentVerdictBody" data-testid="subagent-verdict-body">
-          <div v-if="subagent.summary" class="subagentVerdictSummary">
-            <MarkdownContent :content="subagent.summary" />
-          </div>
-          <div v-if="defects.length > 0" class="subagentDefectList">
-            <div v-for="(defect, idx) in defects" :key="idx" class="subagentDefectItem">
-              <div class="subagentDefectHeader">
-                <span class="subagentDefectSeverity" :class="`subagentDefectSeverity--${defect.severity}`">
-                  {{ defect.severity }}
-                </span>
-                <span class="subagentDefectLocation">
-                  {{ defect.file }}<template v-if="defect.line != null">:{{ defect.line }}</template>
-                </span>
-              </div>
-              <div class="subagentDefectDesc">{{ defect.description }}</div>
-            </div>
-          </div>
+        <div v-if="outputExpanded" class="subagentSectionBody" data-testid="subagent-output-body">
+          <MarkdownContent :content="outputContent" />
         </div>
       </div>
     </div>
@@ -356,17 +341,16 @@ function chevronPath(open: boolean): string {
   border-color: rgba(9, 105, 218, 0.35);
 }
 
-.subagentCard--pass {
+.subagentCard--completed {
   border-color: rgba(26, 127, 55, 0.32);
 }
 
-.subagentCard--reject {
+.subagentCard--failed {
   border-color: rgba(207, 34, 46, 0.34);
 }
 
-.subagentCard--incomplete,
-.subagentCard--failed {
-  border-color: rgba(191, 135, 0, 0.36);
+.subagentCard--cancelled {
+  border-color: rgba(100, 116, 139, 0.34);
 }
 
 .subagentCardHeader {
@@ -476,20 +460,14 @@ function chevronPath(open: boolean): string {
   color: #0969da;
 }
 
-.subagentStatusPill--pass {
+.subagentStatusPill--completed {
   background: rgba(26, 127, 55, 0.12);
   color: #1a7f37;
 }
 
-.subagentStatusPill--reject {
+.subagentStatusPill--failed {
   background: rgba(207, 34, 46, 0.12);
   color: #cf222e;
-}
-
-.subagentStatusPill--incomplete,
-.subagentStatusPill--failed {
-  background: rgba(191, 135, 0, 0.14);
-  color: #9a6700;
 }
 
 .subagentStatusPill--cancelled {
@@ -532,52 +510,6 @@ function chevronPath(open: boolean): string {
   flex-direction: column;
   gap: 10px;
   background: rgba(248, 250, 252, 0.65);
-}
-
-.subagentMetaRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-}
-
-.subagentMetaLink {
-  font-weight: 600;
-  color: var(--accent, #0969da);
-  text-decoration: none;
-  background: rgba(9, 105, 218, 0.08);
-  border-radius: 6px;
-  padding: 2px 7px;
-}
-
-.subagentMetaLink:hover {
-  text-decoration: underline;
-}
-
-.subagentMetaChip {
-  color: #475569;
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 6px;
-  padding: 2px 7px;
-}
-
-.subagentMetaChip--mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
-}
-
-.subagentMetaChip--ok {
-  color: #1a7f37;
-  border-color: rgba(26, 127, 55, 0.25);
-  background: rgba(26, 127, 55, 0.06);
-}
-
-.subagentMetaChip--warn {
-  color: #9a6700;
-  border-color: rgba(191, 135, 0, 0.28);
-  background: rgba(191, 135, 0, 0.08);
 }
 
 .subagentStepList {
@@ -717,7 +649,7 @@ function chevronPath(open: boolean): string {
   word-break: break-word;
 }
 
-.subagentVerdictSection {
+.subagentSection {
   border: 1px solid #e2e8f0;
   border-radius: 8px;
   background: #ffffff;
@@ -748,81 +680,33 @@ function chevronPath(open: boolean): string {
   flex: 1 1 auto;
 }
 
-.subagentDefectCount {
-  font-size: 11px;
-  font-weight: 700;
-  color: #cf222e;
-  background: rgba(207, 34, 46, 0.1);
-  border-radius: 999px;
-  padding: 1px 7px;
-}
-
-.subagentVerdictBody {
+.subagentSectionBody {
   border-top: 1px solid #f1f5f9;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   font-size: 13px;
 }
 
-.subagentDefectList {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.subagentDefectItem {
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  padding: 8px 10px;
-  background: #f8fafc;
-}
-
-.subagentDefectHeader {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 4px;
-  flex-wrap: wrap;
-}
-
-.subagentDefectSeverity {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  border-radius: 4px;
-  padding: 1px 6px;
-}
-
-.subagentDefectSeverity--blocker {
-  background: rgba(207, 34, 46, 0.14);
-  color: #cf222e;
-}
-
-.subagentDefectSeverity--warning {
-  background: rgba(191, 135, 0, 0.14);
-  color: #9a6700;
-}
-
-.subagentDefectLocation {
+.subagentPromptPre {
+  margin: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
-  font-weight: 600;
-  color: #0f172a;
-  word-break: break-all;
-}
-
-.subagentDefectDesc {
-  font-size: 12.5px;
-  color: #334155;
   line-height: 1.5;
+  color: #334155;
   white-space: pre-wrap;
+  word-break: break-word;
 }
 
 @media (max-width: 640px) {
+  .subagentCardHeader {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
   .subagentModelBadge {
-    display: none;
+    max-width: 140px;
   }
 }
 </style>

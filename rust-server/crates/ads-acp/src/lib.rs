@@ -4,13 +4,9 @@ pub mod drivers;
 pub mod error;
 pub mod prompt_runner;
 pub mod protocol;
-pub mod review_handoff;
-pub mod reviewer;
 pub mod session;
 pub mod supervisor;
 pub mod transport;
-
-pub use ads_native::{ActionToolContext, ActionTools, ActionToolsFactory};
 
 pub use bridge::{
     AcpEventBridge, AcpStreamEvent, AutoApprovePermissionHandler, AutoDenyPermissionHandler,
@@ -51,20 +47,6 @@ pub use protocol::{
     SessionResumeRequest, SessionResumeResponse, SessionSetConfigOptionRequest,
     SessionSetConfigOptionResponse, SessionSetModeRequest, SessionSetModeResponse, SessionUpdate,
     SessionUpdateNotification, StopReason, ToolCallInfo, ToolCallLocation, UsageUpdateInfo,
-};
-pub use review_handoff::{
-    MAX_REVIEW_HANDOFF_REPAIR_ROUNDS, MAX_REVIEW_SUBAGENT_ROUNDS, REVIEW_ACTION_FENCE_TAG,
-    ReviewActionDirective, build_review_action_handoff_instructions,
-    build_review_action_repair_prompt, build_review_subagent_result_prompt,
-    extract_review_action_directives, format_review_action_ack, format_review_action_failure,
-    parse_review_action_arguments, strip_review_action_directives,
-};
-pub use reviewer::{
-    AcpReviewRequest, DEFAULT_REVIEWER_IDLE_TIMEOUT, REVIEWER_IDLE_TIMEOUT_ENV,
-    REVIEWER_MAX_DURATION_ENV, ReviewVerificationPermissionHandler, augment_path_for_reviewer,
-    augment_path_with_cargo_bin, is_mutating_review_command, is_verification_command,
-    resolve_reviewer_idle_timeout, resolve_reviewer_max_duration, run_acp_review,
-    run_acp_review_with_retry,
 };
 pub use session::{
     AcpPromptRequest, AcpSession, AcpSessionConfig, AcpSessionLifecycle, AcpTurnLiveness,

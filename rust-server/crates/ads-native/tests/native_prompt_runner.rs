@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ads_contract::models::{ModelConfig, ModelProvider};
 use ads_contract::native_transcript::NativeTranscriptTurnStatus;
 use ads_native::{
-    ActionTools, ActionToolsFactory, AdsMiddleware, CfMemClient, CfMemMiddleware, MiddlewareFuture,
-    MiddlewarePipeline, ModelResolver, NativePromptRunner, NativePromptRunnerOptions, TurnContext,
+    AdsMiddleware, CfMemClient, CfMemMiddleware, MiddlewareFuture, MiddlewarePipeline,
+    ModelResolver, NativePromptRunner, NativePromptRunnerOptions, TurnContext,
 };
 use ads_runtime::{
     LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueRunOutcome, PromptQueueRunner, PromptRunContext,
@@ -56,7 +56,7 @@ impl Harness {
         wire_api: &str,
         requests: Arc<Mutex<Vec<Value>>>,
     ) -> Self {
-        Self::start_inner(router, wire_api, requests, None, None, None, None).await
+        Self::start_inner(router, wire_api, requests, None, None).await
     }
 
     async fn start_with_retry(
@@ -70,36 +70,9 @@ impl Harness {
             "chat",
             requests,
             None,
-            None,
-            None,
             Some((retry_count, Some(backoff_ms))),
         )
         .await
-    }
-
-    async fn start_with_action_tools(
-        router: Router,
-        requests: Arc<Mutex<Vec<Value>>>,
-        action_tools: ActionTools,
-    ) -> Self {
-        Self::start_inner(
-            router,
-            "chat",
-            requests,
-            Some(action_tools),
-            None,
-            None,
-            None,
-        )
-        .await
-    }
-
-    async fn start_with_action_tools_factory(
-        router: Router,
-        requests: Arc<Mutex<Vec<Value>>>,
-        factory: ActionToolsFactory,
-    ) -> Self {
-        Self::start_inner(router, "chat", requests, None, Some(factory), None, None).await
     }
 
     async fn start_with_middleware(
@@ -107,15 +80,13 @@ impl Harness {
         requests: Arc<Mutex<Vec<Value>>>,
         middleware: MiddlewarePipeline,
     ) -> Self {
-        Self::start_inner(router, "chat", requests, None, None, Some(middleware), None).await
+        Self::start_inner(router, "chat", requests, Some(middleware), None).await
     }
 
     async fn start_inner(
         router: Router,
         wire_api: &str,
         requests: Arc<Mutex<Vec<Value>>>,
-        action_tools: Option<ActionTools>,
-        action_tools_factory: Option<ActionToolsFactory>,
         middleware: Option<MiddlewarePipeline>,
         retry: Option<(usize, Option<Vec<u64>>)>,
     ) -> Self {
@@ -138,8 +109,6 @@ impl Harness {
         let resolver = ModelResolver::new(db.clone()).with_credential_store(credentials);
         let mut options = NativePromptRunnerOptions::new(db.clone(), resolver);
         options.turn_timeout = None;
-        options.action_tools = action_tools;
-        options.action_tools_factory = action_tools_factory;
         options.middleware = middleware;
         if let Some((retry_count, backoff_ms)) = retry {
             options.upstream_retry_count = retry_count;
@@ -736,28 +705,69 @@ fn chat_parallel_tool_router_captured(requests: Arc<Mutex<Vec<Value>>>) -> Route
     )
 }
 
-fn chat_review_action_router(requests: Arc<Mutex<Vec<Value>>>) -> Router {
+fn chat_subagent_router(requests: Arc<Mutex<Vec<Value>>>) -> Router {
     Router::new().route(
         "/v1/chat/completions",
         post(move |body: String| {
             let requests = Arc::clone(&requests);
             async move {
                 let payload: Value = serde_json::from_str(&body).expect("chat request body");
-                requests.lock().expect("requests").push(payload);
-                let round = requests.lock().expect("requests").len();
+                let is_stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                let round = {
+                    let mut guard = requests.lock().expect("requests");
+                    guard.push(payload);
+                    guard.len()
+                };
+                if !is_stream {
+                    // Subagent child rounds (non-streaming)
+                    let message = if round == 2 {
+                        json!({
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "child-read-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": json!({"file": "hello.txt"}).to_string()
+                                }
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "role": "assistant",
+                            "content": "hello.txt contains: subagent verified"
+                        })
+                    };
+                    return axum::Json(json!({
+                        "choices": [{
+                            "message": message,
+                            "finish_reason": if round == 2 { "tool_calls" } else { "stop" }
+                        }]
+                    }))
+                    .into_response();
+                }
                 let responses = if round == 1 {
                     vec![
                         json!({"choices": [{"delta": {"tool_calls": [{
                             "index": 0,
                             "type": "function",
-                            "id": "review-1",
-                            "function": {"name": "review_action", "arguments": "{}"}
+                            "id": "subagent-call-1",
+                            "function": {
+                                "name": "invoke_subagent",
+                                "arguments": json!({
+                                    "prompt": "Read hello.txt and report its contents.",
+                                    "role": "research",
+                                    "title": "Inspect hello.txt",
+                                    "read_only": true
+                                }).to_string()
+                            }
                         }]}, "finish_reason": null}]}),
                         json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
                     ]
                 } else {
                     vec![
-                        json!({"choices": [{"delta": {"content": "review queued"}, "finish_reason": "stop"}]}),
+                        json!({"choices": [{"delta": {"content": "Subagent confirmed: subagent verified"}, "finish_reason": "stop"}]}),
                     ]
                 };
                 let body = responses
@@ -947,7 +957,7 @@ async fn handoff_lane_turn_persists_display_summary_while_sending_model_prompt()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn injects_lane_scoped_role_system_prompt_and_scopes_review_action_by_lane_and_turn_kind() {
+async fn does_not_inject_legacy_role_profiles_and_exposes_generic_invoke_subagent() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let harness = Harness::start_with_wire(
         chat_stream_router_captured(Arc::clone(&requests)),
@@ -959,71 +969,37 @@ async fn injects_lane_scoped_role_system_prompt_and_scopes_review_action_by_lane
         let connection = harness.db.connect().expect("connection");
         connection
             .execute(
-                "UPDATE role_profiles SET system_prompt = 'NATIVE_ACOPILOT_SYSTEM' WHERE role = 'acopilot'",
+                "UPDATE role_profiles SET system_prompt = 'LEGACY_ACOPILOT_SYSTEM' WHERE role = 'acopilot'",
                 [],
             )
             .expect("acopilot prompt");
         connection
             .execute(
-                "UPDATE role_profiles SET system_prompt = 'NATIVE_REVIEWER_SYSTEM' WHERE role = 'reviewer'",
+                "UPDATE role_profiles SET system_prompt = 'LEGACY_REVIEWER_SYSTEM' WHERE role = 'reviewer'",
                 [],
             )
             .expect("reviewer prompt");
     }
 
-    let mut acopilot_turn = LaneTurn::from(harness.enqueue("cm-acopilot-role", "hello acopilot"));
-    acopilot_turn.lane_namespace = ads_state::WEB_ACOPILOT_NAMESPACE.to_string();
+    let mut turn = LaneTurn::from(harness.enqueue("cm-generic-subagent", "hello"));
+    turn.lane_namespace = ads_state::WEB_ACOPILOT_NAMESPACE.to_string();
     let outcome = harness
         .runner
-        .run_lane_turn(acopilot_turn, harness.context())
+        .run_lane_turn(turn, harness.context())
         .await
-        .expect("acopilot turn");
-    assert_eq!(outcome, PromptQueueRunOutcome::success());
-
-    let mut actions_user_turn =
-        LaneTurn::from(harness.enqueue("cm-actions-role", "hello actions user"));
-    actions_user_turn.lane_namespace = ads_state::WEB_ACTIONS_NAMESPACE.to_string();
-    let outcome = harness
-        .runner
-        .run_lane_turn(actions_user_turn, harness.context())
-        .await
-        .expect("actions user turn");
-    assert_eq!(outcome, PromptQueueRunOutcome::success());
-
-    let mut actions_handoff_turn =
-        LaneTurn::from(harness.enqueue("cm-actions-handoff", "automated actions handoff"));
-    actions_handoff_turn.lane_namespace = ads_state::WEB_ACTIONS_NAMESPACE.to_string();
-    actions_handoff_turn.kind = ads_runtime::LaneTurnKind::AgentHandoff;
-    let outcome = harness
-        .runner
-        .run_lane_turn(actions_handoff_turn, harness.context())
-        .await
-        .expect("actions handoff turn");
+        .expect("turn");
     assert_eq!(outcome, PromptQueueRunOutcome::success());
 
     let captured = {
         let guard = requests.lock().expect("requests");
         guard.clone()
     };
-    assert_eq!(captured.len(), 3);
-    let acopilot_body = serde_json::to_string(&captured[0]).expect("serialize acopilot");
-    let actions_user_body = serde_json::to_string(&captured[1]).expect("serialize actions user");
-    let actions_handoff_body =
-        serde_json::to_string(&captured[2]).expect("serialize actions handoff");
-    assert!(!acopilot_body.contains("NATIVE_ACOPILOT_SYSTEM"));
-    assert!(!acopilot_body.contains("NATIVE_REVIEWER_SYSTEM"));
-    assert!(acopilot_body.contains("review_action"));
-    assert!(!actions_user_body.contains("NATIVE_REVIEWER_SYSTEM"));
-    assert!(!actions_user_body.contains("NATIVE_ACOPILOT_SYSTEM"));
-    assert!(
-        !actions_user_body.contains("review_action"),
-        "retired Actions lane turns must not expose review_action"
-    );
-    assert!(!actions_handoff_body.contains("NATIVE_REVIEWER_SYSTEM"));
-    assert!(
-        !actions_handoff_body.contains("review_action"),
-        "non-user-initiated Actions lane turns must hide review_action"
-    );
+    assert_eq!(captured.len(), 1);
+    let body = serde_json::to_string(&captured[0]).expect("serialize");
+    assert!(!body.contains("LEGACY_ACOPILOT_SYSTEM"));
+    assert!(!body.contains("LEGACY_REVIEWER_SYSTEM"));
+    assert!(!body.contains("review_action"));
+    assert!(body.contains("invoke_subagent"));
     harness.drain().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1427,7 +1403,7 @@ async fn executes_multi_round_tool_calls_and_persists_evidence() {
         .collect::<Vec<_>>();
     assert!(tool_names.contains(&"read_file"));
     assert!(tool_names.contains(&"exec_command"));
-    assert!(tool_names.contains(&"review_action"));
+    assert!(tool_names.contains(&"invoke_subagent"));
     let second_roles = bodies[1]
         .get("messages")
         .and_then(Value::as_array)
@@ -1862,108 +1838,70 @@ async fn recalls_and_ingests_cfmem_through_the_middleware_pipeline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn executes_review_action_through_the_prompt_runner() {
+async fn executes_generic_invoke_subagent_and_streams_subagent_events() {
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let harness = Harness::start_with_action_tools(
-        chat_review_action_router(Arc::clone(&requests)),
-        requests,
-        ActionTools::new(|| async {
-            Ok(json!({
-                "ok": true,
-                "jobId": "job-42",
-                "status": "queued",
-                "issueId": 7,
-                "note": "Verdict is pending."
-            }))
-        }),
+    let harness = Harness::start_with_wire(
+        chat_subagent_router(Arc::clone(&requests)),
+        "chat",
+        Arc::clone(&requests),
     )
     .await;
-    let entry = harness.enqueue("cm-review-action", "review this");
+    fs::write(harness.workspace.join("hello.txt"), "subagent verified\n").expect("write hello.txt");
+
+    let entry = harness.enqueue("cm-subagent", "delegate file check");
     let outcome = harness
         .runner
         .run_prompt(entry, harness.context())
         .await
         .expect("run prompt");
     assert_eq!(outcome, PromptQueueRunOutcome::success());
+
     let result = &harness.events_of("result")[0];
     assert_eq!(
         result.get("output").and_then(Value::as_str),
-        Some("review queued")
+        Some("Subagent confirmed: subagent verified")
     );
-    let bodies = harness.request_bodies();
-    assert_eq!(bodies.len(), 2);
-    let tool_messages = bodies[1]
-        .get("messages")
-        .and_then(Value::as_array)
-        .expect("messages")
-        .iter()
-        .filter(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
-        .collect::<Vec<_>>();
-    assert_eq!(tool_messages.len(), 1);
-    let tool_output = tool_messages[0]
-        .get("content")
-        .and_then(Value::as_str)
-        .expect("tool output");
-    assert!(tool_output.contains("review_action completed."));
-    assert!(tool_output.contains("Actions job: job-42."));
-    assert!(tool_output.contains("Issue: #7."));
-    let entries = harness.transcript_entries();
-    assert!(entries.iter().any(|entry| {
-        entry
-            .get("message")
-            .and_then(|message| message.get("content"))
-            .and_then(Value::as_str)
-            .is_some_and(|content| content.contains("review_action completed."))
-    }));
-    harness.drain().await;
-}
 
-#[tokio::test]
-async fn executes_review_action_through_action_tools_factory() {
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let seen_workspace = Arc::new(Mutex::new(String::new()));
-    let seen_ws = Arc::clone(&seen_workspace);
-    let harness = Harness::start_with_action_tools_factory(
-        chat_review_action_router(Arc::clone(&requests)),
-        requests,
-        Arc::new(move |entry, _ctx| {
-            *seen_ws.lock().expect("lock") = entry.workspace_root.clone();
-            Some(ActionTools::new(|| async {
-                Ok(json!({
-                    "ok": true,
-                    "jobId": "factory-job-99",
-                    "status": "queued",
-                    "issueId": 42,
-                    "note": "Dispatched via factory."
-                }))
-            }))
-        }),
-    )
-    .await;
-    let entry = harness.enqueue("cm-factory-action", "run review");
-    let expected_root = entry.workspace_root.clone();
-    let outcome = harness
-        .runner
-        .run_prompt(entry, harness.context())
-        .await
-        .expect("run prompt");
-    assert_eq!(outcome, PromptQueueRunOutcome::success());
-    assert_eq!(*seen_workspace.lock().expect("lock"), expected_root);
+    let subagent_events = harness.events_of("subagent");
+    assert!(
+        subagent_events.len() >= 3,
+        "expected running + step + completed subagent events, got {}",
+        subagent_events.len()
+    );
+    assert_eq!(subagent_events[0]["eventId"], "subagent:subagent-call-1");
+    assert_eq!(subagent_events[0]["revision"], 1);
+    assert_eq!(subagent_events[0]["subagent"]["status"], "running");
+    assert_eq!(subagent_events[0]["subagent"]["role"], "research");
+    assert_eq!(subagent_events[0]["subagent"]["title"], "Inspect hello.txt");
+
+    let final_event = subagent_events.last().expect("final subagent event");
+    assert_eq!(final_event["subagent"]["status"], "completed");
+    assert_eq!(
+        final_event["subagent"]["output"],
+        "hello.txt contains: subagent verified"
+    );
+    let steps = final_event["subagent"]["steps"]
+        .as_array()
+        .expect("subagent steps");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["kind"], "read");
+    assert_eq!(steps[0]["status"], "completed");
+    assert!(steps[0]["title"].as_str().unwrap_or("").contains("hello.txt"));
+
     let bodies = harness.request_bodies();
-    let tool_messages = bodies[1]
-        .get("messages")
-        .and_then(Value::as_array)
-        .expect("messages")
+    assert_eq!(bodies.len(), 4);
+    let child_tools: Vec<&str> = bodies[1]["tools"]
+        .as_array()
+        .expect("child tools")
         .iter()
-        .filter(|message| message.get("role").and_then(Value::as_str) == Some("tool"))
-        .collect::<Vec<_>>();
-    assert_eq!(tool_messages.len(), 1);
-    let tool_output = tool_messages[0]
-        .get("content")
-        .and_then(Value::as_str)
-        .expect("tool output");
-    assert!(tool_output.contains("Actions job: factory-job-99."));
-    assert!(tool_output.contains("Issue: #42."));
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(child_tools.contains(&"read_file"));
+    assert!(child_tools.contains(&"search"));
+    assert!(!child_tools.contains(&"invoke_subagent"));
+    assert!(!child_tools.contains(&"apply_patch"));
+    assert!(!child_tools.contains(&"exec_command"));
+
     harness.drain().await;
 }
 

@@ -1,12 +1,11 @@
 mod command;
 mod loop_guard;
 mod patch;
+mod subagent;
 
 use std::collections::HashMap;
 use std::fs;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -30,6 +29,7 @@ use self::command::{
 };
 pub(crate) use self::loop_guard::{ToolLoopDecision, ToolLoopGuard, paused_error};
 pub(crate) use self::patch::ChangedFile;
+pub(crate) use self::subagent::SubagentContext;
 
 pub(crate) fn command_cwd_for_args(workspace_root: &Path, arguments: &Value) -> Option<PathBuf> {
     let arguments = arguments.as_object()?;
@@ -50,60 +50,6 @@ const MAX_TIMER_MS: i64 = 2_147_483_647;
 const MAX_SEARCH_RESULTS: usize = 500;
 
 pub(crate) type ReadHistory = Arc<dyn Fn(i64, usize) -> Result<String, String> + Send + Sync>;
-
-pub type ActionToolFuture = Pin<Box<dyn Future<Output = NativeResult<Value>> + Send>>;
-
-#[derive(Clone)]
-pub struct ActionToolContext {
-    pub prompt_context: ads_runtime::PromptRunContext,
-    pub cancellation: Cancellation,
-}
-
-pub type ActionToolsFactory = Arc<
-    dyn Fn(&ads_runtime::LaneTurn, ActionToolContext) -> Option<ActionTools> + Send + Sync,
->;
-
-#[derive(Clone)]
-pub struct ActionTools {
-    review_action: Arc<dyn Fn(Value) -> ActionToolFuture + Send + Sync>,
-}
-
-impl ActionTools {
-    pub fn new<F, Fut>(review_action: F) -> Self
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = NativeResult<Value>> + Send + 'static,
-    {
-        Self {
-            review_action: Arc::new(move |_| Box::pin(review_action())),
-        }
-    }
-
-    pub fn new_with_arguments<F, Fut>(review_action: F) -> Self
-    where
-        F: Fn(Value) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = NativeResult<Value>> + Send + 'static,
-    {
-        Self {
-            review_action: Arc::new(move |arguments| Box::pin(review_action(arguments))),
-        }
-    }
-
-    pub async fn review_action(&self) -> NativeResult<Value> {
-        (self.review_action)(Value::Null).await
-    }
-
-    pub async fn review_action_with_arguments(&self, arguments: Value) -> NativeResult<Value> {
-        (self.review_action)(arguments).await
-    }
-}
-
-#[derive(Clone)]
-struct BuiltinCall {
-    name: String,
-    arguments: String,
-    result: Result<NativeToolExecutionResult, String>,
-}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct CommandArtifact {
@@ -149,10 +95,10 @@ pub(crate) struct NativeToolExecutor {
     redactions: Vec<String>,
     cancellation: Cancellation,
     read_history: Option<ReadHistory>,
-    action_tools: Option<ActionTools>,
+    subagent: Option<SubagentContext>,
+    read_only: bool,
     middleware: Option<MiddlewarePipeline>,
     middleware_context: Option<TurnContext>,
-    builtin_calls: Mutex<HashMap<String, BuiltinCall>>,
     commands: CommandManager,
     command_output: Mutex<HashMap<String, String>>,
 }
@@ -183,16 +129,21 @@ impl NativeToolExecutor {
             redactions,
             cancellation,
             read_history,
-            action_tools: None,
+            subagent: None,
+            read_only: false,
             middleware: None,
             middleware_context: None,
-            builtin_calls: Mutex::new(HashMap::new()),
             command_output: Mutex::new(HashMap::new()),
         })
     }
 
-    pub fn with_action_tools(mut self, action_tools: ActionTools) -> Self {
-        self.action_tools = Some(action_tools);
+    pub fn with_subagent(mut self, subagent: SubagentContext) -> Self {
+        self.subagent = Some(subagent);
+        self
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 
@@ -209,12 +160,17 @@ impl NativeToolExecutor {
     pub async fn dispose(&self) {
         self.commands.dispose().await;
         self.command_output.lock().expect("command output").clear();
-        self.builtin_calls.lock().expect("builtin calls").clear();
     }
 
     pub async fn execute(&self, call: &NativeToolCall) -> NativeResult<NativeToolExecutionResult> {
         self.cancellation.check()?;
         let args = parse_arguments(call)?;
+        if self.read_only && !matches!(call.function.name.as_str(), "read_file" | "search") {
+            return Err(NativeError::Tool(format!(
+                "Tool '{}' is disabled in read-only mode.",
+                call.function.name
+            )));
+        }
         match call.function.name.as_str() {
             "read_execution_history" => {
                 let Some(read_history) = self.read_history.as_ref() else {
@@ -249,68 +205,16 @@ impl NativeToolExecutor {
             "read_file" => self.read_file(args),
             "search" => self.search(args).await,
             "apply_patch" => self.apply_patch(args),
-            "review_action" => self.execute_builtin(call).await,
-            _ => Err(NativeError::Tool("Unknown native tool".to_string())),
-        }
-    }
-
-    async fn execute_builtin(
-        &self,
-        call: &NativeToolCall,
-    ) -> NativeResult<NativeToolExecutionResult> {
-        if let Some(cached) = self
-            .builtin_calls
-            .lock()
-            .expect("builtin calls")
-            .get(&call.id)
-            .cloned()
-        {
-            if cached.name != call.function.name || cached.arguments != call.function.arguments {
-                return Err(NativeError::Tool(
-                    "Conflicting arguments for built-in call ID".to_string(),
-                ));
-            }
-            return cached.result.map_err(NativeError::Tool);
-        }
-        let result = self.run_builtin(call).await;
-        let cached_result = result
-            .as_ref()
-            .map(Clone::clone)
-            .map_err(ToString::to_string);
-        self.builtin_calls.lock().expect("builtin calls").insert(
-            call.id.clone(),
-            BuiltinCall {
-                name: call.function.name.clone(),
-                arguments: call.function.arguments.clone(),
-                result: cached_result,
-            },
-        );
-        result
-    }
-
-    async fn run_builtin(&self, call: &NativeToolCall) -> NativeResult<NativeToolExecutionResult> {
-        let args = parse_arguments(call)?;
-        match call.function.name.as_str() {
-            "review_action" => {
-                if args.keys().any(|key| key != "rework" && key != "notes") {
+            "invoke_subagent" => {
+                let Some(subagent) = self.subagent.as_ref() else {
                     return Err(NativeError::Tool(
-                        "review_action accepts only optional notes or rework context.".to_string(),
-                    ));
-                }
-                let Some(action_tools) = self.action_tools.as_ref() else {
-                    return Err(NativeError::Tool(
-                        "review_action is unavailable without an authenticated Acopilot project context."
-                            .to_string(),
+                        "invoke_subagent is unavailable in this context.".to_string(),
                     ));
                 };
-                let result = action_tools
-                    .review_action_with_arguments(Value::Object(args))
-                    .await?;
-                Ok(NativeToolExecutionResult::output(
-                    format_builtin_tool_result("review_action", &result),
-                ))
+                let output = Box::pin(subagent::run_subagent(subagent, &call.id, args)).await?;
+                Ok(NativeToolExecutionResult::output(self.redact(&output)))
             }
-            _ => Err(NativeError::Tool("Unknown built-in tool".to_string())),
+            _ => Err(NativeError::Tool("Unknown native tool".to_string())),
         }
     }
 
@@ -734,15 +638,21 @@ pub(crate) fn native_tool_definitions() -> Vec<NativeToolDefinition> {
                 "patch": {"type": "string", "maxLength": 512 * 1024}
             }, "required": ["patch"]}),
         ),
-        tool(
-            "review_action",
-            "Invoke the isolated, read-only Reviewer subagent inside this turn for the current Issue-backed pull request. Pins the exact PR base/head commits, runs read-only inspection and verification checks with the configured Reviewer role profile, publishes the structured verdict comment to the backing GitHub Issue, and returns the PASS / REJECT / INCOMPLETE verdict directly in this tool result.",
-            json!({"type": "object", "additionalProperties": false, "properties": {
-                "notes": {"type": "string", "description": "Optional brief context or rework summary for the Reviewer subagent."},
-                "rework": {"type": "object", "description": "Optional structured rework context from a prior REJECT."}
-            }}),
-        ),
+        subagent::subagent_tool_definition(),
     ]
+}
+
+pub(crate) fn subagent_child_tool_definitions(read_only: bool) -> Vec<NativeToolDefinition> {
+    let mut tools = native_tool_definitions();
+    tools.retain(|tool| {
+        let name = tool.function.name.as_str();
+        if read_only {
+            matches!(name, "read_file" | "search")
+        } else {
+            !matches!(name, "invoke_subagent" | "read_execution_history")
+        }
+    });
+    tools
 }
 
 fn tool(name: &str, description: &str, parameters: Value) -> NativeToolDefinition {
@@ -756,104 +666,17 @@ fn tool(name: &str, description: &str, parameters: Value) -> NativeToolDefinitio
     }
 }
 
-fn format_builtin_tool_result(tool: &str, result: &Value) -> String {
-    let completed = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
-    let mut lines = vec![format!(
-        "{tool} {}.",
-        if completed { "completed" } else { "failed" }
-    )];
-    if let Some(subagent_id) = trimmed_string_field(result, "subagentId") {
-        lines.push(format!("Subagent: {subagent_id}."));
-    } else if let Some(job_id) = trimmed_string_field(result, "jobId") {
-        lines.push(format!("Actions job: {job_id}."));
-    }
-    if tool == "review_action" {
-        if let Some(status) = trimmed_string_field(result, "status") {
-            lines.push(format!("Verdict: {status}."));
-        }
-        if let Some(pr_number) = number_field(result, "prNumber") {
-            lines.push(format!("PR: #{pr_number}."));
-        }
-        if let Some(issue_id) = number_field(result, "issueId") {
-            lines.push(format!("Issue: #{issue_id}."));
-        }
-        if let Some(branch) = trimmed_string_field(result, "branch") {
-            lines.push(format!("Branch: {branch}."));
-        }
-        if let (Some(base), Some(head)) = (
-            trimmed_string_field(result, "baseSha"),
-            trimmed_string_field(result, "headSha"),
-        ) {
-            lines.push(format!("Commits: {base}..{head}."));
-        }
-        if let Some(summary) = trimmed_string_field(result, "summary") {
-            lines.push(format!("Summary: {summary}"));
-        }
-        if let Some(defects) = result.get("defects").and_then(Value::as_array)
-            && !defects.is_empty()
-        {
-            lines.push("Defects:".to_string());
-            for defect in defects {
-                let severity = defect
-                    .get("severity")
-                    .and_then(Value::as_str)
-                    .unwrap_or("warning");
-                let file = defect
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown");
-                let line = number_field(defect, "line")
-                    .map(|l| format!(":{l}"))
-                    .unwrap_or_default();
-                let desc = defect
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                lines.push(format!("- [{severity}] {file}{line}: {desc}"));
-            }
-        }
-        if let Some(verification) = trimmed_string_field(result, "verificationSummary") {
-            lines.push(format!("Verification: {verification}"));
-        }
-        if let Some(published) = result.get("issueCommentPublished").and_then(Value::as_bool) {
-            if published {
-                lines.push("Issue verdict comment: published.".to_string());
-            } else if let Some(comment_err) = trimmed_string_field(result, "issueCommentError") {
-                lines.push(format!("Issue verdict comment failed: {comment_err}"));
-            }
-        }
-        if let Some(note) = trimmed_string_field(result, "note") {
-            lines.push(note);
-        }
-    }
-    if let Some(error) = trimmed_string_field(result, "error") {
-        lines.push(format!("Reason: {error}"));
-    }
-    lines.join("\n")
-}
-
-fn trimmed_string_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)?
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn number_field(value: &Value, key: &str) -> Option<String> {
-    let value = value.get(key)?;
-    if let Some(value) = value.as_i64() {
-        return Some(value.to_string());
-    }
-    let value = value.as_f64()?;
-    if !value.is_finite() {
-        return None;
-    }
-    if value.fract() == 0.0 {
-        Some((value as i64).to_string())
-    } else {
-        Some(value.to_string())
+pub(crate) fn boolean_argument(
+    args: &Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> NativeResult<bool> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(NativeError::Tool(format!(
+            "Tool argument {key} must be a boolean"
+        ))),
     }
 }
 
@@ -870,7 +693,11 @@ fn parse_arguments(call: &NativeToolCall) -> NativeResult<Map<String, Value>> {
         .ok_or_else(|| NativeError::Tool("Tool arguments must be a JSON object".to_string()))
 }
 
-fn string_argument(args: &Map<String, Value>, key: &str, required: bool) -> NativeResult<String> {
+pub(crate) fn string_argument(
+    args: &Map<String, Value>,
+    key: &str,
+    required: bool,
+) -> NativeResult<String> {
     let value = args
         .get(key)
         .and_then(Value::as_str)
@@ -1608,133 +1435,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn executes_review_action_and_formats_the_result() {
-        let directory = tempdir().expect("temp dir");
-        let executor = NativeToolExecutor::new(
-            directory.path().to_path_buf(),
-            Vec::new(),
-            Cancellation::new(),
-            None,
-        )
-        .expect("executor")
-        .with_action_tools(ActionTools::new(|| async {
-            Ok(json!({
-                "ok": true,
-                "jobId": "job-1",
-                "status": "queued",
-                "issueId": 42,
-                "note": "Verdict is pending."
-            }))
-        }));
-        let result = executor
-            .execute(&call("review_action", json!({})))
-            .await
-            .expect("review action");
-        assert!(!result.failed);
-        assert_eq!(
-            result.output,
-            [
-                "review_action completed.",
-                "Actions job: job-1.",
-                "Verdict: queued.",
-                "Issue: #42.",
-                "Verdict is pending.",
-            ]
-            .join("\n")
-        );
-        executor.dispose().await;
-    }
-
-    #[tokio::test]
-    async fn formats_review_action_failures() {
-        let directory = tempdir().expect("temp dir");
-        let executor = NativeToolExecutor::new(
-            directory.path().to_path_buf(),
-            Vec::new(),
-            Cancellation::new(),
-            None,
-        )
-        .expect("executor")
-        .with_action_tools(ActionTools::new(|| async {
-            Ok(json!({"ok": false, "error": "no pull request"}))
-        }));
-        let result = executor
-            .execute(&call("review_action", json!({})))
-            .await
-            .expect("review action");
-        assert_eq!(
-            result.output,
-            "review_action failed.\nReason: no pull request"
-        );
-        executor.dispose().await;
-    }
-
-    #[tokio::test]
-    async fn caches_builtin_results_by_call_id_and_rejects_conflicts() {
-        let directory = tempdir().expect("temp dir");
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
-        let executor = NativeToolExecutor::new(
-            directory.path().to_path_buf(),
-            Vec::new(),
-            Cancellation::new(),
-            None,
-        )
-        .expect("executor")
-        .with_action_tools(ActionTools::new(move || {
-            let counter = Arc::clone(&counter);
-            async move {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(json!({"ok": true, "jobId": "job-1"}))
-            }
-        }));
-        let first = executor
-            .execute(&call("review_action", json!({})))
-            .await
-            .expect("first review action");
-        let second = executor
-            .execute(&call("review_action", json!({})))
-            .await
-            .expect("cached review action");
-        assert_eq!(first.output, second.output);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-
-        let conflict = executor
-            .execute(&NativeToolCall::new(
-                "call-review_action",
-                "review_action",
-                json!({"unexpected": true}).to_string(),
-            ))
-            .await
-            .expect_err("conflicting arguments");
-        assert!(conflict.to_string().contains("Conflicting arguments"));
-        executor.dispose().await;
-    }
-
-    #[tokio::test]
-    async fn rejects_non_empty_reviewer_arguments() {
-        let directory = tempdir().expect("temp dir");
-        let executor = NativeToolExecutor::new(
-            directory.path().to_path_buf(),
-            Vec::new(),
-            Cancellation::new(),
-            None,
-        )
-        .expect("executor");
-        let error = executor
-            .execute(&call("review_action", json!({"extra": true})))
-            .await
-            .expect_err("non-empty arguments");
-        assert!(
-            error
-                .to_string()
-                .contains("review_action accepts only optional notes or rework context.")
-        );
-        executor.dispose().await;
-    }
-
-    #[tokio::test]
-    async fn rejects_unknown_tools_and_reports_review_action_unavailable() {
+    async fn rejects_unknown_tools_and_enforces_read_only_mode() {
         let directory = tempdir().expect("temp dir");
         let executor = NativeToolExecutor::new(
             directory.path().to_path_buf(),
@@ -1748,10 +1449,26 @@ mod tests {
             .await
             .expect_err("unknown tool");
         assert!(unknown.to_string().contains("Unknown native tool"));
-        let review = executor
-            .execute(&call("review_action", json!({})))
+        let unavailable = executor
+            .execute(&call("invoke_subagent", json!({"prompt": "inspect"})))
             .await
-            .expect_err("review action");
-        assert!(review.to_string().contains("review_action is unavailable"));
+            .expect_err("subagent unavailable");
+        assert!(unavailable.to_string().contains("invoke_subagent is unavailable"));
+
+        let readonly = NativeToolExecutor::new(
+            directory.path().to_path_buf(),
+            Vec::new(),
+            Cancellation::new(),
+            None,
+        )
+        .expect("readonly executor")
+        .with_read_only(true);
+        let blocked = readonly
+            .execute(&call("apply_patch", json!({"patch": ""})))
+            .await
+            .expect_err("readonly blocks apply_patch");
+        assert!(blocked.to_string().contains("disabled in read-only mode"));
+        executor.dispose().await;
+        readonly.dispose().await;
     }
 }

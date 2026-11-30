@@ -4,17 +4,17 @@
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange)](https://www.rust-lang.org)
 [![Node Version](https://img.shields.io/badge/node-%3E%3D24-brightgreen)](https://nodejs.org)
 
-ADS 是一个面向 AI 编程工作流的本地 Web Console 与智能任务编排中枢。它以项目工作区为核心，提供简洁的 `Acopilot` 单对话工作区与 `PRs` 视图，并在当前回合内通过只读 Reviewer Subagent（两级折叠卡片展示）完成独立代码评审。Agent 运行时支持 Native Runtime、Codex ACP 与 Antigravity ACP。
+ADS 是一个面向 AI 编程工作流的本地 Web Console 与智能任务编排中枢。它以项目工作区为核心，提供简洁的 `Acopilot` 单对话工作区与 `PRs` 视图，支持在回合内通过通用 Subagent（两级折叠卡片展示）委派子任务。Agent 运行时支持 Native Runtime、Codex ACP 与 Antigravity ACP。
 
 ---
 
 ## 核心特性
 
 - **现代 Web Console**：基于 Vue 3 + Vite 构建的响应式控制台，支持移动端抽屉导航与桌面端全功能布局。
-- **单车道工作区 + 内联只读 Reviewer Subagent**：顶层提供 `Acopilot` 与 `PRs` 两个视图（见 [ADR 0080](docs/adr/0080-single-lane-workspace-with-inline-reviewer-subagent.md)）。
-  - **Acopilot**：负责调查、创建 GitHub Issue、实现代码、验证、准备 PR，并通过 `review_action` 在当前回合内拉起只读 Reviewer Subagent。
-  - **Reviewer Subagent**：以独立配置的模型与只读隔离上下文审核精确提交，在对话中以两级折叠卡片流式展示检查与结论，并发布 Issue 审核评论。
-- **多引擎 Agent 运行时**：支持进程内 **Native Runtime**、**Codex ACP** 与 **Antigravity ACP**，可在对话输入栏即时切换运行时、模型与推理强度，并在「模型配置」中统一管理 Provider、Runtime、Chat、Reviewer 与语音模型。
+- **单车道工作区 + 通用 Subagent**：顶层提供 `Acopilot` 与 `PRs` 两个视图（见 [ADR 0080](docs/adr/0080-single-lane-workspace-with-inline-reviewer-subagent.md)）。
+  - **Acopilot**：统一负责调研、开发、测试、审查与 PR 管理，并可在当前回合内按需拉起隔离上下文的通用 Subagent。
+  - **通用 Subagent 卡片**：兼容 Native Runtime 内置 `invoke_subagent` 与 ACP 原生子代理调用，在对话中以两级折叠卡片流式展示任务指令、执行步骤与最终输出。
+- **多引擎 Agent 运行时**：支持进程内 **Native Runtime**、**Codex ACP** 与 **Antigravity ACP**，可在对话输入栏即时切换运行时、模型与推理强度，并在「模型配置」中统一管理 Providers、Runtimes、Chat、Speech 与 Correction。
 - **确定性安全拦截**：在命令执行边界保护 ADS 自身进程和 SQLite 数据库文件，不依赖模型提示或可变数据库规则。
 - **Codex 标准技能体系**：全局技能原生对齐 `$CODEX_HOME/skills`（默认 `~/.codex/skills`）；支持对话中 `<skill_save>` 自动沉淀与存量遗留技能无损原子迁移，与 native Codex CLI 完全互通。
 - **会话恢复 (Session Resume)**：支持恢复历史会话与断线重连自动增量同步。
@@ -92,7 +92,7 @@ cargo build --manifest-path rust-server/Cargo.toml --release -p ads-server
 ```text
 ads/
 ├── client/            # Shared Web Console (Vue 3 + TypeScript + Vite), package.json and dist owned here
-├── rust-server/       # Active Rust backend workspace (ads-server, ads-http, ads-actions, ads-acp, ...)
+├── rust-server/       # Active Rust backend workspace (ads-server, ads-http, ads-native, ads-acp, ...)
 └── docs/              # Architecture, configuration, and migration docs
 ```
 

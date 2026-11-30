@@ -145,40 +145,20 @@ export type SubagentStep = {
   completedAt?: number;
 };
 
-export type SubagentDefect = {
-  file: string;
-  line?: number | null;
-  severity: string;
-  description: string;
-};
-
-export type SubagentTarget = {
-  issueId?: number;
-  issueTitle?: string;
-  issueUrl?: string;
-  prNumber?: number;
-  prUrl?: string;
-  branch?: string;
-  baseSha?: string;
-  headSha?: string;
-};
-
 export type SubagentCardData = {
   id: string;
   role: string;
   title: string;
-  status: "running" | "pass" | "reject" | "incomplete" | "failed" | "cancelled";
+  status: "running" | "completed" | "failed" | "cancelled";
+  prompt?: string;
   startedAt?: number;
   completedAt?: number;
   elapsedMs?: number;
   runtimeId?: string;
   modelId?: string;
-  target?: SubagentTarget;
   summary?: string;
-  defects?: SubagentDefect[];
+  output?: string;
   steps: SubagentStep[];
-  issueCommentPublished?: boolean;
-  issueCommentError?: string;
   revision?: number;
 };
 

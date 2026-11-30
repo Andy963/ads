@@ -11,49 +11,39 @@ import { createAppContext, type AppContext } from "../app/controller";
 
 function sampleSubagent(overrides: Partial<SubagentCardData> = {}): SubagentCardData {
   return {
-    id: "reviewer-abc123",
-    role: "reviewer",
-    title: "Reviewer · PR #788 / Issue #787",
-    status: "pass",
+    id: "subagent-abc123",
+    role: "research",
+    title: "Inspect authentication middleware",
+    status: "completed",
+    prompt: "Check how session cookies are validated across HTTP and WS routes.",
     startedAt: 1_700_000_000_000,
     completedAt: 1_700_000_015_000,
     elapsedMs: 15_000,
-    runtimeId: "codex",
+    runtimeId: "native",
     modelId: "gpt-5.3-codex",
-    target: {
-      issueId: 787,
-      issueTitle: "Single-lane subagent reviewer",
-      issueUrl: "https://github.com/Andy963/ads/issues/787",
-      prNumber: 788,
-      prUrl: "https://github.com/Andy963/ads/pull/788",
-      branch: "refactor/787-single-lane-subagent-reviewer",
-      baseSha: "1111111111111111",
-      headSha: "2222222222222222",
-    },
-    summary: "All acceptance criteria and tests passed.",
-    defects: [],
+    summary: "Validated cookie auth flow and unit test coverage.",
+    output: "All auth handlers call `authenticate_request` and reject expired cookies.",
     steps: [
       {
-        id: "step-target",
-        kind: "target",
-        title: "Resolve PR target & pinned commits",
+        id: "step-search",
+        kind: "search",
+        title: "grep authenticate_request",
         status: "completed",
-        detail: "PR #788 · Issue #787 · 111111111111..222222222222",
+        detail: "Found 4 call sites under rust-server/crates/ads-http",
         startedAt: 1_700_000_000_000,
         completedAt: 1_700_000_001_000,
       },
       {
-        id: "step-verify",
-        kind: "verification",
-        title: "Verify: cargo test --workspace",
+        id: "step-cmd",
+        kind: "command",
+        title: "cargo test -p ads-auth",
         status: "completed",
-        output: "test result: ok. 42 passed; 0 failed",
+        output: "test result: ok. 18 passed; 0 failed",
         exitCode: 0,
         startedAt: 1_700_000_002_000,
         completedAt: 1_700_000_014_000,
       },
     ],
-    issueCommentPublished: true,
     ...overrides,
   };
 }
@@ -61,6 +51,14 @@ function sampleSubagent(overrides: Partial<SubagentCardData> = {}): SubagentCard
 describe("SubagentCard 2-level collapsible UI", () => {
   it("renders collapsed by default and supports independent Level-1 and Level-2 folding", async () => {
     const wrapper = mount(SubagentCard, {
+      global: {
+        stubs: {
+          MarkdownContent: {
+            props: ["content"],
+            template: "<div class='md-stub'>{{ content }}</div>",
+          },
+        },
+      },
       props: {
         subagent: sampleSubagent(),
       },
@@ -68,65 +66,73 @@ describe("SubagentCard 2-level collapsible UI", () => {
 
     // Level 1 collapsed by default
     expect(wrapper.find("[data-testid='subagent-card-body']").exists()).toBe(false);
-    expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("PASS");
-    expect(wrapper.text()).toContain("Subagent · Reviewer");
-    expect(wrapper.text()).toContain("Reviewer · PR #788 / Issue #787");
+    expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("Done");
+    expect(wrapper.text()).toContain("Subagent · Research");
+    expect(wrapper.text()).toContain("Inspect authentication middleware");
     expect(wrapper.text()).toContain("2 步");
 
     // Expand Level 1
     await wrapper.find("[data-testid='subagent-card-toggle']").trigger("click");
     expect(wrapper.find("[data-testid='subagent-card-body']").exists()).toBe(true);
     expect(wrapper.findAll("[data-testid='subagent-step']")).toHaveLength(2);
-    expect(wrapper.text()).toContain("Issue 评论已发布");
+
+    // Level 2 prompt section starts collapsed and expands independently
+    expect(wrapper.find("[data-testid='subagent-prompt-body']").exists()).toBe(false);
+    await wrapper.find("[data-testid='subagent-prompt-toggle']").trigger("click");
+    expect(wrapper.find("[data-testid='subagent-prompt-body']").text()).toContain(
+      "Check how session cookies are validated",
+    );
 
     // Level 2 step bodies stay collapsed until toggled
-    expect(wrapper.find("[data-testid='subagent-step-body-step-verify']").exists()).toBe(false);
-    await wrapper.find("[data-testid='subagent-step-toggle-step-verify']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-step-body-step-verify']").exists()).toBe(true);
-    expect(wrapper.find("[data-testid='subagent-step-body-step-verify']").text()).toContain(
-      "test result: ok. 42 passed; 0 failed",
+    expect(wrapper.find("[data-testid='subagent-step-body-step-cmd']").exists()).toBe(false);
+    await wrapper.find("[data-testid='subagent-step-toggle-step-cmd']").trigger("click");
+    expect(wrapper.find("[data-testid='subagent-step-body-step-cmd']").exists()).toBe(true);
+    expect(wrapper.find("[data-testid='subagent-step-body-step-cmd']").text()).toContain(
+      "test result: ok. 18 passed; 0 failed",
     );
 
     // Collapse Level 2 step back
-    await wrapper.find("[data-testid='subagent-step-toggle-step-verify']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-step-body-step-verify']").exists()).toBe(false);
+    await wrapper.find("[data-testid='subagent-step-toggle-step-cmd']").trigger("click");
+    expect(wrapper.find("[data-testid='subagent-step-body-step-cmd']").exists()).toBe(false);
 
-    // Toggle Level 2 verdict section
-    expect(wrapper.find("[data-testid='subagent-verdict-body']").exists()).toBe(false);
-    await wrapper.find("[data-testid='subagent-verdict-toggle']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-verdict-body']").exists()).toBe(true);
-    expect(wrapper.find("[data-testid='subagent-verdict-body']").text()).toContain(
-      "All acceptance criteria and tests passed.",
+    // Toggle Level 2 output section
+    expect(wrapper.find("[data-testid='subagent-output-body']").exists()).toBe(false);
+    await wrapper.find("[data-testid='subagent-output-toggle']").trigger("click");
+    expect(wrapper.find("[data-testid='subagent-output-body']").exists()).toBe(true);
+    expect(wrapper.find("[data-testid='subagent-output-body']").text()).toContain(
+      "All auth handlers call `authenticate_request`",
     );
 
     // Collapse Level 1 hides the whole nested body
     await wrapper.find("[data-testid='subagent-card-toggle']").trigger("click");
     expect(wrapper.find("[data-testid='subagent-card-body']").exists()).toBe(false);
+    wrapper.unmount();
   });
 
-  it("auto-expands the Level-2 verdict section when REJECT has defects", async () => {
+  it("auto-expands the Level-2 output section when a subagent fails", async () => {
     const wrapper = mount(SubagentCard, {
+      global: {
+        stubs: {
+          MarkdownContent: {
+            props: ["content"],
+            template: "<div class='md-stub'>{{ content }}</div>",
+          },
+        },
+      },
       props: {
         subagent: sampleSubagent({
-          status: "reject",
-          summary: "Found a regression.",
-          defects: [
-            {
-              file: "src/main.rs",
-              line: 42,
-              severity: "blocker",
-              description: "Unhandled timeout edge case.",
-            },
-          ],
+          status: "failed",
+          summary: "Subagent tool loop timed out.",
+          output: "Error: command exceeded timeout limit.",
         }),
       },
     });
 
-    expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("REJECT · 1");
+    expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("Failed");
     await wrapper.find("[data-testid='subagent-card-toggle']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-verdict-body']").exists()).toBe(true);
-    expect(wrapper.text()).toContain("src/main.rs:42");
-    expect(wrapper.text()).toContain("Unhandled timeout edge case.");
+    expect(wrapper.find("[data-testid='subagent-output-body']").exists()).toBe(true);
+    expect(wrapper.text()).toContain("Error: command exceeded timeout limit.");
+    wrapper.unmount();
   });
 
   it("renders subagent messages inline inside MainChatMessageList", async () => {
@@ -142,14 +148,14 @@ describe("SubagentCard 2-level collapsible UI", () => {
             id: "u-1",
             role: "user",
             kind: "text",
-            content: "Review PR #788",
+            content: "Check auth middleware",
             ts: 1_700_000_000_000,
           },
           {
-            id: "subagent:reviewer-abc123",
+            id: "subagent:subagent-abc123",
             role: "system",
             kind: "subagent",
-            content: "All acceptance criteria and tests passed.",
+            content: "Validated cookie auth flow and unit test coverage.",
             subagent: sampleSubagent(),
             ts: 1_700_000_015_000,
           },
@@ -167,7 +173,7 @@ describe("SubagentCard 2-level collapsible UI", () => {
 
     await nextTick();
     expect(wrapper.find("[data-testid='subagent-card']").exists()).toBe(true);
-    expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("PASS");
+    expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("Done");
     wrapper.unmount();
   });
 });
@@ -216,7 +222,8 @@ describe("wsMessage subagent streaming and history hydration", () => {
       ts: 1_700_000_000_000,
       subagent: sampleSubagent({
         status: "running",
-        summary: "Running verification...",
+        summary: "Inspecting workspace...",
+        output: undefined,
         completedAt: undefined,
         elapsedMs: undefined,
       }),
@@ -231,11 +238,11 @@ describe("wsMessage subagent streaming and history hydration", () => {
       type: "subagent",
       revision: 2,
       ts: 1_700_000_015_000,
-      subagent: sampleSubagent({ status: "pass" }),
+      subagent: sampleSubagent({ status: "completed" }),
     });
     expect(rt.messages.value).toHaveLength(1);
     expect(rt.messages.value[0]?.streaming).toBe(false);
-    expect(rt.messages.value[0]?.subagent?.status).toBe("pass");
+    expect(rt.messages.value[0]?.subagent?.status).toBe("completed");
 
     // 3. Stale out-of-order revision 1 is ignored
     handler({
@@ -244,7 +251,7 @@ describe("wsMessage subagent streaming and history hydration", () => {
       ts: 1_700_000_000_000,
       subagent: sampleSubagent({ status: "running" }),
     });
-    expect(rt.messages.value[0]?.subagent?.status).toBe("pass");
+    expect(rt.messages.value[0]?.subagent?.status).toBe("completed");
 
     // 4. Reload history hydration restores subagent card from status entry
     rt.messages.value = [];
@@ -252,19 +259,20 @@ describe("wsMessage subagent streaming and history hydration", () => {
       type: "history",
       authoritative: true,
       items: [
-        { role: "user", kind: "client_message_id:turn-1", text: "Review PR", ts: 1_700_000_000_000 },
+        { role: "user", kind: "client_message_id:turn-1", text: "Check auth middleware", ts: 1_700_000_000_000 },
         {
           role: "status",
-          kind: "subagent:reviewer-abc123",
+          kind: "subagent:subagent-abc123",
           text: JSON.stringify(sampleSubagent()),
           ts: 1_700_000_015_000,
         },
-        { role: "ai", kind: "text", text: "Review passed.", ts: 1_700_000_016_000 },
+        { role: "ai", kind: "text", text: "Done checking auth.", ts: 1_700_000_016_000 },
       ],
     });
     const subagentMsg = rt.messages.value.find((m) => m.kind === "subagent");
     expect(subagentMsg).toBeDefined();
-    expect(subagentMsg?.subagent?.status).toBe("pass");
+    expect(subagentMsg?.subagent?.status).toBe("completed");
     expect(subagentMsg?.subagent?.steps).toHaveLength(2);
+    expect(subagentMsg?.subagent?.output).toContain("authenticate_request");
   });
 });

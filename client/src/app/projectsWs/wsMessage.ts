@@ -13,9 +13,7 @@ import type {
   ProjectTab,
   ResumableSession,
   SubagentCardData,
-  SubagentDefect,
   SubagentStep,
-  SubagentTarget,
   WorkspaceState,
 } from "../controllerTypes";
 import {
@@ -180,8 +178,14 @@ function promptOriginFromHistoryKind(kind: string): "system" | "agent" | "" {
 
 function normalizeSubagentStatus(raw: unknown): SubagentCardData["status"] {
   const value = String(raw ?? "").trim().toLowerCase();
-  if (value === "running" || value === "pass" || value === "reject" || value === "incomplete" || value === "failed" || value === "cancelled") {
-    return value;
+  if (value === "running" || value === "in_progress" || value === "pending") {
+    return "running";
+  }
+  if (value === "completed" || value === "done" || value === "ok" || value === "pass" || value === "succeeded") {
+    return "completed";
+  }
+  if (value === "cancelled" || value === "canceled") {
+    return "cancelled";
   }
   return "failed";
 }
@@ -191,44 +195,17 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
   const obj = raw as Record<string, unknown>;
   const id = String(obj.id ?? "").trim();
   if (!id) return null;
-  const role = String(obj.role ?? "reviewer").trim() || "reviewer";
-  const title = String(obj.title ?? "Reviewer Subagent").trim() || "Reviewer Subagent";
+  const role = String(obj.role ?? "subagent").trim() || "subagent";
+  const title = String(obj.title ?? "Subagent").trim() || "Subagent";
   const status = normalizeSubagentStatus(obj.status);
+  const prompt = typeof obj.prompt === "string" && obj.prompt.trim() ? obj.prompt.trim() : undefined;
   const startedAt = typeof obj.startedAt === "number" && Number.isFinite(obj.startedAt) ? obj.startedAt : undefined;
   const completedAt = typeof obj.completedAt === "number" && Number.isFinite(obj.completedAt) ? obj.completedAt : undefined;
   const elapsedMs = typeof obj.elapsedMs === "number" && Number.isFinite(obj.elapsedMs) ? obj.elapsedMs : undefined;
   const runtimeId = typeof obj.runtimeId === "string" && obj.runtimeId.trim() ? obj.runtimeId.trim() : undefined;
   const modelId = typeof obj.modelId === "string" && obj.modelId.trim() ? obj.modelId.trim() : undefined;
   const summary = typeof obj.summary === "string" && obj.summary.trim() ? obj.summary.trim() : undefined;
-  const issueCommentPublished = typeof obj.issueCommentPublished === "boolean" ? obj.issueCommentPublished : undefined;
-  const issueCommentError = typeof obj.issueCommentError === "string" && obj.issueCommentError.trim() ? obj.issueCommentError.trim() : undefined;
-
-  let target: SubagentTarget | undefined;
-  if (obj.target && typeof obj.target === "object" && !Array.isArray(obj.target)) {
-    const t = obj.target as Record<string, unknown>;
-    target = {
-      ...(typeof t.issueId === "number" && t.issueId > 0 ? { issueId: t.issueId } : {}),
-      ...(typeof t.issueTitle === "string" && t.issueTitle.trim() ? { issueTitle: t.issueTitle.trim() } : {}),
-      ...(typeof t.issueUrl === "string" && t.issueUrl.trim() ? { issueUrl: t.issueUrl.trim() } : {}),
-      ...(typeof t.prNumber === "number" && t.prNumber > 0 ? { prNumber: t.prNumber } : {}),
-      ...(typeof t.prUrl === "string" && t.prUrl.trim() ? { prUrl: t.prUrl.trim() } : {}),
-      ...(typeof t.branch === "string" && t.branch.trim() ? { branch: t.branch.trim() } : {}),
-      ...(typeof t.baseSha === "string" && t.baseSha.trim() ? { baseSha: t.baseSha.trim() } : {}),
-      ...(typeof t.headSha === "string" && t.headSha.trim() ? { headSha: t.headSha.trim() } : {}),
-    };
-  }
-
-  const defects: SubagentDefect[] = Array.isArray(obj.defects)
-    ? obj.defects
-        .filter((d): d is Record<string, unknown> => Boolean(d) && typeof d === "object" && !Array.isArray(d))
-        .map((d) => ({
-          file: String(d.file ?? "").trim(),
-          line: typeof d.line === "number" && Number.isFinite(d.line) ? d.line : null,
-          severity: String(d.severity ?? "warning").trim() || "warning",
-          description: String(d.description ?? "").trim(),
-        }))
-        .filter((d) => Boolean(d.file || d.description))
-    : [];
+  const output = typeof obj.output === "string" && obj.output.trim() ? obj.output.trim() : undefined;
 
   const steps: SubagentStep[] = Array.isArray(obj.steps)
     ? obj.steps
@@ -237,7 +214,7 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
           const stepStatus = String(s.status ?? "completed").trim().toLowerCase();
           return {
             id: String(s.id ?? "").trim() || `step-${Math.random().toString(16).slice(2)}`,
-            kind: String(s.kind ?? "inspection").trim() || "inspection",
+            kind: String(s.kind ?? "tool").trim() || "tool",
             title: String(s.title ?? "Step").trim() || "Step",
             status: (stepStatus === "running" || stepStatus === "failed" ? stepStatus : "completed") as SubagentStep["status"],
             ...(typeof s.detail === "string" && s.detail.trim() ? { detail: s.detail.trim() } : {}),
@@ -254,17 +231,15 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
     role,
     title,
     status,
+    prompt,
     startedAt,
     completedAt,
     elapsedMs,
     runtimeId,
     modelId,
-    target,
     summary,
-    defects,
+    output,
     steps,
-    issueCommentPublished,
-    issueCommentError,
     ...(typeof revision === "number" && Number.isFinite(revision) ? { revision } : {}),
   };
 }

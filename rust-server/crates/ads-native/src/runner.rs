@@ -25,9 +25,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::tools::{
-    ActionTools, ActionToolsFactory, CommandArtifact, NativeToolExecutionResult,
-    NativeToolExecutor, ReadHistory, ToolLoopDecision, ToolLoopGuard, native_tool_definitions,
-    paused_error,
+    CommandArtifact, NativeToolExecutionResult, NativeToolExecutor, ReadHistory, SubagentContext,
+    ToolLoopDecision, ToolLoopGuard, native_tool_definitions, paused_error,
 };
 use crate::{
     Cancellation, ContextBudget, MiddlewareChannel, MiddlewarePipeline, ModelResolver,
@@ -57,8 +56,6 @@ pub struct NativePromptRunnerOptions {
     pub turn_timeout: Option<Duration>,
     pub upstream_retry_count: usize,
     pub retry_backoff_ms: Option<Vec<u64>>,
-    pub action_tools: Option<ActionTools>,
-    pub action_tools_factory: Option<ActionToolsFactory>,
     pub middleware: Option<MiddlewarePipeline>,
     pub middleware_channel: MiddlewareChannel,
 }
@@ -79,8 +76,6 @@ impl NativePromptRunnerOptions {
             turn_timeout: (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms)),
             upstream_retry_count: crate::resolve_transient_model_retry_count(),
             retry_backoff_ms: None,
-            action_tools: None,
-            action_tools_factory: None,
             middleware: Some(MiddlewarePipeline::core()),
             middleware_channel: MiddlewareChannel::Web,
         }
@@ -366,21 +361,28 @@ impl NativePromptRunner {
                 .read_history(&history_transcript_id, after, offset)
                 .map_err(|error| error.to_string())
         }));
-        let action_tools = self
+        let turn_deadline = self
             .options
-            .action_tools_factory
-            .as_ref()
-            .and_then(|factory| {
-                factory(
-                    &entry,
-                    crate::ActionToolContext {
-                        prompt_context: context.clone(),
-                        cancellation: cancellation.clone(),
-                    },
-                )
-            })
-            .or_else(|| self.options.action_tools.clone());
-        let has_action_tools = action_tools.is_some();
+            .turn_timeout
+            .filter(|timeout| !timeout.is_zero())
+            .map(|timeout| tokio::time::Instant::now() + timeout);
+        let subagent_context = SubagentContext {
+            workspace_root: entry.workspace_root.clone().into(),
+            model: model.clone(),
+            request_options: request_options.clone(),
+            agent_id: self.options.agent_id.clone(),
+            client_message_id: entry.client_message_id.clone(),
+            prompt_context: context.clone(),
+            cancellation: cancellation.clone(),
+            turn_deadline,
+            upstream_retry_count: self.options.upstream_retry_count,
+            retry_backoff_ms: self.options.retry_backoff_ms.clone(),
+            middleware: self
+                .options
+                .middleware
+                .clone()
+                .zip(middleware_context.clone()),
+        };
         let tool_executor = match NativeToolExecutor::new(
             entry.workspace_root.clone().into(),
             vec![model.api_key.clone()],
@@ -388,10 +390,7 @@ impl NativePromptRunner {
             read_history,
         ) {
             Ok(executor) => {
-                let executor = match action_tools {
-                    Some(tools) => executor.with_action_tools(tools),
-                    None => executor,
-                };
+                let executor = executor.with_subagent(subagent_context);
                 let executor = match (self.options.middleware.clone(), middleware_context.clone()) {
                     (Some(pipeline), Some(context)) => executor.with_middleware(pipeline, context),
                     _ => executor,
@@ -431,25 +430,11 @@ impl NativePromptRunner {
                 return Ok(PromptQueueRunOutcome::failure(message));
             }
         };
-        let mut tools = native_tool_definitions();
-        let allow_review_action = if self.options.action_tools_factory.is_some() {
-            has_action_tools
-        } else {
-            entry.lane_namespace == ads_state::WEB_ACOPILOT_NAMESPACE
-                && entry.kind == ads_runtime::LaneTurnKind::UserPrompt
-        };
-        if !allow_review_action {
-            tools.retain(|tool| tool.function.name != "review_action");
-        }
+        let tools = native_tool_definitions();
         let mut response_text = String::new();
         let mut usage: Option<NativeUsage> = None;
         let mut loop_guard = ToolLoopGuard::new();
         let mut item_id = format!("{turn_id}-message-0");
-        let turn_deadline = self
-            .options
-            .turn_timeout
-            .filter(|timeout| !timeout.is_zero())
-            .map(|timeout| tokio::time::Instant::now() + timeout);
         let mut token_calibration: Option<TokenCalibration> = None;
         let mut command_frames = HashMap::new();
         let loop_result: NativeResult<()> = async {

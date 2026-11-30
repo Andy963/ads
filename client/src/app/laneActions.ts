@@ -11,7 +11,7 @@
  import { supportsAgentModel } from "../lib/model_agent";
  import { crumb } from "../lib/diagBreadcrumbs";
 
- import type { ModelConfig, RoleProfile } from "../api/types";
+ import type { ModelConfig } from "../api/types";
  import type { AppContext } from "./controller";
  import type { ChatActions } from "./chat";
  import type { IncomingImage, ProjectRuntime } from "./controller";
@@ -279,71 +279,6 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      }
    };
 
-   const applyReviewerProfileToActionsRuntime = (rt: ProjectRuntime, profile: RoleProfile): void => {
-     const explicitAgentId = String(profile.agent_id ?? "").trim();
-     if (explicitAgentId) {
-       rt.activeAgentId.value = explicitAgentId;
-     }
-     const activeAgentId = String(rt.activeAgentId.value ?? "").trim();
-     const enabledModels = models.value.filter((model) => model.isEnabled);
-     const compatibleModels = activeAgentId
-       ? enabledModels.filter((model) => supportsAgentModel({ agentId: activeAgentId, model }))
-       : enabledModels;
-
-     const rawModelId = String(profile.model_id ?? "").trim();
-     if (rawModelId) {
-       const exact = compatibleModels.find((model) => String(model.id).trim() === rawModelId);
-       const stripped = rawModelId.replace(/^(codex|agy):/i, "").trim();
-       const byModelId = compatibleModels.filter(
-         (model) => String(model.modelId ?? "").trim() === rawModelId || String(model.modelId ?? "").trim() === stripped,
-       );
-       const resolvedModelId = exact?.id ?? (byModelId.length === 1 ? byModelId[0].id : rawModelId);
-       rt.modelId.value = normalizeModelId(resolvedModelId);
-     }
-     const rawEffort = String(profile.reasoning_effort ?? "").trim();
-     if (rawEffort) {
-       rt.modelReasoningEffort.value = normalizeReasoningEffort(rawEffort);
-     }
-     const sessionId = resolveStorageSessionId(rt);
-     if (sessionId) {
-       if (rt.modelId.value && rt.modelId.value !== "auto") {
-         writeModelPreference(sessionId, rt.chatSessionId, activeAgentId, {
-           modelId: normalizeModelId(rt.modelId.value),
-         });
-       }
-       if (rt.modelReasoningEffort.value) {
-         writeReasoningEffortPreference(
-           sessionId,
-           "actions",
-           activeAgentId,
-           normalizeReasoningEffort(rt.modelReasoningEffort.value),
-         );
-       }
-     }
-   };
-
-   const syncActionsReviewerProfile = async (): Promise<void> => {
-     let profiles: unknown;
-     try {
-       profiles = await api.get<RoleProfile[]>("/api/role-profiles");
-     } catch {
-       return;
-     }
-     if (!Array.isArray(profiles)) return;
-     const reviewer = profiles.find(
-       (entry): entry is RoleProfile =>
-         Boolean(entry) && typeof entry === "object" && (entry as RoleProfile).role === "reviewer",
-     );
-     if (!reviewer) return;
-     const actionsRuntimes = new Set<ProjectRuntime>([
-       ...runtimeByProjectId.values(),
-       activeRuntime.value,
-     ]);
-     for (const rt of actionsRuntimes) {
-       applyReviewerProfileToActionsRuntime(rt, reviewer);
-     }
-   };
-
    const switchMainAgent = (agentId: string): void => {
      apiError.value = null;
      const next = String(agentId ?? "").trim();
@@ -599,7 +534,6 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
     setNotice,
     clearNotice,
     loadModels,
-    syncActionsReviewerProfile,
     refreshModelSelection,
     sendMainPrompt,
     sendAcopilotPrompt,
