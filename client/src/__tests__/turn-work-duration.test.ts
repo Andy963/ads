@@ -395,4 +395,99 @@ describe("turn work duration tracking & UI", () => {
     expect(restored.messages.value[1]?.turnTiming).toBeUndefined();
     cache.dispose();
   });
+
+  it("classifies aborted agent_handoff turns as stopped live and preserves persisted stopped timing across agent_message_snapshot reload", () => {
+    const live = createTestHarness();
+    const startMs = 1_700_000_500_000;
+    const stopMs = startMs + 3_400;
+
+    // Live handoff starts running, then user stops it -> agent_message reports status="failed" with abort reason.
+    live.handler({
+      type: "agent_message",
+      messageId: "review-verdict:job-abort-1",
+      status: "running",
+      transitionRevision: 2,
+      text: "Verdict: REJECT on PR #783",
+      createdAt: startMs - 5_000,
+      updatedAt: startMs,
+      startedAt: startMs,
+    });
+    expect(live.rt.messages.value[0]?.turnTiming).toEqual({
+      startedAt: startMs,
+      status: "running",
+    });
+
+    live.handler({
+      type: "agent_message",
+      messageId: "review-verdict:job-abort-1",
+      status: "failed",
+      transitionRevision: 3,
+      lastError: "已中断，输出可能不完整",
+      text: "Verdict: REJECT on PR #783",
+      createdAt: startMs - 5_000,
+      updatedAt: stopMs,
+      startedAt: startMs,
+    });
+    expect(live.rt.messages.value[0]?.turnTiming).toEqual({
+      startedAt: startMs,
+      completedAt: stopMs,
+      elapsedMs: 3_400,
+      status: "stopped",
+    });
+
+    // Reload: history restores runner-authoritative stopped timing, then agent_message_snapshot arrives
+    // with coarser DB updatedAt and status="failed"; settled timing from history must be preserved.
+    const reloaded = createTestHarness();
+    reloaded.handler({ type: "welcome", inFlight: false, serverNowMs: stopMs + 5_000 });
+    reloaded.handler({
+      type: "history",
+      authoritative: true,
+      items: [
+        {
+          role: "user",
+          text: "Verdict: REJECT on PR #783",
+          ts: startMs - 5_000,
+          kind: `client_message_id:review-verdict:job-abort-1;prompt_meta:origin=agent,started_at=${startMs},completed_at=${stopMs},outcome=stopped`,
+        },
+      ],
+    });
+    reloaded.handler({
+      type: "agent_message_snapshot",
+      entries: [
+        {
+          messageId: "review-verdict:job-abort-1",
+          status: "failed",
+          transitionRevision: 3,
+          lastError: "已中断，输出可能不完整",
+          text: "Verdict: REJECT on PR #783",
+          createdAt: startMs - 5_000,
+          updatedAt: stopMs + 250,
+          startedAt: startMs,
+        },
+      ],
+    });
+    expect(reloaded.rt.messages.value[0]?.turnTiming).toEqual({
+      startedAt: startMs,
+      completedAt: stopMs,
+      elapsedMs: 3_400,
+      status: "stopped",
+    });
+
+    // Retrying the handoff with a new startedAt transitions cleanly back to running.
+    const retryStartMs = stopMs + 10_000;
+    reloaded.handler({
+      type: "agent_message",
+      messageId: "review-verdict:job-abort-1",
+      status: "running",
+      transitionRevision: 4,
+      text: "Verdict: REJECT on PR #783",
+      createdAt: startMs - 5_000,
+      updatedAt: retryStartMs,
+      startedAt: retryStartMs,
+    });
+    expect(reloaded.rt.messages.value[0]?.turnTiming).toEqual({
+      startedAt: retryStartMs,
+      status: "running",
+    });
+  });
 });

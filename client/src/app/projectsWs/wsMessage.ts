@@ -1386,6 +1386,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         const cardTs = (Number.isFinite(createdAt) && createdAt > 0 ? createdAt : (Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now()));
         const handoffStartedAt = finiteTimestamp(entry.startedAt ?? entry.started_at);
         const handoffCompletedAt = finiteTimestamp(entry.completedAt ?? entry.completed_at);
+        const handoffLastError = String(entry.lastError ?? "");
         let handoffTiming: TurnTiming | undefined;
         if (status === "running" && handoffStartedAt !== undefined) {
           handoffTiming = { startedAt: handoffStartedAt, status: "running" };
@@ -1399,7 +1400,11 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
               startedAt: handoffStartedAt,
               completedAt: clampedEnd,
               elapsedMs: clampedEnd - handoffStartedAt,
-              status: status === "delivered" ? "completed" : "failed",
+              status: status === "delivered"
+                ? "completed"
+                : isUserAbortFailure(handoffLastError)
+                  ? "stopped"
+                  : "failed",
             };
           }
         }
@@ -1438,17 +1443,17 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           if (incomingRevision >= currentRevision) {
             const existingCard = rt.messages.value[existingIndex];
             const preservedTs = existingCard?.ts;
-            const keepSettledExisting =
-              handoffTiming?.status === "running" &&
-              existingCard?.turnTiming &&
-              existingCard.turnTiming.status !== "running" &&
-              existingCard.turnTiming.startedAt === handoffTiming.startedAt;
-            const resolvedTiming = keepSettledExisting
-              ? existingCard.turnTiming
-              : handoffTiming ??
-                (existingCard?.turnTiming && existingCard.turnTiming.status !== "running"
-                  ? existingCard.turnTiming
-                  : undefined);
+            const existingSettled =
+              existingCard?.turnTiming && existingCard.turnTiming.status !== "running"
+                ? existingCard.turnTiming
+                : undefined;
+            const sameAttemptSettled =
+              Boolean(existingSettled) &&
+              (handoffTiming === undefined ||
+                (existingSettled!.startedAt !== undefined &&
+                  handoffTiming.startedAt !== undefined &&
+                  existingSettled!.startedAt === handoffTiming.startedAt));
+            const resolvedTiming = sameAttemptSettled ? existingSettled : handoffTiming;
             const nextCard: ChatItem = {
               ...card,
               ...(preservedTs ? { ts: preservedTs } : {}),
