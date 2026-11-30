@@ -832,7 +832,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(defaultCard.get(".agyAccountHeader .agyAccountDetails .settingsDetail").text()).toBe(
       "Google OAuth (Personal)",
     );
-    expect(defaultCard.findAll(".agyAccountActions .agyActionBtn")).toHaveLength(2);
+    expect(defaultCard.findAll(".agyAccountActions .agyActionBtn")).toHaveLength(3);
 
     const gcpCard = wrapper.get('[data-testid="agy-account-row-gcp-acct"]');
     expect(gcpCard.get(".agyAccountHeader .agyAccountTitle .agyAccountName").text()).toBe("my-gcp-project");
@@ -851,5 +851,221 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(addButton.element.previousElementSibling).toBe(apiKeyCard.element);
 
     wrapper.unmount();
+  });
+
+  it("renders cached 5h and weekly quota immediately, queries active and per-account usage on-demand, and surfaces isolated-account limitations", async () => {
+    const snapshot: RuntimesSnapshot = {
+      activeAgentId: "native",
+      agents: [
+        { id: "native", name: "Native", kind: "native", ready: true },
+        { id: "agy", name: "Antigravity", kind: "agy", ready: true, version: "1.5.18" },
+        { id: "agy:work", name: "work@example.com", kind: "agy", ready: true, version: "1.5.18" },
+      ],
+    };
+    const accounts: AgyAccountView[] = [
+      {
+        id: "default",
+        agentId: "agy",
+        label: "Antigravity",
+        isDefault: true,
+        authMethod: "oauth-personal",
+        hasApiKey: false,
+        ready: true,
+        status: "ready",
+        version: "1.5.18",
+        accountEmail: "host@example.com",
+        tier: "Ultra",
+        error: null,
+        modelCount: 3,
+        loginPending: false,
+        authorizationUrl: null,
+        usageQuotaSupported: true,
+        usageQuota: {
+          queriedAt: 1_795_900_000_000,
+          groups: [
+            {
+              name: "Gemini Models",
+              description: "Gemini 4 Hydrogen, Gemini 3.8 Flash",
+              buckets: [
+                {
+                  id: "gemini-5h",
+                  name: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remainingFraction: 0.6331,
+                  remainingPercent: 63,
+                  resetTime: "2026-11-30T03:58:31Z",
+                },
+                {
+                  id: "gemini-weekly",
+                  name: "Weekly Limit Remaining",
+                  window: "weekly",
+                  remainingFraction: 0.8612,
+                  remainingPercent: 86,
+                  resetTime: "2026-12-06T11:09:12Z",
+                },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        id: "work",
+        agentId: "agy:work",
+        label: "Work",
+        isDefault: false,
+        authMethod: "oauth-personal",
+        hasApiKey: false,
+        ready: true,
+        status: "ready",
+        version: "1.5.18",
+        accountEmail: "work@example.com",
+        tier: "Pro",
+        error: null,
+        modelCount: 2,
+        loginPending: false,
+        authorizationUrl: null,
+        usageQuotaSupported: false,
+        usageQuotaUnsupportedReason:
+          "Official `agy /usage` only supports the Host-default Antigravity account.",
+        usageQuota: null,
+      },
+    ];
+
+    const api = {
+      get: vi.fn(async (url: string) => {
+        if (url === "/api/runtimes") return structuredClone(snapshot);
+        if (url === "/api/runtimes/agy/accounts") return structuredClone(accounts);
+        return [];
+      }),
+      post: vi.fn(async (url: string, body?: Record<string, unknown>) => {
+        if (url === "/api/runtimes/agy/usage") {
+          if (body?.activeAgentId === "agy:work") {
+            throw new Error(
+              "Official `agy /usage` only supports the Host-default Antigravity account.",
+            );
+          }
+          const updated = structuredClone(accounts[0]);
+          updated.usageQuota = {
+            queriedAt: 1_795_901_000_000,
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  {
+                    id: "gemini-5h",
+                    name: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remainingFraction: 0.52,
+                    remainingPercent: 52,
+                    resetTime: "2026-11-30T05:00:00Z",
+                  },
+                  {
+                    id: "gemini-weekly",
+                    name: "Weekly Limit Remaining",
+                    window: "weekly",
+                    remainingFraction: 0.81,
+                    remainingPercent: 81,
+                    resetTime: "2026-12-06T11:09:12Z",
+                  },
+                ],
+              },
+            ],
+          };
+          accounts[0] = structuredClone(updated);
+          return updated;
+        }
+        if (url === "/api/runtimes/agy/accounts/default/usage") {
+          const updated = structuredClone(accounts[0]);
+          updated.usageQuota = {
+            queriedAt: 1_795_902_000_000,
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  {
+                    id: "gemini-5h",
+                    name: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remainingFraction: 0.41,
+                    remainingPercent: 41,
+                    resetTime: "2026-11-30T05:00:00Z",
+                  },
+                  {
+                    id: "gemini-weekly",
+                    name: "Weekly Limit Remaining",
+                    window: "weekly",
+                    remainingFraction: 0.79,
+                    remainingPercent: 79,
+                    resetTime: "2026-12-06T11:09:12Z",
+                  },
+                ],
+              },
+            ],
+          };
+          accounts[0] = structuredClone(updated);
+          return updated;
+        }
+        return {};
+      }),
+      patch: vi.fn(async () => ({})),
+      put: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({})),
+    };
+
+    const wrapper = mount(ModelManager, {
+      props: { api: api as any, agent: "agy", initialSection: "runtimes" },
+    });
+    await flushPromises();
+
+    // Cached 5h and weekly quota render immediately on mount without invoking POST /usage.
+    expect(api.post).not.toHaveBeenCalled();
+    const quotaBox = wrapper.get('[data-testid="agy-usage-quota-default"]');
+    expect(quotaBox.text()).toContain("Gemini Models");
+    expect(quotaBox.text()).toContain("5h remaining");
+    expect(quotaBox.text()).toContain("63%");
+    expect(quotaBox.text()).toContain("Weekly remaining");
+    expect(quotaBox.text()).toContain("86%");
+    expect(quotaBox.text()).toContain("Last checked");
+    expect(quotaBox.text().toLowerCase()).not.toContain("token");
+    expect(quotaBox.text()).not.toContain("$");
+    expect(wrapper.get('[data-testid="agy-account-active-default"]').text()).toBe("Active");
+
+    // Isolated account disables per-account query button and shows clear limitation note.
+    const isolatedBtn = wrapper.get('[data-testid="agy-usage-query-work"]');
+    expect((isolatedBtn.element as HTMLButtonElement).disabled).toBe(true);
+    expect(wrapper.get('[data-testid="agy-usage-unsupported-work"]').text()).toContain(
+      "Host-default",
+    );
+
+    // Clicking section active Query usage queries POST /api/runtimes/agy/usage with activeAgentId.
+    await wrapper.get('[data-testid="agy-usage-query-active"]').trigger("click");
+    await flushPromises();
+    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/usage", { activeAgentId: "agy" });
+    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("52%");
+    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("81%");
+
+    // Clicking per-account Query usage queries POST /api/runtimes/agy/accounts/default/usage.
+    await wrapper.get('[data-testid="agy-usage-query-default"]').trigger("click");
+    await flushPromises();
+    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/default/usage", {});
+    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("41%");
+    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("79%");
+    wrapper.unmount();
+
+    // When an isolated account is active, clicking section Query usage sends agy:work and surfaces explicit error.
+    const isoWrapper = mount(ModelManager, {
+      props: { api: api as any, agent: "agy:work", initialSection: "runtimes" },
+    });
+    await flushPromises();
+    expect(isoWrapper.get('[data-testid="agy-account-active-work"]').text()).toBe("Active");
+    await isoWrapper.get('[data-testid="agy-usage-query-active"]').trigger("click");
+    await flushPromises();
+    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/usage", {
+      activeAgentId: "agy:work",
+    });
+    expect(isoWrapper.get('[role="alert"]').text()).toContain(
+      "only supports the Host-default Antigravity account",
+    );
+    isoWrapper.unmount();
   });
 });

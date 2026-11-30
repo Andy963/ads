@@ -5,6 +5,8 @@ import type {
   AgyAccountView,
   AgyAuthMethod,
   AgyLoginStartView,
+  AgyUsageQuotaBucket,
+  AgyUsageQuotaGroup,
   RuntimeAgentDescriptor,
   RuntimesSnapshot,
 } from "../api/types";
@@ -13,7 +15,7 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import HostDefaultIcon from "./HostDefaultIcon.vue";
 import SettingsSheet from "./SettingsSheet.vue";
 
-const props = defineProps<{ api: ApiClient }>();
+const props = defineProps<{ api: ApiClient; activeAgentId?: string | null }>();
 const emit = defineEmits<{ (e: "changed"): void }>();
 
 const AUTH_METHOD_LABELS: Record<AgyAuthMethod, string> = {
@@ -26,10 +28,103 @@ const AUTH_METHOD_LABELS: Record<AgyAuthMethod, string> = {
 const runtimes = ref<RuntimeAgentDescriptor[]>([]);
 const accounts = ref<AgyAccountView[]>([]);
 const busy = ref(false);
+const usageQueryingTarget = ref<string | null>(null);
 const error = ref("");
 const notice = ref("");
 const copiedAccountId = ref<string | null>(null);
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+const normalizedActiveAgentId = computed(() => props.activeAgentId?.trim() || "");
+
+function isActiveAgyAccount(account: AgyAccountView): boolean {
+  return normalizedActiveAgentId.value !== "" && account.agentId === normalizedActiveAgentId.value;
+}
+
+function isUsageQuotaSupported(account: AgyAccountView): boolean {
+  if (typeof account.usageQuotaSupported === "boolean") {
+    return account.usageQuotaSupported;
+  }
+  return account.isDefault;
+}
+
+function usageQuotaUnsupportedReason(account: AgyAccountView): string {
+  const serverReason = account.usageQuotaUnsupportedReason?.trim();
+  if (serverReason) return serverReason;
+  if (account.authMethod === "gemini-api-key" || account.authMethod === "agent-platform") {
+    return "API-key Antigravity accounts do not have 5-hour or weekly quota limits.";
+  }
+  return "Official `agy /usage` only supports the Host-default Antigravity account; isolated ACP profiles store credentials under `antigravity-acp`, which the root `agy` CLI cannot target.";
+}
+
+function usageQuotaUnsupportedShortNote(account: AgyAccountView): string {
+  if (account.authMethod === "gemini-api-key" || account.authMethod === "agent-platform") {
+    return "5h & weekly quota is not available for API-key accounts.";
+  }
+  return "Official agy /usage only supports the Host-default account.";
+}
+
+function usageBucketsForGroup(group: AgyUsageQuotaGroup): AgyUsageQuotaBucket[] {
+  return (group.buckets ?? []).filter(
+    (bucket) => bucket.window === "5h" || bucket.window === "weekly",
+  );
+}
+
+function usageGroupsForAccount(account: AgyAccountView): AgyUsageQuotaGroup[] {
+  const groups = account.usageQuota?.groups;
+  if (!Array.isArray(groups)) return [];
+  return groups.filter((group) => usageBucketsForGroup(group).length > 0);
+}
+
+function usageWindowLabel(window: "5h" | "weekly"): string {
+  return window === "5h" ? "5h remaining" : "Weekly remaining";
+}
+
+function clampedPercent(bucket: AgyUsageQuotaBucket): number {
+  if (Number.isFinite(bucket.remainingPercent)) {
+    return Math.min(100, Math.max(0, Math.round(bucket.remainingPercent)));
+  }
+  if (Number.isFinite(bucket.remainingFraction)) {
+    return Math.min(100, Math.max(0, Math.round(bucket.remainingFraction * 100)));
+  }
+  return 0;
+}
+
+function usageToneClass(percent: number): string {
+  if (percent < 20) return "low";
+  if (percent < 50) return "medium";
+  return "healthy";
+}
+
+function formatQuotaTimestamp(input: string | number | null | undefined): string {
+  if (input === null || input === undefined || input === "") return "";
+  const date = typeof input === "number" ? new Date(input) : new Date(input);
+  if (Number.isNaN(date.getTime())) {
+    return typeof input === "string" ? input : "";
+  }
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
+function applyUpdatedAccount(updated: AgyAccountView): void {
+  const idx = accounts.value.findIndex((item) => item.id === updated.id);
+  if (idx >= 0) {
+    accounts.value = [
+      ...accounts.value.slice(0, idx),
+      updated,
+      ...accounts.value.slice(idx + 1),
+    ];
+  } else {
+    accounts.value = [...accounts.value, updated];
+  }
+}
 
 const accountDialog = ref(false);
 const accountEditor = ref<HTMLFormElement | null>(null);
@@ -258,6 +353,49 @@ async function refreshAccount(account: AgyAccountView): Promise<void> {
     await load();
     emit("changed");
     notice.value = `Refreshed "${accountDisplayName(account)}".`;
+  });
+}
+
+async function queryActiveUsage(): Promise<void> {
+  await perform(async () => {
+    usageQueryingTarget.value = "active";
+    try {
+      const payload = normalizedActiveAgentId.value
+        ? { activeAgentId: normalizedActiveAgentId.value }
+        : {};
+      const updated = await props.api.post<AgyAccountView>("/api/runtimes/agy/usage", payload);
+      applyUpdatedAccount(updated);
+      notice.value = `Updated 5h & weekly quota for "${accountDisplayName(updated)}".`;
+    } catch (err) {
+      await load().catch(() => {});
+      throw err;
+    } finally {
+      usageQueryingTarget.value = null;
+    }
+  });
+}
+
+async function queryAccountUsage(account: AgyAccountView): Promise<void> {
+  if (!isUsageQuotaSupported(account)) {
+    notice.value = "";
+    error.value = usageQuotaUnsupportedReason(account);
+    return;
+  }
+  await perform(async () => {
+    usageQueryingTarget.value = account.id;
+    try {
+      const updated = await props.api.post<AgyAccountView>(
+        `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/usage`,
+        {},
+      );
+      applyUpdatedAccount(updated);
+      notice.value = `Updated 5h & weekly quota for "${accountDisplayName(updated)}".`;
+    } catch (err) {
+      await load().catch(() => {});
+      throw err;
+    } finally {
+      usageQueryingTarget.value = null;
+    }
   });
 }
 
@@ -490,7 +628,18 @@ onBeforeUnmount(() => {
     </article>
 
     <article class="settingsBlock" data-testid="agy-accounts-block">
-      <h2 class="settingsBlockTitle">Antigravity accounts</h2>
+      <div class="agySectionHeader">
+        <h2 class="settingsBlockTitle">Antigravity accounts</h2>
+        <button
+          type="button"
+          class="agyActionBtn agyHeaderActionBtn"
+          data-testid="agy-usage-query-active"
+          :disabled="busy || accounts.length === 0"
+          @click="queryActiveUsage"
+        >
+          {{ usageQueryingTarget === "active" ? "Querying…" : "Query usage" }}
+        </button>
+      </div>
       <div class="settingsList">
         <div
           v-for="account in accounts"
@@ -508,10 +657,15 @@ onBeforeUnmount(() => {
               <span v-else class="agyAccountName">{{ accountDisplayName(account) }}</span>
             </span>
             <span
-              v-if="account.isDefault || (account.ready && account.tier)"
+              v-if="account.isDefault || isActiveAgyAccount(account) || (account.ready && account.tier)"
               class="agyAccountBadges"
             >
               <HostDefaultIcon v-if="account.isDefault" />
+              <small
+                v-if="isActiveAgyAccount(account)"
+                class="activeBadge"
+                :data-testid="`agy-account-active-${account.id}`"
+              >Active</small>
               <small
                 v-if="account.ready && account.tier"
                 class="tierBadge"
@@ -562,6 +716,16 @@ onBeforeUnmount(() => {
               Refresh models
             </button>
             <button
+              type="button"
+              class="agyActionBtn"
+              :data-testid="`agy-usage-query-${account.id}`"
+              :disabled="busy || !isUsageQuotaSupported(account) || account.status === 'binary_not_found'"
+              :title="isUsageQuotaSupported(account) ? 'Query official agy /usage 5h and weekly remaining quota' : usageQuotaUnsupportedReason(account)"
+              @click="queryAccountUsage(account)"
+            >
+              {{ usageQueryingTarget === account.id ? "Querying…" : "Query usage" }}
+            </button>
+            <button
               v-if="!account.isDefault"
               type="button"
               class="agyActionBtn destructive"
@@ -572,6 +736,64 @@ onBeforeUnmount(() => {
               Delete
             </button>
           </div>
+
+          <div
+            v-if="usageGroupsForAccount(account).length > 0"
+            class="agyUsageQuotaBox"
+            :data-testid="`agy-usage-quota-${account.id}`"
+          >
+            <div
+              v-for="group in usageGroupsForAccount(account)"
+              :key="group.name"
+              class="agyUsageGroup"
+            >
+              <div class="agyUsageGroupHeader">
+                <span class="agyUsageGroupName">{{ group.name }}</span>
+                <small v-if="group.description" class="agyUsageGroupDesc">{{ group.description }}</small>
+              </div>
+              <div class="agyUsageBuckets">
+                <div
+                  v-for="bucket in usageBucketsForGroup(group)"
+                  :key="bucket.id"
+                  class="agyUsageBucket"
+                  :data-testid="`agy-usage-bucket-${account.id}-${bucket.id}`"
+                >
+                  <div class="agyUsageBucketTop">
+                    <span class="agyUsageWindowLabel">{{ usageWindowLabel(bucket.window) }}</span>
+                    <span
+                      class="agyUsagePercent"
+                      :class="usageToneClass(clampedPercent(bucket))"
+                    >{{ clampedPercent(bucket) }}%</span>
+                  </div>
+                  <div class="agyUsageBarTrack" aria-hidden="true">
+                    <div
+                      class="agyUsageBarFill"
+                      :class="usageToneClass(clampedPercent(bucket))"
+                      :style="{ width: `${clampedPercent(bucket)}%` }"
+                    />
+                  </div>
+                  <small v-if="bucket.resetTime" class="agyUsageResetTime">
+                    Resets {{ formatQuotaTimestamp(bucket.resetTime) }}
+                  </small>
+                </div>
+              </div>
+            </div>
+            <div
+              v-if="account.usageQuota?.queriedAt"
+              class="agyUsageCheckedAt"
+              :data-testid="`agy-usage-checked-at-${account.id}`"
+            >
+              Last checked {{ formatQuotaTimestamp(account.usageQuota.queriedAt) }}
+            </div>
+          </div>
+          <p
+            v-else-if="!isUsageQuotaSupported(account)"
+            class="agyUsageUnsupportedNote"
+            :title="usageQuotaUnsupportedReason(account)"
+            :data-testid="`agy-usage-unsupported-${account.id}`"
+          >
+            {{ usageQuotaUnsupportedShortNote(account) }}
+          </p>
 
           <div
             v-if="activeLogins[account.id]"
@@ -803,6 +1025,139 @@ onBeforeUnmount(() => {
   background: rgba(0, 122, 255, 0.12);
   color: var(--settings-tint);
 }
+.activeBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  font-weight: 600;
+  background: rgba(36, 138, 61, 0.14);
+  color: #248a3d;
+}
+.agySectionHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.agySectionHeader .settingsBlockTitle {
+  margin: 0;
+}
+.agyHeaderActionBtn {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.agyActionBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.agyUsageQuotaBox {
+  margin: 0 16px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--settings-separator);
+  border-radius: 10px;
+  background: rgba(128, 128, 128, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.agyUsageGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.agyUsageGroup + .agyUsageGroup {
+  padding-top: 8px;
+  border-top: 0.5px solid var(--settings-separator);
+}
+.agyUsageGroupHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.agyUsageGroupName {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--settings-text);
+}
+.agyUsageGroupDesc {
+  font-size: 11px;
+  color: var(--settings-secondary);
+}
+.agyUsageBuckets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 12px;
+}
+.agyUsageBucket {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.agyUsageBucketTop {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.agyUsageWindowLabel {
+  color: var(--settings-secondary);
+}
+.agyUsagePercent {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--settings-text);
+}
+.agyUsagePercent.healthy {
+  color: #248a3d;
+}
+.agyUsagePercent.medium {
+  color: #b25000;
+}
+.agyUsagePercent.low {
+  color: var(--settings-danger);
+}
+.agyUsageBarTrack {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.18);
+  overflow: hidden;
+}
+.agyUsageBarFill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+.agyUsageBarFill.healthy {
+  background: #34c759;
+}
+.agyUsageBarFill.medium {
+  background: #ff9f0a;
+}
+.agyUsageBarFill.low {
+  background: #ff3b30;
+}
+.agyUsageResetTime {
+  font-size: 11px;
+  color: var(--settings-secondary);
+}
+.agyUsageCheckedAt {
+  font-size: 11px;
+  color: var(--settings-secondary);
+  border-top: 0.5px solid var(--settings-separator);
+  padding-top: 6px;
+}
+.agyUsageUnsupportedNote {
+  margin: 0 16px 12px;
+  font-size: 12px;
+  color: var(--settings-secondary);
+}
 .agyAccountTitle {
   flex: 0 1 auto;
   min-width: 0;
@@ -983,6 +1338,10 @@ onBeforeUnmount(() => {
     padding: 4px 0 0;
   }
   .agyLoginBox {
+    margin: 0 12px 12px;
+  }
+  .agyUsageQuotaBox,
+  .agyUsageUnsupportedNote {
     margin: 0 12px 12px;
   }
   .agyOAuthLink {

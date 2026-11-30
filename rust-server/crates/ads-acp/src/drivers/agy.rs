@@ -11,7 +11,7 @@ use ads_contract::time::now_unix_millis;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -55,6 +55,8 @@ const DEFAULT_LOGIN_STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_AUTHORIZATION_URL_LEN: usize = 16_384;
 const MAX_UPDATE_STEPS_TRACKED: usize = 256;
 const MAX_LOGIN_STDERR_TAIL: usize = 32;
+const MAX_USAGE_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_USAGE_ERROR_DETAIL_CHARS: usize = 240;
 const TOOL_TEXT_LIMIT: usize = 8_000;
 const TOOL_TEXT_TRUNCATED: &str = "[Earlier output truncated]\n\n";
 const COMMAND_LINE_TRUNCATED: &str = "\n\n[Command truncated]";
@@ -1457,7 +1459,8 @@ impl AcpDriver for AgyDriver {
                     if let Some(family) = candidates.into_iter().next() {
                         let suffix = &raw_model[family.len() + 1..];
                         let suffix_lower = suffix.to_ascii_lowercase();
-                        let suffix_supported = KNOWN_THOUGHT_LEVELS.contains(&suffix_lower.as_str())
+                        let suffix_supported = KNOWN_THOUGHT_LEVELS
+                            .contains(&suffix_lower.as_str())
                             || config_options
                                 .resolve_thought_level()
                                 .is_some_and(|opt| opt.supports_value(&suffix_lower));
@@ -1868,7 +1871,9 @@ fn normalize_account_email(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 254
-        || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
     {
         return None;
     }
@@ -2072,12 +2077,12 @@ pub fn normalize_agy_tier(id: Option<&str>, name: Option<&str>) -> Option<String
             "_plan",
             " subscription",
         ]
-            .iter()
-            .find_map(|suffix| {
-                lower
-                    .ends_with(suffix)
-                    .then(|| label[..label.len() - suffix.len()].trim().to_string())
-            });
+        .iter()
+        .find_map(|suffix| {
+            lower
+                .ends_with(suffix)
+                .then(|| label[..label.len() - suffix.len()].trim().to_string())
+        });
         match stripped {
             Some(next) if !next.is_empty() => label = next,
             _ => break,
@@ -2396,5 +2401,578 @@ impl AgyProbeCache {
             .await
             .insert(cache_key.to_string(), fresh.clone());
         fresh
+    }
+}
+
+/// Remaining quota percentage for a single official Antigravity `/usage` window (`5h` or `weekly`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyUsageQuotaBucket {
+    pub id: String,
+    pub name: String,
+    pub window: String,
+    pub remaining_fraction: f64,
+    pub remaining_percent: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_time: Option<String>,
+}
+
+/// Model group returned by official `agy -p "/usage" --output-format json`, containing only
+/// `5h` and `weekly` remaining quota buckets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyUsageQuotaGroup {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub buckets: Vec<AgyUsageQuotaBucket>,
+}
+
+/// Cached snapshot of Antigravity 5-hour and weekly remaining quota percentages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyUsageQuotaSnapshot {
+    pub groups: Vec<AgyUsageQuotaGroup>,
+    pub queried_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgyUsageQuotaError {
+    Unsupported(String),
+    BinaryNotFound(String),
+    AuthenticationRequired(String),
+    Timeout(String),
+    InvalidResponse(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for AgyUsageQuotaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(msg)
+            | Self::BinaryNotFound(msg)
+            | Self::AuthenticationRequired(msg)
+            | Self::Timeout(msg)
+            | Self::InvalidResponse(msg)
+            | Self::Failed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AgyUsageQuotaError {}
+
+/// Returns `None` when official `agy -p "/usage" --output-format json` can target `profile`,
+/// or `Some(reason)` explaining why querying is unsupported without cross-contaminating the
+/// host-default profile.
+pub fn agy_usage_quota_unsupported_reason(profile: &AgyProfileMode) -> Option<&'static str> {
+    match profile {
+        AgyProfileMode::HostDefault => None,
+        AgyProfileMode::Isolated(isolated) => match isolated.auth.method {
+            AgyAuthMethod::GeminiApiKey | AgyAuthMethod::AgentPlatform => {
+                Some("API-key Antigravity accounts do not have 5-hour or weekly quota limits.")
+            }
+            AgyAuthMethod::OAuthPersonal | AgyAuthMethod::OAuthBusiness => Some(
+                "Official `agy /usage` only supports the Host-default Antigravity account; isolated ACP profiles store credentials under `antigravity-acp`, which the root `agy` CLI cannot target.",
+            ),
+        },
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUsageEnvelope {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    response: Option<String>,
+    #[serde(default)]
+    command: Option<RawUsageCommand>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUsageCommand {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    data: Option<RawUsageData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUsageData {
+    #[serde(default)]
+    groups: Vec<RawUsageGroup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUsageGroup {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    buckets: Vec<RawUsageBucket>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUsageBucket {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    window: String,
+    #[serde(default)]
+    remaining_fraction: Option<f64>,
+    #[serde(default)]
+    reset_time: Option<String>,
+}
+
+fn decode_usage_envelope(stdout: &str) -> Option<RawUsageEnvelope> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(envelope) = serde_json::from_str::<RawUsageEnvelope>(trimmed) {
+        return Some(envelope);
+    }
+
+    // Fallback when the CLI emits leading diagnostic lines before the JSON object.
+    let mut candidate_offsets = Vec::new();
+    let bytes = trimmed.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'{' && (idx == 0 || bytes[idx - 1] == b'\n' || bytes[idx - 1] == b'\r') {
+            candidate_offsets.push(idx);
+        }
+    }
+    for offset in candidate_offsets.into_iter().rev() {
+        let slice = trimmed[offset..].trim();
+        if let Ok(envelope) = serde_json::from_str::<RawUsageEnvelope>(slice)
+            && (envelope.command.is_some() || envelope.status.is_some())
+        {
+            return Some(envelope);
+        }
+        if let Some(first_line) = slice.lines().next()
+            && let Ok(envelope) = serde_json::from_str::<RawUsageEnvelope>(first_line.trim())
+            && (envelope.command.is_some() || envelope.status.is_some())
+        {
+            return Some(envelope);
+        }
+    }
+    None
+}
+
+/// Parses ONLY the `5h` and `weekly` remaining quota buckets from official
+/// `agy -p "/usage" --output-format json` output, discarding all token usage or turn fields.
+pub fn parse_agy_usage_quota_json(
+    stdout: &str,
+    queried_at: i64,
+) -> Result<AgyUsageQuotaSnapshot, AgyUsageQuotaError> {
+    let envelope = decode_usage_envelope(stdout).ok_or_else(|| {
+        AgyUsageQuotaError::InvalidResponse(
+            "Antigravity /usage returned unexpected non-JSON output.".to_string(),
+        )
+    })?;
+
+    if let Some(status) = envelope
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && !status.eq_ignore_ascii_case("SUCCESS")
+    {
+        let raw_detail = envelope.error.as_deref().or(envelope.response.as_deref());
+        if raw_detail.is_some_and(looks_like_usage_auth_error_text) {
+            return Err(AgyUsageQuotaError::AuthenticationRequired(
+                "Host-default Antigravity CLI is not signed in. Sign in with `agy` on the host before querying quota."
+                    .to_string(),
+            ));
+        }
+        let detail = raw_detail.and_then(sanitize_usage_error_detail);
+        let message = match detail {
+            Some(detail) => format!("Antigravity /usage failed ({status}): {detail}"),
+            None => format!("Antigravity /usage returned non-success status '{status}'."),
+        };
+        return Err(AgyUsageQuotaError::Failed(message));
+    }
+
+    let command = envelope.command.ok_or_else(|| {
+        AgyUsageQuotaError::InvalidResponse(
+            "Antigravity /usage output did not include command quota data.".to_string(),
+        )
+    })?;
+    if !command.name.trim().eq_ignore_ascii_case("usage") {
+        return Err(AgyUsageQuotaError::InvalidResponse(format!(
+            "Antigravity CLI returned unexpected command '{}' instead of 'usage'.",
+            command.name.trim()
+        )));
+    }
+    let raw_groups = command.data.map(|data| data.groups).unwrap_or_default();
+
+    let mut groups = Vec::new();
+    for raw_group in raw_groups {
+        let group_name = raw_group.name.trim().to_string();
+        if group_name.is_empty() {
+            continue;
+        }
+        let description = raw_group
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+
+        let mut buckets = Vec::new();
+        for raw_bucket in raw_group.buckets {
+            let window = match raw_bucket.window.trim().to_ascii_lowercase().as_str() {
+                "5h" => "5h".to_string(),
+                "weekly" => "weekly".to_string(),
+                _ => continue,
+            };
+            let Some(raw_fraction) = raw_bucket
+                .remaining_fraction
+                .filter(|value| value.is_finite())
+            else {
+                continue;
+            };
+            let remaining_fraction = raw_fraction.clamp(0.0, 1.0);
+            let remaining_percent = (remaining_fraction * 100.0).round() as u8;
+            let id = {
+                let trimmed = raw_bucket.id.trim();
+                if trimmed.is_empty() {
+                    window.clone()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let name = {
+                let trimmed = raw_bucket.name.trim();
+                if trimmed.is_empty() {
+                    if window == "5h" {
+                        "Five Hour Limit Remaining".to_string()
+                    } else {
+                        "Weekly Limit Remaining".to_string()
+                    }
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let reset_time = raw_bucket
+                .reset_time
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string);
+
+            buckets.push(AgyUsageQuotaBucket {
+                id,
+                name,
+                window,
+                remaining_fraction,
+                remaining_percent,
+                reset_time,
+            });
+        }
+
+        if buckets.is_empty() {
+            continue;
+        }
+        buckets.sort_by_key(|bucket| if bucket.window == "5h" { 0u8 } else { 1u8 });
+        groups.push(AgyUsageQuotaGroup {
+            name: group_name,
+            description,
+            buckets,
+        });
+    }
+
+    if groups.is_empty() {
+        return Err(AgyUsageQuotaError::InvalidResponse(
+            "Antigravity /usage output did not contain any 5-hour or weekly quota buckets."
+                .to_string(),
+        ));
+    }
+
+    Ok(AgyUsageQuotaSnapshot { groups, queried_at })
+}
+
+fn contains_usage_auth_prompt(bytes: &[u8], ignore_json_object: bool) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim_start();
+    if ignore_json_object && trimmed.starts_with('{') {
+        return false;
+    }
+    looks_like_usage_auth_error_text(trimmed)
+}
+
+fn looks_like_usage_auth_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("authentication required")
+        || lower.contains("please visit the url to log in")
+        || lower.contains("waiting for authentication")
+        || lower.contains("open the following link to authenticate")
+        || lower.contains("not signed in")
+        || lower.contains("unauthenticated")
+}
+
+fn looks_like_usage_api_key_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("gemini_api_key") || lower.contains("api key") || lower.contains("api_key")
+}
+
+fn sanitize_usage_error_detail(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| {
+        !line.is_empty()
+            && !line.starts_with("http://")
+            && !line.starts_with("https://")
+            && !line.contains("accounts.google.com/o/oauth2")
+    })?;
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= MAX_USAGE_ERROR_DETAIL_CHARS {
+        return Some(collapsed);
+    }
+    let truncated: String = collapsed
+        .chars()
+        .take(MAX_USAGE_ERROR_DETAIL_CHARS)
+        .collect();
+    Some(format!("{truncated}…"))
+}
+
+enum UsageReadOutcome {
+    Completed {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        truncated: bool,
+    },
+    AuthPromptDetected,
+}
+
+/// Runs the official read-only `agy -p "/usage" --output-format json` command on-demand
+/// with a bounded timeout, isolated process-group cleanup, and safe environment construction.
+pub async fn query_agy_usage_quota(
+    config: &AgyDriverConfig,
+    workspace_root: &Path,
+) -> Result<AgyUsageQuotaSnapshot, AgyUsageQuotaError> {
+    if let Some(reason) = agy_usage_quota_unsupported_reason(&config.profile) {
+        return Err(AgyUsageQuotaError::Unsupported(reason.to_string()));
+    }
+
+    let Some(binary_path) = resolve_agy_binary(Some(&config.binary)) else {
+        return Err(AgyUsageQuotaError::BinaryNotFound(format!(
+            "Antigravity CLI '{}' was not found on PATH.",
+            config.binary
+        )));
+    };
+
+    let mut base_env: HashMap<String, String> = env::vars().collect();
+    for (key, value) in &config.extra_env {
+        base_env.insert(key.clone(), value.clone());
+    }
+    let mut launch_env = build_host_default_env(&base_env);
+    launch_env.remove("DISPLAY");
+    launch_env.remove("WAYLAND_DISPLAY");
+
+    let mut command = Command::new(&binary_path);
+    command.args(["-p", "/usage", "--output-format", "json"]);
+    command.env_clear();
+    command.envs(&launch_env);
+    if workspace_root.is_dir() {
+        command.current_dir(workspace_root);
+    }
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    command.kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command.spawn().map_err(|error| {
+        AgyUsageQuotaError::Failed(format!(
+            "Failed to spawn Antigravity CLI '{}': {error}",
+            config.binary
+        ))
+    })?;
+    let mut group_guard = ProcessGroupGuard { pid: child.id() };
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let timeout = if config.probe_timeout.is_zero() {
+        resolve_acp_probe_timeout()
+    } else {
+        config.probe_timeout
+    };
+
+    let run_result = tokio::time::timeout(timeout, async {
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut total_bytes: usize = 0;
+        let mut truncated = false;
+        let mut out_chunk = [0u8; 8192];
+        let mut err_chunk = [0u8; 8192];
+
+        while stdout_pipe.is_some() || stderr_pipe.is_some() {
+            tokio::select! {
+                res = async {
+                    match stdout_pipe.as_mut() {
+                        Some(pipe) => pipe.read(&mut out_chunk).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            stdout_pipe = None;
+                        }
+                        Ok(n) => {
+                            let remaining = MAX_USAGE_OUTPUT_BYTES.saturating_sub(total_bytes);
+                            let take = n.min(remaining);
+                            if take > 0 {
+                                stdout_buf.extend_from_slice(&out_chunk[..take]);
+                                total_bytes = total_bytes.saturating_add(take);
+                            }
+                            if take < n {
+                                truncated = true;
+                            }
+                            if take > 0 && contains_usage_auth_prompt(&stdout_buf, true) {
+                                return Ok((UsageReadOutcome::AuthPromptDetected, None));
+                            }
+                        }
+                    }
+                }
+                res = async {
+                    match stderr_pipe.as_mut() {
+                        Some(pipe) => pipe.read(&mut err_chunk).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            stderr_pipe = None;
+                        }
+                        Ok(n) => {
+                            let remaining = MAX_USAGE_OUTPUT_BYTES.saturating_sub(total_bytes);
+                            let take = n.min(remaining);
+                            if take > 0 {
+                                stderr_buf.extend_from_slice(&err_chunk[..take]);
+                                total_bytes = total_bytes.saturating_add(take);
+                            }
+                            if take < n {
+                                truncated = true;
+                            }
+                            if take > 0 && contains_usage_auth_prompt(&stderr_buf, false) {
+                                return Ok((UsageReadOutcome::AuthPromptDetected, None));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((
+            UsageReadOutcome::Completed {
+                stdout: stdout_buf,
+                stderr: stderr_buf,
+                truncated,
+            },
+            Some(status),
+        ))
+    })
+    .await;
+
+    let (outcome, status) = match run_result {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(error)) => {
+            drop(group_guard);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(AgyUsageQuotaError::Failed(format!(
+                "Failed while waiting for `agy /usage`: {error}"
+            )));
+        }
+        Err(_) => {
+            drop(group_guard);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(AgyUsageQuotaError::Timeout(format!(
+                "Timed out waiting for `agy /usage` after {}s.",
+                timeout.as_secs().max(1)
+            )));
+        }
+    };
+
+    match outcome {
+        UsageReadOutcome::AuthPromptDetected => {
+            drop(group_guard);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            Err(AgyUsageQuotaError::AuthenticationRequired(
+                "Host-default Antigravity CLI is not signed in. Sign in with `agy` on the host before querying quota."
+                    .to_string(),
+            ))
+        }
+        UsageReadOutcome::Completed {
+            stdout,
+            stderr,
+            truncated,
+        } => {
+            // Child was reaped by `child.wait()` above; disarm guard to avoid signaling a reused PID.
+            group_guard.disarm();
+            if truncated {
+                return Err(AgyUsageQuotaError::InvalidResponse(
+                    "Antigravity /usage output exceeded the maximum allowed size.".to_string(),
+                ));
+            }
+            let stdout_text = String::from_utf8_lossy(&stdout);
+            let stderr_text = String::from_utf8_lossy(&stderr);
+            let exit_status = status.expect("completed usage query includes exit status");
+            if exit_status.success() {
+                return parse_agy_usage_quota_json(&stdout_text, now_unix_millis());
+            }
+
+            let envelope_detail = decode_usage_envelope(&stdout_text).and_then(|envelope| {
+                envelope
+                    .error
+                    .as_deref()
+                    .or(envelope.response.as_deref())
+                    .and_then(sanitize_usage_error_detail)
+            });
+            let combined_for_match = format!("{stderr_text}\n{stdout_text}");
+            if looks_like_usage_auth_error_text(&combined_for_match) {
+                return Err(AgyUsageQuotaError::AuthenticationRequired(
+                    "Host-default Antigravity CLI is not signed in. Sign in with `agy` on the host before querying quota."
+                        .to_string(),
+                ));
+            }
+            let detail = envelope_detail
+                .or_else(|| sanitize_usage_error_detail(&stderr_text))
+                .or_else(|| sanitize_usage_error_detail(&stdout_text));
+            if exit_status.code() == Some(2) {
+                if looks_like_usage_api_key_error_text(&combined_for_match) {
+                    return Err(AgyUsageQuotaError::Unsupported(
+                        "Host-default Antigravity CLI is using GEMINI_API_KEY authentication, which does not have 5-hour or weekly quota limits."
+                            .to_string(),
+                    ));
+                }
+                let message = match detail {
+                    Some(detail) => format!(
+                        "Antigravity /usage is unavailable for the current CLI authentication mode: {detail}"
+                    ),
+                    None => "Antigravity /usage is unavailable for the current CLI authentication mode (exit code 2)."
+                        .to_string(),
+                };
+                return Err(AgyUsageQuotaError::Unsupported(message));
+            }
+
+            let code_suffix = exit_status
+                .code()
+                .map(|code| format!(" (exit code {code})"))
+                .unwrap_or_default();
+            let message = match detail {
+                Some(detail) => format!("Antigravity /usage failed{code_suffix}: {detail}"),
+                None => format!("Antigravity /usage failed{code_suffix}."),
+            };
+            Err(AgyUsageQuotaError::Failed(message))
+        }
     }
 }

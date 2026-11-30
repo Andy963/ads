@@ -2020,6 +2020,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
           :key="mobileSettingsTab"
           ref="mobileSettingsRef"
           :api="api"
+          :agent="activeLaneActiveAgentId"
           :initial-tab="mobileSettingsTab"
           :show-header="false"
           :show-tabs="false"
@@ -2244,6 +2245,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
     <DraggableModal v-if="settingsOpen" card-variant="large" @close="closeSettings">
       <ModelManager
         :api="api"
+        :agent="activeLaneActiveAgentId"
         :initial-tab="settingsInitialTab"
         @close="closeSettings"
         @changed="onSettingsChanged"
