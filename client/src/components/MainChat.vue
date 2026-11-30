@@ -13,6 +13,7 @@ import { findStreamingAnswerId, hasExecutionBlockAfter } from "../app/chatStream
 
 const props = withDefaults(defineProps<{
   messages: ChatMessage[];
+  serverClockOffsetMs?: number;
   viewport?: TranscriptViewport | null;
   transcriptAlignSeq?: number;
   queuedPrompts: QueuedPrompt[];
@@ -51,7 +52,7 @@ const props = withDefaults(defineProps<{
   connectionPhase?: "connecting" | "syncing" | "reconnecting" | "error" | null;
   connectionPhaseMessage?: string | null;
   operationalError?: string | null;
-}>(), { voiceInputActive: true, transcriptAlignSeq: 0, transcriptAuthoritativeSeq: 0, transcriptResetSeq: 0, pendingAgentHandoffs: () => [] });
+}>(), { voiceInputActive: true, serverClockOffsetMs: 0, transcriptAlignSeq: 0, transcriptAuthoritativeSeq: 0, transcriptResetSeq: 0, pendingAgentHandoffs: () => [] });
 
 const emit = defineEmits<{
   (e: "update:draft", value: string): void;
@@ -1217,6 +1218,7 @@ onBeforeUnmount(() => {
         <MainChatMessageList
           :key="JSON.stringify([props.transcriptScopeKey, props.transcriptResetSeq])"
           :messages="messages"
+          :server-clock-offset-ms="props.serverClockOffsetMs"
           :auto-scroll="autoScroll"
           :initial-first-loaded-id="restorableViewport?.firstLoadedId"
           :initial-anchor-id="restorableViewport?.anchorId"

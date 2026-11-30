@@ -42,6 +42,10 @@ const enUS: Record<keyof typeof zhCN, string> = {
   "webPush.disable": "Disable notifications on this device",
   "webPush.enabled": "Notifications are enabled on this device.",
   "webPush.notEnabled": "This browser has no active notification subscription. Tap Enable to create one.",
+  "turnDuration.working": "Working for {duration}",
+  "turnDuration.worked": "Worked for {duration}",
+  "turnDuration.stopped": "Stopped after {duration}",
+  "turnDuration.failed": "Failed after {duration}",
 };
 
 export default enUS;

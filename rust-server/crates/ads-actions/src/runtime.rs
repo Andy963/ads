@@ -164,6 +164,7 @@ mod tests {
             payload: Map::new(),
             history_display_text: None,
             created_at: 1,
+            started_at: None,
         }
     }
 

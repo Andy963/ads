@@ -64,6 +64,7 @@ fn build_lane_turn(
         payload,
         history_display_text: None,
         created_at: 1000 + id,
+        started_at: None,
     }
 }
 

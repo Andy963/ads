@@ -238,6 +238,7 @@ fn make_turn(
         payload,
         history_display_text: None,
         created_at: 1_000,
+        started_at: None,
     }
 }
 

@@ -246,6 +246,7 @@ fn lane_turn(
         payload,
         history_display_text: None,
         created_at: 1_700_000_000_000 + id,
+        started_at: None,
     }
 }
 

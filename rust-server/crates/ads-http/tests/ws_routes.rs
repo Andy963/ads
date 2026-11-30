@@ -222,7 +222,17 @@ async fn websocket_authenticates_and_completes_bootstrap_after_upgrade() {
         .expect("bootstrap frame")
         .expect("websocket frame");
     assert!(message.is_text());
-    assert!(message.to_text().expect("text frame").contains("welcome"));
+    let welcome: serde_json::Value =
+        serde_json::from_str(message.to_text().expect("text frame")).expect("welcome json");
+    assert_eq!(welcome["type"], "welcome");
+    let server_now_ms = welcome["serverNowMs"]
+        .as_i64()
+        .expect("welcome serverNowMs");
+    let local_now_ms = ads_contract::time::now_unix_millis();
+    assert!(
+        (local_now_ms - server_now_ms).abs() < 30_000,
+        "welcome serverNowMs should be close to current server clock: {server_now_ms} vs {local_now_ms}"
+    );
     drop(socket);
     server.abort();
 }

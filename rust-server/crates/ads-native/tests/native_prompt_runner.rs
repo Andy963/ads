@@ -2719,3 +2719,132 @@ async fn retries_transient_failure_during_compaction_summary() {
     );
     harness.drain().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_execution_turn_timing_excluding_queue_wait_on_completed_and_cancelled_turns() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let requests = Arc::clone(&requests);
+            move |body: String| {
+                let requests = Arc::clone(&requests);
+                async move {
+                    let payload: Value = serde_json::from_str(&body).expect("chat request body");
+                    requests.lock().expect("requests").push(payload);
+                    let body = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"timed answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    ([(header::CONTENT_TYPE, "text/event-stream")], body.to_string()).into_response()
+                }
+            }
+        }),
+    );
+
+    let harness = Harness::start(router).await;
+    let mut entry = harness.enqueue("cm-timed-complete", "measure execution");
+    let now = ads_contract::time::now_unix_millis();
+    // Simulate a prompt that waited 25s in the queue before execution started.
+    let exec_started_at = now - 500;
+    entry.created_at = now - 25_500;
+    entry.started_at = Some(exec_started_at);
+
+    let outcome = harness
+        .runner
+        .run_prompt(entry, harness.context())
+        .await
+        .expect("run timed prompt");
+    assert!(outcome.ok, "unexpected error: {:?}", outcome.error);
+
+    let in_flight = harness
+        .events_of("in_flight")
+        .into_iter()
+        .next()
+        .expect("in_flight event");
+    assert_eq!(in_flight["clientMessageId"], json!("cm-timed-complete"));
+    assert_eq!(in_flight["startedAt"], json!(exec_started_at));
+
+    let result = harness
+        .events_of("result")
+        .into_iter()
+        .next()
+        .expect("result event");
+    assert_eq!(result["clientMessageId"], json!("cm-timed-complete"));
+    assert_eq!(result["outcome"], json!("completed"));
+    assert_eq!(result["startedAt"], json!(exec_started_at));
+    let completed_at = result["completedAt"].as_i64().expect("result completedAt");
+    let elapsed_ms = result["elapsedMs"].as_i64().expect("result elapsedMs");
+    assert_eq!(result["ts"].as_i64(), Some(completed_at));
+    assert_eq!(elapsed_ms, completed_at - exec_started_at);
+    assert!(
+        elapsed_ms < 20_000,
+        "elapsedMs must reflect execution start, not 25s queue wait: {elapsed_ms}"
+    );
+
+    let history = harness.history();
+    let user_entry = history
+        .iter()
+        .find(|item| {
+            item.role == "user"
+                && ads_state::history_client_message_id(item.kind.as_deref()) == "cm-timed-complete"
+        })
+        .expect("persisted user entry");
+    let meta = ads_state::parse_prompt_execution_metadata(user_entry.kind.as_deref());
+    assert_eq!(meta.turn_started_at, Some(exec_started_at));
+    assert_eq!(meta.turn_completed_at, Some(completed_at));
+    assert_eq!(meta.turn_outcome.as_deref(), Some("completed"));
+    harness.drain().await;
+
+    // Cancelled turn persists outcome="stopped" and emits aborted=true + timing on error frame.
+    let cancel_harness = Harness::start(chat_hanging_router()).await;
+    let mut cancel_entry = cancel_harness.enqueue("cm-timed-cancel", "hang forever");
+    let cancel_started_at = ads_contract::time::now_unix_millis() - 200;
+    cancel_entry.created_at = cancel_started_at - 15_000;
+    cancel_entry.started_at = Some(cancel_started_at);
+    let abort_runner = Arc::clone(&cancel_harness.runner);
+    let abort_entry = cancel_entry.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        abort_runner.abort_run(&abort_entry);
+    });
+
+    let cancel_outcome = cancel_harness
+        .runner
+        .run_prompt(cancel_entry, cancel_harness.context())
+        .await
+        .expect("run cancelled prompt");
+    assert!(!cancel_outcome.ok);
+
+    let error_event = cancel_harness
+        .events_of("error")
+        .into_iter()
+        .next()
+        .expect("error event");
+    assert_eq!(error_event["clientMessageId"], json!("cm-timed-cancel"));
+    assert_eq!(error_event["aborted"], json!(true));
+    assert_eq!(error_event["outcome"], json!("stopped"));
+    assert_eq!(error_event["startedAt"], json!(cancel_started_at));
+    let cancel_completed_at = error_event["completedAt"]
+        .as_i64()
+        .expect("error completedAt");
+    assert_eq!(error_event["ts"].as_i64(), Some(cancel_completed_at));
+    assert_eq!(
+        error_event["elapsedMs"].as_i64(),
+        Some(cancel_completed_at - cancel_started_at)
+    );
+
+    let cancel_history = cancel_harness.history();
+    let cancel_user = cancel_history
+        .iter()
+        .find(|item| {
+            item.role == "user"
+                && ads_state::history_client_message_id(item.kind.as_deref()) == "cm-timed-cancel"
+        })
+        .expect("persisted cancelled user entry");
+    let cancel_meta = ads_state::parse_prompt_execution_metadata(cancel_user.kind.as_deref());
+    assert_eq!(cancel_meta.turn_started_at, Some(cancel_started_at));
+    assert_eq!(cancel_meta.turn_completed_at, Some(cancel_completed_at));
+    assert_eq!(cancel_meta.turn_outcome.as_deref(), Some("stopped"));
+    cancel_harness.drain().await;
+}

@@ -96,6 +96,8 @@ pub struct LaneTurn {
     pub payload: Map<String, Value>,
     pub history_display_text: Option<String>,
     pub created_at: i64,
+    #[serde(default)]
+    pub started_at: Option<i64>,
 }
 
 impl LaneTurn {
@@ -120,6 +122,7 @@ impl LaneTurn {
             payload: entry.payload.clone(),
             history_display_text: None,
             created_at: entry.created_at,
+            started_at: entry.started_at,
         }
     }
 

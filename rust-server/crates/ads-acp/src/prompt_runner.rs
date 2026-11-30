@@ -237,15 +237,35 @@ impl AcpPromptRunner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fail_after_user_persisted(
         &self,
         entry: &LaneTurn,
         context: &PromptRunContext,
+        turn_started_at: i64,
         message: String,
         code: &str,
         auth_required: bool,
         retryable: bool,
     ) -> StateResult<PromptQueueRunOutcome> {
+        let completed_at = now_unix_millis().max(turn_started_at);
+        let is_stopped = code == "turn_cancelled";
+        let outcome = if is_stopped { "stopped" } else { "failed" };
+        if entry.payload.get("skipHistoryPersist") != Some(&Value::Bool(true)) {
+            let connection = self.db.connect()?;
+            self.history(&entry.lane_namespace)
+                .update_prompt_execution_metadata(
+                    &connection,
+                    &entry.history_key,
+                    &entry.client_message_id,
+                    &PromptExecutionMetadata {
+                        turn_started_at: Some(turn_started_at),
+                        turn_completed_at: Some(completed_at),
+                        turn_outcome: Some(outcome.to_string()),
+                        ..PromptExecutionMetadata::default()
+                    },
+                )?;
+        }
         self.add_error_history(entry, &message)?;
         emit_error_event(
             context,
@@ -254,6 +274,10 @@ impl AcpPromptRunner {
             code,
             auth_required,
             retryable,
+            is_stopped,
+            outcome,
+            turn_started_at,
+            completed_at,
         );
         Ok(PromptQueueRunOutcome::failure(message))
     }
@@ -265,6 +289,10 @@ impl AcpPromptRunner {
         cancel_tx: watch::Sender<bool>,
         cancel_rx: watch::Receiver<bool>,
     ) -> StateResult<PromptQueueRunOutcome> {
+        let turn_started_at = entry
+            .started_at
+            .filter(|value| *value > 0)
+            .unwrap_or_else(now_unix_millis);
         let payload = entry.payload.clone();
         let text = prompt_text(&payload);
         let state_dir = self.db.path().parent().unwrap_or_else(|| Path::new("."));
@@ -279,6 +307,10 @@ impl AcpPromptRunner {
                         "acp_invalid_input",
                         false,
                         false,
+                        false,
+                        "failed",
+                        turn_started_at,
+                        now_unix_millis(),
                     );
                     return Ok(PromptQueueRunOutcome::failure(message));
                 }
@@ -296,6 +328,10 @@ impl AcpPromptRunner {
                 "acp_invalid_input",
                 false,
                 false,
+                false,
+                "failed",
+                turn_started_at,
+                now_unix_millis(),
             );
             return Ok(PromptQueueRunOutcome::failure(message));
         }
@@ -352,6 +388,7 @@ impl AcpPromptRunner {
                     .get("origin")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                turn_started_at: Some(turn_started_at),
                 ..PromptExecutionMetadata::default()
             }),
         );
@@ -360,43 +397,64 @@ impl AcpPromptRunner {
         let prior_entries = {
             let connection = self.db.connect()?;
             let existing = history.get(&connection, &entry.history_key)?;
-            if !skip_history_persist && !has_persisted_prompt(&existing, &entry.client_message_id) {
-                let entry_ts = entry.created_at.max(1);
-                let outcome = history.add(
-                    &connection,
-                    &entry.history_key,
-                    HistoryEntry {
-                        role: "user".to_string(),
-                        text: history_text.clone(),
-                        ts: entry_ts,
-                        kind: Some(history_kind.clone()),
-                    },
-                )?;
-                if outcome == HistoryAddOutcome::Invalid {
-                    let message = "Queued prompt history could not be persisted".to_string();
-                    emit_error_event(
-                        &context,
+            if !skip_history_persist {
+                if !has_persisted_prompt(&existing, &entry.client_message_id) {
+                    let entry_ts = entry.created_at.max(1);
+                    let outcome = history.add(
+                        &connection,
+                        &entry.history_key,
+                        HistoryEntry {
+                            role: "user".to_string(),
+                            text: history_text.clone(),
+                            ts: entry_ts,
+                            kind: Some(history_kind.clone()),
+                        },
+                    )?;
+                    if outcome == HistoryAddOutcome::Invalid {
+                        let message = "Queued prompt history could not be persisted".to_string();
+                        emit_error_event(
+                            &context,
+                            &entry.client_message_id,
+                            &message,
+                            "acp_history_error",
+                            false,
+                            false,
+                            false,
+                            "failed",
+                            turn_started_at,
+                            now_unix_millis(),
+                        );
+                        return Ok(PromptQueueRunOutcome::failure(message));
+                    }
+                    context.emit(json!({
+                        "type": "user",
+                        "clientMessageId": entry.client_message_id,
+                        "text": history_text,
+                        "ts": entry_ts,
+                        "eventId": format!("user:{}", entry.client_message_id),
+                        "kind": history_kind,
+                    }));
+                } else {
+                    history.update_prompt_execution_metadata(
+                        &connection,
+                        &entry.history_key,
                         &entry.client_message_id,
-                        &message,
-                        "acp_history_error",
-                        false,
-                        false,
-                    );
-                    return Ok(PromptQueueRunOutcome::failure(message));
+                        &PromptExecutionMetadata {
+                            turn_started_at: Some(turn_started_at),
+                            ..PromptExecutionMetadata::default()
+                        },
+                    )?;
                 }
-                context.emit(json!({
-                    "type": "user",
-                    "clientMessageId": entry.client_message_id,
-                    "text": history_text,
-                    "ts": entry_ts,
-                    "eventId": format!("user:{}", entry.client_message_id),
-                    "kind": history_kind,
-                }));
             }
             existing
         };
 
-        context.emit(json!({ "type": "in_flight", "inFlight": true }));
+        context.emit(json!({
+            "type": "in_flight",
+            "inFlight": true,
+            "clientMessageId": entry.client_message_id,
+            "startedAt": turn_started_at,
+        }));
 
         let action_tools = self
             .config
@@ -508,6 +566,7 @@ impl AcpPromptRunner {
                     &storage_key,
                     &entry,
                     &context,
+                    turn_started_at,
                     &session_req,
                     &build_round_blocks,
                     &desired_mode,
@@ -593,6 +652,7 @@ impl AcpPromptRunner {
                         return self.fail_after_user_persisted(
                             &entry,
                             &context,
+                            turn_started_at,
                             "已中断，输出可能不完整".to_string(),
                             "turn_cancelled",
                             false,
@@ -626,6 +686,7 @@ impl AcpPromptRunner {
                         return self.fail_after_user_persisted(
                             &entry,
                             &context,
+                            turn_started_at,
                             "已中断，输出可能不完整".to_string(),
                             "turn_cancelled",
                             false,
@@ -698,6 +759,7 @@ impl AcpPromptRunner {
                     return self.fail_after_user_persisted(
                         &entry,
                         &context,
+                        turn_started_at,
                         "已中断，输出可能不完整".to_string(),
                         "turn_cancelled",
                         false,
@@ -719,6 +781,7 @@ impl AcpPromptRunner {
             return self.fail_after_user_persisted(
                 &entry,
                 &context,
+                turn_started_at,
                 "ACP review_action handoff loop exhausted".to_string(),
                 "acp_runtime_error",
                 false,
@@ -752,6 +815,8 @@ impl AcpPromptRunner {
             .map(|opt| opt.current_value.clone())
             .or(requested_thought);
 
+        let completed_at = now_unix_millis().max(turn_started_at);
+        let elapsed_ms = completed_at.saturating_sub(turn_started_at);
         if !skip_history_persist {
             let connection = self.db.connect()?;
             history.update_prompt_execution_metadata(
@@ -762,6 +827,9 @@ impl AcpPromptRunner {
                     effective_agent_id: Some(self.config.agent_id.clone()),
                     effective_model: (!effective_model.is_empty()).then(|| effective_model.clone()),
                     effective_model_reasoning_effort: effective_thought.clone(),
+                    turn_started_at: Some(turn_started_at),
+                    turn_completed_at: Some(completed_at),
+                    turn_outcome: Some("completed".to_string()),
                     ..PromptExecutionMetadata::default()
                 },
             )?;
@@ -772,7 +840,7 @@ impl AcpPromptRunner {
                     HistoryEntry {
                         role: "ai".to_string(),
                         text: output.clone(),
-                        ts: now_unix_millis(),
+                        ts: completed_at,
                         kind: None,
                     },
                 )?;
@@ -785,7 +853,7 @@ impl AcpPromptRunner {
             &output,
             &accumulated_extra_results,
         );
-        let ts = now_unix_millis();
+        let ts = completed_at;
         for (item_id, item_text) in &assistant_phases {
             context.emit(json!({
                 "type": "assistant_item",
@@ -823,6 +891,11 @@ impl AcpPromptRunner {
             "activeAgentId": self.config.agent_id,
             "contextMode": context_mode,
             "stopReason": supervised.turn.stop_reason.as_wire_str(),
+            "outcome": "completed",
+            "startedAt": turn_started_at,
+            "completedAt": completed_at,
+            "elapsedMs": elapsed_ms,
+            "ts": completed_at,
         }));
         Ok(PromptQueueRunOutcome::success())
     }
@@ -834,6 +907,7 @@ impl AcpPromptRunner {
         storage_key: &str,
         entry: &LaneTurn,
         context: &PromptRunContext,
+        turn_started_at: i64,
         session_req: &SupervisedSessionRequest,
         build_blocks: &F,
         desired_mode: &SessionMode,
@@ -865,6 +939,7 @@ impl AcpPromptRunner {
                 return Ok(Err(self.fail_after_user_persisted(
                     entry,
                     context,
+                    turn_started_at,
                     "已中断，输出可能不完整".to_string(),
                     "turn_cancelled",
                     false,
@@ -964,6 +1039,7 @@ impl AcpPromptRunner {
                                     return Ok(Err(self.fail_after_user_persisted(
                                         entry,
                                         context,
+                                        turn_started_at,
                                         "已中断，输出可能不完整".to_string(),
                                         "turn_cancelled",
                                         false,
@@ -1000,6 +1076,7 @@ impl AcpPromptRunner {
                     return Ok(Err(self.fail_after_user_persisted(
                         entry,
                         context,
+                        turn_started_at,
                         message,
                         code,
                         error.is_auth_required(),
@@ -1013,6 +1090,7 @@ impl AcpPromptRunner {
             return Ok(Err(self.fail_after_user_persisted(
                 entry,
                 context,
+                turn_started_at,
                 "ACP retry loop exhausted".to_string(),
                 "acp_runtime_error",
                 false,
@@ -1024,6 +1102,7 @@ impl AcpPromptRunner {
             return Ok(Err(self.fail_after_user_persisted(
                 entry,
                 context,
+                turn_started_at,
                 timeout_message(),
                 "acp_timeout",
                 false,
@@ -1034,6 +1113,7 @@ impl AcpPromptRunner {
             return Ok(Err(self.fail_after_user_persisted(
                 entry,
                 context,
+                turn_started_at,
                 "已中断，输出可能不完整".to_string(),
                 "turn_cancelled",
                 false,
@@ -1078,6 +1158,7 @@ impl AcpPromptRunner {
             }
         }
         let client_message_id = format!("scheduler:{}", uuid::Uuid::new_v4());
+        let now = now_unix_millis();
         let entry = LaneTurn {
             key: LaneTurnKey::Scheduler(client_message_id.clone()),
             kind: LaneTurnKind::Scheduler,
@@ -1093,7 +1174,8 @@ impl AcpPromptRunner {
             workspace_root,
             payload,
             history_display_text: None,
-            created_at: now_unix_millis(),
+            created_at: now,
+            started_at: Some(now),
         };
 
         let output = Arc::new(StdMutex::new(String::new()));
@@ -1294,6 +1376,7 @@ async fn wait_until_cancelled(cancel: &mut watch::Receiver<bool>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_error_event(
     context: &PromptRunContext,
     client_message_id: &str,
@@ -1301,18 +1384,29 @@ fn emit_error_event(
     code: &str,
     auth_required: bool,
     retryable: bool,
+    aborted: bool,
+    outcome: &str,
+    started_at: i64,
+    completed_at: i64,
 ) {
+    let completed_at = completed_at.max(started_at);
+    let elapsed_ms = completed_at.saturating_sub(started_at);
     context.emit(json!({
         "type": "error",
         "clientMessageId": client_message_id,
         "message": message,
         "authRequired": auth_required,
+        "aborted": aborted,
+        "outcome": outcome,
+        "startedAt": started_at,
+        "completedAt": completed_at,
+        "elapsedMs": elapsed_ms,
         "errorInfo": {
             "code": code,
             "retryable": retryable,
             "needsReset": false,
         },
-        "ts": now_unix_millis(),
+        "ts": completed_at,
     }));
 }
 

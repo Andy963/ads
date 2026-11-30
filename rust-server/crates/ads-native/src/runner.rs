@@ -164,6 +164,10 @@ impl NativePromptRunner {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty());
+        let turn_started_at = entry
+            .started_at
+            .filter(|value| *value > 0)
+            .unwrap_or_else(now_ms);
         let history_kind = build_client_message_history_kind(
             &entry.client_message_id,
             Some(&PromptExecutionMetadata {
@@ -177,6 +181,7 @@ impl NativePromptRunner {
                     .get("origin")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                turn_started_at: Some(turn_started_at),
                 ..PromptExecutionMetadata::default()
             }),
         );
@@ -210,10 +215,25 @@ impl NativePromptRunner {
                 "eventId": format!("user:{}", entry.client_message_id),
                 "kind": history_kind,
             }));
+        } else {
+            history.update_prompt_execution_metadata(
+                &connection,
+                &entry.history_key,
+                &entry.client_message_id,
+                &PromptExecutionMetadata {
+                    turn_started_at: Some(turn_started_at),
+                    ..PromptExecutionMetadata::default()
+                },
+            )?;
         }
         drop(connection);
 
-        context.emit(json!({ "type": "in_flight", "inFlight": true }));
+        context.emit(json!({
+            "type": "in_flight",
+            "inFlight": true,
+            "clientMessageId": entry.client_message_id,
+            "startedAt": turn_started_at,
+        }));
 
         let model = match self.options.resolver.resolve(&ResolveOptions {
             owner: entry.auth_user_id.clone(),
@@ -229,10 +249,19 @@ impl NativePromptRunner {
                 ) {
                     pipeline.execute_turn_error(context, &message).await;
                 }
+                let (completed_at, elapsed_ms) =
+                    self.record_terminal_timing(&entry, turn_started_at, "failed")?;
                 self.add_error_history(&entry, &message)?;
                 context.emit(json!({
                     "type": "error",
+                    "clientMessageId": entry.client_message_id,
                     "message": message,
+                    "aborted": false,
+                    "outcome": "failed",
+                    "startedAt": turn_started_at,
+                    "completedAt": completed_at,
+                    "elapsedMs": elapsed_ms,
+                    "ts": completed_at,
                     "errorInfo": {
                         "code": "native_runtime_configuration_error",
                         "retryable": false,
@@ -249,6 +278,7 @@ impl NativePromptRunner {
                     &entry,
                     &context,
                     middleware_context.as_ref(),
+                    turn_started_at,
                     error.to_string(),
                 )
                 .await;
@@ -259,6 +289,7 @@ impl NativePromptRunner {
                     &entry,
                     &context,
                     middleware_context.as_ref(),
+                    turn_started_at,
                     error.to_string(),
                 )
                 .await;
@@ -308,6 +339,7 @@ impl NativePromptRunner {
                         &entry,
                         &context,
                         middleware_context.as_ref(),
+                        turn_started_at,
                         error.to_string(),
                     )
                     .await;
@@ -369,10 +401,19 @@ impl NativePromptRunner {
                     NativeTranscriptTurnStatus::Failed,
                     &message,
                 );
+                let (completed_at, elapsed_ms) =
+                    self.record_terminal_timing(&entry, turn_started_at, "failed")?;
                 self.add_error_history(&entry, &message)?;
                 context.emit(json!({
                     "type": "error",
+                    "clientMessageId": entry.client_message_id,
                     "message": message,
+                    "aborted": false,
+                    "outcome": "failed",
+                    "startedAt": turn_started_at,
+                    "completedAt": completed_at,
+                    "elapsedMs": elapsed_ms,
+                    "ts": completed_at,
                     "errorInfo": {
                         "code": "native_runtime_configuration_error",
                         "retryable": false,
@@ -817,13 +858,23 @@ impl NativePromptRunner {
                     .execute_turn_error(middleware_context, &message)
                     .await;
             }
+            let is_cancelled = status == NativeTranscriptTurnStatus::Cancelled;
+            let outcome = if is_cancelled { "stopped" } else { "failed" };
+            let (completed_at, elapsed_ms) =
+                self.record_terminal_timing(&entry, turn_started_at, outcome)?;
             self.add_error_history(&entry, &message)?;
             context.emit(json!({
                 "type": "error",
                 "clientMessageId": entry.client_message_id,
                 "message": message,
+                "aborted": is_cancelled,
+                "outcome": outcome,
+                "startedAt": turn_started_at,
+                "completedAt": completed_at,
+                "elapsedMs": elapsed_ms,
+                "ts": completed_at,
                 "errorInfo": {
-                    "code": if status == NativeTranscriptTurnStatus::Cancelled {
+                    "code": if is_cancelled {
                         "turn_cancelled"
                     } else {
                         "native_runtime_error"
@@ -877,6 +928,8 @@ impl NativePromptRunner {
             None,
         )?;
         let effective_effort = request_effort(&model, saved_effort);
+        let turn_completed_at = now_ms().max(turn_started_at);
+        let elapsed_ms = turn_completed_at.saturating_sub(turn_started_at);
         let connection = self.options.db.connect()?;
         history.update_prompt_execution_metadata(
             &connection,
@@ -886,6 +939,9 @@ impl NativePromptRunner {
                 effective_agent_id: Some(self.options.agent_id.clone()),
                 effective_model: Some(model.model.clone()),
                 effective_model_reasoning_effort: effective_effort.map(str::to_string),
+                turn_started_at: Some(turn_started_at),
+                turn_completed_at: Some(turn_completed_at),
+                turn_outcome: Some("completed".to_string()),
                 ..PromptExecutionMetadata::default()
             },
         )?;
@@ -895,7 +951,7 @@ impl NativePromptRunner {
             HistoryEntry {
                 role: "ai".to_string(),
                 text: output.clone(),
-                ts: now_ms(),
+                ts: turn_completed_at,
                 kind: None,
             },
         )?;
@@ -904,12 +960,12 @@ impl NativePromptRunner {
             "clientMessageId": entry.client_message_id,
             "assistantItemId": item_id,
             "assistantItemText": output,
-            "ts": now_ms(),
+            "ts": turn_completed_at,
         }));
         context.emit(json!({
             "type": "phase_complete",
             "phase": "assistant",
-            "ts": now_ms(),
+            "ts": turn_completed_at,
         }));
         context.emit(result_event(
             &entry.client_message_id,
@@ -918,8 +974,35 @@ impl NativePromptRunner {
             &self.options.agent_id,
             &model.model,
             effective_effort,
+            turn_started_at,
+            turn_completed_at,
+            elapsed_ms,
         ));
         Ok(PromptQueueRunOutcome::success())
+    }
+
+    fn record_terminal_timing(
+        &self,
+        entry: &LaneTurn,
+        turn_started_at: i64,
+        outcome: &str,
+    ) -> NativeResult<(i64, i64)> {
+        let completed_at = now_ms().max(turn_started_at);
+        let elapsed_ms = completed_at.saturating_sub(turn_started_at);
+        let connection = self.options.db.connect()?;
+        self.history(&entry.lane_namespace)
+            .update_prompt_execution_metadata(
+                &connection,
+                &entry.history_key,
+                &entry.client_message_id,
+                &PromptExecutionMetadata {
+                    turn_started_at: Some(turn_started_at),
+                    turn_completed_at: Some(completed_at),
+                    turn_outcome: Some(outcome.to_string()),
+                    ..PromptExecutionMetadata::default()
+                },
+            )?;
+        Ok((completed_at, elapsed_ms))
     }
 
     async fn fail_preflight(
@@ -927,6 +1010,7 @@ impl NativePromptRunner {
         entry: &LaneTurn,
         context: &PromptRunContext,
         middleware_context: Option<&TurnContext>,
+        turn_started_at: i64,
         message: String,
     ) -> NativeResult<PromptQueueRunOutcome> {
         if let (Some(pipeline), Some(middleware_context)) =
@@ -936,11 +1020,19 @@ impl NativePromptRunner {
                 .execute_turn_error(middleware_context, &message)
                 .await;
         }
+        let (completed_at, elapsed_ms) =
+            self.record_terminal_timing(entry, turn_started_at, "failed")?;
         self.add_error_history(entry, &message)?;
         context.emit(json!({
             "type": "error",
             "clientMessageId": entry.client_message_id,
             "message": message,
+            "aborted": false,
+            "outcome": "failed",
+            "startedAt": turn_started_at,
+            "completedAt": completed_at,
+            "elapsedMs": elapsed_ms,
+            "ts": completed_at,
             "errorInfo": {
                 "code": "native_runtime_capability_error",
                 "retryable": false,
@@ -1289,6 +1381,7 @@ impl NativePromptRunner {
             payload,
             history_display_text: None,
             created_at: now,
+            started_at: Some(now),
         };
 
         let output = Arc::new(Mutex::new(String::new()));
@@ -1689,6 +1782,7 @@ fn build_transcript_id(entry: &LaneTurn) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn result_event(
     client_message_id: &str,
     output: &str,
@@ -1696,6 +1790,9 @@ fn result_event(
     active_agent_id: &str,
     effective_model: &str,
     effort: Option<&str>,
+    started_at: i64,
+    completed_at: i64,
+    elapsed_ms: i64,
 ) -> Value {
     json!({
         "type": "result",
@@ -1708,6 +1805,11 @@ fn result_event(
         "effectiveModelReasoningEffort": effort,
         "activeAgentId": active_agent_id,
         "contextMode": "fresh",
+        "outcome": "completed",
+        "startedAt": started_at,
+        "completedAt": completed_at,
+        "elapsedMs": elapsed_ms,
+        "ts": completed_at,
     })
 }
 

@@ -1105,6 +1105,7 @@ async fn handoff_turns_abort_scheduler_model_collision_and_multiplexed_broadcast
         payload: handoff_payload,
         history_display_text: None,
         created_at: 1_000,
+        started_at: None,
     };
     let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
     let emitted_clone = Arc::clone(&emitted);
@@ -2718,6 +2719,7 @@ for line in sys.stdin:
                 payload: codex_payload,
                 history_display_text: None,
                 created_at: 2_000,
+                started_at: None,
             },
             PromptRunContext::new(Arc::new(move |ev| {
                 codex_events_h.lock().expect("evs").push(ev);
@@ -2770,6 +2772,7 @@ for line in sys.stdin:
                 payload: agy_actions_payload,
                 history_display_text: None,
                 created_at: 3_000,
+                started_at: None,
             },
             PromptRunContext::new(Arc::new(move |ev| {
                 agy_events_h.lock().expect("evs").push(ev);
@@ -2813,6 +2816,7 @@ for line in sys.stdin:
                 payload: forbidden_payload,
                 history_display_text: None,
                 created_at: 4_000,
+                started_at: None,
             },
             PromptRunContext::new(Arc::new(move |ev| {
                 forbidden_events_h.lock().expect("evs").push(ev);
@@ -2866,6 +2870,7 @@ for line in sys.stdin:
                 payload: iso_payload,
                 history_display_text: None,
                 created_at: 5_000,
+                started_at: None,
             },
             PromptRunContext::new(Arc::new(move |ev| {
                 iso_events_h.lock().expect("evs").push(ev);

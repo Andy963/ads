@@ -251,6 +251,7 @@ fn make_turn(workspace: &Path, client_message_id: &str, text: &str) -> LaneTurn 
         payload,
         history_display_text: None,
         created_at: 1_000,
+        started_at: None,
     }
 }
 
@@ -692,4 +693,138 @@ async fn acp_reviewer_enforces_hard_deadline_across_init_session_and_prompt() {
         elapsed_retry < Duration::from_millis(1_800),
         "hard 1s deadline across retries should return near 1s, took {elapsed_retry:?}"
     );
+}
+
+#[tokio::test]
+async fn acp_prompt_runner_persists_and_emits_turn_timing_excluding_queue_wait() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let script = write_retry_mock_acp_script(temp.path());
+    let counter = temp.path().join("timing-attempts.txt");
+    let driver = make_driver(&script, &counter, "transient_rpc", 0);
+    let db = StateDb::open(temp.path().join("state.db")).expect("db");
+
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(driver)
+            .with_upstream_retry_count(0)
+            .with_supervisor_config(AcpSupervisorConfig::default()),
+    );
+
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_sink = Arc::clone(&events);
+    let context = PromptRunContext::new(Arc::new(move |event| {
+        events_sink.lock().expect("events").push(event);
+    }));
+
+    let now = ads_contract::time::now_unix_millis();
+    let exec_started_at = now - 400;
+    let mut turn = make_turn(&workspace, "cm-acp-timed", "measure acp turn");
+    turn.created_at = now - 30_400;
+    turn.started_at = Some(exec_started_at);
+
+    let outcome = runner
+        .run_lane_turn(turn, context)
+        .await
+        .expect("run_lane_turn");
+    runner.shutdown().await;
+    assert!(outcome.ok, "expected success: {outcome:?}");
+
+    let recorded = events.lock().expect("events").clone();
+    let in_flight = recorded
+        .iter()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("in_flight"))
+        .expect("in_flight event");
+    assert_eq!(in_flight["clientMessageId"], json!("cm-acp-timed"));
+    assert_eq!(in_flight["startedAt"], json!(exec_started_at));
+
+    let result = recorded
+        .iter()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("result"))
+        .expect("result event");
+    assert_eq!(result["clientMessageId"], json!("cm-acp-timed"));
+    assert_eq!(result["outcome"], json!("completed"));
+    assert_eq!(result["startedAt"], json!(exec_started_at));
+    let completed_at = result["completedAt"].as_i64().expect("result completedAt");
+    let elapsed_ms = result["elapsedMs"].as_i64().expect("result elapsedMs");
+    assert_eq!(result["ts"].as_i64(), Some(completed_at));
+    assert_eq!(elapsed_ms, completed_at - exec_started_at);
+    assert!(
+        elapsed_ms < 20_000,
+        "ACP elapsedMs must reflect execution start rather than 30s queue wait: {elapsed_ms}"
+    );
+
+    let conn = db.connect().expect("conn");
+    let history = ads_state::HistoryStore::new(WEB_ACOPILOT_NAMESPACE, 100, 10_000)
+        .get(&conn, "hist-1")
+        .expect("history");
+    let user_entry = history
+        .iter()
+        .find(|item| {
+            item.role == "user"
+                && ads_state::history_client_message_id(item.kind.as_deref()) == "cm-acp-timed"
+        })
+        .expect("persisted ACP user entry");
+    let meta = ads_state::parse_prompt_execution_metadata(user_entry.kind.as_deref());
+    assert_eq!(meta.turn_started_at, Some(exec_started_at));
+    assert_eq!(meta.turn_completed_at, Some(completed_at));
+    assert_eq!(meta.turn_outcome.as_deref(), Some("completed"));
+
+    // Failed ACP turn persists outcome="failed" and emits timing on the error event.
+    let fail_counter = temp.path().join("timing-fail-attempts.txt");
+    let fail_driver = make_driver(&script, &fail_counter, "permanent_invalid_params", 1);
+    let fail_runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(fail_driver)
+            .with_upstream_retry_count(0)
+            .with_supervisor_config(AcpSupervisorConfig::default()),
+    );
+    let fail_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let fail_sink = Arc::clone(&fail_events);
+    let fail_context = PromptRunContext::new(Arc::new(move |event| {
+        fail_sink.lock().expect("fail events").push(event);
+    }));
+    let fail_started_at = ads_contract::time::now_unix_millis() - 300;
+    let mut fail_turn = make_turn(&workspace, "cm-acp-failed", "fail acp turn");
+    fail_turn.created_at = fail_started_at - 10_000;
+    fail_turn.started_at = Some(fail_started_at);
+
+    let fail_outcome = fail_runner
+        .run_lane_turn(fail_turn, fail_context)
+        .await
+        .expect("run failed turn");
+    fail_runner.shutdown().await;
+    assert!(!fail_outcome.ok);
+
+    let fail_recorded = fail_events.lock().expect("fail events");
+    let error_event = fail_recorded
+        .iter()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("error"))
+        .expect("error event");
+    assert_eq!(error_event["clientMessageId"], json!("cm-acp-failed"));
+    assert_eq!(error_event["aborted"], json!(false));
+    assert_eq!(error_event["outcome"], json!("failed"));
+    assert_eq!(error_event["startedAt"], json!(fail_started_at));
+    let fail_completed_at = error_event["completedAt"]
+        .as_i64()
+        .expect("error completedAt");
+    assert_eq!(
+        error_event["elapsedMs"].as_i64(),
+        Some(fail_completed_at - fail_started_at)
+    );
+    let fail_history = ads_state::HistoryStore::new(WEB_ACOPILOT_NAMESPACE, 100, 10_000)
+        .get(&conn, "hist-1")
+        .expect("fail history");
+    let fail_user = fail_history
+        .iter()
+        .find(|item| {
+            item.role == "user"
+                && ads_state::history_client_message_id(item.kind.as_deref()) == "cm-acp-failed"
+        })
+        .expect("persisted failed ACP user entry");
+    let fail_meta = ads_state::parse_prompt_execution_metadata(fail_user.kind.as_deref());
+    assert_eq!(fail_meta.turn_started_at, Some(fail_started_at));
+    assert_eq!(fail_meta.turn_completed_at, Some(fail_completed_at));
+    assert_eq!(fail_meta.turn_outcome.as_deref(), Some("failed"));
 }

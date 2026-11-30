@@ -141,17 +141,56 @@ function isDisconnectMarkedTail(item: ChatItem): boolean {
   return false;
 }
 
-function hydrateOverlappingExecuteMetadata(local: ChatItem[], localIdx: number, serverItem: ChatItem): ChatItem[] {
+function mergeTurnTimingFromServer(
+  localTiming: ChatItem["turnTiming"],
+  serverTiming: ChatItem["turnTiming"],
+): ChatItem["turnTiming"] {
+  if (!serverTiming) return localTiming;
+  if (serverTiming.status !== "running") return serverTiming;
+  if (
+    localTiming &&
+    localTiming.status !== "running" &&
+    localTiming.startedAt !== undefined &&
+    serverTiming.startedAt !== undefined &&
+    localTiming.startedAt === serverTiming.startedAt
+  ) {
+    return localTiming;
+  }
+  return serverTiming;
+}
+
+function hydrateOverlappingMessageMetadata(local: ChatItem[], localIdx: number, serverItem: ChatItem): ChatItem[] {
   const localItem = local[localIdx];
-  if (!localItem || !shouldHydrateExecuteMetadata(localItem, serverItem)) return local;
+  if (!localItem) return local;
+  if (shouldHydrateExecuteMetadata(localItem, serverItem)) {
+    const next = local.slice();
+    next[localIdx] = {
+      ...localItem,
+      content: String(localItem.content ?? "").includes(EXECUTE_DISCONNECT_NOTICE)
+        ? serverItem.content
+        : localItem.content,
+      fullContent: serverItem.fullContent ?? localItem.fullContent,
+      hiddenLineCount: serverItem.hiddenLineCount ?? localItem.hiddenLineCount,
+    };
+    return next;
+  }
+  const mergedTiming = mergeTurnTimingFromServer(localItem.turnTiming, serverItem.turnTiming);
+  const timingChanged =
+    mergedTiming !== localItem.turnTiming &&
+    JSON.stringify(mergedTiming) !== JSON.stringify(localItem.turnTiming);
+  const mergedExecution =
+    serverItem.execution
+      ? { ...(localItem.execution ?? {}), ...serverItem.execution }
+      : localItem.execution;
+  const executionChanged =
+    mergedExecution !== localItem.execution &&
+    JSON.stringify(mergedExecution) !== JSON.stringify(localItem.execution);
+  if (!timingChanged && !executionChanged) return local;
   const next = local.slice();
   next[localIdx] = {
     ...localItem,
-    content: String(localItem.content ?? "").includes(EXECUTE_DISCONNECT_NOTICE)
-      ? serverItem.content
-      : localItem.content,
-    fullContent: serverItem.fullContent ?? localItem.fullContent,
-    hiddenLineCount: serverItem.hiddenLineCount ?? localItem.hiddenLineCount,
+    ...(mergedExecution ? { execution: mergedExecution } : {}),
+    ...(mergedTiming ? { turnTiming: mergedTiming } : {}),
   };
   return next;
 }
@@ -314,7 +353,7 @@ function alignAndBackfillHistory(
 
       const anchorLocal = local[curLocalIdx]!;
       const anchorServer = server[curServerIdx]!;
-      result.push(hydrateOverlappingExecuteMetadata([anchorLocal], 0, anchorServer)[0]!);
+      result.push(hydrateOverlappingMessageMetadata([anchorLocal], 0, anchorServer)[0]!);
     }
 
     prevLocalIdx = curLocalIdx;
