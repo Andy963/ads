@@ -8,8 +8,9 @@ use std::time::Duration;
 use ads_contract::time::now_unix_millis;
 use ads_native::{Cancellation, find_security_violation};
 use ads_reviewer::{
-    ReviewPayload, ReviewTestReport, ReviewVerdict, ReviewVerdictStatus, ReviewVerificationReport,
-    ReviewerError, build_review_prompt, parse_review_verdict,
+    ReviewPayload, ReviewStepCallback, ReviewSubagentStep, ReviewTestReport, ReviewVerdict,
+    ReviewVerdictStatus, ReviewVerificationReport, ReviewerError, build_review_prompt,
+    parse_review_verdict,
 };
 use ads_state::{
     ROLE_REVIEWER, StateDb, derive_project_session_id, get_default_role_profile, get_model_config,
@@ -74,6 +75,7 @@ pub struct AcpReviewRequest {
     pub max_duration: Option<Duration>,
     pub cancellation: Cancellation,
     pub verification_report: Arc<StdMutex<ReviewVerificationReport>>,
+    pub on_step: Option<ReviewStepCallback>,
 }
 
 /// Permission handler enforcing ADR 0066 & ADR 0060 read-only + verification boundaries
@@ -488,7 +490,7 @@ pub async fn run_acp_review_with_retry(
                 )
             }));
 
-            let prompt_req = AcpPromptRequest::text(request.job_id.clone(), prompt.clone())
+            let mut prompt_req = AcpPromptRequest::text(request.job_id.clone(), prompt.clone())
                 .with_alignment(DesiredConfigAlignment {
                     mode: Some(SessionMode::Plan),
                     model: Some(resolved_model_id.clone()),
@@ -498,6 +500,14 @@ pub async fn run_acp_review_with_retry(
                 .with_cancel(cancel_rx)
                 .with_liveness(liveness)
                 .with_retry_fence(Arc::clone(&unsafe_to_retry));
+            if let Some(on_step) = request.on_step.clone() {
+                let step_context = ads_runtime::PromptRunContext::new(Arc::new(move |payload| {
+                    if let Some(step) = map_acp_event_to_subagent_step(&payload) {
+                        on_step(step);
+                    }
+                }));
+                prompt_req = prompt_req.with_context(step_context);
+            }
 
             let prompt_res = session.prompt(prompt_req).await;
             let _ = watchdog_stop_tx.send(true);
@@ -740,6 +750,59 @@ fn record_acp_verification_events(
             }
         }
     }
+}
+
+fn map_acp_event_to_subagent_step(payload: &Value) -> Option<ReviewSubagentStep> {
+    if payload.get("type").and_then(Value::as_str) != Some("command") {
+        return None;
+    }
+    let command_obj = payload.get("command").and_then(Value::as_object)?;
+    let id = command_obj
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?
+        .to_string();
+    let command = command_obj
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("command")
+        .to_string();
+    let raw_status = command_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("in_progress");
+    let status = match raw_status {
+        "completed" => "completed",
+        "failed" | "declined" => "failed",
+        _ => "running",
+    };
+    let kind = if is_verification_command(&command) {
+        "verification"
+    } else {
+        "command"
+    };
+    let exit_code = command_obj.get("exit_code").and_then(Value::as_i64);
+    let output = command_obj
+        .get("aggregated_output")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|text| truncate_tail_chars(text, 2_000));
+    let ts = payload.get("ts").and_then(Value::as_i64).unwrap_or_else(now_unix_millis);
+    Some(ReviewSubagentStep {
+        id,
+        kind: kind.to_string(),
+        title: command,
+        status: status.to_string(),
+        detail: None,
+        output,
+        exit_code,
+        started_at: (status == "running").then_some(ts),
+        completed_at: (status != "running").then_some(ts),
+    })
 }
 
 fn truncate_tail_chars(input: &str, max_chars: usize) -> String {

@@ -2798,6 +2798,7 @@ pub fn build_deferred_reviewer_runner(
                 max_duration: ads_acp::resolve_reviewer_max_duration(),
                 cancellation: request.cancellation,
                 verification_report: request.verification_report,
+                on_step: request.on_step,
             })
             .await
             .map_err(ReviewError::from)

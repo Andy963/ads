@@ -500,13 +500,13 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      },
    ): Promise<void> => {
      const pid = normalizeProjectId(projectId);
-     const rt = getRuntime(pid);
+     const rt = getAcopilotRuntime(pid);
      rt.resumableSessionsBusy.value = true;
      rt.resumableSessionsError.value = null;
 
      try {
        if (!rt.ws || !rt.connected.value) {
-         await deps.connectWs(pid);
+         await deps.connectAcopilotWs(pid);
        }
        const sent = rt.ws?.send("session_list", {
          search: options?.search,

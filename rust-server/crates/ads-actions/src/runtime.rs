@@ -3,7 +3,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ads_native::{ActionTools, ActionToolsFactory, NativeError};
+use ads_native::{ActionToolContext, ActionTools, ActionToolsFactory, NativeError};
 use ads_runtime::{LaneTurn, LaneTurnKind};
 use ads_state::{WEB_ACOPILOT_NAMESPACE, WEB_ACTIONS_NAMESPACE};
 use tokio::process::Command;
@@ -35,7 +35,7 @@ pub fn allows_review_action_for_turn(entry: &LaneTurn) -> bool {
 }
 
 pub fn review_action_tools_factory(queue: Arc<ReviewQueue>) -> ActionToolsFactory {
-    Arc::new(move |entry: &LaneTurn| {
+    Arc::new(move |entry: &LaneTurn, _tool_ctx: ActionToolContext| {
         if !allows_review_action_for_turn(entry) {
             return None;
         }
@@ -168,6 +168,13 @@ mod tests {
         }
     }
 
+    fn test_tool_ctx() -> ActionToolContext {
+        ActionToolContext {
+            prompt_context: ads_runtime::PromptRunContext::new(Arc::new(|_| {})),
+            cancellation: ads_native::Cancellation::new(),
+        }
+    }
+
     #[test]
     fn exposes_review_action_for_acopilot_and_user_initiated_actions_turns() {
         let directory = tempdir().expect("temp dir");
@@ -180,28 +187,28 @@ mod tests {
         let factory = review_action_tools_factory(queue);
 
         let acopilot_user = entry(WEB_ACOPILOT_NAMESPACE);
-        assert!(factory(&acopilot_user).is_some());
+        assert!(factory(&acopilot_user, test_tool_ctx()).is_some());
 
         let mut acopilot_handoff = entry(WEB_ACOPILOT_NAMESPACE);
         acopilot_handoff.kind = LaneTurnKind::AgentHandoff;
-        assert!(factory(&acopilot_handoff).is_some());
+        assert!(factory(&acopilot_handoff, test_tool_ctx()).is_some());
 
         let actions_user = entry(ads_state::WEB_ACTIONS_NAMESPACE);
         assert!(
-            factory(&actions_user).is_some(),
+            factory(&actions_user, test_tool_ctx()).is_some(),
             "human-initiated Actions lane UserPrompt must have review_action"
         );
 
         let mut actions_handoff = entry(ads_state::WEB_ACTIONS_NAMESPACE);
         actions_handoff.kind = LaneTurnKind::AgentHandoff;
         assert!(
-            factory(&actions_handoff).is_none(),
+            factory(&actions_handoff, test_tool_ctx()).is_none(),
             "non-user-initiated Actions lane turn must not receive review_action"
         );
 
         let mut scheduler_turn = entry("scheduler");
         scheduler_turn.kind = LaneTurnKind::Scheduler;
-        assert!(factory(&scheduler_turn).is_none());
+        assert!(factory(&scheduler_turn, test_tool_ctx()).is_none());
     }
 
     #[tokio::test]
@@ -251,7 +258,7 @@ mod tests {
         let mut prompt = entry(WEB_ACOPILOT_NAMESPACE);
         prompt.session_id = project_id.clone();
         prompt.workspace_root = repo.to_string_lossy().to_string();
-        let action_tools = factory(&prompt).expect("action tools");
+        let action_tools = factory(&prompt, test_tool_ctx()).expect("action tools");
         let ack = action_tools.review_action().await.expect("review action");
         assert_eq!(ack["ok"], true);
         assert_eq!(ack["issueId"], 7);
@@ -310,7 +317,7 @@ mod tests {
         let mut prompt = entry(WEB_ACOPILOT_NAMESPACE);
         prompt.session_id = project_id.clone();
         prompt.workspace_root = repo.to_string_lossy().to_string();
-        let action_tools = factory(&prompt).expect("action tools");
+        let action_tools = factory(&prompt, test_tool_ctx()).expect("action tools");
         let ack = action_tools.review_action().await.expect("review action");
         assert_eq!(ack["ok"], true);
         assert_eq!(ack["issueId"], 701);
@@ -392,7 +399,7 @@ mod tests {
         prompt.lane_generation = 11;
         prompt.workspace_root = repo.to_string_lossy().to_string();
 
-        let action_tools = factory(&prompt).expect("actions user prompt action tools");
+        let action_tools = factory(&prompt, test_tool_ctx()).expect("actions user prompt action tools");
         let ack = action_tools.review_action().await.expect("review action");
         assert_eq!(ack["ok"], true);
         assert_eq!(ack["branch"], "feat/758-actions-dispatch");

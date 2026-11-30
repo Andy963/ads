@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 pub const REVIEW_ACTION_FENCE_TAG: &str = "ads-review-action";
 pub const MAX_REVIEW_HANDOFF_REPAIR_ROUNDS: usize = 2;
+pub const MAX_REVIEW_SUBAGENT_ROUNDS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewActionDirective {
@@ -128,40 +129,85 @@ pub fn parse_review_action_arguments(body: &str) -> Result<Value, String> {
         ));
     };
     for (key, value) in obj {
-        if key != "rework" {
+        if key != "rework" && key != "notes" {
             return Err(format!(
-                "Unexpected top-level field '{key}' in ```{REVIEW_ACTION_FENCE_TAG}``` payload. Use `{{}}` for an initial review or `{{\"rework\": {{...}}}}` after a REJECT."
+                "Unexpected top-level field '{key}' in ```{REVIEW_ACTION_FENCE_TAG}``` payload. Use `{{}}` or optional `{{\"notes\": \"...\"}}` / `{{\"rework\": {{...}}}}`."
             ));
         }
-        if !value.is_null() && !value.is_object() {
+        if key == "rework" && !value.is_null() && !value.is_object() {
             return Err(
                 "Field 'rework' in review_action payload must be a JSON object or omitted."
                     .to_string(),
+            );
+        }
+        if key == "notes" && !value.is_null() && !value.is_string() {
+            return Err(
+                "Field 'notes' in review_action payload must be a string or omitted.".to_string(),
             );
         }
     }
     Ok(parsed)
 }
 
-/// Formats a successful `ReviewQueueAck` JSON payload into human-readable summary text
-/// aligned with `NativePromptRunner`'s built-in `review_action` result format.
+/// Formats a `review_action` subagent verdict (or legacy ack) JSON payload into
+/// human-readable summary text aligned with `NativePromptRunner`'s built-in tool output.
 pub fn format_review_action_ack(result: &Value) -> String {
     let completed = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let mut lines = vec![format!(
         "review_action {}.",
         if completed { "completed" } else { "failed" }
     )];
-    if let Some(job_id) = trimmed_string_field(result, "jobId") {
+    if let Some(subagent_id) = trimmed_string_field(result, "subagentId") {
+        lines.push(format!("Subagent: {subagent_id}."));
+    } else if let Some(job_id) = trimmed_string_field(result, "jobId") {
         lines.push(format!("Actions job: {job_id}."));
     }
     if let Some(status) = trimmed_string_field(result, "status") {
         lines.push(format!("Status: {status}."));
+    }
+    if let Some(pr_number) = number_field(result, "prNumber") {
+        lines.push(format!("PR: #{pr_number}."));
     }
     if let Some(issue_id) = number_field(result, "issueId") {
         lines.push(format!("Issue: #{issue_id}."));
     }
     if let Some(branch) = trimmed_string_field(result, "branch") {
         lines.push(format!("Branch: {branch}."));
+    }
+    if let (Some(base), Some(head)) = (
+        trimmed_string_field(result, "baseSha"),
+        trimmed_string_field(result, "headSha"),
+    ) {
+        lines.push(format!("Commits: {base}..{head}."));
+    }
+    if let Some(summary) = trimmed_string_field(result, "summary") {
+        lines.push(format!("Summary: {summary}"));
+    }
+    if let Some(defects) = result.get("defects").and_then(Value::as_array)
+        && !defects.is_empty()
+    {
+        lines.push("Defects:".to_string());
+        for defect in defects {
+            let severity = defect
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("warning");
+            let file = defect
+                .get("file")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let line = number_field(defect, "line")
+                .map(|l| format!(":{l}"))
+                .unwrap_or_default();
+            let desc = defect
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            lines.push(format!("- [{severity}] {file}{line}: {desc}"));
+        }
+    }
+    if let Some(verification) = trimmed_string_field(result, "verificationSummary") {
+        lines.push(format!("Verification: {verification}"));
     }
     if let Some(note) = trimmed_string_field(result, "note") {
         lines.push(note);
@@ -176,50 +222,43 @@ pub fn format_review_action_failure(error: &str) -> String {
     format!("review_action failed.\nReason: {}", error.trim())
 }
 
-/// Instructions injected into ACP turns where host-owned `review_action` handoff is authorized.
-pub fn build_review_action_handoff_instructions(is_actions_lane: bool) -> String {
-    let scope_note = if is_actions_lane {
-        "In this user-initiated Actions lane session, you remain read-only on workspace files, but you may enqueue an Actions Reviewer job via the host-owned `review_action` agent handoff below when the user asks to trigger or re-run a PR review."
-    } else {
-        "In this ACP runtime, `review_action` is handled as a host-owned ADS agent handoff (not an MCP tool). When you are ready to enqueue a PR review for the Actions Reviewer, emit a top-level fenced `ads-review-action` JSON block in your response; ADS strips the block, dispatches the review using your authenticated workspace/branch context, and records the queued job."
-    };
-
+/// Instructions injected into ACP turns where inline Reviewer subagent invocation is authorized.
+pub fn build_review_action_handoff_instructions(_is_actions_lane: bool) -> String {
     format!(
-        "{scope_note}\n\n\
-         Initial review or operational retry (after INCOMPLETE / ERROR):\n\
+        "In this ACP runtime, `review_action` invokes the isolated, read-only Reviewer subagent inline inside this turn (not an MCP tool and not a separate lane). When your PR is ready for review, emit a top-level fenced `{REVIEW_ACTION_FENCE_TAG}` JSON block; ADS runs the Reviewer subagent with the configured Reviewer role profile, pins the exact PR base/head commits, publishes the verdict comment to the backing Issue, displays a collapsible subagent card in chat, and returns the structured PASS / REJECT / INCOMPLETE verdict directly back into this turn.\n\n\
+         Invoke the Reviewer subagent:\n\
          ```{REVIEW_ACTION_FENCE_TAG}\n\
          {{}}\n\
          ```\n\n\
-         After a REJECT verdict, include the complete ADR 0059 `rework` declaration tied to the rejected job and pushed head:\n\
+         Optional brief context or rework notes:\n\
          ```{REVIEW_ACTION_FENCE_TAG}\n\
          {{\n\
-           \"rework\": {{\n\
-             \"prior_job_id\": \"<rejected job id>\",\n\
-             \"issue_id\": 123,\n\
-             \"pr_number\": 456,\n\
-             \"base_sha\": \"<pr base sha>\",\n\
-             \"rejected_head_sha\": \"<rejected head sha>\",\n\
-             \"new_head_sha\": \"<new pushed head sha>\",\n\
-             \"root_cause\": \"<root cause>\",\n\
-             \"invariant\": \"<governing invariant>\",\n\
-             \"audited_scope\": [\"<file or module audited>\"],\n\
-             \"changed_behavior\": \"<changed behavior>\",\n\
-             \"regression_cases\": [\"<regression case verified>\"],\n\
-             \"verification_evidence\": [\"<command and result>\"],\n\
-             \"residual_risks\": [\"<residual risk or empty array>\"]\n\
-           }}\n\
+           \"notes\": \"Brief summary of fixes or focus areas\"\n\
          }}\n\
          ```\n\n\
-         Only emit a top-level `{REVIEW_ACTION_FENCE_TAG}` block when you actually intend to enqueue a review right now (never emit one merely as an example)."
+         Only emit a top-level `{REVIEW_ACTION_FENCE_TAG}` block when you actually intend to run the Reviewer subagent right now (never emit one merely as an example)."
+    )
+}
+
+/// Follow-up prompt delivered in-session with the inline Reviewer subagent's structured verdict.
+pub fn build_review_subagent_result_prompt(formatted_result: &str) -> String {
+    format!(
+        "[ADS Reviewer Subagent Result]\n\
+         {result}\n\n\
+         Continue this turn based on the verdict above:\n\
+         - If PASS: summarize the completed work and review result concisely for the user, and ask for explicit merge/delivery authorization.\n\
+         - If REJECT: inspect and fix the reported defects, run local verification, commit and push the fixes, then emit another ```{REVIEW_ACTION_FENCE_TAG}``` block to re-run the Reviewer subagent (or report clearly if blocked).\n\
+         - If INCOMPLETE or ERROR: restore the reported precondition and re-run, or explain clearly what requires user attention.",
+        result = formatted_result.trim()
     )
 }
 
 /// Follow-up prompt delivered in-session when host-side `review_action` validation fails.
 pub fn build_review_action_repair_prompt(error: &str) -> String {
     format!(
-        "[ADS Host Handoff Result: review_action FAILED]\n\
+        "[ADS Reviewer Subagent Invocation FAILED]\n\
          Reason: {reason}\n\n\
-         The Actions Reviewer job was NOT enqueued. Fix the reported issue (for example, include all required ADR 0059 `rework` fields matching the rejected job, Issue, PR, base SHA, rejected head SHA, and current pushed head SHA) and emit a corrected ```{REVIEW_ACTION_FENCE_TAG}``` JSON block, or explain to the user why review dispatch cannot proceed yet.",
+         The Reviewer subagent did not run. Fix the reported issue and emit a valid ```{REVIEW_ACTION_FENCE_TAG}``` JSON block (`{{}}` or `{{\"notes\": \"...\"}}`), or explain to the user why review cannot proceed yet.",
         reason = error.trim()
     )
 }

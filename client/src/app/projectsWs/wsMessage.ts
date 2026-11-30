@@ -12,6 +12,10 @@ import type {
   ProjectRuntime,
   ProjectTab,
   ResumableSession,
+  SubagentCardData,
+  SubagentDefect,
+  SubagentStep,
+  SubagentTarget,
   WorkspaceState,
 } from "../controllerTypes";
 import {
@@ -172,6 +176,117 @@ function promptOriginFromHistoryKind(kind: string): "system" | "agent" | "" {
     return origin === "system" || origin === "agent" ? origin : "";
   }
   return "";
+}
+
+function normalizeSubagentStatus(raw: unknown): SubagentCardData["status"] {
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (value === "running" || value === "pass" || value === "reject" || value === "incomplete" || value === "failed" || value === "cancelled") {
+    return value;
+  }
+  return "failed";
+}
+
+function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardData | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = String(obj.id ?? "").trim();
+  if (!id) return null;
+  const role = String(obj.role ?? "reviewer").trim() || "reviewer";
+  const title = String(obj.title ?? "Reviewer Subagent").trim() || "Reviewer Subagent";
+  const status = normalizeSubagentStatus(obj.status);
+  const startedAt = typeof obj.startedAt === "number" && Number.isFinite(obj.startedAt) ? obj.startedAt : undefined;
+  const completedAt = typeof obj.completedAt === "number" && Number.isFinite(obj.completedAt) ? obj.completedAt : undefined;
+  const elapsedMs = typeof obj.elapsedMs === "number" && Number.isFinite(obj.elapsedMs) ? obj.elapsedMs : undefined;
+  const runtimeId = typeof obj.runtimeId === "string" && obj.runtimeId.trim() ? obj.runtimeId.trim() : undefined;
+  const modelId = typeof obj.modelId === "string" && obj.modelId.trim() ? obj.modelId.trim() : undefined;
+  const summary = typeof obj.summary === "string" && obj.summary.trim() ? obj.summary.trim() : undefined;
+  const issueCommentPublished = typeof obj.issueCommentPublished === "boolean" ? obj.issueCommentPublished : undefined;
+  const issueCommentError = typeof obj.issueCommentError === "string" && obj.issueCommentError.trim() ? obj.issueCommentError.trim() : undefined;
+
+  let target: SubagentTarget | undefined;
+  if (obj.target && typeof obj.target === "object" && !Array.isArray(obj.target)) {
+    const t = obj.target as Record<string, unknown>;
+    target = {
+      ...(typeof t.issueId === "number" && t.issueId > 0 ? { issueId: t.issueId } : {}),
+      ...(typeof t.issueTitle === "string" && t.issueTitle.trim() ? { issueTitle: t.issueTitle.trim() } : {}),
+      ...(typeof t.issueUrl === "string" && t.issueUrl.trim() ? { issueUrl: t.issueUrl.trim() } : {}),
+      ...(typeof t.prNumber === "number" && t.prNumber > 0 ? { prNumber: t.prNumber } : {}),
+      ...(typeof t.prUrl === "string" && t.prUrl.trim() ? { prUrl: t.prUrl.trim() } : {}),
+      ...(typeof t.branch === "string" && t.branch.trim() ? { branch: t.branch.trim() } : {}),
+      ...(typeof t.baseSha === "string" && t.baseSha.trim() ? { baseSha: t.baseSha.trim() } : {}),
+      ...(typeof t.headSha === "string" && t.headSha.trim() ? { headSha: t.headSha.trim() } : {}),
+    };
+  }
+
+  const defects: SubagentDefect[] = Array.isArray(obj.defects)
+    ? obj.defects
+        .filter((d): d is Record<string, unknown> => Boolean(d) && typeof d === "object" && !Array.isArray(d))
+        .map((d) => ({
+          file: String(d.file ?? "").trim(),
+          line: typeof d.line === "number" && Number.isFinite(d.line) ? d.line : null,
+          severity: String(d.severity ?? "warning").trim() || "warning",
+          description: String(d.description ?? "").trim(),
+        }))
+        .filter((d) => Boolean(d.file || d.description))
+    : [];
+
+  const steps: SubagentStep[] = Array.isArray(obj.steps)
+    ? obj.steps
+        .filter((s): s is Record<string, unknown> => Boolean(s) && typeof s === "object" && !Array.isArray(s))
+        .map((s) => {
+          const stepStatus = String(s.status ?? "completed").trim().toLowerCase();
+          return {
+            id: String(s.id ?? "").trim() || `step-${Math.random().toString(16).slice(2)}`,
+            kind: String(s.kind ?? "inspection").trim() || "inspection",
+            title: String(s.title ?? "Step").trim() || "Step",
+            status: (stepStatus === "running" || stepStatus === "failed" ? stepStatus : "completed") as SubagentStep["status"],
+            ...(typeof s.detail === "string" && s.detail.trim() ? { detail: s.detail.trim() } : {}),
+            ...(typeof s.output === "string" && s.output.trim() ? { output: s.output } : {}),
+            ...(typeof s.exitCode === "number" && Number.isFinite(s.exitCode) ? { exitCode: s.exitCode } : {}),
+            ...(typeof s.startedAt === "number" && Number.isFinite(s.startedAt) ? { startedAt: s.startedAt } : {}),
+            ...(typeof s.completedAt === "number" && Number.isFinite(s.completedAt) ? { completedAt: s.completedAt } : {}),
+          };
+        })
+    : [];
+
+  return {
+    id,
+    role,
+    title,
+    status,
+    startedAt,
+    completedAt,
+    elapsedMs,
+    runtimeId,
+    modelId,
+    target,
+    summary,
+    defects,
+    steps,
+    issueCommentPublished,
+    issueCommentError,
+    ...(typeof revision === "number" && Number.isFinite(revision) ? { revision } : {}),
+  };
+}
+
+function subagentCardFromHistory(kind: string, text: string, ts?: number): ChatItem | null {
+  if (!kind.startsWith("subagent:")) return null;
+  try {
+    const parsed = JSON.parse(text);
+    const subagent = parseSubagentCardData(parsed);
+    if (!subagent) return null;
+    return {
+      id: `subagent:${subagent.id}`,
+      role: "system",
+      kind: "subagent",
+      content: subagent.summary ?? subagent.title,
+      streaming: false,
+      subagent,
+      ts: ts ?? subagent.completedAt ?? subagent.startedAt,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function agentHandoffFromHistory(kind: string, text: string, messageId: string): ChatItem | null {
@@ -1680,6 +1795,41 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       return;
     }
 
+    if (type === "subagent") {
+      if (isStaleRuntimePayload(msg as Record<string, unknown>)) return;
+      const revisionRaw = Number((msg as { revision?: unknown }).revision);
+      const revision = Number.isFinite(revisionRaw) ? Math.floor(revisionRaw) : undefined;
+      const subagent = parseSubagentCardData((msg as { subagent?: unknown }).subagent, revision);
+      if (!subagent) return;
+      const itemId = `subagent:${subagent.id}`;
+      const ts = finiteTimestamp((msg as { ts?: unknown }).ts) ?? subagent.completedAt ?? subagent.startedAt ?? Date.now();
+      const streaming = subagent.status === "running";
+      const existing = rt.messages.value;
+      const existingIndex = existing.findIndex((m) => m.id === itemId);
+      const card: ChatItem = {
+        id: itemId,
+        role: "system",
+        kind: "subagent",
+        content: subagent.summary ?? subagent.title,
+        streaming,
+        subagent,
+        ts,
+      };
+      if (existingIndex >= 0) {
+        const currentRevision = Number(existing[existingIndex]?.subagent?.revision ?? 0);
+        if (revision !== undefined && currentRevision > 0 && revision < currentRevision) {
+          return;
+        }
+        const next = existing.slice();
+        next[existingIndex] = { ...existing[existingIndex]!, ...card };
+        rt.messages.value = next;
+      } else {
+        sealActiveStreamingAssistant?.(rt);
+        pushMessageBeforeLive(card, rt);
+      }
+      return;
+    }
+
     if (type === "agent_message_retry_error") {
       rt.wsError.value = String(msg.message ?? "Agent handoff retry failed");
       return;
@@ -2286,6 +2436,13 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
             content: historyText || "Previous messages above are retained for review only and are NOT injected into model prompt context.",
             ts: ts ?? undefined,
           });
+          continue;
+        }
+        if (role === "status" && kind.startsWith("subagent:")) {
+          const card = subagentCardFromHistory(kind, historyText, ts ?? undefined);
+          if (card) {
+            next.push(card);
+          }
           continue;
         }
         if (role === "status" && kind.startsWith("agent_message_error:")) {

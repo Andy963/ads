@@ -299,9 +299,8 @@ describe("mobile navigation behavior", () => {
     expect(wrapper.find('[data-testid="mobile-drawer-toggle"]').exists()).toBe(true);
     expect(wrapper.find(".chatShell").exists()).toBe(true);
     expect(wrapper.find(".mobileMainPanel").exists()).toBe(false);
-    expect(wrapper.findAll(".laneTab").map((tab) => tab.text())).toEqual(["Acopilot", "Actions", "PRs"]);
+    expect(wrapper.findAll(".laneTab").map((tab) => tab.text())).toEqual(["Acopilot", "PRs"]);
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes()).toContain("laneTabStatusDot--connected");
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes()).toContain("laneTabStatusDot--connected");
     expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).toContain("active");
 
     await wrapper.find('[data-testid="mobile-context-menu-toggle"]').trigger("click");
@@ -311,23 +310,22 @@ describe("mobile navigation behavior", () => {
 
     await wrapper.find('[data-testid="lane-tab-acopilot"]').trigger("click");
     await settleUi(wrapper);
-    // Both lane panels stay mounted; only the inactive one is marked hidden.
     expect(wrapper.find('[data-testid="lane-panel-acopilot"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="lane-panel-actions"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="lane-panel-prs"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="lane-panel-acopilot"]').classes()).not.toContain("lanePanel--inactive");
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').classes()).toContain("lanePanel--inactive");
+    expect(wrapper.find('[data-testid="lane-panel-prs"]').classes()).toContain("lanePanel--inactive");
     await wrapper.find('[data-testid="mobile-context-menu-toggle"]').trigger("click");
     expect(wrapper.find('[data-testid="mobile-context-action-resume"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="mobile-context-action-new-session"]').exists()).toBe(true);
     await wrapper.find('[data-testid="mobile-context-menu-toggle"]').trigger("click");
-    await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
+    await wrapper.find('[data-testid="lane-tab-prs"]').trigger("click");
     await settleUi(wrapper);
-    expect(readStoredMobileTab("default")).toBe("actions");
+    expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("prs");
+    await wrapper.find('[data-testid="lane-tab-acopilot"]').trigger("click");
+    await settleUi(wrapper);
+    expect(readStoredMobileTab("default")).toBe("acopilot");
     expect(localStorage.getItem("ads.mobileWorkspaceTab.default")).toBeNull();
-    await wrapper.find('[data-testid="mobile-context-menu-toggle"]').trigger("click");
-    expect(wrapper.find('[data-testid="mobile-context-action-resume"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="mobile-context-action-new-session"]').exists()).toBe(true);
-    await wrapper.find('[data-testid="mobile-context-menu-toggle"]').trigger("click");
 
     await wrapper.find('[data-testid="mobile-drawer-toggle"]').trigger("click");
     await settleUi(wrapper);
@@ -405,7 +403,7 @@ describe("mobile navigation behavior", () => {
     wrapper.unmount();
   }, 40_000);
 
-  it("restores the last tab independently for each project", async () => {
+  it("normalizes legacy per-project tab preferences to acopilot", async () => {
     projectsResponse = {
       projects: [
         { id: "p1", workspaceRoot: "/workspace/project-a", name: "Project A", chatSessionId: "main" },
@@ -429,8 +427,7 @@ describe("mobile navigation behavior", () => {
     });
     await settleUi(wrapper);
 
-    expect(wrapper.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-    expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).not.toContain("active");
+    expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).toContain("active");
 
     await wrapper.find('[data-testid="mobile-drawer-toggle"]').trigger("click");
     await settleUi(wrapper);
@@ -440,19 +437,10 @@ describe("mobile navigation behavior", () => {
     await settleUi(wrapper);
     expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).toContain("active");
 
-    await wrapper.find('[data-testid="mobile-drawer-toggle"]').trigger("click");
-    await settleUi(wrapper);
-    const projectA = wrapper.findAll("button.projectRow").find((row) => row.text().includes("Project A"));
-    expect(projectA).toBeDefined();
-    await projectA!.trigger("click");
-    await settleUi(wrapper);
-    expect(wrapper.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-    expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).not.toContain("active");
-
     wrapper.unmount();
   }, 40_000);
 
-  it("writes the tab preference from desktop lane navigation", async () => {
+  it("writes the acopilot tab preference from desktop lane navigation", async () => {
     Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
 
     const App = (await import("../App.vue")).default;
@@ -468,98 +456,13 @@ describe("mobile navigation behavior", () => {
     });
     await settleUi(wrapper);
 
-    await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
-    expect(readStoredMobileTab("default")).toBe("actions");
+    await wrapper.find('[data-testid="lane-tab-prs"]').trigger("click");
+    await settleUi(wrapper);
+    await wrapper.find('[data-testid="lane-tab-acopilot"]').trigger("click");
+    await settleUi(wrapper);
+    expect(readStoredMobileTab("default")).toBe("acopilot");
 
     wrapper.unmount();
-  }, 40_000);
-
-  it("restores the last tab independently for each project on desktop", async () => {
-    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
-    projectsResponse = {
-      projects: [
-        { id: "p1", workspaceRoot: "/workspace/project-a", name: "Project A", chatSessionId: "main" },
-        { id: "p2", workspaceRoot: "/workspace/project-b", name: "Project B", chatSessionId: "main" },
-      ],
-      activeProjectId: "p1",
-    };
-    localStorage.setItem("ads.mobileWorkspaceTab.p1", "worker");
-    localStorage.setItem("ads.mobileWorkspaceTab.p2", "advisor");
-
-    const App = (await import("../App.vue")).default;
-    const wrapper = shallowMount(App, {
-      global: {
-        stubs: {
-          LoginGate: false,
-          MainChatView: false,
-          ModelManager: ModelManagerStub,
-          DraggableModal: true,
-        },
-      },
-    });
-    await settleUi(wrapper);
-
-    expect(wrapper.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-    expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).not.toContain("active");
-
-    const projectB = wrapper.findAll("button.projectRow").find((row) => row.text().includes("Project B"));
-    expect(projectB).toBeDefined();
-    await projectB!.trigger("click");
-    await settleUi(wrapper);
-    expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).toContain("active");
-
-    const projectA = wrapper.findAll("button.projectRow").find((row) => row.text().includes("Project A"));
-    expect(projectA).toBeDefined();
-    await projectA!.trigger("click");
-    await settleUi(wrapper);
-    expect(wrapper.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-    expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).not.toContain("active");
-
-    wrapper.unmount();
-  }, 40_000);
-
-  it("restores the last tab after a desktop reload", async () => {
-    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
-    projectsResponse = {
-      projects: [
-        { id: "p1", workspaceRoot: "/workspace/project-a", name: "Project A", chatSessionId: "main" },
-      ],
-      activeProjectId: "p1",
-    };
-
-    const App = (await import("../App.vue")).default;
-    const first = shallowMount(App, {
-      global: {
-        stubs: {
-          LoginGate: false,
-          MainChatView: false,
-          ModelManager: ModelManagerStub,
-          DraggableModal: true,
-        },
-      },
-    });
-    await settleUi(first);
-
-    await first.find('[data-testid="lane-tab-actions"]').trigger("click");
-    await settleUi(first);
-    expect(first.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-    expect(readStoredMobileTab("p1")).toBe("actions");
-    first.unmount();
-
-    const second = shallowMount(App, {
-      global: {
-        stubs: {
-          LoginGate: false,
-          MainChatView: false,
-          ModelManager: ModelManagerStub,
-          DraggableModal: true,
-        },
-      },
-    });
-    await settleUi(second);
-    expect(second.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-
-    second.unmount();
   }, 40_000);
 
   describe("horizontal lane swipe (Issue #292, carousel in #309)", () => {
@@ -572,6 +475,7 @@ describe("mobile navigation behavior", () => {
             LoginGate: false,
             ModelManager: ModelManagerStub,
             DraggableModal: true,
+            PullRequestsWorkspace: true,
           },
         },
       });
@@ -598,7 +502,7 @@ describe("mobile navigation behavior", () => {
       await sleep(480);
     }
 
-    it("tracks the panels 1:1 during a swipe and snaps to Worker on release", async () => {
+    it("tracks the panels 1:1 during a swipe and snaps to PRs on release", async () => {
       const wrapper = await mountMobileChat();
       expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).toContain("active");
 
@@ -610,9 +514,8 @@ describe("mobile navigation behavior", () => {
       const track = wrapper.get(".lanePanelsTrack");
       expect((track.element as HTMLElement).style.transform).toBe("translate3d(-70px, 0, 0)");
       expect(track.classes()).toContain("lanePanelsTrack--dragging");
-      // Both panels stay mounted mid-drag, so no blank gap shows between them.
       expect(wrapper.find('[data-testid="lane-panel-acopilot"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="lane-panel-actions"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="lane-panel-prs"]').exists()).toBe(true);
 
       dispatchTouch(panels, "touchmove", { clientX: 60, clientY: 320 }, 1040);
       await settleUi(wrapper);
@@ -622,24 +525,24 @@ describe("mobile navigation behavior", () => {
       await waitForSnap();
       await settleUi(wrapper);
 
-      expect(wrapper.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-      expect(wrapper.get(".lanePanelsTrack").classes()).toContain("lanePanelsTrack--worker");
+      expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("prs");
+      expect(wrapper.find('[data-testid="lane-tab-prs"]').classes()).toContain("active");
+      expect(wrapper.get(".lanePanelsTrack").classes()).toContain("lanePanelsTrack--prs");
       expect(wrapper.get(".lanePanelsTrack").classes()).not.toContain("lanePanelsTrack--dragging");
       expect((wrapper.get(".lanePanelsTrack").element as HTMLElement).style.transform).toBe("");
-      const advisorPanel = wrapper.get('[data-testid="lane-panel-acopilot"]');
-      expect(advisorPanel.classes()).toContain("lanePanel--inactive");
-      expect(advisorPanel.attributes("aria-hidden")).toBe("true");
-      expect(advisorPanel.attributes("inert")).toBeDefined();
-      const workerPanel = wrapper.get('[data-testid="lane-panel-actions"]');
-      expect(workerPanel.classes()).not.toContain("lanePanel--inactive");
-      expect(workerPanel.attributes("aria-hidden")).toBeUndefined();
-      expect(workerPanel.attributes("inert")).toBeUndefined();
+      const acopilotPanel = wrapper.get('[data-testid="lane-panel-acopilot"]');
+      expect(acopilotPanel.classes()).toContain("lanePanel--inactive");
+      expect(acopilotPanel.attributes("aria-hidden")).toBe("true");
+      expect(acopilotPanel.attributes("inert")).toBeDefined();
+      const prsPanel = wrapper.get('[data-testid="lane-panel-prs"]');
+      expect(prsPanel.classes()).not.toContain("lanePanel--inactive");
+      expect(prsPanel.attributes("aria-hidden")).toBeUndefined();
+      expect(prsPanel.attributes("inert")).toBeUndefined();
       expect(wrapper.find(".mobileDrawer").exists()).toBe(false);
-      expect(readStoredMobileTab("default")).toBe("actions");
       wrapper.unmount();
     });
 
-    it("springs back to the current lane below the distance threshold", async () => {
+    it("springs back to Acopilot below the distance threshold", async () => {
       const wrapper = await mountMobileChat();
       const panels = wrapper.get(".lanePanels").element;
 
@@ -653,13 +556,13 @@ describe("mobile navigation behavior", () => {
       await waitForSnap();
       await settleUi(wrapper);
       expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).toContain("active");
-      expect(wrapper.get(".lanePanelsTrack").classes()).not.toContain("lanePanelsTrack--worker");
+      expect(wrapper.get(".lanePanelsTrack").classes()).not.toContain("lanePanelsTrack--prs");
       expect((wrapper.get(".lanePanelsTrack").element as HTMLElement).style.transform).toBe("");
       expect(readStoredMobileTab("default")).toBeNull();
       wrapper.unmount();
     });
 
-    it("switches lanes on a fast flick below the distance threshold", async () => {
+    it("switches views on a fast flick below the distance threshold", async () => {
       const wrapper = await mountMobileChat();
       const panels = wrapper.get(".lanePanels").element;
 
@@ -669,12 +572,12 @@ describe("mobile navigation behavior", () => {
       dispatchTouch(panels, "touchend", null, 1050);
       await waitForSnap();
       await settleUi(wrapper);
-      expect(wrapper.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-      expect(wrapper.get(".lanePanelsTrack").classes()).toContain("lanePanelsTrack--worker");
+      expect(wrapper.find('[data-testid="lane-tab-prs"]').classes()).toContain("active");
+      expect(wrapper.get(".lanePanelsTrack").classes()).toContain("lanePanelsTrack--prs");
       wrapper.unmount();
     });
 
-    it("cancelling the touch springs back to the current lane", async () => {
+    it("cancelling the touch springs back to the current view", async () => {
       const wrapper = await mountMobileChat();
       const panels = wrapper.get(".lanePanels").element;
 
@@ -691,64 +594,26 @@ describe("mobile navigation behavior", () => {
       wrapper.unmount();
     });
 
-    it("switches from Worker back to Advisor on a rightward drag", async () => {
+    it("switches from PRs back to Acopilot on a rightward drag", async () => {
       const wrapper = await mountMobileChat();
-      await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
+      await wrapper.find('[data-testid="lane-tab-prs"]').trigger("click");
       await settleUi(wrapper);
-      expect(wrapper.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-      expect(wrapper.get(".lanePanelsTrack").classes()).toContain("lanePanelsTrack--worker");
+      expect(wrapper.find('[data-testid="lane-tab-prs"]').classes()).toContain("active");
+      expect(wrapper.get(".lanePanelsTrack").classes()).toContain("lanePanelsTrack--prs");
 
       const panels = wrapper.get(".lanePanels").element;
       dispatchTouch(panels, "touchstart", { clientX: 180, clientY: 300 }, 1000);
       dispatchTouch(panels, "touchmove", { clientX: 340, clientY: 300 }, 1400);
       await settleUi(wrapper);
-      // Base position is -390px (worker); +160px of drag leaves -230px.
+      // Base position is -390px (PRs); +160px of drag leaves -230px.
       expect((wrapper.get(".lanePanelsTrack").element as HTMLElement).style.transform).toBe("translate3d(-230px, 0, 0)");
 
       dispatchTouch(panels, "touchend", null, 1500);
       await waitForSnap();
       await settleUi(wrapper);
       expect(wrapper.find('[data-testid="lane-tab-acopilot"]').classes()).toContain("active");
-      expect(wrapper.get(".lanePanelsTrack").classes()).not.toContain("lanePanelsTrack--worker");
+      expect(wrapper.get(".lanePanelsTrack").classes()).not.toContain("lanePanelsTrack--prs");
       expect(wrapper.find(".mobileDrawer").exists()).toBe(false);
-      wrapper.unmount();
-    });
-
-    it("switches from Actions to PRs on a leftward drag and back on a rightward drag", async () => {
-      const wrapper = await mountMobileChat();
-      await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
-      await settleUi(wrapper);
-      expect(wrapper.get(".lanePanelsTrack").classes()).toContain("lanePanelsTrack--worker");
-
-      const panels = wrapper.get(".lanePanels").element;
-      // Drag left from Actions (-390px) by 160px -> -550px (past 35% snap ratio -> PRs)
-      dispatchTouch(panels, "touchstart", { clientX: 260, clientY: 300 }, 1000);
-      dispatchTouch(panels, "touchmove", { clientX: 100, clientY: 300 }, 1400);
-      await settleUi(wrapper);
-      expect((wrapper.get(".lanePanelsTrack").element as HTMLElement).style.transform).toBe("translate3d(-550px, 0, 0)");
-      expect(wrapper.get(".laneTabGroup").attributes("style")).toContain("--lane-pill-progress");
-
-      dispatchTouch(panels, "touchend", null, 1500);
-      await waitForSnap();
-      await settleUi(wrapper);
-      expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("prs");
-      expect(wrapper.find('[data-testid="lane-tab-prs"]').classes()).toContain("active");
-      expect(wrapper.get(".lanePanelsTrack").classes()).toContain("lanePanelsTrack--prs");
-      expect(wrapper.get('[data-testid="lane-panel-prs"]').attributes("aria-hidden")).toBeUndefined();
-      expect(wrapper.get('[data-testid="lane-panel-actions"]').attributes("aria-hidden")).toBe("true");
-
-      // Drag right from PRs (-780px) by 160px -> -620px (back to Actions)
-      dispatchTouch(panels, "touchstart", { clientX: 120, clientY: 300 }, 2000);
-      dispatchTouch(panels, "touchmove", { clientX: 280, clientY: 300 }, 2400);
-      await settleUi(wrapper);
-      expect((wrapper.get(".lanePanelsTrack").element as HTMLElement).style.transform).toBe("translate3d(-620px, 0, 0)");
-
-      dispatchTouch(panels, "touchend", null, 2500);
-      await waitForSnap();
-      await settleUi(wrapper);
-      expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("actions");
-      expect(wrapper.find('[data-testid="lane-tab-actions"]').classes()).toContain("active");
-      expect(wrapper.get(".lanePanelsTrack").classes()).toContain("lanePanelsTrack--worker");
       wrapper.unmount();
     });
 
@@ -759,11 +624,11 @@ describe("mobile navigation behavior", () => {
       expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("prs");
 
       const panels = wrapper.get(".lanePanels").element;
-      // Dragging further left past PRs (-780px) by 100px applies 0.35 resistance -> -815px.
+      // Dragging further left past PRs (-390px) by 100px applies 0.35 resistance -> -425px.
       dispatchTouch(panels, "touchstart", { clientX: 260, clientY: 300 }, 1000);
       dispatchTouch(panels, "touchmove", { clientX: 160, clientY: 300 }, 1400);
       await settleUi(wrapper);
-      expect((wrapper.get(".lanePanelsTrack").element as HTMLElement).style.transform).toBe("translate3d(-815px, 0, 0)");
+      expect((wrapper.get(".lanePanelsTrack").element as HTMLElement).style.transform).toBe("translate3d(-425px, 0, 0)");
 
       dispatchTouch(panels, "touchend", null, 1500);
       await waitForSnap();
@@ -780,22 +645,23 @@ describe("mobile navigation behavior", () => {
       expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("prs");
       wrapper.unmount();
     });
-    it("keeps both lane panels mounted with identical DOM elements across switches", async () => {
-      const wrapper = await mountMobileChat();
-      const advisorEl = wrapper.get('[data-testid="lane-panel-acopilot"]').element;
-      const workerEl = wrapper.get('[data-testid="lane-panel-actions"]').element;
 
-      await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
+    it("keeps Acopilot and PRs panels mounted with identical DOM elements across switches", async () => {
+      const wrapper = await mountMobileChat();
+      const acopilotEl = wrapper.get('[data-testid="lane-panel-acopilot"]').element;
+      const prsEl = wrapper.get('[data-testid="lane-panel-prs"]').element;
+
+      await wrapper.find('[data-testid="lane-tab-prs"]').trigger("click");
       await settleUi(wrapper);
-      expect(wrapper.get('[data-testid="lane-panel-acopilot"]').element).toBe(advisorEl);
-      expect(wrapper.get('[data-testid="lane-panel-actions"]').element).toBe(workerEl);
+      expect(wrapper.get('[data-testid="lane-panel-acopilot"]').element).toBe(acopilotEl);
+      expect(wrapper.get('[data-testid="lane-panel-prs"]').element).toBe(prsEl);
       expect(wrapper.get('[data-testid="lane-panel-acopilot"]').attributes("aria-hidden")).toBe("true");
 
       await wrapper.find('[data-testid="lane-tab-acopilot"]').trigger("click");
       await settleUi(wrapper);
-      expect(wrapper.get('[data-testid="lane-panel-acopilot"]').element).toBe(advisorEl);
-      expect(wrapper.get('[data-testid="lane-panel-actions"]').element).toBe(workerEl);
-      expect(wrapper.get('[data-testid="lane-panel-actions"]').attributes("aria-hidden")).toBe("true");
+      expect(wrapper.get('[data-testid="lane-panel-acopilot"]').element).toBe(acopilotEl);
+      expect(wrapper.get('[data-testid="lane-panel-prs"]').element).toBe(prsEl);
+      expect(wrapper.get('[data-testid="lane-panel-prs"]').attributes("aria-hidden")).toBe("true");
       wrapper.unmount();
     });
 

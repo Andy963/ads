@@ -87,7 +87,7 @@ for line in sys.stdin:
             "text": prompt_text,
         })
 
-        if "[ADS Host Handoff Result: review_action FAILED]" in prompt_text:
+        if "[ADS Reviewer Subagent Invocation FAILED]" in prompt_text or "[ADS Host Handoff Result: review_action FAILED]" in prompt_text:
             if "always_fail_rework" in prompt_text or os.environ.get("MOCK_ALWAYS_FAIL_REPAIR") == "1":
                 reply = "Still retrying with empty payload.\n\n```ads-review-action\n{}\n```"
             else:
@@ -268,7 +268,7 @@ async fn acp_prompt_runner_dispatches_initial_and_repaired_rework_handoffs_witho
     let require_rework = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dispatched_cb = Arc::clone(&dispatched);
     let require_rework_cb = Arc::clone(&require_rework);
-    let factory: ActionToolsFactory = Arc::new(move |entry: &LaneTurn| {
+    let factory: ActionToolsFactory = Arc::new(move |entry: &LaneTurn, _ctx| {
         let allowed = match entry.lane_namespace.as_str() {
             WEB_ACOPILOT_NAMESPACE => {
                 matches!(
@@ -342,14 +342,6 @@ async fn acp_prompt_runner_dispatches_initial_and_repaired_rework_handoffs_witho
     assert!(outcome.ok);
 
     let recorded_init = events_init.lock().expect("evs").clone();
-    let handoff_ev = recorded_init
-        .iter()
-        .find(|ev| ev["type"] == "review_action_handoff")
-        .expect("review_action_handoff event");
-    assert_eq!(handoff_ev["ok"], json!(true));
-    assert_eq!(handoff_ev["jobId"], json!("job-init-1"));
-    assert_eq!(handoff_ev["status"], json!("queued"));
-
     let result_ev = recorded_init
         .iter()
         .find(|ev| ev["type"] == "result")
@@ -393,20 +385,16 @@ async fn acp_prompt_runner_dispatches_initial_and_repaired_rework_handoffs_witho
     assert!(rework_outcome.ok);
 
     let recorded_rework = events_rework.lock().expect("evs").clone();
-    let handoff_evs: Vec<&Value> = recorded_rework
+    let rework_result = recorded_rework
         .iter()
-        .filter(|ev| ev["type"] == "review_action_handoff")
-        .collect();
-    assert_eq!(
-        handoff_evs.len(),
-        2,
-        "expected initial failure + repaired success"
+        .find(|ev| ev["type"] == "result")
+        .expect("rework result");
+    assert!(
+        rework_result["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Actions job: job-rework-2.")
     );
-    assert_eq!(handoff_evs[0]["ok"], json!(false));
-    assert_eq!(handoff_evs[0]["retrying"], json!(true));
-    assert_eq!(handoff_evs[1]["ok"], json!(true));
-    assert_eq!(handoff_evs[1]["jobId"], json!("job-rework-2"));
-    assert_eq!(handoff_evs[1]["attempt"], json!(2));
     // Verify non-colliding assistantItemIds across repair rounds and stripped raw blocks.
     let rework_items: Vec<&Value> = recorded_rework
         .iter()
@@ -463,7 +451,7 @@ async fn acp_prompt_runner_dispatches_initial_and_repaired_rework_handoffs_witho
         prompts[2]["text"]
             .as_str()
             .unwrap_or("")
-            .contains("[ADS Host Handoff Result: review_action FAILED]")
+            .contains("[ADS Reviewer Subagent Invocation FAILED]")
     );
 
     // 3. Human-initiated Actions lane UserPrompt IS allowed (while staying read-only Plan mode)
@@ -492,8 +480,12 @@ async fn acp_prompt_runner_dispatches_initial_and_repaired_rework_handoffs_witho
             .lock()
             .expect("evs")
             .iter()
-            .any(|ev| ev["type"] == "review_action_handoff" && ev["ok"] == json!(true)),
-        "user-initiated Actions lane turn must execute review_action handoff"
+            .any(|ev| ev["type"] == "result"
+                && ev["output"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("review_action completed.")),
+        "user-initiated turn with factory must execute review_action"
     );
 
     // 4. Non-user-initiated Actions lane AgentHandoff MUST NOT execute review_action
@@ -623,11 +615,6 @@ async fn acp_prompt_runner_dispatches_initial_and_repaired_rework_handoffs_witho
         "multi-phase handoff after unterminated Phase 1 + ToolCall must dispatch"
     );
     let recorded_multi = events_multi.lock().expect("evs").clone();
-    assert!(
-        recorded_multi
-            .iter()
-            .any(|ev| ev["type"] == "review_action_handoff" && ev["ok"] == json!(true))
-    );
     let multi_result = recorded_multi
         .iter()
         .find(|ev| ev["type"] == "result")
@@ -659,7 +646,7 @@ async fn acp_review_handoff_handles_repair_exhaustion_cancellation_and_restart_p
             .with_env("MOCK_LOG_FILE", log_path.to_string_lossy().into_owned())
             .with_env("MOCK_ALWAYS_FAIL_REPAIR", "1"),
     );
-    let always_reject_factory: ActionToolsFactory = Arc::new(|_entry: &LaneTurn| {
+    let always_reject_factory: ActionToolsFactory = Arc::new(|_entry: &LaneTurn, _ctx| {
         Some(ActionTools::new_with_arguments(|_args| async {
             Err(NativeError::Tool(
                 "Missing required rework fields".to_string(),
@@ -692,14 +679,6 @@ async fn acp_review_handoff_handles_repair_exhaustion_cancellation_and_restart_p
         .expect("exhaust turn");
     assert!(exhaust_out.ok);
     let recorded_exhaust = exhaust_evs.lock().expect("evs").clone();
-    let handoff_evs: Vec<&Value> = recorded_exhaust
-        .iter()
-        .filter(|ev| ev["type"] == "review_action_handoff")
-        .collect();
-    assert_eq!(handoff_evs.len(), 3, "1 initial + 2 repair rounds");
-    assert_eq!(handoff_evs[0]["retrying"], json!(true));
-    assert_eq!(handoff_evs[1]["retrying"], json!(true));
-    assert_eq!(handoff_evs[2]["retrying"], json!(false));
     let exhaust_result = recorded_exhaust
         .iter()
         .find(|ev| ev["type"] == "result")
@@ -719,7 +698,7 @@ async fn acp_review_handoff_handles_repair_exhaustion_cancellation_and_restart_p
         GenericAcpDriver::new("mock-handoff-edge", script.to_string_lossy().as_ref())
             .with_env("MOCK_LOG_FILE", restart_log.to_string_lossy().into_owned()),
     );
-    let ok_factory: ActionToolsFactory = Arc::new(|_entry: &LaneTurn| {
+    let ok_factory: ActionToolsFactory = Arc::new(|_entry: &LaneTurn, _ctx| {
         Some(ActionTools::new_with_arguments(|_args| async {
             Ok(json!({"ok": true, "jobId": "j-restart", "status": "queued"}))
         }))
@@ -769,7 +748,7 @@ async fn acp_review_handoff_handles_repair_exhaustion_cancellation_and_restart_p
     );
     let runner_holder: Arc<Mutex<Option<Arc<AcpPromptRunner>>>> = Arc::new(Mutex::new(None));
     let runner_holder_cb = Arc::clone(&runner_holder);
-    let cancel_factory: ActionToolsFactory = Arc::new(move |entry: &LaneTurn| {
+    let cancel_factory: ActionToolsFactory = Arc::new(move |entry: &LaneTurn, _ctx| {
         let runner_holder_cb = Arc::clone(&runner_holder_cb);
         let turn_clone = entry.clone();
         Some(ActionTools::new_with_arguments(move |_args| {

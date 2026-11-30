@@ -818,6 +818,7 @@ async fn acp_reviewer_enforces_read_only_boundaries_and_captures_verification_co
         max_duration: None,
         cancellation: Cancellation::new(),
         verification_report: Arc::clone(&verification_report),
+        on_step: None,
     })
     .await
     .expect("acp review verdict");
@@ -852,6 +853,7 @@ async fn acp_reviewer_enforces_read_only_boundaries_and_captures_verification_co
         max_duration: None,
         cancellation: cancelled,
         verification_report: Arc::new(Mutex::new(ReviewVerificationReport::default())),
+        on_step: None,
     })
     .await
     .expect_err("expected cancellation error");
@@ -1004,6 +1006,7 @@ async fn acp_reviewer_handles_seeded_model_post_model_effort_narrowing_and_rejec
         max_duration: None,
         cancellation: Cancellation::new(),
         verification_report: Arc::new(std::sync::Mutex::new(ReviewVerificationReport::default())),
+        on_step: None,
     })
     .await
     .expect("seeded legacy model should not trigger -32602");
@@ -1030,6 +1033,7 @@ async fn acp_reviewer_handles_seeded_model_post_model_effort_narrowing_and_rejec
         max_duration: None,
         cancellation: Cancellation::new(),
         verification_report: Arc::new(std::sync::Mutex::new(ReviewVerificationReport::default())),
+        on_step: None,
     })
     .await
     .expect("post-model effort re-resolution should prevent -32602");
@@ -1086,6 +1090,7 @@ async fn acp_reviewer_handles_seeded_model_post_model_effort_narrowing_and_rejec
         max_duration: None,
         cancellation: Cancellation::new(),
         verification_report: Arc::new(std::sync::Mutex::new(ReviewVerificationReport::default())),
+        on_step: None,
     })
     .await
     .expect_err("provider-backed model must fail fast on ACP runner");

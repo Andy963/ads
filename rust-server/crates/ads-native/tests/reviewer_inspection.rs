@@ -394,6 +394,7 @@ fn options(
         verification_report: Arc::new(
             Mutex::new(ads_reviewer::ReviewVerificationReport::default()),
         ),
+        on_step: None,
     }
 }
 

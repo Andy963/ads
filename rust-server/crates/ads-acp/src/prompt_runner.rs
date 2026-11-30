@@ -30,9 +30,11 @@ use crate::bridge::{AcpStreamEvent, AutoApprovePermissionHandler, AutoDenyPermis
 use crate::driver::AcpDriver;
 use crate::protocol::{ConfigOptionsState, ContentBlock, SessionMode, StopReason};
 use crate::review_handoff::{
-    MAX_REVIEW_HANDOFF_REPAIR_ROUNDS, build_review_action_handoff_instructions,
-    build_review_action_repair_prompt, extract_review_action_directives, format_review_action_ack,
-    format_review_action_failure, parse_review_action_arguments, strip_review_action_directives,
+    MAX_REVIEW_HANDOFF_REPAIR_ROUNDS, MAX_REVIEW_SUBAGENT_ROUNDS,
+    build_review_action_handoff_instructions, build_review_action_repair_prompt,
+    build_review_subagent_result_prompt, extract_review_action_directives,
+    format_review_action_ack, format_review_action_failure, parse_review_action_arguments,
+    strip_review_action_directives,
 };
 use crate::session::{
     AcpPromptRequest, AcpTurnLiveness, DesiredConfigAlignment, spawn_inactivity_watchdog,
@@ -456,11 +458,41 @@ impl AcpPromptRunner {
             "startedAt": turn_started_at,
         }));
 
+        let subagent_cancellation = ads_native::Cancellation::new();
+        let mut cancel_watch = cancel_rx.clone();
+        let cancel_target = subagent_cancellation.clone();
+        let cancel_bridge_task = tokio::spawn(async move {
+            loop {
+                if *cancel_watch.borrow() {
+                    cancel_target.cancel();
+                    break;
+                }
+                if cancel_watch.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        struct AbortCancelBridge(tokio::task::JoinHandle<()>);
+        impl Drop for AbortCancelBridge {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _cancel_bridge_guard = AbortCancelBridge(cancel_bridge_task);
+
         let action_tools = self
             .config
             .action_tools_factory
             .as_ref()
-            .and_then(|factory| factory(&entry));
+            .and_then(|factory| {
+                factory(
+                    &entry,
+                    ads_native::ActionToolContext {
+                        prompt_context: context.clone(),
+                        cancellation: subagent_cancellation.clone(),
+                    },
+                )
+            });
         let supervisor = if is_readonly {
             &self.readonly_supervisor
         } else {
@@ -508,8 +540,11 @@ impl AcpPromptRunner {
         let mut accumulated_phases: Vec<(String, String)> = Vec::new();
         let mut phase_index_offset: usize = 0;
         let mut repair_prompt_text: Option<String> = None;
+        let mut repair_rounds_used: usize = 0;
+        let mut subagent_rounds_used: usize = 0;
+        let max_total_rounds = MAX_REVIEW_HANDOFF_REPAIR_ROUNDS + MAX_REVIEW_SUBAGENT_ROUNDS;
 
-        for handoff_round in 0..=MAX_REVIEW_HANDOFF_REPAIR_ROUNDS {
+        for _handoff_round in 0..=max_total_rounds {
             let saw_fresh_attach = AtomicBool::new(false);
             let sent_review_protocol = AtomicBool::new(false);
             let round_repair_prompt = repair_prompt_text.as_deref();
@@ -646,8 +681,9 @@ impl AcpPromptRunner {
             accumulated_extra_results.extend(directive_results);
 
             let mut handoff_error: Option<String> = None;
+            let mut subagent_followup_results: Vec<String> = Vec::new();
             if had_review_directives && let Some(tools) = action_tools.as_ref() {
-                for (directive_idx, directive) in review_directives.iter().enumerate() {
+                for directive in &review_directives {
                     if *cancel_rx.borrow() {
                         return self.fail_after_user_persisted(
                             &entry,
@@ -659,22 +695,6 @@ impl AcpPromptRunner {
                             false,
                         );
                     }
-                    let command_id = format!(
-                        "{}:review_action:{}:{}",
-                        entry.client_message_id,
-                        handoff_round + 1,
-                        directive_idx + 1
-                    );
-                    context.emit(json!({
-                        "type": "command",
-                        "clientMessageId": entry.client_message_id,
-                        "command": {
-                            "id": command_id,
-                            "command": "review_action",
-                            "status": "in_progress",
-                        },
-                        "ts": now_unix_millis(),
-                    }));
                     let dispatch_result = match parse_review_action_arguments(&directive.body) {
                         Ok(arguments) => tools
                             .review_action_with_arguments(arguments)
@@ -694,59 +714,15 @@ impl AcpPromptRunner {
                         );
                     }
                     match dispatch_result {
-                        Ok(ack) => {
-                            let formatted = format_review_action_ack(&ack);
-                            context.emit(json!({
-                                "type": "command",
-                                "clientMessageId": entry.client_message_id,
-                                "command": {
-                                    "id": command_id,
-                                    "command": "review_action",
-                                    "status": "completed",
-                                    "exit_code": 0,
-                                    "aggregated_output": formatted,
-                                },
-                                "ts": now_unix_millis(),
-                            }));
-                            context.emit(json!({
-                                "type": "review_action_handoff",
-                                "clientMessageId": entry.client_message_id,
-                                "ok": true,
-                                "attempt": handoff_round + 1,
-                                "jobId": ack.get("jobId").cloned().unwrap_or(Value::Null),
-                                "status": ack.get("status").cloned().unwrap_or(Value::Null),
-                                "issueId": ack.get("issueId").cloned().unwrap_or(Value::Null),
-                                "branch": ack.get("branch").cloned().unwrap_or(Value::Null),
-                                "ack": ack,
-                                "ts": now_unix_millis(),
-                            }));
-                            accumulated_extra_results.push(formatted);
+                        Ok(result) => {
+                            let formatted = format_review_action_ack(&result);
+                            if result.get("subagentId").is_some() {
+                                subagent_followup_results.push(formatted);
+                            } else {
+                                accumulated_extra_results.push(formatted);
+                            }
                         }
                         Err(error) => {
-                            let formatted_err = format_review_action_failure(&error);
-                            let will_retry = handoff_round < MAX_REVIEW_HANDOFF_REPAIR_ROUNDS
-                                && !*cancel_rx.borrow();
-                            context.emit(json!({
-                                "type": "command",
-                                "clientMessageId": entry.client_message_id,
-                                "command": {
-                                    "id": command_id,
-                                    "command": "review_action",
-                                    "status": "failed",
-                                    "exit_code": 1,
-                                    "aggregated_output": formatted_err,
-                                },
-                                "ts": now_unix_millis(),
-                            }));
-                            context.emit(json!({
-                                "type": "review_action_handoff",
-                                "clientMessageId": entry.client_message_id,
-                                "ok": false,
-                                "attempt": handoff_round + 1,
-                                "error": error,
-                                "retrying": will_retry,
-                                "ts": now_unix_millis(),
-                            }));
                             handoff_error = Some(error);
                             break;
                         }
@@ -766,11 +742,20 @@ impl AcpPromptRunner {
                         false,
                     );
                 }
-                if handoff_round < MAX_REVIEW_HANDOFF_REPAIR_ROUNDS {
+                if repair_rounds_used < MAX_REVIEW_HANDOFF_REPAIR_ROUNDS {
+                    repair_rounds_used += 1;
                     repair_prompt_text = Some(build_review_action_repair_prompt(&error));
                     continue;
                 }
                 accumulated_extra_results.push(format_review_action_failure(&error));
+            } else if !subagent_followup_results.is_empty() {
+                let joined = subagent_followup_results.join("\n\n");
+                if subagent_rounds_used < MAX_REVIEW_SUBAGENT_ROUNDS {
+                    subagent_rounds_used += 1;
+                    repair_prompt_text = Some(build_review_subagent_result_prompt(&joined));
+                    continue;
+                }
+                accumulated_extra_results.push(joined);
             }
 
             final_supervised = Some(supervised);

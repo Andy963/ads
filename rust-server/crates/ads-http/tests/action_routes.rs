@@ -3,14 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ads_actions::{ReviewQueue, ReviewQueueOptions};
 use ads_auth::{AuthConfig, AuthService, hash_password_scrypt};
 use ads_http::{CookieSecureMode, RouterConfig, build_router};
-use ads_state::{
-    ActionJobIssueSnapshot, ActionJobKind, ActionJobStatus, CreateActionJob, StateDb,
-    UpsertWebProject, WorkspaceDb, create_action_job, derive_project_session_id,
-    ensure_web_project_tables, insert_user, upsert_web_project,
-};
+use ads_state::{StateDb, WorkspaceDb, insert_user};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -21,8 +16,7 @@ use tower::ServiceExt;
 
 struct TestApp {
     router: Router,
-    workspace: PathBuf,
-    project_id: String,
+    _workspace: PathBuf,
     _directory: TempDir,
 }
 
@@ -39,55 +33,6 @@ fn test_app() -> TestApp {
     .expect("user");
     let workspace = directory.path().join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace");
-    let workspace_root = workspace.to_string_lossy().to_string();
-    let project_id = derive_project_session_id(&workspace_root);
-    {
-        let connection = db.connect().expect("connection");
-        ensure_web_project_tables(&connection).expect("project tables");
-        upsert_web_project(
-            &connection,
-            UpsertWebProject {
-                user_id: "user-1",
-                project_id: &project_id,
-                workspace_root: &workspace_root,
-                name: "Workspace",
-                chat_session_id: Some("main"),
-            },
-            1_700_000_000_000,
-        )
-        .expect("project");
-        create_action_job(
-            &connection,
-            CreateActionJob {
-                id: "job-1".to_string(),
-                project_id: project_id.clone(),
-                lane_generation: Some(2),
-                acopilot_lane_generation: 1,
-                job_kind: ActionJobKind::PullRequestReview,
-                issue_id: 7,
-                issue_title: "Fix the bug".to_string(),
-                issue_snapshot: ActionJobIssueSnapshot::default(),
-                status: Some(ActionJobStatus::Completed),
-                branch: "codex/issue-7".to_string(),
-                base_sha: "base".to_string(),
-                head_sha: "head".to_string(),
-                reviewer_profile_ids_json: "[]".to_string(),
-                pr_number: 12,
-                pr_url: "https://example.test/pr/12".to_string(),
-                auth_user_id: "user-1".to_string(),
-                chat_session_id: "main".to_string(),
-                rework_declaration_json: None,
-                rework_root_job_id: None,
-            },
-            1_700_000_000_000,
-        )
-        .expect("job");
-    }
-    let review_queue = Arc::new(ReviewQueue::new(
-        db.clone(),
-        "route-test",
-        ReviewQueueOptions::default(),
-    ));
     let auth = Arc::new(AuthService::new(
         db,
         AuthConfig {
@@ -108,12 +53,10 @@ fn test_app() -> TestApp {
         workspace_db,
         workspace.clone(),
     )
-    .with_review_queue(review_queue)
     .with_workspace_state_dir(directory.path().join("state"));
     TestApp {
         router: build_router(auth, config),
-        workspace,
-        project_id,
+        _workspace: workspace,
         _directory: directory,
     }
 }
@@ -172,84 +115,20 @@ async fn login(app: &Router) -> String {
 }
 
 #[tokio::test]
-async fn action_jobs_require_authentication_and_an_owned_project() {
+async fn action_routes_require_authentication_and_return_gone_when_authenticated() {
     let app = test_app();
-    let (status, body) = send(
-        &app.router,
-        "GET",
-        "/api/actions/jobs?projectId=missing",
-        "",
-    )
-    .await;
+    let (status, _) = send(&app.router, "GET", "/api/actions/jobs", "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body, json!({"error": "Unauthorized"}));
 
     let cookie = login(&app.router).await;
-    let (status, body) = send(
-        &app.router,
-        "GET",
-        "/api/actions/jobs?projectId=missing",
-        &cookie,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body,
-        json!({"error": "Invalid or unauthorized project 'missing'"})
-    );
-}
-
-#[tokio::test]
-async fn action_jobs_list_public_rows_by_project_id_or_workspace() {
-    let app = test_app();
-    let cookie = login(&app.router).await;
-    for candidate in [
-        app.project_id.clone(),
-        app.workspace.to_string_lossy().to_string(),
+    for (method, path) in [
+        ("GET", "/api/actions/jobs"),
+        ("POST", "/api/actions/dispatch"),
+        ("POST", "/api/actions/queue/start"),
+        ("POST", "/api/actions/legacy-op"),
     ] {
-        let uri = format!("/api/actions/jobs?projectId={candidate}");
-        let (status, body) = send(&app.router, "GET", &uri, &cookie).await;
-        assert_eq!(status, StatusCode::OK);
-        let jobs = body.as_array().expect("jobs array");
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0]["id"], "job-1");
-        assert_eq!(jobs[0]["project_id"], app.project_id);
-        assert!(jobs[0].get("auth_user_id").is_none());
-        assert!(jobs[0].get("chat_session_id").is_none());
-    }
-    for uri in [
-        format!(
-            "/api/actions/jobs?workspace={}",
-            app.workspace.to_string_lossy()
-        ),
-        "/api/actions/jobs".to_string(),
-    ] {
-        let (status, body) = send(&app.router, "GET", &uri, &cookie).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body.as_array().expect("jobs array").len(), 1);
-    }
-}
-
-#[tokio::test]
-async fn retired_action_posts_return_gone() {
-    let app = test_app();
-    let cookie = login(&app.router).await;
-    for (path, message) in [
-        (
-            "/api/actions/dispatch",
-            "Asynchronous Actions dispatch is retired; implement in Acopilot.",
-        ),
-        (
-            "/api/actions/queue/start",
-            "Asynchronous Actions queue execution is retired; continue in Acopilot.",
-        ),
-        (
-            "/api/actions/jobs/job-1",
-            "Asynchronous Actions job operations are retired; continue implementation and review in Acopilot.",
-        ),
-    ] {
-        let (status, body) = send(&app.router, "POST", path, &cookie).await;
-        assert_eq!(status, StatusCode::GONE);
-        assert_eq!(body, json!({"error": message}));
+        let (status, body) = send(&app.router, method, path, &cookie).await;
+        assert_eq!(status, StatusCode::GONE, "{method} {path} should return 410 Gone");
+        assert!(body["error"].as_str().is_some_and(|msg| !msg.is_empty()));
     }
 }

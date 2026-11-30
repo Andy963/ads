@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
 import MarkdownContent from "./MarkdownContent.vue";
 import MainChatPendingImageViewer from "./MainChatPendingImageViewer.vue";
+import SubagentCard from "./SubagentCard.vue";
 import ThinkingDots from "./mainChat/ThinkingDots.vue";
 import type { ChatMessage, RenderMessage } from "./mainChat/types";
 import type { ChatItem } from "../app/controllerTypes";
@@ -879,6 +880,11 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
           {{ m.content || "Previous messages above are retained for review only and are NOT injected into model prompt context." }}
         </div>
         </div>
+        <SubagentCard
+          v-else-if="m.kind === 'subagent' && m.subagent"
+          :subagent="m.subagent"
+          :server-clock-offset-ms="serverClockOffsetMs"
+        />
         <div
           v-else-if="m.kind === 'agent_handoff'"
           class="agentHandoffCard"

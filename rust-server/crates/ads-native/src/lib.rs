@@ -60,7 +60,8 @@ pub use reviewer::{
     DEFAULT_REVIEWER_SYSTEM_PROMPT, DetachedReviewOptions, EnsembleReviewer, FnReviewModel,
     IssueVerdictCommentInput, IssueVerdictStatus, ReviewAdr, ReviewContextOmission, ReviewDefect,
     ReviewDiffRange, ReviewIssue, ReviewModel, ReviewPayload, ReviewRelatedContext, ReviewSeverity,
-    ReviewTestReport, ReviewVerdict, ReviewVerdictStatus, ReviewerComplete, ReviewerError,
+    ReviewStepCallback, ReviewSubagentStep, ReviewTestReport, ReviewVerdict, ReviewVerdictStatus,
+    ReviewerComplete, ReviewerError,
     ReviewerInspectionOptions, ReviewerInspectionTools, build_issue_verdict_comment,
     build_review_prompt, build_review_verdict_narration_prompt, filter_diff,
     find_review_protocol_start, find_review_protocol_stream_boundary,
@@ -72,7 +73,7 @@ pub use reviewer::{
 pub use runner::{NativePromptRunOutcome, NativePromptRunner, NativePromptRunnerOptions};
 pub use schedule_compiler::{NativeScheduleCompiler, NativeScheduleCompilerOptions};
 pub use tools::command_has_executable;
-pub use tools::{ActionTools, ActionToolsFactory, find_security_violation};
+pub use tools::{ActionToolContext, ActionTools, ActionToolsFactory, find_security_violation};
 pub use types::{
     NativeChatMessage, NativeCompletion, NativeCompletionRequest, NativeContentPart,
     NativeImageUrl, NativeMessageContent, NativeRequestOptions, NativeTextDelta, NativeToolCall,

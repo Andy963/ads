@@ -61,7 +61,7 @@ pub struct ResolvedReview {
     pub target: ads_reviewer::ReviewTarget,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ReviewerRequest {
     pub payload: ReviewPayload,
     pub repo_path: PathBuf,
@@ -70,6 +70,19 @@ pub struct ReviewerRequest {
     pub owner: String,
     pub cancellation: ads_native::Cancellation,
     pub verification_report: Arc<std::sync::Mutex<ReviewVerificationReport>>,
+    pub on_step: Option<ads_reviewer::ReviewStepCallback>,
+}
+
+impl std::fmt::Debug for ReviewerRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReviewerRequest")
+            .field("repo_path", &self.repo_path)
+            .field("profile_id", &self.profile_id)
+            .field("job_id", &self.job_id)
+            .field("owner", &self.owner)
+            .field("has_on_step", &self.on_step.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]

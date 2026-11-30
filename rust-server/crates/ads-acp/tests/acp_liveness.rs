@@ -518,6 +518,7 @@ async fn acp_reviewer_pauses_inactivity_for_verification_and_reports_incomplete_
         max_duration: None,
         cancellation: Cancellation::new(),
         verification_report: Arc::clone(&report),
+        on_step: None,
     })
     .await
     .expect("active tool execution must pause reviewer inactivity watchdog");
@@ -537,6 +538,7 @@ async fn acp_reviewer_pauses_inactivity_for_verification_and_reports_incomplete_
         max_duration: Some(Duration::from_millis(250)),
         cancellation: Cancellation::new(),
         verification_report: Arc::new(Mutex::new(ReviewVerificationReport::default())),
+        on_step: None,
     })
     .await
     .expect_err("opt-in max_duration should terminate wedged review");

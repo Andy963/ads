@@ -1016,8 +1016,8 @@ async fn injects_lane_scoped_role_system_prompt_and_scopes_review_action_by_lane
     assert!(actions_user_body.contains("NATIVE_REVIEWER_SYSTEM"));
     assert!(!actions_user_body.contains("NATIVE_ACOPILOT_SYSTEM"));
     assert!(
-        actions_user_body.contains("review_action"),
-        "user-initiated Actions lane turns must expose review_action"
+        !actions_user_body.contains("review_action"),
+        "retired Actions lane turns must not expose review_action"
     );
     assert!(actions_handoff_body.contains("NATIVE_REVIEWER_SYSTEM"));
     assert!(
@@ -1929,7 +1929,7 @@ async fn executes_review_action_through_action_tools_factory() {
     let harness = Harness::start_with_action_tools_factory(
         chat_review_action_router(Arc::clone(&requests)),
         requests,
-        Arc::new(move |entry| {
+        Arc::new(move |entry, _ctx| {
             *seen_ws.lock().expect("lock") = entry.workspace_root.clone();
             Some(ActionTools::new(|| async {
                 Ok(json!({

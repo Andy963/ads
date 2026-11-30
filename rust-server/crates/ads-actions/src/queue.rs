@@ -542,6 +542,7 @@ impl ReviewQueue {
             owner: session.auth_user_id.clone(),
             cancellation: cancellation.clone(),
             verification_report: verification_report.clone(),
+            on_step: None,
         })
         .await;
         let verification_report = verification_report

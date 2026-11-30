@@ -245,37 +245,38 @@ describe("Issue #198 lane conversation switching", () => {
     localStorage.clear();
   });
 
-  it("commits a touch lane switch only on release and ignores a cancelled gesture", async () => {
+  it("commits a touch tab switch only on release and ignores a cancelled gesture", async () => {
     const App = (await import("../App.vue")).default;
     const wrapper = shallowMount(App, {
-      global: { stubs: { LoginGate: false, MainChatView: MainChatViewStub } },
+      global: { stubs: { LoginGate: false, MainChatView: MainChatViewStub, PullRequestsWorkspace: true } },
     });
     await settleUi(wrapper);
-    const workerTab = wrapper.get('[data-testid="lane-tab-actions"]');
+    const prsTab = wrapper.get('[data-testid="lane-tab-prs"]');
     const pointer = { pointerId: 1, pointerType: "touch", isPrimary: true };
 
-    await workerTab.trigger("pointerdown", pointer);
+    await prsTab.trigger("pointerdown", pointer);
     expect(wrapper.get('[data-testid="lane-tab-acopilot"]').attributes("aria-selected")).toBe("true");
-    await workerTab.trigger("pointercancel", pointer);
-    await workerTab.trigger("pointerup", pointer);
-    expect(workerTab.attributes("aria-selected")).toBe("false");
+    await prsTab.trigger("pointercancel", pointer);
+    await prsTab.trigger("pointerup", pointer);
+    expect(prsTab.attributes("aria-selected")).toBe("false");
 
-    await workerTab.trigger("pointerdown", pointer);
-    await workerTab.trigger("pointerup", pointer);
+    await prsTab.trigger("pointerdown", pointer);
+    await prsTab.trigger("pointerup", pointer);
     await settleUi(wrapper);
-    expect(workerTab.attributes("aria-selected")).toBe("true");
-    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-actions"]'))).toBe(true);
+    expect(prsTab.attributes("aria-selected")).toBe("true");
+    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-prs"]'))).toBe(true);
     expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-acopilot"]'))).toBe(false);
     wrapper.unmount();
   });
 
-  it("switches the visible conversation and refreshes only the selected lane", async () => {
+  it("switches between Acopilot chat and PRs workspace cleanly", async () => {
     const App = (await import("../App.vue")).default;
     const wrapper = shallowMount(App, {
       global: {
         stubs: {
           LoginGate: false,
           MainChatView: MainChatViewStub,
+          PullRequestsWorkspace: true,
           ModelManager: true,
           DraggableModal: true,
           SessionResumePicker: true,
@@ -286,43 +287,26 @@ describe("Issue #198 lane conversation switching", () => {
     await settleUi(wrapper);
 
     const acopilotRuntime = (wrapper.vm as any).activeAcopilotRuntime;
-    const actionsRuntime = (wrapper.vm as any).activeRuntime;
     acopilotRuntime.messages.value = [message("advisor-1", "Advisor response")];
-    actionsRuntime.messages.value = [message("worker-1", "Worker response")];
     await settleUi(wrapper);
 
-    expect(wrapper.findAll(".main-chat-stub")).toHaveLength(2);
+    expect(wrapper.findAll(".main-chat-stub")).toHaveLength(1);
     expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-acopilot"]'))).toBe(true);
-    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-actions"]'))).toBe(false);
+    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-prs"]'))).toBe(false);
     expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).toContain("Advisor response");
 
-    await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
+    await wrapper.find('[data-testid="lane-tab-prs"]').trigger("click");
     await settleUi(wrapper);
 
-    expect(wrapper.findAll(".main-chat-stub")).toHaveLength(2);
-    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-actions"]'))).toBe(true);
+    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-prs"]'))).toBe(true);
     expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-acopilot"]'))).toBe(false);
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).toContain("Worker response");
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).not.toContain("Advisor response");
 
     await wrapper.find('[data-testid="lane-tab-acopilot"]').trigger("click");
     await settleUi(wrapper);
 
-    expect(wrapper.findAll(".main-chat-stub")).toHaveLength(2);
     expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-acopilot"]'))).toBe(true);
-    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-actions"]'))).toBe(false);
+    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-prs"]'))).toBe(false);
     expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).toContain("Advisor response");
-    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).not.toContain("Worker response");
-
-    await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
-    await wrapper.find('[data-testid="lane-tab-acopilot"]').trigger("click");
-    await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
-    await settleUi(wrapper);
-
-    expect((wrapper.vm as any).activeChatLane).toBe("actions");
-    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-actions"]'))).toBe(true);
-    expect(isPanelDisplayed(wrapper.find('[data-testid="lane-panel-acopilot"]'))).toBe(false);
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).toContain("Worker response");
 
     wrapper.unmount();
   });
@@ -394,12 +378,7 @@ describe("Issue #207 visible chat context switching", () => {
     const oldAdvisorSocket = sockets.find(
       (socket) => socket.sessionId === "sess-a" && socket.chatSessionId === "acopilot",
     );
-    const oldWorkerSocket = sockets.find(
-      (socket) => socket.sessionId === "sess-a" && socket.chatSessionId === "chat-a",
-    );
     expect(oldAdvisorSocket).toBeTruthy();
-    expect(oldWorkerSocket).toBeTruthy();
-    oldWorkerSocket!.onMessage?.({ type: "welcome", maxClients: 2, chatSessionId: "chat-a", latestSeq: 1 });
     emitHistory(oldAdvisorSocket!, "Project A history");
     await settleUi(wrapper);
 
@@ -413,16 +392,16 @@ describe("Issue #207 visible chat context switching", () => {
     expect((wrapper.vm as any).activeProjectId).toBe("sess-b");
     // Under Issue #561 connection pooling, background project WebSockets are retained
     // rather than closed, but their incoming events must remain fenced from the active lane.
-    expect(oldWorkerSocket!.closed).toBe(false);
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).not.toContain("Project A history");
+    expect(oldAdvisorSocket!.closed).toBe(false);
+    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).not.toContain("Project A history");
 
-    oldWorkerSocket!.onMessage?.({
+    oldAdvisorSocket!.onMessage?.({
       type: "history",
       items: [{ role: "assistant", text: "Late Project A history", ts: Date.now() }],
     });
     await settleUi(wrapper);
 
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).not.toContain("Late Project A history");
+    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).not.toContain("Late Project A history");
 
     const projectBIdentity = {
       ok: true,
@@ -433,21 +412,21 @@ describe("Issue #207 visible chat context switching", () => {
     for (const resolve of resolveProjectBIdentities.splice(0)) resolve(projectBIdentity);
     await settleUi(wrapper);
 
-    const newWorkerSocket = sockets.find(
-      (socket) => socket.sessionId === "sess-b" && socket.chatSessionId === "chat-b" && !socket.closed,
+    const newAdvisorSocket = sockets.find(
+      (socket) => socket.sessionId === "sess-b" && socket.chatSessionId === "acopilot" && !socket.closed,
     );
-    expect(newWorkerSocket).toBeTruthy();
-    expect(newWorkerSocket!.onMessage).toBeTypeOf("function");
-    emitHistory(newWorkerSocket!, "Project B history");
+    expect(newAdvisorSocket).toBeTruthy();
+    expect(newAdvisorSocket!.onMessage).toBeTypeOf("function");
+    emitHistory(newAdvisorSocket!, "Project B history");
     await settleUi(wrapper);
 
-    expect((wrapper.vm as any).activeRuntime.messages.value.map((entry: StubMessage) => entry.content)).toContain("Project B history");
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).toContain("Project B history");
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).not.toContain("Project A history");
+    expect((wrapper.vm as any).activeAcopilotRuntime.messages.value.map((entry: StubMessage) => entry.content)).toContain("Project B history");
+    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).toContain("Project B history");
+    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).not.toContain("Project A history");
     wrapper.unmount();
   });
 
-  it("keeps real lane and project DOM contexts isolated after a completed worker turn", async () => {
+  it("keeps real project DOM contexts isolated after a completed turn", async () => {
     const App = (await import("../App.vue")).default;
     const wrapper = mount(App, {
       global: {
@@ -465,40 +444,24 @@ describe("Issue #207 visible chat context switching", () => {
     const advisorSocket = sockets.find(
       (socket) => socket.sessionId === "sess-a" && socket.chatSessionId === "acopilot",
     );
-    const workerSocket = sockets.find(
-      (socket) => socket.sessionId === "sess-a" && socket.chatSessionId === "chat-a",
-    );
     expect(advisorSocket).toBeTruthy();
-    expect(workerSocket).toBeTruthy();
 
     emitHistory(advisorSocket!, "Advisor history");
-    emitCompletedWorkerTurn(workerSocket!);
+    emitCompletedWorkerTurn(advisorSocket!);
+    emitObjectShapedExecuteResult(advisorSocket!);
     await settleUi(wrapper);
 
     expect(wrapper.find('[data-testid="lane-panel-acopilot"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).toContain("Advisor history");
-    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).not.toContain("Worker answer is complete.");
-
-    await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
-    await settleUi(wrapper);
-    emitObjectShapedExecuteResult(workerSocket!);
-    await settleUi(wrapper);
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).toContain("Worker answer is complete.");
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).toContain("npm test");
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).not.toContain("[object Object]");
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).not.toContain("Advisor history");
-
-    await wrapper.find('[data-testid="lane-tab-acopilot"]').trigger("click");
-    await settleUi(wrapper);
-    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).toContain("Advisor history");
-    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).not.toContain("Worker answer is complete.");
+    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).toContain("Worker answer is complete.");
+    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).toContain("npm test");
+    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).not.toContain("[object Object]");
 
     const projectB = wrapper.findAll("button.projectRow").find((row) => row.text().includes("B"));
     expect(projectB).toBeTruthy();
     await projectB!.trigger("click");
     await settleUi(wrapper);
     expect((wrapper.vm as any).activeProjectId).toBe("sess-b");
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').text()).not.toContain("Worker answer is complete.");
+    expect(wrapper.find('[data-testid="lane-panel-acopilot"]').text()).not.toContain("Worker answer is complete.");
 
     wrapper.unmount();
   });

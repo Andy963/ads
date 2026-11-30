@@ -370,7 +370,15 @@ impl NativePromptRunner {
             .options
             .action_tools_factory
             .as_ref()
-            .and_then(|factory| factory(&entry))
+            .and_then(|factory| {
+                factory(
+                    &entry,
+                    crate::ActionToolContext {
+                        prompt_context: context.clone(),
+                        cancellation: cancellation.clone(),
+                    },
+                )
+            })
             .or_else(|| self.options.action_tools.clone());
         let has_action_tools = action_tools.is_some();
         let tool_executor = match NativeToolExecutor::new(
@@ -427,17 +435,8 @@ impl NativePromptRunner {
         let allow_review_action = if self.options.action_tools_factory.is_some() {
             has_action_tools
         } else {
-            match entry.lane_namespace.as_str() {
-                ads_state::WEB_ACOPILOT_NAMESPACE => matches!(
-                    entry.kind,
-                    ads_runtime::LaneTurnKind::UserPrompt | ads_runtime::LaneTurnKind::AgentHandoff
-                ),
-                ads_state::WEB_ACTIONS_NAMESPACE => {
-                    entry.kind == ads_runtime::LaneTurnKind::UserPrompt
-                }
-                "scheduler" => false,
-                _ => entry.kind == ads_runtime::LaneTurnKind::UserPrompt,
-            }
+            entry.lane_namespace == ads_state::WEB_ACOPILOT_NAMESPACE
+                && entry.kind == ads_runtime::LaneTurnKind::UserPrompt
         };
         if !allow_review_action {
             tools.retain(|tool| tool.function.name != "review_action");

@@ -52,8 +52,16 @@ const MAX_SEARCH_RESULTS: usize = 500;
 pub(crate) type ReadHistory = Arc<dyn Fn(i64, usize) -> Result<String, String> + Send + Sync>;
 
 pub type ActionToolFuture = Pin<Box<dyn Future<Output = NativeResult<Value>> + Send>>;
-pub type ActionToolsFactory =
-    Arc<dyn Fn(&ads_runtime::LaneTurn) -> Option<ActionTools> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ActionToolContext {
+    pub prompt_context: ads_runtime::PromptRunContext,
+    pub cancellation: Cancellation,
+}
+
+pub type ActionToolsFactory = Arc<
+    dyn Fn(&ads_runtime::LaneTurn, ActionToolContext) -> Option<ActionTools> + Send + Sync,
+>;
 
 #[derive(Clone)]
 pub struct ActionTools {
@@ -284,9 +292,9 @@ impl NativeToolExecutor {
         let args = parse_arguments(call)?;
         match call.function.name.as_str() {
             "review_action" => {
-                if args.keys().any(|key| key != "rework") {
+                if args.keys().any(|key| key != "rework" && key != "notes") {
                     return Err(NativeError::Tool(
-                        "review_action accepts only the optional rework declaration.".to_string(),
+                        "review_action accepts only optional notes or rework context.".to_string(),
                     ));
                 }
                 let Some(action_tools) = self.action_tools.as_ref() else {
@@ -728,23 +736,10 @@ pub(crate) fn native_tool_definitions() -> Vec<NativeToolDefinition> {
         ),
         tool(
             "review_action",
-            "Enqueue a read-only Reviewer job for the current Issue-backed pull request and return immediately. After a REJECT, provide a complete rework declaration tied to the rejected job; omit rework for the initial review or operational retries.",
+            "Invoke the isolated, read-only Reviewer subagent inside this turn for the current Issue-backed pull request. Pins the exact PR base/head commits, runs read-only inspection and verification checks with the configured Reviewer role profile, publishes the structured verdict comment to the backing GitHub Issue, and returns the PASS / REJECT / INCOMPLETE verdict directly in this tool result.",
             json!({"type": "object", "additionalProperties": false, "properties": {
-                "rework": {"type": "object", "additionalProperties": false, "properties": {
-                    "prior_job_id": {"type": "string"},
-                    "issue_id": {"type": "integer", "minimum": 1},
-                    "pr_number": {"type": "integer", "minimum": 1},
-                    "base_sha": {"type": "string"},
-                    "rejected_head_sha": {"type": "string"},
-                    "new_head_sha": {"type": "string"},
-                    "root_cause": {"type": "string"},
-                    "invariant": {"type": "string"},
-                    "audited_scope": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                    "changed_behavior": {"type": "string"},
-                    "regression_cases": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                    "verification_evidence": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                    "residual_risks": {"type": "array", "items": {"type": "string"}}
-                }, "required": ["prior_job_id", "issue_id", "pr_number", "base_sha", "rejected_head_sha", "new_head_sha", "root_cause", "invariant", "audited_scope", "changed_behavior", "regression_cases", "verification_evidence", "residual_risks"]}
+                "notes": {"type": "string", "description": "Optional brief context or rework summary for the Reviewer subagent."},
+                "rework": {"type": "object", "description": "Optional structured rework context from a prior REJECT."}
             }}),
         ),
     ]
@@ -767,15 +762,65 @@ fn format_builtin_tool_result(tool: &str, result: &Value) -> String {
         "{tool} {}.",
         if completed { "completed" } else { "failed" }
     )];
-    if let Some(job_id) = trimmed_string_field(result, "jobId") {
+    if let Some(subagent_id) = trimmed_string_field(result, "subagentId") {
+        lines.push(format!("Subagent: {subagent_id}."));
+    } else if let Some(job_id) = trimmed_string_field(result, "jobId") {
         lines.push(format!("Actions job: {job_id}."));
     }
     if tool == "review_action" {
         if let Some(status) = trimmed_string_field(result, "status") {
-            lines.push(format!("Status: {status}."));
+            lines.push(format!("Verdict: {status}."));
+        }
+        if let Some(pr_number) = number_field(result, "prNumber") {
+            lines.push(format!("PR: #{pr_number}."));
         }
         if let Some(issue_id) = number_field(result, "issueId") {
             lines.push(format!("Issue: #{issue_id}."));
+        }
+        if let Some(branch) = trimmed_string_field(result, "branch") {
+            lines.push(format!("Branch: {branch}."));
+        }
+        if let (Some(base), Some(head)) = (
+            trimmed_string_field(result, "baseSha"),
+            trimmed_string_field(result, "headSha"),
+        ) {
+            lines.push(format!("Commits: {base}..{head}."));
+        }
+        if let Some(summary) = trimmed_string_field(result, "summary") {
+            lines.push(format!("Summary: {summary}"));
+        }
+        if let Some(defects) = result.get("defects").and_then(Value::as_array)
+            && !defects.is_empty()
+        {
+            lines.push("Defects:".to_string());
+            for defect in defects {
+                let severity = defect
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("warning");
+                let file = defect
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let line = number_field(defect, "line")
+                    .map(|l| format!(":{l}"))
+                    .unwrap_or_default();
+                let desc = defect
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                lines.push(format!("- [{severity}] {file}{line}: {desc}"));
+            }
+        }
+        if let Some(verification) = trimmed_string_field(result, "verificationSummary") {
+            lines.push(format!("Verification: {verification}"));
+        }
+        if let Some(published) = result.get("issueCommentPublished").and_then(Value::as_bool) {
+            if published {
+                lines.push("Issue verdict comment: published.".to_string());
+            } else if let Some(comment_err) = trimmed_string_field(result, "issueCommentError") {
+                lines.push(format!("Issue verdict comment failed: {comment_err}"));
+            }
         }
         if let Some(note) = trimmed_string_field(result, "note") {
             lines.push(note);
@@ -1591,7 +1636,7 @@ mod tests {
             [
                 "review_action completed.",
                 "Actions job: job-1.",
-                "Status: queued.",
+                "Verdict: queued.",
                 "Issue: #42.",
                 "Verdict is pending.",
             ]
@@ -1683,7 +1728,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("review_action accepts only the optional rework declaration.")
+                .contains("review_action accepts only optional notes or rework context.")
         );
         executor.dispose().await;
     }

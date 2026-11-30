@@ -1748,26 +1748,6 @@ async fn send_bootstrap_frames(
         {
             return false;
         }
-        if lane.chat_session_id == ACOPILOT_CHAT_SESSION_ID {
-            let entries = crate::agent_message_snapshots(
-                state.auth.db(),
-                &lane.auth_user_id,
-                &lane.session_id,
-                lane.generation,
-            );
-            if !entries.is_empty()
-                && !send_json(
-                    socket,
-                    json!({
-                        "type": "agent_message_snapshot",
-                        "entries": entries,
-                    }),
-                )
-                .await
-            {
-                return false;
-            }
-        }
     }
     true
 }
@@ -1780,10 +1760,6 @@ fn bootstrap_in_flight(state: &AppState, lane: Option<&LaneBinding>) -> bool {
         .prompt_queue
         .as_ref()
         .is_some_and(|service| service.is_lane_active(&lane.history_key))
-        || state
-            .agent_messages
-            .as_ref()
-            .is_some_and(|service| service.is_lane_active(&lane.history_key))
 }
 
 async fn load_prompt_queue_entries(state: &AppState, lane: &LaneBinding) -> Vec<PromptQueueEntry> {
@@ -2022,7 +1998,7 @@ pub(crate) fn emit_lane_turn_event_with(
         .to_string();
     if matches!(
         event_type.as_str(),
-        "in_flight" | "delta" | "assistant_item" | "result" | "error"
+        "in_flight" | "delta" | "assistant_item" | "subagent" | "result" | "error"
     ) {
         let turn_client_message_id = turn.client_message_id.trim();
         if !turn_client_message_id.is_empty()
@@ -2040,7 +2016,7 @@ pub(crate) fn emit_lane_turn_event_with(
     }
     if event_type == "delta" {
         attach_delta_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
-    } else if event_type == "command" || event_type == "phase_complete" {
+    } else if event_type == "command" || event_type == "phase_complete" || event_type == "subagent" {
         ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
             .finish_phase(db);
     } else if event_type == "result" || event_type == "error" {
@@ -2051,6 +2027,9 @@ pub(crate) fn emit_lane_turn_event_with(
     }
     if event_type == "command" {
         attach_command_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
+    }
+    if event_type == "subagent" {
+        persist_terminal_subagent_history(db, turn, &framed);
     }
     if !event_type.is_empty()
         && !ads_state::TRANSIENT_SYNC_EVENT_TYPES.contains(&event_type.as_str())
@@ -2066,6 +2045,10 @@ pub(crate) fn emit_lane_turn_event_with(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        let explicit_revision = framed
+            .as_object()
+            .and_then(|record| record.get("revision"))
+            .and_then(Value::as_i64);
         let seq = db.connect().ok().and_then(|mut connection| {
             let store = SyncEventStore::default();
             let ts = ads_contract::time::now_unix_millis();
@@ -2078,6 +2061,20 @@ pub(crate) fn emit_lane_turn_event_with(
                         event_type: &event_type,
                         event_id: Some(&format!("prompt_queue:{}", turn.client_message_id)),
                         revision: prompt_queue_revision,
+                        payload: &framed,
+                        ts: Some(ts),
+                        run_id: None,
+                    },
+                )
+            } else if event_type == "subagent" && explicit_event_id.is_some() {
+                store.append_coalesced(
+                    &mut connection,
+                    AppendSyncEvent {
+                        namespace: &turn.lane_namespace,
+                        lane_key: &turn.history_key,
+                        event_type: &event_type,
+                        event_id: explicit_event_id.as_deref(),
+                        revision: explicit_revision,
                         payload: &framed,
                         ts: Some(ts),
                         run_id: None,
@@ -2106,7 +2103,7 @@ pub(crate) fn emit_lane_turn_event_with(
                 .ok()
                 .flatten()
         });
-        if event_type == "prompt_queue" {
+        if matches!(event_type.as_str(), "prompt_queue" | "subagent") {
             if let Some(seq) = seq {
                 if let Some(record) = framed.as_object_mut() {
                     record.insert("seq".to_string(), json!(seq));
@@ -2121,6 +2118,59 @@ pub(crate) fn emit_lane_turn_event_with(
         &turn.logical_history_key,
         turn.lane_generation,
         &framed,
+    );
+}
+
+fn persist_terminal_subagent_history(db: &ads_state::StateDb, turn: &LaneTurn, framed: &Value) {
+    let Some(subagent) = framed.get("subagent").and_then(Value::as_object) else {
+        return;
+    };
+    let status = subagent
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(status, "pass" | "reject" | "incomplete" | "failed" | "cancelled") {
+        return;
+    }
+    let Some(subagent_id) = subagent
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return;
+    };
+    let Ok(text) = serde_json::to_string(&Value::Object(subagent.clone())) else {
+        return;
+    };
+    let ts = subagent
+        .get("completedAt")
+        .and_then(Value::as_i64)
+        .or_else(|| framed.get("ts").and_then(Value::as_i64))
+        .unwrap_or_else(ads_contract::time::now_unix_millis);
+    let kind = format!("subagent:{subagent_id}");
+    let Ok(connection) = db.connect() else {
+        return;
+    };
+    let store = HistoryStore::new(
+        &turn.lane_namespace,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    );
+    if let Ok(existing) = store.get(&connection, &turn.history_key)
+        && existing.iter().any(|entry| entry.kind.as_deref() == Some(kind.as_str()))
+    {
+        return;
+    }
+    let _ = store.add(
+        &connection,
+        &turn.history_key,
+        HistoryEntry {
+            role: "status".to_string(),
+            text,
+            ts,
+            kind: Some(kind),
+        },
     );
 }
 
@@ -2872,32 +2922,20 @@ async fn refresh_lane_generation(connection: &mut ConnectionContext<'_>) {
 
 fn abort_prompt_queue_lane(connection: &ConnectionContext<'_>) -> usize {
     let lane = prompt_queue_lane(&connection.lane);
-    let prompt_turns = connection
+    connection
         .state
         .prompt_queue
         .as_ref()
-        .map_or(0, |service| service.abort_lane(&lane));
-    let agent_turns = connection
-        .state
-        .agent_messages
-        .as_ref()
-        .map_or(0, |service| service.abort_lane(&lane));
-    prompt_turns + agent_turns
+        .map_or(0, |service| service.abort_lane(&lane))
 }
 
 fn supersede_prompt_queue_lane(connection: &ConnectionContext<'_>) -> usize {
     let lane = prompt_queue_lane(&connection.lane);
-    let prompt_turns = connection
+    connection
         .state
         .prompt_queue
         .as_ref()
-        .map_or(0, |service| service.abort_lane(&lane));
-    let agent_turns = connection
-        .state
-        .agent_messages
-        .as_ref()
-        .map_or(0, |service| service.supersede_lane(&lane));
-    prompt_turns + agent_turns
+        .map_or(0, |service| service.abort_lane(&lane))
 }
 
 fn derive_web_user_id(lane: &LaneBinding) -> i64 {
@@ -4167,74 +4205,17 @@ async fn handle_cancel_prompt(
 
 async fn handle_retry_agent_message(
     socket: &mut LaneSocket<'_>,
-    connection: &ConnectionContext<'_>,
-    payload: Option<&Value>,
+    _connection: &ConnectionContext<'_>,
+    _payload: Option<&Value>,
 ) -> bool {
-    let message_id = payload
-        .and_then(Value::as_object)
-        .and_then(|payload| {
-            payload
-                .get("messageId")
-                .or_else(|| payload.get("message_id"))
-        })
-        .map(node_string)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if message_id.is_empty() {
-        return send_json(
-            socket,
-            json!({ "type": "agent_message_retry_error", "message": "Missing agent message id" }),
-        )
-        .await;
-    }
-    if connection.lane.chat_session_id != ACOPILOT_CHAT_SESSION_ID {
-        return send_json(
-            socket,
-            json!({ "type": "agent_message_retry_error", "message": "Agent handoffs belong to the Acopilot lane" }),
-        )
-        .await;
-    }
-    let Some(service) = connection.state.agent_messages.as_ref() else {
-        return send_json(
-            socket,
-            json!({ "type": "agent_message_retry_error", "message": "Agent message service is unavailable" }),
-        )
-        .await;
-    };
-    let retried = service.retry_failed(
-        &message_id,
-        &connection.lane.auth_user_id,
-        &connection.lane.session_id,
-        connection.lane.generation,
-    );
-    match retried {
-        Ok(Some(message)) => {
-            send_json(
-                socket,
-                json!({
-                    "type": "agent_message_retry_ack",
-                    "messageId": message.message_id,
-                    "status": message.status.as_str(),
-                }),
-            )
-            .await
-        }
-        Ok(None) => {
-            send_json(
-                socket,
-                json!({ "type": "agent_message_retry_error", "message": "Agent handoff is not failed in this lane" }),
-            )
-            .await
-        }
-        Err(error) => {
-            send_json(
-                socket,
-                json!({ "type": "agent_message_retry_error", "message": error }),
-            )
-            .await
-        }
-    }
+    send_json(
+        socket,
+        json!({
+            "type": "agent_message_retry_error",
+            "message": "Cross-lane agent handoffs are retired; reviews now run inline as subagents."
+        }),
+    )
+    .await
 }
 
 async fn handle_prompt_reconcile(
@@ -6666,10 +6647,8 @@ mod tests {
             workspace_state_dir: Arc::new(dir.path().to_path_buf()),
             ws: Arc::clone(&ws),
             prompt_queue: None,
-            agent_messages: None,
             schedule_compiler: None,
             scheduler: None,
-            review_queue: None,
             pull_request_manager: Arc::new(crate::routes::pull_requests::PullRequestManager::new(
                 Arc::new(crate::routes::pull_requests::DefaultGhRunner),
             )),

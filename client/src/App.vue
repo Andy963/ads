@@ -6,7 +6,6 @@ const appVersion = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0
 
 import LoginGate from "./components/LoginGate.vue";
 import MainChatView from "./components/MainChat.vue";
-import ActionsReviewQueue from "./components/ActionsReviewQueue.vue";
 import PullRequestsWorkspace from "./components/PullRequestsWorkspace.vue";
 import { lazyComponent } from "./lib/asyncComponent";
 
@@ -161,7 +160,6 @@ const mobileSettingsRef = ref<MobileManagerHandle | null>(null);
 
 const chatLanes: Array<{ id: ChatLane; label: string }> = [
   { id: "acopilot", label: "Acopilot" },
-  { id: "actions", label: "Actions" },
 ];
 const workspaceTabs = computed<Array<{ id: WorkspaceView; label: string }>>(() => [
   ...chatLanes,
@@ -333,15 +331,8 @@ type ProjectBusyState = "idle" | "acopilot" | "actions" | "both";
 
 function projectBusyState(projectId: string): ProjectBusyState {
   const acopilotRuntime = getAcopilotRuntime(projectId);
-  const actionsRuntime = getRuntime(projectId);
-  // A transport loss leaves `busy` set so the reconnect notice and input lock
-  // survive. Running animations, however, must disappear with the connection.
   const acopilotBusy = Boolean(acopilotRuntime.connected.value) && runtimeProjectInProgress(acopilotRuntime);
-  const actionsBusy = Boolean(actionsRuntime.connected.value) && runtimeProjectInProgress(actionsRuntime);
-  if (acopilotBusy && actionsBusy) return "both";
-  if (acopilotBusy) return "acopilot";
-  if (actionsBusy) return "actions";
-  return "idle";
+  return acopilotBusy ? "acopilot" : "idle";
 }
 
 function projectStatusClass(projectId: string): string {
@@ -873,7 +864,7 @@ const LANE_SNAP_SETTLE_MS = 380;
 // Touches starting inside horizontally scrollable or editable children keep
 // their native behavior instead of switching lanes.
 const LANE_SWIPE_IGNORE_SELECTOR = "pre, code, table, input, textarea, select, button, a, [contenteditable], .prFilterScroller";
-const WORKSPACE_VIEW_ORDER: WorkspaceView[] = ["acopilot", "actions", "prs"];
+const WORKSPACE_VIEW_ORDER: WorkspaceView[] = ["acopilot", "prs"];
 const MAX_WORKSPACE_VIEW_INDEX = WORKSPACE_VIEW_ORDER.length - 1;
 
 function workspaceViewIndex(view: WorkspaceView): number {
@@ -935,8 +926,7 @@ const laneTabGroupStyle = computed<Record<string, string> | undefined>(() => {
 
 const prPanelPreviewVisible = computed(() => {
   if (!isMobile.value || laneTrackOffset.value === null) return false;
-  const width = laneGesture?.width || lanePanelWidthPx() || 1;
-  return laneTrackOffset.value < -width;
+  return laneTrackOffset.value < 0;
 });
 
 function lanePanelWidthPx(): number {
@@ -2072,7 +2062,6 @@ const acopilotOperationalError = computed(() => loggedIn.value
           <div
             class="lanePanelsTrack"
             :class="{
-              'lanePanelsTrack--worker': activeWorkspaceView === 'actions',
               'lanePanelsTrack--prs': activeWorkspaceView === 'prs',
               'lanePanelsTrack--dragging': laneDragTracking,
             }"
@@ -2111,7 +2100,6 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 :latest-prompt-key="acopilotChatKey"
                 :voice-input-active="activeWorkspaceTab === 'acopilot' && loggedIn && !settingsOpen && !mobileDrawerOpen"
                 :queued-prompts="acopilotQueuedPrompts"
-                :pending-agent-handoffs="acopilotPendingAgentHandoffs"
                 :pending-images="acopilotPendingImages"
                 :connected="acopilotReady"
                 :busy="acopilotBusy"
@@ -2130,7 +2118,6 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 :thread-warning="acopilotThreadWarning"
                 @send="sendAcopilotPrompt"
                 @retry-message="retryAcopilotMessage($event)"
-                @retry-agent-handoff="retryAcopilotAgentHandoff($event)"
                 @update:draft="acopilotComposerDraft = $event"
                 @update:viewport-scope="handleAcopilotViewportScope"
                 @update:viewport="handleAcopilotViewport"
@@ -2140,80 +2127,6 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 @removeImage="removeAcopilotPendingImage"
                 @removeQueued="removeAcopilotQueuedPrompt"
                 @retryQueued="retryAcopilotQueuedPrompt"
-                @switch-agent="handleActiveLaneSwitchAgent"
-                @set-model="handleActiveLaneSetModel"
-                @set-reasoning-effort="handleActiveLaneSetReasoningEffort"
-              />
-            </section>
-
-            <section
-              id="lane-panel-actions"
-              class="lanePanel"
-              :class="{ 'lanePanel--inactive': activeWorkspaceView !== 'actions' }"
-              :style="!isMobile && activeWorkspaceView !== 'actions' ? { display: 'none' } : undefined"
-              role="tabpanel"
-              aria-labelledby="lane-tab-actions"
-              :aria-hidden="activeWorkspaceView === 'actions' ? undefined : 'true'"
-              :inert="activeWorkspaceView !== 'actions' ? true : undefined"
-              data-testid="lane-panel-actions"
-              :data-message-count="messages.length"
-              :data-panel-key="`${actionsPanelKey}:${errorRecoveryGeneration}`"
-            >
-              <div v-if="apiNotice && activeWorkspaceTab === 'actions'" ref="actionsNoticeRef" class="noticeToast" role="status" aria-live="polite" aria-atomic="true" tabindex="0">
-                <span class="noticeToastText">{{ apiNotice }}</span>
-              </div>
-              <ActionsReviewQueue
-                v-if="loggedIn && activeProjectId"
-                :key="`${activeProjectId}:${accountGeneration}`"
-                :project-id="activeProjectId"
-                :active="activeWorkspaceTab === 'actions'"
-              />
-              <MainChatView
-                ref="actionsChatRef"
-                :key="`${actionsPanelKey}:${errorRecoveryGeneration}:${accountGeneration}`"
-                class="chatHost"
-                :messages="messages"
-                :server-clock-offset-ms="activeRuntime.serverClockOffsetMs?.value ?? 0"
-                :viewport="activeRuntime.transcriptViewport?.value"
-                :transcript-scope-key="activeRuntime.transcriptScopeKey?.value"
-                :transcript-authoritative="activeRuntime.transcriptAuthoritative?.value"
-                :transcript-authoritative-seq="activeRuntime.transcriptAuthoritativeSeq?.value"
-                :transcript-reset-seq="activeRuntime.transcriptResetSeq?.value"
-                :transcript-align-seq="activeRuntime.transcriptAlignSeq?.value"
-                :viewport-scope-key="actionsViewportScopeKey"
-                :draft="actionsComposerDraft"
-                :latest-prompt-key="actionsLatestPromptKey"
-                :voice-input-active="activeWorkspaceTab === 'actions' && loggedIn && !settingsOpen && !mobileDrawerOpen"
-                :queued-prompts="actionsQueuedPrompts"
-                :pending-images="pendingImages"
-                :connected="actionsReady"
-                :busy="agentBusy"
-                :input-locked="!loggedIn || actionsComposerInputLocked"
-                :workspace-root="resolveActiveWorkspaceRoot()"
-                :running-task-count="runningTaskCount"
-                :agents="activeLaneAgents"
-                :active-agent-id="activeLaneActiveAgentId"
-                :models="models"
-                :model-id="activeLaneModelId"
-                :model-reasoning-effort="activeLaneModelReasoningEffort"
-                :connection-status-kind="actionsConnectionStatus?.kind ?? null"
-                :connection-status-message="actionsConnectionStatus?.message ?? null"
-                :connection-phase="actionsConnectionPhase?.phase ?? null"
-                :connection-phase-message="actionsConnectionPhase?.message ?? null"
-                :operational-error="actionsOperationalError"
-                :thread-warning="actionsThreadWarning"
-                @send="sendActionsPrompt"
-                @retry-message="retryActionsMessage($event)"
-                @update:draft="actionsComposerDraft = $event"
-                @update:viewport-scope="handleActionsViewportScope"
-                @update:viewport="handleActionsViewport"
-                @interrupt="interruptActive"
-                @clear="clearActiveChat"
-                @addImages="addPendingImages"
-                @clearImages="clearPendingImages"
-                @removeImage="removePendingImage"
-                @removeQueued="removeQueuedPrompt"
-                @retryQueued="retryQueuedPrompt"
                 @switch-agent="handleActiveLaneSwitchAgent"
                 @set-model="handleActiveLaneSetModel"
                 @set-reasoning-effort="handleActiveLaneSetReasoningEffort"

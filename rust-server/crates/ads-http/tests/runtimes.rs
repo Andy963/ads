@@ -1680,6 +1680,7 @@ fn make_reviewer_request(
         verification_report: Arc::new(std::sync::Mutex::new(
             ads_reviewer::ReviewVerificationReport::default(),
         )),
+        on_step: None,
     }
 }
 
@@ -2745,11 +2746,14 @@ for line in sys.stdin:
     assert!(outcome.ok);
     assert!(
         codex_events.lock().expect("evs").iter().any(|ev| {
-            ev["type"] == "review_action_handoff"
+            ev["type"] == "result"
                 && ev["ok"] == json!(true)
-                && ev["branch"] == json!("feat/758-acp-review-action-handoff")
+                && ev["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("feat/758-acp-review-action-handoff")
         }),
-        "codex ACP review_action_handoff must include real branch from ReviewQueueAck"
+        "codex ACP review_action result must include real branch from review_action execution"
     );
 
     let jobs = {
@@ -2804,11 +2808,14 @@ for line in sys.stdin:
         .expect("agy actions user turn");
     assert!(agy_outcome.ok);
     assert!(
-        agy_events
-            .lock()
-            .expect("evs")
-            .iter()
-            .any(|ev| ev["type"] == "review_action_handoff" && ev["ok"] == json!(true)),
+        agy_events.lock().expect("evs").iter().any(|ev| {
+            ev["type"] == "result"
+                && ev["ok"] == json!(true)
+                && ev["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("review_action completed.")
+        }),
         "agy ACP user-initiated Actions lane turn must succeed"
     );
 
@@ -2848,11 +2855,12 @@ for line in sys.stdin:
         .expect("agy actions handoff turn");
     assert!(forbidden_outcome.ok);
     assert!(
-        !forbidden_events
-            .lock()
-            .expect("evs")
-            .iter()
-            .any(|ev| ev["type"] == "review_action_handoff"),
+        !forbidden_events.lock().expect("evs").iter().any(|ev| {
+            ev["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("review_action completed.")
+        }),
         "non-user-initiated Actions lane turn must not invoke review_action"
     );
 
@@ -2903,9 +2911,12 @@ for line in sys.stdin:
     assert!(iso_outcome.ok);
     assert!(
         iso_events.lock().expect("evs").iter().any(|ev| {
-            ev["type"] == "review_action_handoff"
+            ev["type"] == "result"
                 && ev["ok"] == json!(true)
-                && ev["branch"] == json!("feat/758-acp-review-action-handoff")
+                && ev["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("feat/758-acp-review-action-handoff")
         }),
         "dynamically created isolated agy runner must execute review_action handoff"
     );

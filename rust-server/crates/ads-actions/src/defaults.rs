@@ -117,6 +117,7 @@ async fn run_default_reviewer(
         diff: Some(request.payload.diff.clone()),
         complete: None,
         verification_report: request.verification_report.clone(),
+        on_step: request.on_step.clone(),
     });
     let max_duration = max_duration.filter(|duration| !duration.is_zero());
     let verdict = if let Some(cap) = max_duration {
@@ -342,6 +343,7 @@ mod tests {
             owner: "user-1".to_string(),
             cancellation: cancellation.clone(),
             verification_report: Arc::new(Mutex::new(ReviewVerificationReport::default())),
+            on_step: None,
         })
         .await
         .expect_err("expected Incomplete timeout error");

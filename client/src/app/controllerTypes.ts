@@ -133,6 +133,55 @@ export type ChatPlan = {
   items: ChatPlanItem[];
 };
 
+export type SubagentStep = {
+  id: string;
+  kind: string;
+  title: string;
+  status: "running" | "completed" | "failed";
+  detail?: string;
+  output?: string;
+  exitCode?: number;
+  startedAt?: number;
+  completedAt?: number;
+};
+
+export type SubagentDefect = {
+  file: string;
+  line?: number | null;
+  severity: string;
+  description: string;
+};
+
+export type SubagentTarget = {
+  issueId?: number;
+  issueTitle?: string;
+  issueUrl?: string;
+  prNumber?: number;
+  prUrl?: string;
+  branch?: string;
+  baseSha?: string;
+  headSha?: string;
+};
+
+export type SubagentCardData = {
+  id: string;
+  role: string;
+  title: string;
+  status: "running" | "pass" | "reject" | "incomplete" | "failed" | "cancelled";
+  startedAt?: number;
+  completedAt?: number;
+  elapsedMs?: number;
+  runtimeId?: string;
+  modelId?: string;
+  target?: SubagentTarget;
+  summary?: string;
+  defects?: SubagentDefect[];
+  steps: SubagentStep[];
+  issueCommentPublished?: boolean;
+  issueCommentError?: string;
+  revision?: number;
+};
+
 export type ChatItem = {
   assistantTurnId?: string;
   assistantAggregate?: boolean;
@@ -140,11 +189,12 @@ export type ChatItem = {
   providerCommandId?: string;
   id: string;
   role: "user" | "assistant" | "system";
-  kind: "text" | "command" | "execute" | "patch" | "error" | "plan" | "thought" | "divider" | "agent_handoff";
+  kind: "text" | "command" | "execute" | "patch" | "error" | "plan" | "thought" | "divider" | "agent_handoff" | "subagent";
   content: string;
   fullContent?: string;
   patch?: ChatPatch;
   plan?: ChatPlan;
+  subagent?: SubagentCardData;
   command?: string;
   hiddenLineCount?: number;
   // When commands are truncated for UI safety, preserve the real count so the UI can

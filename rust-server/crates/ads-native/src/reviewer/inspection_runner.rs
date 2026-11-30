@@ -4,8 +4,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use ads_reviewer::{
-    REVIEW_DIFF_MAX_CHARS, REVIEW_DIFF_MAX_LINES, ReviewVerdict, ReviewVerificationReport,
-    ReviewerError, filter_diff, parse_review_verdict,
+    REVIEW_DIFF_MAX_CHARS, REVIEW_DIFF_MAX_LINES, ReviewStepCallback, ReviewSubagentStep,
+    ReviewVerdict, ReviewVerificationReport, ReviewerError, filter_diff, parse_review_verdict,
 };
 use serde_json::Value;
 
@@ -46,6 +46,7 @@ pub struct ReviewerInspectionOptions {
     pub diff: Option<String>,
     pub complete: Option<ReviewerComplete>,
     pub verification_report: Arc<std::sync::Mutex<ReviewVerificationReport>>,
+    pub on_step: Option<ReviewStepCallback>,
 }
 
 pub async fn run_reviewer_inspection(
@@ -217,6 +218,21 @@ pub async fn run_reviewer_inspection(
                     .cancellation
                     .check()
                     .map_err(reviewer_native_error)?;
+                let step_started_at = ads_contract::time::now_unix_millis();
+                let (step_kind, step_title, step_detail) = describe_reviewer_tool_call(call);
+                if let Some(on_step) = options.on_step.as_ref() {
+                    on_step(ReviewSubagentStep {
+                        id: call.id.clone(),
+                        kind: step_kind.to_string(),
+                        title: step_title.clone(),
+                        status: "running".to_string(),
+                        detail: step_detail.clone(),
+                        output: None,
+                        exit_code: None,
+                        started_at: Some(step_started_at),
+                        completed_at: None,
+                    });
+                }
                 let output = inspection
                     .execute(call)
                     .await
@@ -225,9 +241,37 @@ pub async fn run_reviewer_inspection(
                     .cancellation
                     .check()
                     .map_err(reviewer_native_error)?;
-                messages.push(NativeChatMessage::tool(call.id.clone(), output.clone()));
                 let failed = output.starts_with("Inspection request rejected:")
-                    || output.starts_with("Inspection snapshot unavailable:");
+                    || output.starts_with("Inspection snapshot unavailable:")
+                    || output.starts_with("Tool denied:");
+                if let Some(on_step) = options.on_step.as_ref() {
+                    let (exit_code, verification_failed) = if call.function.name == "run_verification" {
+                        let report = inspection.verification_report();
+                        let last = report.commands.last();
+                        let code = last.map(|cmd| cmd.exit_code);
+                        let cmd_failed = last.is_some_and(|cmd| !cmd.started || cmd.exit_code != 0);
+                        (code, cmd_failed)
+                    } else {
+                        (None, false)
+                    };
+                    let step_status = if failed || verification_failed {
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+                    on_step(ReviewSubagentStep {
+                        id: call.id.clone(),
+                        kind: step_kind.to_string(),
+                        title: step_title,
+                        status: step_status.to_string(),
+                        detail: step_detail,
+                        output: Some(truncate_step_output(&output, 2_000)),
+                        exit_code,
+                        started_at: Some(step_started_at),
+                        completed_at: Some(ads_contract::time::now_unix_millis()),
+                    });
+                }
+                messages.push(NativeChatMessage::tool(call.id.clone(), output.clone()));
                 match guard.observe(
                     &call.function.name,
                     &call.function.arguments,
@@ -468,6 +512,87 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn describe_reviewer_tool_call(call: &NativeToolCall) -> (&'static str, String, Option<String>) {
+    let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
+    match call.function.name.as_str() {
+        "run_verification" => {
+            let executable = args
+                .get("executable")
+                .and_then(Value::as_str)
+                .unwrap_or("command");
+            let argv = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let cmd = if argv.is_empty() {
+                executable.to_string()
+            } else {
+                format!("{executable} {argv}")
+            };
+            let cwd = args
+                .get("working_directory")
+                .and_then(Value::as_str)
+                .filter(|dir| *dir != ".")
+                .map(|dir| format!("cwd: {dir}"));
+            ("verification", format!("Verify: {cmd}"), cwd)
+        }
+        "read_diff" => {
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            (
+                "inspection",
+                format!("read_diff (offset={offset})"),
+                None,
+            )
+        }
+        "read_file_range" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("file");
+            let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1);
+            let end = args.get("end_line").and_then(Value::as_u64).unwrap_or(start);
+            (
+                "inspection",
+                format!("read_file_range · {path}:{start}-{end}"),
+                None,
+            )
+        }
+        "search_code" => {
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+            let pattern = args
+                .get("path_pattern")
+                .and_then(Value::as_str)
+                .map(|p| format!("in {p}"));
+            ("inspection", format!("search_code · {query}"), pattern)
+        }
+        "list_dir" => {
+            let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+            ("inspection", format!("list_dir · {path}"), None)
+        }
+        other => ("inspection", other.to_string(), None),
+    }
+}
+
+fn truncate_step_output(output: &str, max_chars: usize) -> String {
+    let trimmed = output.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let tail: String = trimmed
+        .chars()
+        .rev()
+        .take(max_chars)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    format!("... [truncated]\n{tail}")
 }
 
 #[cfg(test)]

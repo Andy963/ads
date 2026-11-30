@@ -424,22 +424,17 @@ export function createAppController() {
       }
     }
 
-    const rt = ctx.getRuntime(pid);
     const acopilotRt = ctx.getAcopilotRuntime(pid);
     if (!ctx.loggedIn.value) return;
-    rt.apiError.value = null;
-    rt.wsError.value = null;
+    acopilotRt.apiError.value = null;
     acopilotRt.wsError.value = null;
     try {
-      await Promise.all([
-        (!rt.ws || !rt.connected.value || !rt.transcriptAuthoritative.value) ? ws.connectWs(pid) : Promise.resolve(),
-        (!acopilotRt.ws || !acopilotRt.connected.value || !acopilotRt.transcriptAuthoritative.value)
-          ? ws.connectAcopilotWs(pid)
-          : Promise.resolve(),
-      ]);
+      if (!acopilotRt.ws || !acopilotRt.connected.value || !acopilotRt.transcriptAuthoritative.value) {
+        await ws.connectAcopilotWs(pid);
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      rt.apiError.value = msg;
+      acopilotRt.apiError.value = msg;
     }
   };
 
