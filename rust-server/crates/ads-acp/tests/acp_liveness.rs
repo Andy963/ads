@@ -818,8 +818,9 @@ for raw in sys.stdin:
         .and_then(|v| v["text"].as_str())
         .unwrap_or("");
     assert!(
-        second_prompt_text.contains("[Role Instructions]\nISSUE_754_ROLE_INSTRUCTIONS"),
-        "turn following cancelled first turn must still inject [Role Instructions]: {second_prompt_text}"
+        !second_prompt_text.contains("[Role Instructions]")
+            && !second_prompt_text.contains("ISSUE_754_ROLE_INSTRUCTIONS"),
+        "legacy role instructions must not be injected: {second_prompt_text}"
     );
     assert!(
         second_prompt_text.contains("[Recent Conversation History]")
@@ -899,8 +900,9 @@ for raw in sys.stdin:
         .and_then(|v| v["text"].as_str())
         .unwrap_or("");
     assert!(
-        recovery_prompt_text.contains("[Role Instructions]\nISSUE_754_ROLE_INSTRUCTIONS"),
-        "turn following timed-out first turn must still inject [Role Instructions]: {recovery_prompt_text}"
+        !recovery_prompt_text.contains("[Role Instructions]")
+            && !recovery_prompt_text.contains("ISSUE_754_ROLE_INSTRUCTIONS"),
+        "legacy role instructions must not be injected: {recovery_prompt_text}"
     );
     assert!(
         recovery_prompt_text.contains("[Recent Conversation History]")
@@ -1158,8 +1160,9 @@ for raw in sys.stdin:
         .and_then(|ev| ev["text"].as_str())
         .expect("fallback prompt text");
     assert!(
-        fallback_prompt.contains("[Role Instructions]\nISSUE_752_ROLE_INSTRUCTIONS"),
-        "CreatedAfterResumeFallback (resume) must inject [Role Instructions]: {fallback_prompt}"
+        !fallback_prompt.contains("[Role Instructions]")
+            && !fallback_prompt.contains("ISSUE_752_ROLE_INSTRUCTIONS"),
+        "legacy role instructions must not be injected: {fallback_prompt}"
     );
     assert!(
         fallback_prompt.contains("[Recent Conversation History]")
@@ -1257,8 +1260,9 @@ for raw in sys.stdin:
         .and_then(|ev| ev["text"].as_str())
         .expect("load fallback prompt text");
     assert!(
-        load_fallback_prompt.contains("[Role Instructions]\nISSUE_752_ROLE_INSTRUCTIONS"),
-        "CreatedAfterResumeFallback (load) must inject [Role Instructions]: {load_fallback_prompt}"
+        !load_fallback_prompt.contains("[Role Instructions]")
+            && !load_fallback_prompt.contains("ISSUE_752_ROLE_INSTRUCTIONS"),
+        "legacy role instructions must not be injected: {load_fallback_prompt}"
     );
     assert!(
         load_fallback_prompt.contains("[Recent Conversation History]")

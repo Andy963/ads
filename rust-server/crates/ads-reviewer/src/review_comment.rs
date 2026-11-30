@@ -38,7 +38,7 @@ impl IssueVerdictStatus {
                 "Next step: restore the reported precondition, then run review_action again. No code was rejected."
             }
             Self::Error => {
-                "Next step: inspect the Actions lane for the operational error, fix the environment, then run review_action again."
+                "Next step: inspect the Reviewer subagent output for the operational error, fix the environment, then run review_action again."
             }
         }
     }

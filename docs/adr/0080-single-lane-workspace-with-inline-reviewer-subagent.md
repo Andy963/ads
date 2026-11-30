@@ -23,8 +23,9 @@ All four properties are satisfied directly by an in-turn read-only **Reviewer su
 1. **Single-Lane Chat Workspace (`Acopilot` + `PRs`)**:
    - Remove the independent `Actions` chat lane from the web workspace, along with `ActionsReviewQueue.vue`, dual-lane WebSocket connections, `AgentHandoff` cards, and `retry_agent_message`.
    - Keep `WEB_ACOPILOT_NAMESPACE` (`chat_session_id = "acopilot"`) as the single canonical conversation lane so existing user transcripts, session preferences, and resumable threads remain intact.
-   - Retain both `Acopilot` and `Reviewer` role profiles in Role Settings so the Reviewer subagent continues to run with its own independent runtime, model, reasoning effort, and system prompt.
-   - Mobile horizontal workspace swipe and top-level workspace tabs simplify from three views (`Acopilot` / `Actions` / `PRs`) to two views (`Acopilot` / `PRs`).
+   - Remove the editable **Role instructions** tab (`RoleSettings.vue`) from desktop Settings and the mobile navigation drawer, and stop injecting legacy database `role_profiles.system_prompt` into Acopilot chat turns; the inline Reviewer subagent uses its built-in read-only review system prompt (`ads_reviewer::DEFAULT_REVIEWER_SYSTEM_PROMPT`) while exposing independent Reviewer runtime, model, and reasoning-effort settings under `Settings -> Models -> Reviewer` (`ReviewerModelSettings.vue`).
+   - Mobile horizontal workspace swipe and top-level workspace tabs simplify from three views (`Acopilot` / `Actions` / `PRs`) to an equal two-column layout (`Acopilot` / `PRs`).
+   - Remove the unused standalone Telegram Connector crate (`ads-telegram`) along with connector bearer-token authentication and connector WebSocket exemptions.
 
 2. **Retire Background Review Queue and Cross-Lane Handoff Services**:
    - Remove `ReviewQueue`, project-level review leases, head-supersede machinery, `AgentMessageService`, and `publish_actions_lane_message` from `ads-server` and `ads-http`.

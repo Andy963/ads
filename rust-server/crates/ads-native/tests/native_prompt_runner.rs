@@ -1010,16 +1010,16 @@ async fn injects_lane_scoped_role_system_prompt_and_scopes_review_action_by_lane
     let actions_user_body = serde_json::to_string(&captured[1]).expect("serialize actions user");
     let actions_handoff_body =
         serde_json::to_string(&captured[2]).expect("serialize actions handoff");
-    assert!(acopilot_body.contains("NATIVE_ACOPILOT_SYSTEM"));
+    assert!(!acopilot_body.contains("NATIVE_ACOPILOT_SYSTEM"));
     assert!(!acopilot_body.contains("NATIVE_REVIEWER_SYSTEM"));
     assert!(acopilot_body.contains("review_action"));
-    assert!(actions_user_body.contains("NATIVE_REVIEWER_SYSTEM"));
+    assert!(!actions_user_body.contains("NATIVE_REVIEWER_SYSTEM"));
     assert!(!actions_user_body.contains("NATIVE_ACOPILOT_SYSTEM"));
     assert!(
         !actions_user_body.contains("review_action"),
         "retired Actions lane turns must not expose review_action"
     );
-    assert!(actions_handoff_body.contains("NATIVE_REVIEWER_SYSTEM"));
+    assert!(!actions_handoff_body.contains("NATIVE_REVIEWER_SYSTEM"));
     assert!(
         !actions_handoff_body.contains("review_action"),
         "non-user-initiated Actions lane turns must hide review_action"
@@ -1435,10 +1435,7 @@ async fn executes_multi_round_tool_calls_and_persists_evidence() {
         .iter()
         .filter_map(|message| message.get("role").and_then(Value::as_str))
         .collect::<Vec<_>>();
-    assert_eq!(
-        second_roles,
-        vec!["system", "user", "assistant", "tool", "tool"]
-    );
+    assert_eq!(second_roles, vec!["user", "assistant", "tool", "tool"]);
     harness.drain().await;
 }
 

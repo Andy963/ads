@@ -3,7 +3,7 @@ import { nextTick } from "vue";
 import { config, flushPromises, mount } from "@vue/test-utils";
 import ModelManager from "../components/ModelManager.vue";
 import ModelServicePicker from "../components/ModelServicePicker.vue";
-import RoleSettings from "../components/RoleSettings.vue";
+import ReviewerModelSettings from "../components/ReviewerModelSettings.vue";
 import {
   DEFAULT_MODEL_CONTEXT_WINDOW,
   DEFAULT_MODEL_OUTPUT_TOKENS,
@@ -567,111 +567,84 @@ describe("service selection", () => {
   });
 });
 
-describe("single-copy role settings", () => {
-  it("loads role profiles, enabled conversation models, and runtimes with no history controls", async () => {
+describe("reviewer model settings", () => {
+  it("removes the Role instructions tab from Settings and renders Reviewer under Models", async () => {
     const { api } = fixture();
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any }, global: { stubs: { teleport: true } } });
     await flushPromises();
-    expect(api.get.mock.calls.map(([url]) => url).sort()).toEqual(["/api/models", "/api/role-profiles", "/api/runtimes"]);
-    expect(wrapper.find('[data-testid="lane-prompt-version-select"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    expect(wrapper.get('[data-testid="role-model-m1"]').text()).toContain("Provider One");
-    expect(wrapper.get('[data-testid="role-model-m2"]').text()).toContain("Provider Two");
+    expect(wrapper.find('[data-testid="settings-tab-roles"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="settings-tab-models"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="settings-tab-notifications"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="reviewer-settings-tab"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="reviewer-model-settings"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="lane-prompt-editor"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
-  it("preserves instruction drafts across roles and model or effort saves", async () => {
+  it("loads Reviewer profile, enabled conversation models, and runtimes without role instruction editors", async () => {
     const { api } = fixture();
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
+    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
     await flushPromises();
-    await wrapper.get('[data-testid="lane-prompt-editor"]').setValue("Edited prompt");
-    await wrapper.get('[data-testid="lane-prompt-lane-reviewer"]').trigger("click");
-    await wrapper.get('[data-testid="lane-prompt-lane-acopilot"]').trigger("click");
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("Edited prompt");
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
+    expect(api.get.mock.calls.map(([url]) => url).sort()).toEqual(["/api/models", "/api/role-profiles", "/api/runtimes"]);
+    expect(wrapper.find('[data-testid="lane-prompt-editor"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
+    expect(wrapper.get('[data-testid="reviewer-model-m1"]').text()).toContain("Provider One");
+    expect(wrapper.get('[data-testid="reviewer-model-m2"]').text()).toContain("Provider Two");
+    wrapper.unmount();
+  });
+
+  it("saves Reviewer model and reasoning effort automatically without sending system_prompt", async () => {
+    const { api } = fixture();
+    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
     await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { model_id: "m2" });
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("Edited prompt");
-    await wrapper.get('[data-testid="role-effort-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-effort-medium"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-model-m1"]').trigger("click");
     await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { reasoning_effort: "medium" });
-    await wrapper.get('[data-testid="lane-prompt-save"]').trigger("click");
+    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/reviewer", { model_id: "m1" });
+    await wrapper.get('[data-testid="reviewer-effort-select"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-effort-medium"]').trigger("click");
     await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { system_prompt: "Edited prompt" });
-    expect(api.put).toHaveBeenCalledTimes(3);
+    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/reviewer", { reasoning_effort: "medium" });
+    expect(api.put).toHaveBeenCalledTimes(2);
     expect(api.post).not.toHaveBeenCalled();
     wrapper.unmount();
   });
 
   it("persists a legacy name as a catalog ID even when reselecting the displayed model", async () => {
     const { api, profiles, models } = fixture();
-    models[0].modelId = "legacy-upstream";
-    profiles[0].model_id = "legacy-upstream";
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
+    models[1].modelId = "legacy-upstream";
+    profiles[1].model_id = "legacy-upstream";
+    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
     await flushPromises();
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    expect(wrapper.get('[data-testid="role-model-m1"]').attributes("aria-pressed")).toBe("true");
-    await wrapper.get('[data-testid="role-model-m1"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
+    expect(wrapper.get('[data-testid="reviewer-model-m2"]').attributes("aria-pressed")).toBe("true");
+    await wrapper.get('[data-testid="reviewer-model-m2"]').trigger("click");
     await flushPromises();
-    expect(api.put).toHaveBeenCalledExactlyOnceWith("/api/role-profiles/acopilot", { model_id: "m1" });
-    expect(profiles[0].model_id).toBe("m1");
-    expect(wrapper.find('[data-testid="role-selection-sheet"]').exists()).toBe(false);
+    expect(api.put).toHaveBeenCalledExactlyOnceWith("/api/role-profiles/reviewer", { model_id: "m2" });
+    expect(profiles[1].model_id).toBe("m2");
+    expect(wrapper.find('[data-testid="reviewer-selection-sheet"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
-  it("saves model selections independently of an empty instruction draft", async () => {
-    const { api, profiles } = fixture();
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
-    await flushPromises();
-    await wrapper.get('[data-testid="lane-prompt-editor"]').setValue("");
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenCalledExactlyOnceWith("/api/role-profiles/acopilot", { model_id: "m2" });
-    expect(profiles[0].system_prompt).toBe("acopilot prompt");
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("");
-    await wrapper.get('[data-testid="lane-prompt-reset"]').trigger("click");
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("acopilot prompt");
-    expect(wrapper.get('[data-testid="role-model-select"]').text()).toContain("Provider Two");
-    wrapper.unmount();
-  });
-
-  it("retains the previous model and draft on failure and retries without duplication", async () => {
+  it("retains the previous Reviewer model on failure and retries without duplication", async () => {
     const { api } = fixture();
     api.put.mockRejectedValueOnce(new Error("Model unavailable"));
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
+    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
     await flushPromises();
-    await wrapper.get('[data-testid="lane-prompt-editor"]').setValue("Draft");
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-model-m2"]').trigger("click");
     await flushPromises();
-    expect(wrapper.get('[data-testid="role-selection-sheet"]').text()).toContain("Model unavailable");
-    expect(wrapper.get('[data-testid="role-model-m1"]').attributes("aria-pressed")).toBe("true");
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("Draft");
-    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
+    expect(wrapper.get('[data-testid="reviewer-selection-sheet"]').text()).toContain("Model unavailable");
+    expect(wrapper.get('[data-testid="reviewer-model-m1"]').attributes("aria-pressed")).toBe("true");
+    await wrapper.get('[data-testid="reviewer-model-m2"]').trigger("click");
     await flushPromises();
     expect(api.put).toHaveBeenCalledTimes(2);
-    expect(wrapper.find('[data-testid="role-selection-sheet"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="reviewer-selection-sheet"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
-  it("saves instructions with an unavailable model and keeps model controls below the editor", async () => {
-    const { api, profiles } = fixture();
-    profiles[0].model_id = "removed";
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
-    await flushPromises();
-    const editor = wrapper.get('[data-testid="lane-prompt-editor"]');
-    expect(editor.element.compareDocumentPosition(wrapper.get('[data-testid="role-model-select"]').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    await editor.setValue("New instructions");
-    await wrapper.get('[data-testid="lane-prompt-save"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenCalledExactlyOnceWith("/api/role-profiles/acopilot", { system_prompt: "New instructions" });
-    wrapper.unmount();
-  });
-
-  it("filters Acopilot models by selected runtime and sends agent_id when runtimes are available", async () => {
+  it("filters Reviewer models by selected runtime and sends agent_id when runtimes are available", async () => {
     const { api, models, profiles } = fixture();
     models.push({
       id: "agy:gemini-4-neon",
@@ -683,7 +656,7 @@ describe("single-copy role settings", () => {
       isDefault: false,
       configJson: { runtime: "agy", allowedAgents: ["agy", "agy:acct-1"], reasoningEfforts: ["medium", "high"] },
     });
-    profiles[0].agent_id = "native";
+    profiles[1].agent_id = "native";
     api.get.mockImplementation(async (url: string) => {
       if (url === "/api/role-profiles") return structuredClone(profiles);
       if (url === "/api/models") return structuredClone(models);
@@ -708,26 +681,26 @@ describe("single-copy role settings", () => {
       return structuredClone(target);
     });
 
-    const wrapper = mount(RoleSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
+    const wrapper = mount(ReviewerModelSettings, { props: { api: api as any }, global: { stubs: { teleport: true } } });
     await flushPromises();
 
     // Native runtime hides Antigravity-only model.
-    expect(wrapper.get('[data-testid="role-runtime-select"]').text()).toContain("Native");
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    expect(wrapper.find('[data-testid="role-model-m1"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="role-model-agy:gemini-4-neon"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
+    expect(wrapper.get('[data-testid="reviewer-runtime-select"]').text()).toContain("Native");
+    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
+    expect(wrapper.find('[data-testid="reviewer-model-m1"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="reviewer-model-agy:gemini-4-neon"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="reviewer-model-m1"]').trigger("click");
     await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { model_id: "m2", agent_id: "native" });
+    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/reviewer", { model_id: "m1", agent_id: "native" });
 
-    // Switching Acopilot runtime to `agy:acct-1` filters models to Antigravity and saves `agent_id`.
-    await wrapper.get('[data-testid="role-runtime-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-runtime-agy:acct-1"]').trigger("click");
+    // Switching Reviewer runtime to `agy:acct-1` filters models to Antigravity and saves `agent_id`.
+    await wrapper.get('[data-testid="reviewer-runtime-select"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-runtime-agy:acct-1"]').trigger("click");
     await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { agent_id: "agy:acct-1" });
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    expect(wrapper.find('[data-testid="role-model-m1"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="role-model-agy:gemini-4-neon"]').exists()).toBe(true);
+    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/reviewer", { agent_id: "agy:acct-1" });
+    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
+    expect(wrapper.find('[data-testid="reviewer-model-m1"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="reviewer-model-agy:gemini-4-neon"]').exists()).toBe(true);
     wrapper.unmount();
   });
 });

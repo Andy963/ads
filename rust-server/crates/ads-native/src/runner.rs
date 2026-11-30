@@ -17,7 +17,7 @@ use ads_state::{
     AppendNativeTurn, BeginNativeTurn, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
     DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome, HistoryStore, NativeTranscriptStore,
     PromptExecutionMetadata, StateDb, StateResult, UpdateNativeTurn,
-    build_client_message_history_kind, get_default_role_profile, history_client_message_id,
+    build_client_message_history_kind, history_client_message_id,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -1143,23 +1143,8 @@ impl NativePromptRunner {
             .unwrap_or_else(|| NativeError::Io("Transient model retry loop exhausted".to_string())))
     }
 
-    fn role_for_turn<'a>(&'a self, entry: &LaneTurn) -> Option<&'a str> {
-        match entry.lane_namespace.as_str() {
-            ads_state::WEB_ACTIONS_NAMESPACE => Some(ads_state::ROLE_REVIEWER),
-            ads_state::WEB_ACOPILOT_NAMESPACE => Some(ads_state::ROLE_ACOPILOT),
-            "scheduler" => None,
-            _ => Some(self.options.role.as_str()),
-        }
-    }
-
-    fn system_prompt(&self, entry: &LaneTurn) -> NativeResult<Option<String>> {
-        let Some(role) = self.role_for_turn(entry) else {
-            return Ok(None);
-        };
-        let connection = self.options.db.connect()?;
-        Ok(get_default_role_profile(&connection, role)?
-            .map(|profile| profile.system_prompt.trim().to_string())
-            .filter(|value| !value.is_empty()))
+    fn system_prompt(&self, _entry: &LaneTurn) -> NativeResult<Option<String>> {
+        Ok(None)
     }
 
     fn claim_transcript(&self, transcript_id: &str, writer_id: &str) -> NativeResult<()> {

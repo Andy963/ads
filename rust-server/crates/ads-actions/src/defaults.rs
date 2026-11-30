@@ -4,7 +4,7 @@ use std::time::Duration;
 use ads_native::{
     ModelResolver, ResolveOptions, ReviewerInspectionOptions, run_reviewer_inspection,
 };
-use ads_reviewer::{ReviewVerdict, build_review_prompt};
+use ads_reviewer::{DEFAULT_REVIEWER_SYSTEM_PROMPT, ReviewVerdict, build_review_prompt};
 use ads_state::{ROLE_REVIEWER, StateDb, get_default_role_profile, get_role_profile_by_id};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -68,17 +68,16 @@ async fn run_default_reviewer(
     }
     .ok_or_else(|| {
         ReviewError::Other(
-            "Reviewer execution failed: configure an enabled Reviewer role profile with a model and system prompt."
+            "Reviewer execution failed: configure an enabled Reviewer model in Settings -> Models -> Reviewer."
                 .to_string(),
         )
     })?;
     if profile.role != ROLE_REVIEWER
         || profile.is_enabled != 1
         || profile.model_id.trim().is_empty()
-        || profile.system_prompt.trim().is_empty()
     {
         return Err(ReviewError::Other(
-            "Reviewer execution failed: configure an enabled Reviewer role profile with a model and system prompt."
+            "Reviewer execution failed: configure an enabled Reviewer model in Settings -> Models -> Reviewer."
                 .to_string(),
         ));
     }
@@ -109,7 +108,7 @@ async fn run_default_reviewer(
         workspace: request.repo_path.clone(),
         commit,
         prompt,
-        system_prompt: profile.system_prompt.clone(),
+        system_prompt: DEFAULT_REVIEWER_SYSTEM_PROMPT.to_string(),
         model,
         profile_id: profile.id.clone(),
         cancellation: request.cancellation.clone(),

@@ -89,23 +89,6 @@ pub(super) async fn logout(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 pub(super) async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let auth = state.auth.clone();
-    match run_auth(move || auth.authenticate_connector(authorization.as_deref())).await {
-        Ok(Some(session)) => {
-            return Json(MeResponse {
-                id: session.user.id,
-                username: session.user.username,
-            })
-            .into_response();
-        }
-        Ok(None) => {}
-        Err(error) => return error.into_response(),
-    }
-
     let Some(token) = read_session_cookie(&headers) else {
         return ApiError::unauthorized().into_response();
     };

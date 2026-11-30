@@ -1,4 +1,4 @@
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ads_contract::auth::LoginRequest;
@@ -6,16 +6,15 @@ use ads_contract::time::now_unix_seconds;
 use ads_contract::{DEFAULT_SESSION_TTL_SECONDS, MIN_SESSION_TTL_SECONDS};
 use ads_state::{
     NewWebSession, ResetAdminRecord, StateDb, StateError, WebUser, count_users, create_session,
-    find_primary_active_user, find_user_by_id, find_user_credential_by_username,
-    insert_user_if_empty, lookup_session_by_token_hash, record_login, reset_admin_user,
-    revoke_session_by_token_hash, touch_session,
+    find_user_by_id, find_user_credential_by_username, insert_user_if_empty,
+    lookup_session_by_token_hash, record_login, reset_admin_user, revoke_session_by_token_hash,
+    touch_session,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -469,68 +468,6 @@ impl AuthService {
         })
     }
 
-    pub fn authenticate_connector(
-        &self,
-        authorization: Option<&str>,
-    ) -> Result<Option<AuthenticatedSession>, AuthError> {
-        let connector_token = std::env::var("ADS_CONNECTOR_TOKEN")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        self.authenticate_connector_with_token(authorization, &connector_token)
-    }
-
-    pub fn authenticate_connector_with_token(
-        &self,
-        authorization: Option<&str>,
-        expected_connector_token: &str,
-    ) -> Result<Option<AuthenticatedSession>, AuthError> {
-        let connector_token = expected_connector_token.trim();
-        if connector_token.is_empty() {
-            return Ok(None);
-        }
-        let Some(bearer_token) = parse_bearer_token(authorization) else {
-            return Ok(None);
-        };
-        if !constant_time_token_eq(connector_token, &bearer_token) {
-            return Ok(None);
-        }
-
-        let configured_user_id = std::env::var("ADS_CONNECTOR_USER_ID")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let (user_id, username) =
-            if !configured_user_id.is_empty() && configured_user_id != "connector" {
-                (configured_user_id.clone(), configured_user_id)
-            } else {
-                match find_primary_active_user(&self.db) {
-                    Ok(Some(user)) => (user.id, user.username),
-                    _ => {
-                        let fallback = if configured_user_id.is_empty() {
-                            "connector".to_string()
-                        } else {
-                            configured_user_id
-                        };
-                        (fallback.clone(), fallback)
-                    }
-                }
-            };
-
-        Ok(Some(AuthenticatedSession {
-            user: WebUser {
-                id: user_id,
-                username,
-                created_at: 0,
-                updated_at: 0,
-                last_login_at: None,
-                disabled_at: None,
-            },
-            token_hash: hash_session_token(&bearer_token, &self.config.session_pepper),
-            refresh_expires_at: None,
-        }))
-    }
-
     pub fn authenticate(
         &self,
         token: &str,
@@ -606,39 +543,6 @@ impl AuthService {
     }
 }
 
-fn constant_time_token_eq(expected: &str, candidate: &str) -> bool {
-    static COMPARE_KEY: OnceLock<[u8; 32]> = OnceLock::new();
-    let key = COMPARE_KEY.get_or_init(|| {
-        let mut bytes = [0_u8; 32];
-        OsRng.fill_bytes(&mut bytes);
-        bytes
-    });
-    let digest = |value: &str| {
-        let mut hasher = Sha256::new();
-        hasher.update(b"ads-connector-token-eq-v1:");
-        hasher.update(key);
-        hasher.update((value.len() as u64).to_le_bytes());
-        hasher.update(value.as_bytes());
-        hasher.finalize()
-    };
-    let expected_digest = digest(expected);
-    let candidate_digest = digest(candidate);
-    expected_digest
-        .as_slice()
-        .ct_eq(candidate_digest.as_slice())
-        .into()
-}
-
-fn parse_bearer_token(authorization: Option<&str>) -> Option<String> {
-    let raw = authorization?.trim();
-    let (scheme, token) = raw.split_once(char::is_whitespace)?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let token = token.trim();
-    (!token.is_empty()).then(|| token.to_string())
-}
-
 pub fn hash_session_token(token: &str, pepper: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
@@ -686,25 +590,7 @@ fn parse_env_bool(name: &str, default: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DEFAULT_LOGIN_MAX_CONCURRENCY, constant_time_token_eq, parse_bearer_token,
-        parse_login_max_concurrency,
-    };
-
-    #[test]
-    fn parses_bearer_tokens_like_node() {
-        assert_eq!(
-            parse_bearer_token(Some("Bearer connector-secret")).as_deref(),
-            Some("connector-secret")
-        );
-        assert_eq!(
-            parse_bearer_token(Some("bearer\ttoken")).as_deref(),
-            Some("token")
-        );
-        assert_eq!(parse_bearer_token(Some("Basic abc")), None);
-        assert_eq!(parse_bearer_token(Some("Bearer   ")), None);
-        assert_eq!(parse_bearer_token(None), None);
-    }
+    use super::{DEFAULT_LOGIN_MAX_CONCURRENCY, parse_login_max_concurrency};
 
     #[test]
     fn parses_login_max_concurrency_with_conservative_default_and_lower_bound() {
@@ -718,13 +604,5 @@ mod tests {
         );
         assert_eq!(parse_login_max_concurrency(Some("0")), 1);
         assert_eq!(parse_login_max_concurrency(Some("8")), 8);
-    }
-
-    #[test]
-    fn constant_time_token_comparison_matches_only_exact_token() {
-        assert!(constant_time_token_eq("secret-token", "secret-token"));
-        assert!(!constant_time_token_eq("secret-token", "secret-tokeN"));
-        assert!(!constant_time_token_eq("secret-token", "secret-token-extra"));
-        assert!(!constant_time_token_eq("secret-token", "secret"));
     }
 }

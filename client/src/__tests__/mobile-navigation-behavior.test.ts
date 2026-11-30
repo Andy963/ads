@@ -329,13 +329,13 @@ describe("mobile navigation behavior", () => {
 
     await wrapper.find('[data-testid="mobile-drawer-toggle"]').trigger("click");
     await settleUi(wrapper);
-    expect(wrapper.findAll(".mobileDrawerNavItem")).toHaveLength(4);
+    expect(wrapper.findAll(".mobileDrawerNavItem")).toHaveLength(3);
     expect(wrapper.findAll(".mobileDrawerNavItem")[0]?.text()).toContain("项目");
-    expect(wrapper.findAll(".mobileDrawerNavItem")[1]?.text()).toContain("角色指令");
-    expect(wrapper.findAll(".mobileDrawerNavItem")[2]?.text()).toContain("模型配置");
-    expect(wrapper.findAll(".mobileDrawerNavItem")[3]?.text()).toContain("Push notifications");
+    expect(wrapper.findAll(".mobileDrawerNavItem")[1]?.text()).toContain("模型配置");
+    expect(wrapper.findAll(".mobileDrawerNavItem")[2]?.text()).toContain("Push notifications");
+    expect(wrapper.find('[data-testid="mobile-drawer-section-prompts"]').exists()).toBe(false);
 
-    await wrapper.find('[data-testid="mobile-drawer-section-prompts"]').trigger("click");
+    await wrapper.find('[data-testid="mobile-drawer-section-models"]').trigger("click");
     await settleUi(wrapper);
     expect(wrapper.find(".mobileDrawer").exists()).toBe(false);
     expect(wrapper.find(".chatShell").exists()).toBe(false);
@@ -343,15 +343,8 @@ describe("mobile navigation behavior", () => {
     expect(wrapper.find(".selected-agent").text()).toBe("");
     expect(wrapper.find('[data-testid="settings-panel"]').attributes("data-show-header")).toBe("false");
     expect(wrapper.find('[data-testid="settings-panel"]').attributes("data-show-tabs")).toBe("false");
-    expect(wrapper.find('[data-testid="settings-panel"]').attributes("data-initial-tab")).toBe("roles");
-    // Role instructions expose no contextual actions, so the menu button hides.
-    expect(wrapper.find('[data-testid="mobile-context-menu-toggle"]').exists()).toBe(false);
-
-    await wrapper.find('[data-testid="mobile-drawer-toggle"]').trigger("click");
-    await settleUi(wrapper);
-    await wrapper.find('[data-testid="mobile-drawer-section-models"]').trigger("click");
-    await settleUi(wrapper);
     expect(wrapper.find('[data-testid="settings-panel"]').attributes("data-initial-tab")).toBe("models");
+    expect(wrapper.find('[data-testid="mobile-context-menu-toggle"]').exists()).toBe(false);
 
     await wrapper.find('[data-testid="mobile-drawer-toggle"]').trigger("click");
     await settleUi(wrapper);

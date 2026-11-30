@@ -131,6 +131,11 @@ describe("SubagentCard 2-level collapsible UI", () => {
 
   it("renders subagent messages inline inside MainChatMessageList", async () => {
     const wrapper = mount(MainChatMessageList, {
+      global: {
+        stubs: {
+          MarkdownContent: true,
+        },
+      },
       props: {
         messages: [
           {
@@ -163,6 +168,7 @@ describe("SubagentCard 2-level collapsible UI", () => {
     await nextTick();
     expect(wrapper.find("[data-testid='subagent-card']").exists()).toBe(true);
     expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("PASS");
+    wrapper.unmount();
   });
 });
 

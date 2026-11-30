@@ -583,44 +583,15 @@ fn map_state_error(error: StateError) -> ApiError {
     }
 }
 
-pub(crate) struct AuthenticatedRequest {
-    pub session: ads_auth::AuthenticatedSession,
-    pub connector: bool,
-}
-
-pub(crate) async fn authenticate_request(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<AuthenticatedRequest, ApiError> {
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let auth = state.auth.clone();
-    if let Some(session) =
-        run_auth(move || auth.authenticate_connector(authorization.as_deref())).await?
-    {
-        return Ok(AuthenticatedRequest {
-            session,
-            connector: true,
-        });
-    }
-
-    let token = read_session_cookie(headers).ok_or_else(ApiError::unauthorized)?;
-    let auth = state.auth.clone();
-    let metadata = request_metadata(headers);
-    match run_auth(move || auth.authenticate(&token, &metadata)).await? {
-        Some(session) => Ok(AuthenticatedRequest {
-            session,
-            connector: false,
-        }),
-        None => Err(ApiError::unauthorized()),
-    }
-}
-
 pub(crate) async fn require_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<ads_auth::AuthenticatedSession, ApiError> {
-    Ok(authenticate_request(state, headers).await?.session)
+    let token = read_session_cookie(headers).ok_or_else(ApiError::unauthorized)?;
+    let auth = state.auth.clone();
+    let metadata = request_metadata(headers);
+    match run_auth(move || auth.authenticate(&token, &metadata)).await? {
+        Some(session) => Ok(session),
+        None => Err(ApiError::unauthorized()),
+    }
 }

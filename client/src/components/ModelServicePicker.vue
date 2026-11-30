@@ -76,7 +76,7 @@ onMounted(load);
           <span class="settingsRowContent"><span>Default model</span><small class="settingsDetail">{{ defaultModel?.displayName || 'Enable a model below' }}</small></span><span class="settingsChevron" aria-hidden="true">›</span>
         </button>
       </div>
-      <p class="settingsNote">{{ service === 'conversation' ? 'Choose among enabled models in chat and role settings.' : 'Each request uses this model only. Other enabled models remain available to choose as the default.' }}</p>
+      <p class="settingsNote">{{ service === 'conversation' ? 'Choose among enabled models in chat and reviewer settings.' : 'Each request uses this model only. Other enabled models remain available to choose as the default.' }}</p>
     </div>
     <p v-if="error && !choosingDefault" role="alert" class="settingsFeedback">{{ error }}</p>
     <div class="settingsBlock">

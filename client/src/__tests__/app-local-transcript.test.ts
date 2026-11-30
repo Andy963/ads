@@ -114,9 +114,10 @@ describe("cached app bootstrap and authentication", () => {
     try {
       const wrapper = mountApp();
       await wrapper.find('[data-testid="mobile-drawer-toggle"]').trigger("click");
-      for (const testId of ["mobile-drawer-section-models", "mobile-drawer-section-prompts"]) {
+      for (const testId of ["mobile-drawer-section-models", "mobile-drawer-section-notifications"]) {
         expect(wrapper.find(`[data-testid="${testId}"]`).attributes("disabled")).toBeDefined();
       }
+      expect(wrapper.find('[data-testid="mobile-drawer-section-prompts"]').exists()).toBe(false);
       expect(wrapper.find(".projectAdd").attributes("disabled")).toBeDefined();
       expect(wrapper.find(".projectDragHandle").exists()).toBe(false);
     } finally {

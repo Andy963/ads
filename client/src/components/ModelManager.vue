@@ -15,13 +15,13 @@ import {
 import { clearPendingAgyLoginView, hasPendingAgyLoginView } from "../lib/agyPendingLogin";
 import AntigravityAccountsPanel from "./AntigravityAccountsPanel.vue";
 import ModelServicePicker from "./ModelServicePicker.vue";
-import RoleSettings from "./RoleSettings.vue";
+import ReviewerModelSettings from "./ReviewerModelSettings.vue";
 import VoiceSettings from "./VoiceSettings.vue";
 import WebPushSettings from "./WebPushSettings.vue";
 import SettingsSheet from "./SettingsSheet.vue";
 import "./modelSettings.css";
 
-type SettingsTab = "roles" | "models" | "notifications";
+type SettingsTab = "models" | "notifications";
 const props = withDefaults(defineProps<{ api: ApiClient; agent?: string | null; showHeader?: boolean; showTabs?: boolean; initialTab?: SettingsTab; initialSection?: string }>(), { showHeader: true, showTabs: true, initialTab: "models" });
 const emit = defineEmits<{ (e: "close"): void; (e: "changed"): void }>();
 const activeTab = ref<SettingsTab>(props.initialTab);
@@ -32,6 +32,7 @@ const sections = [
   { id: "providers", label: "Providers", title: "Providers", icon: "M4 7h16M4 17h16M7 4v6m10 4v6" },
   { id: "runtimes", label: "Runtimes", title: "Runtimes", icon: "M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83" },
   { id: "conversation", label: "Chat", title: "Conversation", icon: "M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-1 1v-9.5A8.5 8.5 0 0 1 11.5 3h1a8.5 8.5 0 0 1 8.5 8.5Z" },
+  { id: "reviewer", label: "Reviewer", title: "Reviewer", icon: "M9 12l2 2 4-4m6 2a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" },
   { id: "transcription", label: "Speech", title: "Transcription", icon: "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8" },
   { id: "correction", label: "Correction", title: "Correction", icon: "m4 13 5 5L20 6M4 5h6M4 9h3" },
 ];
@@ -305,12 +306,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="iosSettings modelManager" :class="{ 'modelManager--roles': activeTab !== 'models' }" data-testid="model-manager" @click="handleModelManagerClick">
+  <section class="iosSettings modelManager" data-testid="model-manager" @click="handleModelManagerClick">
     <header v-if="showHeader" class="managerHeader">
       <h2>Settings</h2><button type="button" class="settingsIconButton" aria-label="Close settings" @click="emit('close')">✕</button>
     </header>
     <nav v-if="showTabs" class="settingsTabs">
-      <button type="button" :class="{ active: activeTab === 'roles' }" data-testid="settings-tab-roles" @click="activeTab = 'roles'">Role instructions</button>
       <button type="button" :class="{ active: activeTab === 'models' }" data-testid="settings-tab-models" @click="activeTab = 'models'">Models</button>
       <button type="button" :class="{ active: activeTab === 'notifications' }" data-testid="settings-tab-notifications" @click="activeTab = 'notifications'">Notifications</button>
     </nav>
@@ -366,11 +366,11 @@ onBeforeUnmount(() => {
         </div>
         <AntigravityAccountsPanel v-else-if="section === 'runtimes'" :api="api" :active-agent-id="props.agent" @changed="emit('changed')" />
         <ModelServicePicker v-else-if="section === 'conversation'" :api="api" service="conversation" @changed="emit('changed')" />
+        <ReviewerModelSettings v-else-if="section === 'reviewer'" :api="api" @changed="emit('changed')" />
         <VoiceSettings v-else :key="section" :api="api" :section="section === 'correction' ? 'correction' : 'transcription'" @changed="emit('changed')" />
       </div>
     </template>
-    <WebPushSettings v-else-if="activeTab === 'notifications'" :api="api" />
-    <RoleSettings v-else :api="api" @changed="emit('changed')" />
+    <WebPushSettings v-else :api="api" />
 
     <SettingsSheet v-if="providerDialog" :title="providerForm.id ? 'Edit provider' : 'Add provider'" :busy="busy" :dirty="JSON.stringify(providerForm) !== providerBaseline"
       action-label="Done" test-id="provider-dialog" action-test-id="provider-save" @close="closeProvider" @submit="saveProvider">
@@ -423,7 +423,7 @@ onBeforeUnmount(() => {
       </div>
     </SettingsSheet>
     <SettingsSheet v-if="deleteTarget" title="Delete?" action-label="Delete" destructive :busy="busy" test-id="settings-delete-confirm" @close="deleteTarget = null; error = ''" @submit="confirmDelete">
-      <div class="settingsBlock"><p>Delete {{ deleteTarget.name }}?</p><p class="settingsNote">{{ deleteTarget.kind === 'model' ? 'This also removes it from enabled services. If it is a default, another enabled model becomes the default; an empty service has none. Roles using it follow the remaining conversation default. This cannot be undone.' : 'This also deletes all models associated with this provider and removes them from enabled services. If any was a default, another enabled model becomes the default; an empty service has none. Roles using them follow the remaining conversation default. This cannot be undone.' }}</p><p v-if="error" class="settingsFeedback" role="alert">{{ error }}</p></div>
+      <div class="settingsBlock"><p>Delete {{ deleteTarget.name }}?</p><p class="settingsNote">{{ deleteTarget.kind === 'model' ? 'This also removes it from enabled services. If it is a default, another enabled model becomes the default; an empty service has none. Reviewer settings using it follow the remaining conversation default. This cannot be undone.' : 'This also deletes all models associated with this provider and removes them from enabled services. If any was a default, another enabled model becomes the default; an empty service has none. Reviewer settings using them follow the remaining conversation default. This cannot be undone.' }}</p><p v-if="error" class="settingsFeedback" role="alert">{{ error }}</p></div>
     </SettingsSheet>
   </section>
 </template>

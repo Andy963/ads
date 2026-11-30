@@ -235,9 +235,7 @@ impl ReviewerSubagentRunner {
         });
 
         if tool_ctx.cancellation.is_cancelled() {
-            return self
-                .finish_cancelled(&emitter, &subagent_id, started_at, None)
-                .map_err(NativeError::from);
+            return self.finish_cancelled(&emitter, &subagent_id, started_at, None);
         }
 
         let repo_path = resolve_repo_root(Path::new(&entry.workspace_root)).await;
@@ -338,9 +336,7 @@ impl ReviewerSubagentRunner {
         });
 
         if tool_ctx.cancellation.is_cancelled() {
-            return self
-                .finish_cancelled(&emitter, &subagent_id, started_at, Some(&target_snapshot))
-                .map_err(NativeError::from);
+            return self.finish_cancelled(&emitter, &subagent_id, started_at, Some(&target_snapshot));
         }
 
         // Capture pinned diff & context evidence.
@@ -434,9 +430,7 @@ impl ReviewerSubagentRunner {
         });
 
         if tool_ctx.cancellation.is_cancelled() {
-            return self
-                .finish_cancelled(&emitter, &subagent_id, started_at, Some(&target_snapshot))
-                .map_err(NativeError::from);
+            return self.finish_cancelled(&emitter, &subagent_id, started_at, Some(&target_snapshot));
         }
 
         // Run the isolated read-only Reviewer subagent.
@@ -459,9 +453,7 @@ impl ReviewerSubagentRunner {
         .await;
 
         if tool_ctx.cancellation.is_cancelled() {
-            return self
-                .finish_cancelled(&emitter, &subagent_id, started_at, Some(&target_snapshot))
-                .map_err(NativeError::from);
+            return self.finish_cancelled(&emitter, &subagent_id, started_at, Some(&target_snapshot));
         }
 
         let report = verification_report

@@ -58,7 +58,6 @@ const {
   api,
   models,
   loadModels,
-  syncActionsReviewerProfile,
   openProjectDialog,
   projects,
   activeProjectId,
@@ -132,7 +131,7 @@ const {
 } = createAppController();
 
 const settingsOpen = ref(false);
-const settingsInitialTab = ref<"roles" | "models" | "notifications">("roles");
+const settingsInitialTab = ref<"models" | "notifications">("models");
 const notesOpen = ref(false);
 
 type MobileDrawerSection = "projects" | "settings";
@@ -360,9 +359,8 @@ const sessionResumeDisabledReason = computed(() => {
 
 const mobileContextTitle = computed(() => {
   if (mobileDrawerSection.value === "settings") {
-    if (mobileSettingsTab.value === "models") return "模型配置";
     if (mobileSettingsTab.value === "notifications") return t("webPush.title");
-    return "角色指令";
+    return "模型配置";
   }
   return activeProject.value?.name?.trim() || "项目";
 });
@@ -385,9 +383,8 @@ const activeProjectContextAriaLabel = computed(() => (
 
 const mobileContextMenuTitle = computed(() => {
   if (mobileDrawerSection.value === "settings") {
-    if (mobileSettingsTab.value === "models") return "模型配置操作";
     if (mobileSettingsTab.value === "notifications") return t("webPush.title");
-    return "角色指令操作";
+    return "模型配置操作";
   }
   return "项目操作";
 });
@@ -481,6 +478,7 @@ function onMobileDrawerNavigationClick(event: MouseEvent): void {
 }
 
 function selectWorkspaceTab(tab: WorkspaceView): void {
+  cancelLaneGesture();
   if (activeWorkspaceView.value === tab) {
     closeMobileContextMenu();
     return;
@@ -520,9 +518,9 @@ function selectMobileDrawerSection(section: MobileDrawerSection): void {
   if (section === "settings") closeMobileDrawer();
 }
 
-const mobileSettingsTab = ref<"roles" | "models" | "notifications">("roles");
+const mobileSettingsTab = ref<"models" | "notifications">("models");
 
-function selectMobileDrawerSettings(tab: "roles" | "models" | "notifications"): void {
+function selectMobileDrawerSettings(tab: "models" | "notifications"): void {
   if (!loggedIn.value) return;
   mobileSettingsTab.value = tab;
   if (tab !== "models") clearPendingAgyLoginView();
@@ -1476,7 +1474,7 @@ function openSettings(): void {
     openMobileDrawer("settings");
     return;
   }
-  settingsInitialTab.value = "roles";
+  settingsInitialTab.value = "models";
   settingsOpen.value = true;
 }
 
@@ -1515,7 +1513,6 @@ async function handlePromoteNote(note: { projectId: string; content: string }): 
 async function onSettingsChanged(): Promise<void> {
   try {
     await loadModels();
-    await syncActionsReviewerProfile();
   } catch (error) {
     apiError.value = error instanceof Error ? error.message : String(error);
   }
@@ -1848,18 +1845,6 @@ const acopilotOperationalError = computed(() => loggedIn.value
           <button
             type="button"
             class="mobileDrawerNavItem mobileDrawerNavItem--link mobileDrawerNavItem--divider"
-            :class="{ active: mobileDrawerSection === 'settings' && mobileSettingsTab === 'roles' }"
-            data-testid="mobile-drawer-section-prompts"
-            :disabled="!loggedIn"
-            @click="selectMobileDrawerSettings('roles')"
-          >
-            <el-icon :size="16" aria-hidden="true"><ChatDotRound /></el-icon>
-            <span>角色指令</span>
-            <el-icon class="mobileDrawerNavChevron" :size="14" aria-hidden="true"><ArrowRight /></el-icon>
-          </button>
-          <button
-            type="button"
-            class="mobileDrawerNavItem mobileDrawerNavItem--link"
             :class="{ active: mobileDrawerSection === 'settings' && mobileSettingsTab === 'models' }"
             data-testid="mobile-drawer-section-models"
             :disabled="!loggedIn"

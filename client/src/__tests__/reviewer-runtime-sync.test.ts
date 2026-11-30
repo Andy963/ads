@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 import { ref } from "vue";
 
-import RoleSettings from "../components/RoleSettings.vue";
+import ReviewerModelSettings from "../components/ReviewerModelSettings.vue";
 import { createAppContext, type AppContext } from "../app/controller";
 import { createChatActions } from "../app/chat";
 import { createLaneActions } from "../app/laneActions";
@@ -83,7 +83,7 @@ describe("Reviewer runtime and Actions lane unification", () => {
     vi.clearAllMocks();
   });
 
-  it("lets Settings -> Roles -> Reviewer switch across native, codex, and specific agy:<account_id> runtimes with filtered models", async () => {
+  it("lets Settings -> Models -> Reviewer switch across native, codex, and specific agy:<account_id> runtimes with filtered models", async () => {
     const models = makeModels();
     const runtimes = makeRuntimes();
     const profiles: RoleProfile[] = [
@@ -126,70 +126,36 @@ describe("Reviewer runtime and Actions lane unification", () => {
       }),
     };
 
-    const wrapper = mount(RoleSettings, {
+    const wrapper = mount(ReviewerModelSettings, {
       props: { api: api as any },
       global: { stubs: { teleport: true } },
     });
     await flushPromises();
 
-    // Acopilot tab exposes Runtime-first selection (`native`, `codex`, `agy`, `agy:<account_id>`).
-    expect(wrapper.get('[data-testid="role-runtime-select"]').text()).toContain("Native");
-
-    // Pick specific Antigravity account `agy:519` for Acopilot.
-    await wrapper.get('[data-testid="role-runtime-select"]').trigger("click");
-    expect(wrapper.get('[data-testid="role-selection-sheet"]').text()).toContain("Acopilot runtime");
-    expect(wrapper.get('[data-testid="role-runtime-agy"]').find('[data-testid="host-default-icon"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="role-runtime-agy:519"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/profile-default-acopilot", { agent_id: "agy:519" });
-    expect(wrapper.get('[data-testid="role-runtime-select"]').text()).toContain("acct519@example.com");
-    expect(wrapper.get('[data-testid="role-model-select"]').text()).toContain("Gemini 2.5 Pro");
-
-    // Acopilot model picker is filtered strictly to models compatible with `agy:519`.
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    expect(wrapper.find('[data-testid="role-model-model-native-cpa"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="role-model-gpt-5.3-codex"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="role-model-agy:gemini-2.5-pro"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="role-model-gemini-3.1-pro-519"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="role-model-gemini-3.1-pro-519"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/profile-default-acopilot", {
-      model_id: "gemini-3.1-pro-519",
-      agent_id: "agy:519",
-    });
-
-    // Switch Acopilot to Codex and verify Codex effort tiers.
-    await wrapper.get('[data-testid="role-runtime-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-runtime-codex"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/profile-default-acopilot", { agent_id: "codex" });
-    expect(wrapper.get('[data-testid="role-model-select"]').text()).toContain("GPT-5.3 Codex");
-
-    // Switch to Reviewer tab: Runtime row shows active Native runtime.
-    await wrapper.get('[data-testid="lane-prompt-lane-reviewer"]').trigger("click");
-    expect(wrapper.get('[data-testid="role-runtime-select"]').text()).toContain("Native");
+    // Runtime row shows active Native runtime.
+    expect(wrapper.get('[data-testid="reviewer-runtime-select"]').text()).toContain("Native");
 
     // Pick specific Antigravity account `agy:519`.
-    await wrapper.get('[data-testid="role-runtime-select"]').trigger("click");
-    expect(wrapper.get('[data-testid="role-selection-sheet"]').text()).toContain("Reviewer runtime");
-    expect(wrapper.get('[data-testid="role-runtime-agy"]').find('[data-testid="host-default-icon"]').exists()).toBe(true);
-    expect(wrapper.get('[data-testid="role-runtime-agy:519"]').text()).toContain("acct519@example.com");
-    await wrapper.get('[data-testid="role-runtime-agy:519"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-runtime-select"]').trigger("click");
+    expect(wrapper.get('[data-testid="reviewer-selection-sheet"]').text()).toContain("Reviewer runtime");
+    expect(wrapper.get('[data-testid="reviewer-runtime-agy"]').find('[data-testid="host-default-icon"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="reviewer-runtime-agy:519"]').text()).toContain("acct519@example.com");
+    await wrapper.get('[data-testid="reviewer-runtime-agy:519"]').trigger("click");
     await flushPromises();
 
     expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/profile-default-reviewer", { agent_id: "agy:519" });
-    expect(wrapper.get('[data-testid="role-runtime-select"]').text()).toContain("acct519@example.com");
-    expect(wrapper.get('[data-testid="role-model-select"]').text()).toContain("Gemini 2.5 Pro");
+    expect(wrapper.get('[data-testid="reviewer-runtime-select"]').text()).toContain("acct519@example.com");
+    expect(wrapper.get('[data-testid="reviewer-model-select"]').text()).toContain("Gemini 2.5 Pro");
 
     // Reviewer model picker is filtered to models compatible with `agy:519`.
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    expect(wrapper.find('[data-testid="role-model-model-native-cpa"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="role-model-gpt-5.3-codex"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="role-model-agy:gemini-2.5-pro"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="role-model-gemini-3.1-pro-519"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="reviewer-model-select"]').trigger("click");
+    expect(wrapper.find('[data-testid="reviewer-model-model-native-cpa"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="reviewer-model-gpt-5.3-codex"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="reviewer-model-agy:gemini-2.5-pro"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="reviewer-model-gemini-3.1-pro-519"]').exists()).toBe(true);
 
     // Selecting a model while on `agy:519` preserves `agent_id: "agy:519"`.
-    await wrapper.get('[data-testid="role-model-gemini-3.1-pro-519"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-model-gemini-3.1-pro-519"]').trigger("click");
     await flushPromises();
     expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/profile-default-reviewer", {
       model_id: "gemini-3.1-pro-519",
@@ -197,16 +163,16 @@ describe("Reviewer runtime and Actions lane unification", () => {
     });
 
     // Switch Reviewer to Codex.
-    await wrapper.get('[data-testid="role-runtime-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-runtime-codex"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-runtime-select"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-runtime-codex"]').trigger("click");
     await flushPromises();
     expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/profile-default-reviewer", { agent_id: "codex" });
-    expect(wrapper.get('[data-testid="role-model-select"]').text()).toContain("GPT-5.3 Codex");
+    expect(wrapper.get('[data-testid="reviewer-model-select"]').text()).toContain("GPT-5.3 Codex");
 
     // Reasoning effort picker exposes Codex's model-declared efforts including `xhigh`.
-    await wrapper.get('[data-testid="role-effort-select"]').trigger("click");
-    expect(wrapper.find('[data-testid="role-effort-xhigh"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="role-effort-xhigh"]').trigger("click");
+    await wrapper.get('[data-testid="reviewer-effort-select"]').trigger("click");
+    expect(wrapper.find('[data-testid="reviewer-effort-xhigh"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="reviewer-effort-xhigh"]').trigger("click");
     await flushPromises();
     expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/profile-default-reviewer", { reasoning_effort: "xhigh" });
 
@@ -396,14 +362,13 @@ describe("Reviewer runtime and Actions lane unification", () => {
       put: vi.fn(),
     };
 
-    const wrapper = mount(RoleSettings, {
+    const wrapper = mount(ReviewerModelSettings, {
       props: { api: api as any },
       global: { stubs: { teleport: true } },
     });
     await flushPromises();
-    await wrapper.get('[data-testid="lane-prompt-lane-reviewer"]').trigger("click");
 
-    const summary = wrapper.get('[data-testid="role-runtime-select"]').text();
+    const summary = wrapper.get('[data-testid="reviewer-runtime-select"]').text();
     expect(summary).toContain("Antigravity account");
     expect(summary).toContain("Unavailable");
     expect(summary).not.toContain("agy:519");

@@ -15,39 +15,9 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
-
-static CONNECTOR_ENV_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
-
-struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var_os(key);
-        unsafe {
-            std::env::set_var(key, value);
-        }
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        unsafe {
-            if let Some(value) = self.previous.take() {
-                std::env::set_var(self.key, value);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
-}
 
 fn test_app_with_hub(
     allowed_origins: &[&str],
@@ -254,37 +224,6 @@ async fn websocket_rejects_invalid_session_cookie_before_upgrade() {
         }
         other => panic!("expected HTTP 401, got {other:?}"),
     }
-}
-
-#[tokio::test]
-async fn websocket_allows_connector_token_without_origin_and_from_disallowed_origin() {
-    let _env_lock = CONNECTOR_ENV_LOCK.lock().await;
-    let _token_guard = EnvVarGuard::set("ADS_CONNECTOR_TOKEN", "connector-test-token");
-
-    let (router, _directory) = test_app(&["https://allowed.example"]);
-    let (url, server) = spawn_router(router).await;
-
-    for origin in [None, Some("https://evil.example")] {
-        let (mut socket, response) = connect_async(websocket_request_with_headers(
-            &url,
-            None,
-            Some("Bearer connector-test-token"),
-            origin,
-        ))
-        .await
-        .expect("connector websocket upgrade");
-        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
-            .await
-            .expect("bootstrap timeout")
-            .expect("bootstrap frame")
-            .expect("websocket frame");
-        assert!(message.is_text());
-        assert!(message.to_text().expect("text frame").contains("welcome"));
-        drop(socket);
-    }
-
-    server.abort();
 }
 
 #[tokio::test]

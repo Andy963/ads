@@ -311,17 +311,16 @@ pub async fn run_acp_review_with_retry(
     .map_err(|error| ReviewerError::Execution(error.to_string()))?
     .ok_or_else(|| {
         ReviewerError::Execution(
-            "Reviewer execution failed: configure an enabled Reviewer role profile with a model and system prompt."
+            "Reviewer execution failed: configure an enabled Reviewer model in Settings -> Models -> Reviewer."
                 .to_string(),
         )
     })?;
     if profile.role != ROLE_REVIEWER
         || profile.is_enabled != 1
         || profile.model_id.trim().is_empty()
-        || profile.system_prompt.trim().is_empty()
     {
         return Err(ReviewerError::Execution(
-            "Reviewer execution failed: configure an enabled Reviewer role profile with a model and system prompt."
+            "Reviewer execution failed: configure an enabled Reviewer model in Settings -> Models -> Reviewer."
                 .to_string(),
         ));
     }
@@ -381,7 +380,7 @@ pub async fn run_acp_review_with_retry(
 
     let prompt = format!(
         "{}\n\n{}\n\nReview runtime protocol: you are operating as a detached, clean-room Reviewer. Do NOT edit files, apply patches, or run mutating git/gh commands (commit, push, checkout, reset, merge, close). Inspect the exact diff and repository files as needed, then run bounded, relevant verification commands (for example cargo test, cargo clippy, npm test, pytest) before returning PASS. Return ONLY a single JSON object matching {{\"status\": \"PASS\" | \"REJECT\" | \"INCOMPLETE\", \"summary\": \"...\", \"defects\": [...]}}. If required verification cannot be executed or evidence is missing, return INCOMPLETE and state the exact reason in summary.",
-        profile.system_prompt.trim(),
+        ads_reviewer::DEFAULT_REVIEWER_SYSTEM_PROMPT,
         build_review_prompt(&request.payload)
     );
 

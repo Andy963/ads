@@ -129,4 +129,16 @@ describe("project workspace views", () => {
     await settleUi(wrapper);
     expect(wrapper.find('[data-testid="mobile-context-menu-toggle"]').exists()).toBe(true);
   });
+
+  it("uses an equal 2-column lane tab layout and 50% sliding pill for Acopilot and PRs", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(path.resolve(process.cwd(), "src/App.css"), "utf8");
+    expect(css).toContain("grid-template-columns: repeat(2, minmax(0, 1fr));");
+    expect(css).not.toContain("grid-template-columns: repeat(3, minmax(0, 1fr));");
+    expect(css).toContain("width: 50%;");
+    expect(css).not.toContain("width: 33.333333%;");
+    expect(css).not.toContain('data-testid="lane-tab-actions"');
+    expect(css).toContain('lane-tab-prs"].active)::before {\n    transform: translateX(calc(var(--lane-pill-progress, 1) * 100%));');
+  });
 });

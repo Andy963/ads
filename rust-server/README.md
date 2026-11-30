@@ -9,8 +9,7 @@
   原地迁移；负数或未来版本仍显式拒绝。
 - 兼容 Node 的 scrypt 密码校验、session token 哈希、cookie 和会话存储。
 - HTTP：鉴权、project、model config/service、role profile、model provider、
-  模型发现与同步、静态资源 fallback、multipart 图片附件与 raw 图片读取、
-  connector bearer。
+  模型发现与同步、静态资源 fallback、multipart 图片附件与 raw 图片读取。
 - WebSocket：`/ws` 鉴权/Origin、bootstrap、history、durable replay、
   lane/shared reset、兄弟连接 rebind、`switch_chat_session`、Actions/Acopilot
   多 lane 复用、真实 `prompt_queue_snapshot`，以及 prompt 入队 ACK、
@@ -58,12 +57,6 @@ Reviewer、issue verdict 发布、durable Actions 消息与 Acopilot 唤醒。Ty
 与 Codex runtime，directive 会从用户可见回复中剥离并追加执行结果。CfMem
 middleware 已支持 scope、recall/ingest 与环境变量装配。Actions job 列表与废弃
 POST 路由已对齐 TypeScript。
-Telegram 调度终态会通过 WebSocket `task_terminal` 广播给 connector，Native 与
-Codex scheduler executor 均已通过黑盒验证。
-`ads-telegram` 已提供 Rust connector binary：它通过 Core REST/WS 合同维护
-每 Telegram chat 独立会话，并覆盖模型切换、通知、限流、thinking 状态和
-MarkdownV2 分片。部署时可在 Rust binary 与原 Node connector 之间切换，无需
-修改 Core 数据库或 WebSocket 协议。
 HTTP 基础层已实现 Origin 防护、1 MB JSON 请求体限制、与 Node 一致的 JSON
 读取语义、静态资源 fallback、图片附件和 Actions job 列表/废弃路由；
 `init-admin` / `reset-admin` 已可用。迁移状态见仓库根目录的

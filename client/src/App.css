@@ -730,9 +730,11 @@
 }
 
 .laneTabGroup {
-  display: inline-flex;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
   flex: 1 1 auto;
+  width: 100%;
   gap: 2px;
   min-width: 0;
 }
@@ -794,7 +796,8 @@
 }
 
 .laneTab {
-  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
   justify-content: center;
   touch-action: manipulation;
   min-height: 28px;
@@ -808,7 +811,6 @@
   border-radius: 9px;
   cursor: pointer;
   white-space: nowrap;
-  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1378,8 +1380,9 @@
 
   .laneTabGroup {
     position: relative;
-    display: inline-grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: center;
     padding: 0;
     gap: 0;
@@ -1396,7 +1399,7 @@
     bottom: 0;
     left: 0;
     z-index: 0;
-    width: 33.333333%;
+    width: 50%;
     border-radius: 9px;
     background: white;
     box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
@@ -1404,28 +1407,23 @@
     transition: var(--lane-pill-transition, transform 0.36s cubic-bezier(0.25, 1, 0.5, 1));
     pointer-events: none;
   }
-  .laneTabGroup:has([data-testid="lane-tab-actions"].active)::before {
-    transform: translateX(calc(var(--lane-pill-progress, 1) * 100%));
-  }
   .laneTabGroup:has([data-testid="lane-tab-prs"].active)::before {
-    transform: translateX(calc(var(--lane-pill-progress, 2) * 100%));
+    transform: translateX(calc(var(--lane-pill-progress, 1) * 100%));
   }
   .laneTab {
     position: relative;
     z-index: 1;
+    width: 100%;
     justify-content: center;
-  }
-  .laneTab:not(:focus-visible) {
-    background: transparent;
-    box-shadow: none;
-  }
-  .laneTab {
-    flex: 0 0 auto;
     min-width: 0;
     white-space: nowrap;
     padding: 4px 14px;
     gap: 5px;
     font-size: 13px;
+  }
+  .laneTab:not(:focus-visible) {
+    background: transparent;
+    box-shadow: none;
   }
   .laneModelControls {
     flex: 1 1 0;

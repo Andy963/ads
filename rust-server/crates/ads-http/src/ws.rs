@@ -34,7 +34,7 @@ use crate::command::{
 use crate::command_snapshot::CommandSnapshotCoalescer;
 use crate::delta_stream::{DeltaStreamCoalescer, DeltaStreamIdentity};
 use crate::origin::is_origin_allowed_for_request;
-use crate::routes::authenticate_request;
+use crate::routes::require_session;
 use crate::{ApiError, AppState};
 
 const DEFAULT_MAX_CLIENTS: usize = 32;
@@ -162,7 +162,6 @@ impl HistoryConfig {
 struct LaneBinding {
     auth_user_id: String,
     session_id: String,
-    connector: bool,
     chat_session_id: String,
     namespace: String,
     logical_history_key: String,
@@ -177,7 +176,6 @@ impl LaneBinding {
         chat_session_id: impl Into<String>,
         logical_history_key: impl Into<String>,
         generation: i64,
-        connector: bool,
     ) -> Self {
         let auth_user_id = auth_user_id.into();
         let session_id = session_id.into();
@@ -189,7 +187,6 @@ impl LaneBinding {
             namespace: resolve_namespace(&chat_session_id).to_string(),
             auth_user_id,
             session_id,
-            connector,
             chat_session_id,
             logical_history_key,
             generation,
@@ -204,7 +201,6 @@ impl LaneBinding {
             self.chat_session_id.clone(),
             self.logical_history_key.clone(),
             generation,
-            self.connector,
         )
     }
 }
@@ -254,7 +250,6 @@ struct ConnectionRegistration {
     workspace_root: Option<String>,
     workspace_cwd: PathBuf,
     generation: i64,
-    connector: bool,
     lane_index: usize,
     sender: tokio::sync::mpsc::Sender<(usize, ControlEvent)>,
     overflow_notify: tokio::sync::watch::Sender<bool>,
@@ -413,7 +408,7 @@ impl WebSocketHub {
             .lock()
             .expect("websocket connection registry lock")
             .values()
-            .any(|entry| !entry.connector && entry.auth_user_id == target)
+            .any(|entry| entry.auth_user_id == target)
     }
 
     pub fn broadcast_task_terminal(&self, event: &Value) -> usize {
@@ -475,7 +470,6 @@ impl WebSocketHub {
                 .expect("websocket connection registry lock");
             connections
                 .values()
-                .filter(|connection| !connection.connector)
                 .map(|connection| {
                     let event = if !is_acopilot_chat_session(&connection.chat_session_id)
                         && let Some((active_agent_id, sync_frame)) = actions_sync
@@ -515,8 +509,7 @@ impl WebSocketHub {
             connections
                 .iter()
                 .filter(|(connection_id, connection)| {
-                    !connection.connector
-                        && !is_acopilot_chat_session(&connection.chat_session_id)
+                    !is_acopilot_chat_session(&connection.chat_session_id)
                         && exclude_connection_id != Some(**connection_id)
                 })
                 .map(|(_, connection)| {
@@ -767,7 +760,6 @@ impl WebSocketHub {
                     if *id == exclude_id
                         || connection.auth_user_id != auth_user_id
                         || connection.session_id != session_id
-                        || connection.connector
                         || connection.chat_session_id == ACOPILOT_CHAT_SESSION_ID
                     {
                         return None;
@@ -1158,11 +1150,11 @@ pub async fn handler(
     uri: Uri,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let auth = match authenticate_request(&state, &headers).await {
-        Ok(auth) => auth,
+    let session = match require_session(&state, &headers).await {
+        Ok(session) => session,
         Err(error) => return error.into_response(),
     };
-    if !auth.connector && !is_origin_allowed_for_request(&headers, &state.allowed_origins) {
+    if !is_origin_allowed_for_request(&headers, &state.allowed_origins) {
         return ApiError::forbidden().into_response();
     }
 
@@ -1175,14 +1167,14 @@ pub async fn handler(
         upgrade = upgrade.protocols(protocols);
     }
     upgrade.on_upgrade(move |socket| async move {
-        serve(socket, state, auth, headers, uri).await;
+        serve(socket, state, session, headers, uri).await;
     })
 }
 
 async fn serve(
     mut socket: WebSocket,
     state: AppState,
-    auth: crate::routes::AuthenticatedRequest,
+    session: ads_auth::AuthenticatedSession,
     headers: HeaderMap,
     uri: Uri,
 ) {
@@ -1212,7 +1204,7 @@ async fn serve(
     for (index, chat_session_id) in chat_session_ids.into_iter().enumerate() {
         let logical_history_key = format!(
             "{}::{}::{}",
-            auth.session.user.id, session_id, chat_session_id
+            session.user.id, session_id, chat_session_id
         );
         let resume = parse_resume(&query, &chat_session_id, multiplexed);
 
@@ -1220,8 +1212,7 @@ async fn serve(
         let registry_for_db = state.runtime_registry.clone();
         let ws = Arc::clone(&state.ws);
         let allowed_dirs = (*state.allowed_dirs).clone();
-        let auth_for_db = auth.session.user.id.clone();
-        let connector = auth.connector;
+        let auth_for_db = session.user.id.clone();
         let lane_for_db = session_id.clone();
         let chat_for_db = chat_session_id.clone();
         let logical_key_for_db = logical_history_key;
@@ -1237,7 +1228,6 @@ async fn serve(
                 chat_for_db,
                 logical_key_for_db,
                 generation,
-                connector,
             );
             let cwd_key = derive_web_user_id(&lane).to_string();
             let mut current_cwd = default_user_cwd(&allowed_dirs);
@@ -1319,7 +1309,6 @@ async fn serve(
             workspace_root,
             workspace_cwd: current_cwd.clone(),
             generation: lane.generation,
-            connector: lane.connector,
             lane_index: index,
             sender: control_tx.clone(),
             overflow_notify: overflow_tx.clone(),
@@ -4345,8 +4334,7 @@ async fn switch_chat_and_reply(
         &connection.lane.session_id,
     ));
     let _shared_guard = shared_gate.lock().await;
-    let publish_selection = !connection.lane.connector
-        && connection.lane.chat_session_id != ACOPILOT_CHAT_SESSION_ID
+    let publish_selection = connection.lane.chat_session_id != ACOPILOT_CHAT_SESSION_ID
         && target_chat_session_id != ACOPILOT_CHAT_SESSION_ID;
     let db = state.auth.db().clone();
     let registry_for_db = state.runtime_registry.clone();
@@ -4445,7 +4433,6 @@ async fn apply_session_switch(
         chat_session_id,
         logical_history_key,
         generation,
-        connection.lane.connector,
     );
     state
         .ws
@@ -4555,7 +4542,6 @@ fn switch_lane_state(
         target_chat_session_id,
         logical_history_key,
         generation,
-        current_lane.connector,
     );
     let bootstrap = load_bootstrap_for_lane(
         &mut connection,
@@ -4947,7 +4933,6 @@ fn reset_lane_state(
         lane.chat_session_id.clone(),
         lane.logical_history_key.clone(),
         next_generation,
-        lane.connector,
     );
     let bootstrap = load_bootstrap_for_lane(
         &mut connection,
@@ -5572,7 +5557,6 @@ mod tests {
             chat_session_id: chat_session_id.to_string(),
             logical_history_key: logical_history_key(auth_user_id, session_id, chat_session_id),
             generation,
-            connector: false,
             workspace_root: None,
             workspace_cwd: PathBuf::from("/workspace"),
             sender,
@@ -5625,7 +5609,6 @@ mod tests {
                 workspace_root: None,
                 workspace_cwd: PathBuf::from(cwd),
                 generation: 1,
-                connector: false,
                 sender,
                 lane_index: 0,
                 overflow_notify,
@@ -5667,7 +5650,6 @@ mod tests {
             "acopilot".to_string(),
             logical_history_key("user-1", "session-1", "acopilot"),
             1,
-            false,
         );
         let user_hash = hex::encode(Sha256::digest(
             format!("{}:thread-storage-salt", derive_web_user_id(&lane)).as_bytes(),
@@ -5756,7 +5738,6 @@ mod tests {
             "main",
             "user-1::project-1::main",
             1,
-            false,
         );
         HistoryStore::new(
             &lane.namespace,
@@ -5815,25 +5796,23 @@ mod tests {
     }
 
     #[test]
-    fn broadcasts_task_terminal_to_matching_workspaces_and_connectors() {
+    fn broadcasts_task_terminal_to_matching_and_unscoped_workspaces() {
         let hub = WebSocketHub::new(WebSocketConfig::default());
         let (matching_tx, mut matching_rx) = tokio::sync::mpsc::channel(8);
         let (other_tx, mut other_rx) = tokio::sync::mpsc::channel(8);
-        let (connector_tx, mut connector_rx) = tokio::sync::mpsc::channel(8);
-        for (lane_index, (physical_id, workspace_root, connector, sender)) in [
+        let (unscoped_tx, mut unscoped_rx) = tokio::sync::mpsc::channel(8);
+        for (lane_index, (physical_id, workspace_root, sender)) in [
             (
                 "physical-matching",
                 Some("/work/a".to_string()),
-                false,
                 matching_tx,
             ),
             (
                 "physical-other",
                 Some("/work/b".to_string()),
-                false,
                 other_tx,
             ),
-            ("physical-connector", None, true, connector_tx),
+            ("physical-unscoped", None, unscoped_tx),
         ]
         .into_iter()
         .enumerate()
@@ -5848,7 +5827,6 @@ mod tests {
                 workspace_root,
                 workspace_cwd: PathBuf::from("/workspace"),
                 generation: 1,
-                connector,
                 sender,
                 lane_index,
                 overflow_notify,
@@ -5862,7 +5840,7 @@ mod tests {
             (_, ControlEvent::Frame(frame)) if frame["type"] == "task_terminal" && frame["event"] == event
         ));
         assert!(matches!(
-            connector_rx.try_recv().expect("connector frame"),
+            unscoped_rx.try_recv().expect("unscoped frame"),
             (_, ControlEvent::Frame(frame)) if frame["event"]["taskId"] == "task-1"
         ));
         assert!(other_rx.try_recv().is_err());
@@ -5885,7 +5863,6 @@ mod tests {
             workspace_root: None,
             workspace_cwd: PathBuf::from("/workspace"),
             generation: 1,
-            connector: false,
             lane_index: 0,
             sender,
             overflow_notify,
@@ -6301,7 +6278,6 @@ mod tests {
             workspace_root: None,
             workspace_cwd: PathBuf::from("/workspace"),
             generation: 1,
-            connector: false,
             sender: sender.clone(),
             lane_index: 0,
             overflow_notify: overflow_notify.clone(),
@@ -6391,7 +6367,6 @@ mod tests {
                 "main",
                 "user-1::session-1::main",
                 generation,
-                false,
             )
         };
         assert_eq!(derive_web_user_id(&lane(1)), 318_554_378_648_853);
@@ -6512,11 +6487,11 @@ mod tests {
         );
     }
 
-    fn make_registration(auth_user_id: &str, connector: bool) -> ConnectionRegistration {
+    fn make_registration(auth_user_id: &str) -> ConnectionRegistration {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let (overflow_notify, _) = tokio::sync::watch::channel(false);
         ConnectionRegistration {
-            physical_id: format!("phys-{auth_user_id}-{connector}"),
+            physical_id: format!("phys-{auth_user_id}"),
             auth_user_id: auth_user_id.to_string(),
             session_id: "sess-1".to_string(),
             chat_session_id: "acopilot".to_string(),
@@ -6524,7 +6499,6 @@ mod tests {
             workspace_root: Some("/tmp/ads".to_string()),
             workspace_cwd: PathBuf::from("/tmp/ads"),
             generation: 1,
-            connector,
             sender: tx,
             lane_index: 0,
             overflow_notify,
@@ -6532,19 +6506,18 @@ mod tests {
     }
 
     #[test]
-    fn tracks_open_non_connector_web_clients_per_user() {
+    fn tracks_open_web_clients_per_user() {
         let hub = WebSocketHub::new(WebSocketConfig::default());
         assert!(!hub.has_open_web_client("user-1"));
         assert!(!hub.has_open_web_client("   "));
 
-        // Connector sockets and other users' browser sockets do not count as user-1's web client.
-        let _connector = hub.register_connection(make_registration("user-1", true));
-        let _other_user = hub.register_connection(make_registration("user-2", false));
+        // Other users' browser sockets do not count as user-1's web client.
+        let _other_user = hub.register_connection(make_registration("user-2"));
         assert!(!hub.has_open_web_client("user-1"));
         assert!(hub.has_open_web_client("user-2"));
 
         {
-            let _web_client = hub.register_connection(make_registration("user-1", false));
+            let _web_client = hub.register_connection(make_registration("user-1"));
             assert!(hub.has_open_web_client("user-1"));
         }
         // Guard drop simulates disconnect.
@@ -6688,7 +6661,6 @@ mod tests {
         };
 
         // 1. No open web client -> "result" and "error" each dispatch one push notification.
-        let _connector_only = ws.register_connection(make_registration("user-1", true));
         emit_prompt_event(
             &state,
             &make_entry(None),
@@ -6713,8 +6685,8 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(transport.sent.lock().expect("sent").len(), 2);
 
-        // 2. Open non-connector web client suppresses push dispatch.
-        let _browser = ws.register_connection(make_registration("user-1", false));
+        // 2. Open web client suppresses push dispatch.
+        let _browser = ws.register_connection(make_registration("user-1"));
         emit_prompt_event(
             &state,
             &make_entry(None),
@@ -6745,7 +6717,6 @@ mod tests {
             workspace_root: Some("/tmp/ads".to_string()),
             workspace_cwd: PathBuf::from("/tmp/ads"),
             generation: 1,
-            connector: false,
             sender: tx,
             lane_index: 0,
             overflow_notify,

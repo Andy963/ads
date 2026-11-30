@@ -106,68 +106,6 @@ fn missing_disabled_and_wrong_password_each_perform_one_equivalent_scrypt_verifi
 }
 
 #[test]
-fn connector_token_comparison_accepts_exact_and_rejects_equal_and_different_length_variants() {
-    let (db, _dir, _) = setup_db_with_active_and_disabled_users();
-    let auth = AuthService::new(
-        db,
-        AuthConfig {
-            session_pepper: "test-pepper".to_string(),
-            ..AuthConfig::default()
-        },
-    );
-
-    let configured = "connector-secret-token-123456";
-    let exact = auth
-        .authenticate_connector_with_token(Some(&format!("Bearer {configured}")), configured)
-        .expect("exact token");
-    assert!(exact.is_some());
-
-    // Equal-length variants differing at start, middle, and end
-    for equal_len_variant in [
-        "Xonnector-secret-token-123456",
-        "connector-secXet-token-123456",
-        "connector-secret-token-12345X",
-    ] {
-        assert_eq!(equal_len_variant.len(), configured.len());
-        let res = auth
-            .authenticate_connector_with_token(
-                Some(&format!("Bearer {equal_len_variant}")),
-                configured,
-            )
-            .expect("equal len variant");
-        assert!(res.is_none(), "must reject equal-length variant {equal_len_variant}");
-    }
-
-    // Different-length variants (prefix, extension, empty)
-    for diff_len_variant in [
-        "connector-secret-token-12345",
-        "connector-secret-token-1234567",
-        "short",
-        "",
-    ] {
-        let res = auth
-            .authenticate_connector_with_token(
-                Some(&format!("Bearer {diff_len_variant}")),
-                configured,
-            )
-            .expect("diff len variant");
-        assert!(res.is_none(), "must reject different-length variant {diff_len_variant}");
-    }
-
-    // Source check: service.rs must not compare connector tokens with raw `!=`
-    let service_src = include_str!("../src/service.rs");
-    assert!(
-        !service_src.contains("bearer_token != connector_token")
-            && !service_src.contains("connector_token != bearer_token"),
-        "connector token comparison must use constant-time digest comparison, not raw `!=`"
-    );
-    assert!(
-        service_src.contains("ct_eq"),
-        "expected constant-time ct_eq in ads-auth/src/service.rs"
-    );
-}
-
-#[test]
 fn instrumented_verifier_proves_simultaneous_scrypt_calls_never_exceed_configured_limit() {
     let (db, _dir, _) = setup_db_with_active_and_disabled_users();
     let active_calls = Arc::new(AtomicUsize::new(0));

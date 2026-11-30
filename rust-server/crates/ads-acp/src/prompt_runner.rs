@@ -18,7 +18,7 @@ use ads_state::{
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
     HistoryStore, PromptExecutionMetadata, ROLE_ACOPILOT, ROLE_REVIEWER, StateDb, StateError,
     StateResult, WEB_ACOPILOT_NAMESPACE, WEB_ACTIONS_NAMESPACE, build_client_message_history_kind,
-    get_default_role_profile, history_client_message_id,
+    history_client_message_id,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -203,16 +203,6 @@ impl AcpPromptRunner {
         )
     }
 
-    fn load_role_instructions(&self, role: Option<&str>) -> StateResult<Option<String>> {
-        let Some(role) = role.map(str::trim).filter(|value| !value.is_empty()) else {
-            return Ok(None);
-        };
-        let connection = self.db.connect()?;
-        Ok(get_default_role_profile(&connection, role)?
-            .map(|profile| profile.system_prompt.trim().to_string())
-            .filter(|value| !value.is_empty()))
-    }
-
     fn add_error_history(&self, entry: &LaneTurn, message: &str) -> StateResult<()> {
         if entry.payload.get("skipHistoryPersist") == Some(&Value::Bool(true)) {
             return Ok(());
@@ -373,7 +363,7 @@ impl AcpPromptRunner {
             .or_else(|| self.config.default_thought_level.clone());
 
         let (role, is_readonly) = role_and_readonly_for(&entry.lane_namespace);
-        let role_instructions = self.load_role_instructions(role)?;
+        let role_instructions: Option<String> = None;
         let skip_history_persist = payload.get("skipHistoryPersist") == Some(&Value::Bool(true));
 
         let history_kind = build_client_message_history_kind(
