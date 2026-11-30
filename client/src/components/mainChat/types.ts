@@ -1,4 +1,5 @@
 import type { ChatPatch, ChatPlan } from "../../app/controllerTypes";
+import type { TurnTiming } from "../../lib/workDuration";
 
 export type ChatMessage = {
   id: string;
@@ -25,6 +26,7 @@ export type ChatMessage = {
     effectiveModel?: string;
     effectiveModelReasoningEffort?: string;
   };
+  turnTiming?: TurnTiming;
   agentHandoff?: AgentHandoff;
 };
 

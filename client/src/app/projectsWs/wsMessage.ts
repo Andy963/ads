@@ -34,6 +34,12 @@ import { normalizeLaneId } from "../../lib/laneIds";
 
 import { isReconnectNotice } from "./reconnectNotice";
 import { WIRE_ACOPILOT_SESSION_ID } from "../../lib/laneWire";
+import {
+  parseTurnOutcome,
+  parseTurnTimingFromHistoryKind,
+  type TurnTiming,
+  type TurnTimingStatus,
+} from "../../lib/workDuration";
 
 type Ref<T> = { value: T };
 
@@ -410,6 +416,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
   }>();
   const explicitCommandIdentities = new Map<string, string>();
   const seenCommandFrameIds = new Set<string>();
+  const pendingTurnTimingByMessageId = new Map<string, TurnTiming>();
   let legacyCommandCounter = 0;
 
   const finiteOffset = (value: unknown): number | null => {
@@ -420,6 +427,203 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
   const finiteTimestamp = (value: unknown): number | undefined => {
     const timestamp = Number(value);
     return Number.isFinite(timestamp) && timestamp > 0 ? Math.floor(timestamp) : undefined;
+  };
+
+  const finiteNonNegativeInt = (value: unknown): number | undefined => {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+  };
+
+  const currentServerNowMs = (): number => {
+    const offset = Number(rt.serverClockOffsetMs?.value ?? 0);
+    return Date.now() + (Number.isFinite(offset) ? offset : 0);
+  };
+
+  const findTurnAnchorIndex = (
+    messages: readonly ChatItem[],
+    clientMessageId: string,
+    allowFallbackRunning: boolean,
+  ): number => {
+    const id = clientMessageId.trim();
+    if (id) {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        const message = messages[index];
+        if (!message) continue;
+        if (message.role === "user" && message.id === id) return index;
+        if (
+          message.kind === "agent_handoff" &&
+          (message.id === id || message.agentHandoff?.messageId === id)
+        ) {
+          return index;
+        }
+      }
+      return -1;
+    }
+    if (!allowFallbackRunning) return -1;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (!message) continue;
+      if (
+        (message.role === "user" || message.kind === "agent_handoff") &&
+        message.turnTiming?.status === "running"
+      ) {
+        return index;
+      }
+    }
+    return -1;
+  };
+
+  const applyTurnTimingToMessage = (
+    clientMessageId: string,
+    nextTiming: TurnTiming,
+    options?: { allowFallbackRunning?: boolean; onlyIfUnsettled?: boolean },
+  ): boolean => {
+    const id = clientMessageId.trim();
+    const messages = rt.messages.value;
+    const index = findTurnAnchorIndex(messages, id, Boolean(options?.allowFallbackRunning));
+    if (index < 0) {
+      if (id) {
+        const existingPending = pendingTurnTimingByMessageId.get(id);
+        if (
+          !(
+            options?.onlyIfUnsettled &&
+            existingPending &&
+            existingPending.status !== "running"
+          ) &&
+          !(
+            nextTiming.status === "running" &&
+            existingPending &&
+            existingPending.status !== "running" &&
+            existingPending.startedAt !== undefined &&
+            existingPending.startedAt === nextTiming.startedAt
+          )
+        ) {
+          pendingTurnTimingByMessageId.set(id, nextTiming);
+        }
+      }
+      return false;
+    }
+
+    const existing = messages[index]!;
+    if (options?.onlyIfUnsettled && existing.turnTiming && existing.turnTiming.status !== "running") {
+      return false;
+    }
+
+    if (nextTiming.status === "running") {
+      if (nextTiming.startedAt === undefined) return false;
+      if (
+        existing.turnTiming &&
+        existing.turnTiming.status !== "running" &&
+        existing.turnTiming.startedAt === nextTiming.startedAt
+      ) {
+        return false;
+      }
+      if (
+        existing.turnTiming?.status === "running" &&
+        existing.turnTiming.startedAt === nextTiming.startedAt
+      ) {
+        if (id) pendingTurnTimingByMessageId.delete(id);
+        return true;
+      }
+      const normalized: TurnTiming = { startedAt: nextTiming.startedAt, status: "running" };
+      rt.messages.value = messages.map((message, idx) =>
+        idx === index ? { ...message, turnTiming: normalized } : message,
+      );
+      if (id) pendingTurnTimingByMessageId.delete(id);
+      return true;
+    }
+
+    const startedAt = nextTiming.startedAt ?? existing.turnTiming?.startedAt;
+    const rawCompletedAt = nextTiming.completedAt;
+    const completedAt =
+      rawCompletedAt !== undefined && startedAt !== undefined
+        ? Math.max(startedAt, rawCompletedAt)
+        : rawCompletedAt;
+    const elapsedMs =
+      nextTiming.elapsedMs ??
+      (startedAt !== undefined && completedAt !== undefined
+        ? Math.max(0, completedAt - startedAt)
+        : undefined);
+    if (elapsedMs === undefined) return false;
+
+    const settled: TurnTiming = {
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(completedAt !== undefined ? { completedAt } : {}),
+      elapsedMs,
+      status: nextTiming.status,
+    };
+    rt.messages.value = messages.map((message, idx) =>
+      idx === index ? { ...message, turnTiming: settled } : message,
+    );
+    if (id) pendingTurnTimingByMessageId.delete(id);
+    return true;
+  };
+
+  const settleTurnTimingFromTerminalFrame = (
+    payload: Record<string, unknown>,
+    options: {
+      clientMessageId?: string;
+      status: Exclude<TurnTimingStatus, "running">;
+      allowFallbackRunning: boolean;
+    },
+  ): void => {
+    const id = String(options.clientMessageId ?? "").trim();
+    const index = findTurnAnchorIndex(rt.messages.value, id, options.allowFallbackRunning);
+    const target = index >= 0 ? rt.messages.value[index] : undefined;
+    const startedAt =
+      finiteTimestamp(payload.startedAt ?? payload.started_at) ?? target?.turnTiming?.startedAt;
+    const explicitElapsed = finiteNonNegativeInt(payload.elapsedMs ?? payload.elapsed_ms);
+    const rawCompletedAt = finiteTimestamp(payload.completedAt ?? payload.completed_at ?? payload.ts);
+    const completedAt =
+      rawCompletedAt ??
+      (startedAt !== undefined ? Math.max(startedAt, Math.floor(currentServerNowMs())) : undefined);
+    const elapsedMs =
+      explicitElapsed ??
+      (startedAt !== undefined && completedAt !== undefined
+        ? Math.max(0, completedAt - startedAt)
+        : undefined);
+    if (elapsedMs === undefined) return;
+    const settled: TurnTiming = {
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(completedAt !== undefined
+        ? { completedAt: startedAt !== undefined ? Math.max(startedAt, completedAt) : completedAt }
+        : {}),
+      elapsedMs,
+      status: options.status,
+    };
+    if (index >= 0) {
+      rt.messages.value = rt.messages.value.map((message, idx) =>
+        idx === index ? { ...message, turnTiming: settled } : message,
+      );
+      if (id) pendingTurnTimingByMessageId.delete(id);
+    } else if (id) {
+      pendingTurnTimingByMessageId.set(id, settled);
+    }
+  };
+
+  const clearStaleRunningTurnTimings = (options?: {
+    keepIds?: Set<string>;
+    onlyRole?: "user" | "agent_handoff";
+  }): void => {
+    const keepIds = options?.keepIds;
+    const onlyRole = options?.onlyRole;
+    let changed = false;
+    const next = rt.messages.value.map((message) => {
+      if (message.turnTiming?.status !== "running") return message;
+      if (onlyRole === "user" && message.role !== "user") return message;
+      if (onlyRole === "agent_handoff" && message.kind !== "agent_handoff") return message;
+      const anchorId = message.kind === "agent_handoff"
+        ? (message.agentHandoff?.messageId ?? message.id)
+        : message.id;
+      if (keepIds?.has(message.id) || (anchorId && keepIds?.has(anchorId))) return message;
+      changed = true;
+      const copy = { ...message };
+      delete copy.turnTiming;
+      return copy;
+    });
+    if (changed) {
+      rt.messages.value = next;
+    }
   };
 
   const finiteSequence = (value: unknown): number | null => {
@@ -1101,6 +1305,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       rt.pendingAgentHandoffs.value = [];
     }
     clearStreamTracking();
+    pendingTurnTimingByMessageId.clear();
     resetTurnPatchSummary();
     clearPendingPrompt(rt);
     clearStepLive(rt);
@@ -1179,6 +1384,30 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         const createdAt = Number(entry.createdAt);
         const updatedAt = Number(entry.updatedAt);
         const cardTs = (Number.isFinite(createdAt) && createdAt > 0 ? createdAt : (Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now()));
+        const handoffStartedAt = finiteTimestamp(entry.startedAt ?? entry.started_at);
+        const handoffCompletedAt = finiteTimestamp(entry.completedAt ?? entry.completed_at);
+        const handoffLastError = String(entry.lastError ?? "");
+        let handoffTiming: TurnTiming | undefined;
+        if (status === "running" && handoffStartedAt !== undefined) {
+          handoffTiming = { startedAt: handoffStartedAt, status: "running" };
+        } else if ((status === "delivered" || status === "failed") && handoffStartedAt !== undefined) {
+          const endTs =
+            handoffCompletedAt ??
+            (Number.isFinite(updatedAt) && updatedAt > 0 ? Math.floor(updatedAt) : undefined);
+          if (endTs !== undefined) {
+            const clampedEnd = Math.max(handoffStartedAt, endTs);
+            handoffTiming = {
+              startedAt: handoffStartedAt,
+              completedAt: clampedEnd,
+              elapsedMs: clampedEnd - handoffStartedAt,
+              status: status === "delivered"
+                ? "completed"
+                : isUserAbortFailure(handoffLastError)
+                  ? "stopped"
+                  : "failed",
+            };
+          }
+        }
         const agentHandoff: NonNullable<ChatItem["agentHandoff"]> = {
           messageId,
           status,
@@ -1204,6 +1433,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           content,
           ts: cardTs,
           agentHandoff,
+          ...(handoffTiming ? { turnTiming: handoffTiming } : {}),
         };
         const existingIndex = rt.messages.value.findIndex((message) => message.id === messageId);
         if (existingIndex >= 0) {
@@ -1211,8 +1441,24 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           const currentRevision = Number(rt.messages.value[existingIndex]?.agentHandoff?.transitionRevision ?? 0);
           const incomingRevision = Number(card.agentHandoff?.transitionRevision ?? 0);
           if (incomingRevision >= currentRevision) {
-            const preservedTs = rt.messages.value[existingIndex]?.ts;
-            const nextCard = preservedTs ? { ...card, ts: preservedTs } : card;
+            const existingCard = rt.messages.value[existingIndex];
+            const preservedTs = existingCard?.ts;
+            const existingSettled =
+              existingCard?.turnTiming && existingCard.turnTiming.status !== "running"
+                ? existingCard.turnTiming
+                : undefined;
+            const sameAttemptSettled =
+              Boolean(existingSettled) &&
+              (handoffTiming === undefined ||
+                (existingSettled!.startedAt !== undefined &&
+                  handoffTiming.startedAt !== undefined &&
+                  existingSettled!.startedAt === handoffTiming.startedAt));
+            const resolvedTiming = sameAttemptSettled ? existingSettled : handoffTiming;
+            const nextCard: ChatItem = {
+              ...card,
+              ...(preservedTs ? { ts: preservedTs } : {}),
+              ...(resolvedTiming ? { turnTiming: resolvedTiming } : {}),
+            };
             rt.messages.value = rt.messages.value.map((message, index) => index === existingIndex ? nextCard : message);
           }
         } else if (status === "pending") {
@@ -1457,6 +1703,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         ? (Array.isArray(msg.entries) ? msg.entries : [])
         : (msg.entry && typeof msg.entry === "object" ? [msg.entry] : []);
       const activeIds = new Set<string>();
+      const runningClientMessageIds = new Set<string>();
       for (const raw of entries) {
         if (!raw || typeof raw !== "object") continue;
         const record = raw as Record<string, unknown>;
@@ -1464,6 +1711,41 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         if (!clientMessageId) continue;
         const status = String(record.status ?? "queued") as "queued" | "running" | "failed" | "completed";
         const lastError = String(record.lastError ?? "");
+        const entryGeneration = Number(record.laneGeneration);
+        const matchesCurrentGeneration =
+          !(entryGeneration > 0 && Number(rt.laneGeneration) > 0 && entryGeneration !== Number(rt.laneGeneration));
+        if (matchesCurrentGeneration) {
+          const startedAt = finiteTimestamp(record.startedAt ?? record.started_at);
+          const completedAt = finiteTimestamp(record.completedAt ?? record.completed_at);
+          if (status === "running" && startedAt !== undefined) {
+            runningClientMessageIds.add(clientMessageId);
+            applyTurnTimingToMessage(clientMessageId, { startedAt, status: "running" });
+          } else if (status === "completed" && startedAt !== undefined && completedAt !== undefined) {
+            const clampedCompletedAt = Math.max(startedAt, completedAt);
+            applyTurnTimingToMessage(
+              clientMessageId,
+              {
+                startedAt,
+                completedAt: clampedCompletedAt,
+                elapsedMs: clampedCompletedAt - startedAt,
+                status: "completed",
+              },
+              { onlyIfUnsettled: true },
+            );
+          } else if (status === "failed" && startedAt !== undefined && completedAt !== undefined) {
+            const clampedCompletedAt = Math.max(startedAt, completedAt);
+            applyTurnTimingToMessage(
+              clientMessageId,
+              {
+                startedAt,
+                completedAt: clampedCompletedAt,
+                elapsedMs: clampedCompletedAt - startedAt,
+                status: isUserAbortFailure(lastError) ? "stopped" : "failed",
+              },
+              { onlyIfUnsettled: true },
+            );
+          }
+        }
         // A reconnect snapshot describes the old failed attempt, not the
         // explicit retry still waiting in this client's offline outbox.
         if (status === "failed" && Number(record.laneGeneration) === Number(rt.laneGeneration)
@@ -1481,8 +1763,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         if (rt.dismissedPromptIds?.has(clientMessageId)) continue;
         if (rt.consumedPromptIds?.has(clientMessageId)) continue;
         if (rt.cancelledPromptIds?.has(clientMessageId) || rt.retiredPromptIds?.has(clientMessageId)) continue;
-        const entryGeneration = Number(record.laneGeneration);
-        if (entryGeneration > 0 && Number(rt.laneGeneration) > 0 && entryGeneration !== Number(rt.laneGeneration)) {
+        if (!matchesCurrentGeneration) {
           markPromptRetired(rt, clientMessageId);
           continue;
         }
@@ -1544,6 +1825,9 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         }
       }
       if (type === "prompt_queue_snapshot") {
+        if (runningClientMessageIds.size > 0 || !rt.turnInFlight) {
+          clearStaleRunningTurnTimings({ keepIds: runningClientMessageIds, onlyRole: "user" });
+        }
         rt.queuedPrompts.value = rt.queuedPrompts.value.map((prompt) =>
           !activeIds.has(prompt.clientMessageId) &&
           !prompt.serverQueueTracked &&
@@ -1565,6 +1849,15 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     }
 
     if (type === "welcome") {
+      const serverNow = finiteTimestamp((msg as { serverNowMs?: unknown }).serverNowMs);
+      if (serverNow !== undefined) {
+        const offset = serverNow - Date.now();
+        if (rt.serverClockOffsetMs) {
+          rt.serverClockOffsetMs.value = offset;
+        } else {
+          rt.serverClockOffsetMs = { value: offset } as ProjectRuntime["serverClockOffsetMs"];
+        }
+      }
       let nextPath = "";
       let wsState: WorkspaceState | null = null;
       const maybeWorkspace = msg.workspace;
@@ -1584,6 +1877,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           }
           rt.laneStatus.value = { kind: "progress", message: "上一轮仍在执行，正在等待后端结果…" };
         } else {
+          clearStaleRunningTurnTimings();
           if (!rt.resumeReplacePending) {
             rt.inputLocked.value = false;
             if (rt.laneStatus.value?.kind === "progress") {
@@ -1640,6 +1934,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       const prevThreadId = String(rt.activeThreadId.value ?? "").trim();
       const hasStaleLocalContinuity = Boolean(prevThreadId) || rt.messages.value.length > 0;
       if (handshakeReset) {
+        pendingTurnTimingByMessageId.clear();
         resetTurnPatchSummary();
         threadReset(rt, {
           notice: "上下文线程已重置。为避免误导，聊天历史已清空。",
@@ -1706,6 +2001,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     if (type === "thread_reset") {
       terminalFenceActive = false;
       terminalFenceSeq = 0;
+      pendingTurnTimingByMessageId.clear();
       resetTurnPatchSummary();
       rt.awaitingBootstrapHistory = false;
       threadReset(rt, {
@@ -1870,6 +2166,23 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       }
       rt.recentCommands.value = [];
       rt.seenCommandIds.clear();
+      let activeTailUserIndex = -1;
+      if (rt.busy.value || rt.turnInFlight) {
+        for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+          const entry = items[idx] as { role?: unknown; kind?: unknown; text?: unknown };
+          const role = String(entry?.role ?? "");
+          const kind = String(entry?.kind ?? "");
+          const text = normalizeWireText(entry?.text).trim();
+          if (!text) continue;
+          if (role === "ai" || role === "assistant" || (role === "status" && kind === "error")) {
+            break;
+          }
+          if (role === "user" && !isSystemOriginHistoryKind(kind)) {
+            activeTailUserIndex = idx;
+            break;
+          }
+        }
+      }
       const next: ChatItem[] = [];
       for (let idx = 0; idx < items.length; idx++) {
         const entry = items[idx] as { role?: unknown; text?: unknown; kind?: unknown; ts?: unknown };
@@ -1991,9 +2304,23 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         if (role === "user") {
           if (isSystemOriginHistoryKind(kind)) continue;
           const clientMessageId = parseClientMessageIdFromHistoryKind(kind);
+          const allowRunning = idx === activeTailUserIndex;
+          const parsedTiming = parseTurnTimingFromHistoryKind(kind, { allowRunning });
+          const pendingTiming = clientMessageId ? pendingTurnTimingByMessageId.get(clientMessageId) : undefined;
+          const turnTiming =
+            parsedTiming && parsedTiming.status !== "running"
+              ? parsedTiming
+              : pendingTiming ?? parsedTiming;
+          if (clientMessageId && pendingTiming) {
+            pendingTurnTimingByMessageId.delete(clientMessageId);
+          }
           const handoff = agentHandoffFromHistory(kind, historyText, clientMessageId);
           if (handoff) {
-            next.push({ ...handoff, ts: ts ?? undefined });
+            next.push({
+              ...handoff,
+              ts: ts ?? undefined,
+              ...(turnTiming ? { turnTiming } : {}),
+            });
             continue;
           }
           restoredHistoryStatus = null;
@@ -2005,6 +2332,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
             content: historyText,
             ts: ts ?? undefined,
             ...(execution ? { execution } : {}),
+            ...(turnTiming ? { turnTiming } : {}),
           });
         } else if (role === "ai" || role === "assistant") {
           restoredHistoryStatus = null;
@@ -2035,6 +2363,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         rt.laneStatus.value = restoredLaneStatus;
       }
       if (!rt.busy.value && !rt.turnInFlight) {
+        clearStaleRunningTurnTimings();
         rt.inputLocked.value = false;
         if (rt.laneStatus.value?.kind === "progress") {
           rt.laneStatus.value = null;
@@ -2155,13 +2484,31 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         ? existing.some((m) => m.id === clientMessageId)
         : Boolean(lastUser && lastUser.content === text && lastUser.ts === eventTs);
       const historyKind = String(msg.kind ?? "");
+      const parsedTiming = parseTurnTimingFromHistoryKind(historyKind, { allowRunning: true });
+      const pendingTiming = clientMessageId ? pendingTurnTimingByMessageId.get(clientMessageId) : undefined;
+      const resolvedTiming =
+        parsedTiming && parsedTiming.status !== "running"
+          ? parsedTiming
+          : pendingTiming ?? parsedTiming;
       if (promptOriginFromHistoryKind(historyKind) === "agent") {
         const handoff = agentHandoffFromHistory(historyKind, text, clientMessageId);
-        if (handoff && !alreadyHas) pushMessageBeforeLive(handoff, rt);
+        if (handoff && !alreadyHas) {
+          pushMessageBeforeLive(
+            {
+              ...handoff,
+              ts: eventTs,
+              ...(resolvedTiming ? { turnTiming: resolvedTiming } : {}),
+            },
+            rt,
+          );
+          if (clientMessageId && pendingTiming) pendingTurnTimingByMessageId.delete(clientMessageId);
+        } else if (alreadyHas && clientMessageId && resolvedTiming) {
+          applyTurnTimingToMessage(clientMessageId, resolvedTiming);
+        }
         return;
       }
       if (!alreadyHas && text && !isSystemOriginHistoryKind(historyKind)) {
-        const execution = parseExecutionFromHistoryKind(String(msg.kind ?? ""));
+        const execution = parseExecutionFromHistoryKind(historyKind);
         pushMessageBeforeLive({
           id: clientMessageId || randomId("u"),
           role: "user",
@@ -2169,7 +2516,11 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           content: text,
           ts: eventTs,
           ...(execution ? { execution } : {}),
+          ...(resolvedTiming ? { turnTiming: resolvedTiming } : {}),
         }, rt);
+        if (clientMessageId && pendingTiming) pendingTurnTimingByMessageId.delete(clientMessageId);
+      } else if (alreadyHas && clientMessageId && resolvedTiming) {
+        applyTurnTimingToMessage(clientMessageId, resolvedTiming);
       }
       return;
     }
@@ -2182,6 +2533,16 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       rt.busy.value = inFlight;
       rt.turnInFlight = inFlight;
       if (inFlight) {
+        const startedAt = finiteTimestamp((msg as { startedAt?: unknown; started_at?: unknown }).startedAt ?? (msg as { started_at?: unknown }).started_at);
+        const turnClientMessageId = String(
+          (msg as { clientMessageId?: unknown; client_message_id?: unknown }).clientMessageId ??
+          (msg as { client_message_id?: unknown }).client_message_id ??
+          rt.pendingAckClientMessageId ??
+          "",
+        ).trim();
+        if (startedAt !== undefined && turnClientMessageId) {
+          applyTurnTimingToMessage(turnClientMessageId, { startedAt, status: "running" });
+        }
         if (!rt.resumeReplacePending && !rt.awaitingBootstrapHistory) {
           rt.inputLocked.value = false;
         }
@@ -2414,6 +2775,10 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         }
         return;
       }
+      const turnWasInFlight = rt.turnInFlight;
+      const resultClientMessageId = String(
+        msg.clientMessageId ?? msg.client_message_id ?? rt.pendingAckClientMessageId ?? "",
+      ).trim();
       markTurnTerminal(msg as Record<string, unknown>);
       if (msg.ok === true) {
         const completedId = String(msg.clientMessageId ?? msg.client_message_id ?? "").trim();
@@ -2447,6 +2812,20 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           void flushQueuedPrompts(rt);
           return;
         }
+      }
+      const shouldSettleResultTiming =
+        resultKind !== "clear_history" &&
+        resultKind !== "status" &&
+        (resultKind !== "execute" ||
+          finiteTimestamp((msg as { startedAt?: unknown; started_at?: unknown }).startedAt ?? (msg as { started_at?: unknown }).started_at) !== undefined);
+      if (shouldSettleResultTiming) {
+        const resultOutcome =
+          msg.ok === false ? "failed" : (parseTurnOutcome((msg as { outcome?: unknown }).outcome) ?? "completed");
+        settleTurnTimingFromTerminalFrame(msg as Record<string, unknown>, {
+          clientMessageId: resultClientMessageId,
+          status: resultOutcome,
+          allowFallbackRunning: turnWasInFlight,
+        });
       }
       const threadId = String(msg.threadId ?? "").trim();
       const expectedThreadId = String(msg.expectedThreadId ?? "").trim();
@@ -2570,6 +2949,26 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         : userMessage;
 
       rt.laneStatus.value = isNoActiveTurn ? null : { kind: "error", message: errorContent };
+      const runningPromptId = firstWireText(
+        rt.queuedPrompts.value.find((prompt) => prompt.deliveryStatus === "running")?.clientMessageId,
+      ).trim();
+      const failedTurnId = firstWireText(
+        (msg as { clientMessageId?: unknown }).clientMessageId,
+        (msg as { client_message_id?: unknown }).client_message_id,
+        terminalPromptId,
+        runningPromptId,
+      ).trim();
+      if (!isNoActiveTurn) {
+        const errorOutcome =
+          isUserAbort || parseTurnOutcome((msg as { outcome?: unknown }).outcome) === "stopped"
+            ? "stopped"
+            : "failed";
+        settleTurnTimingFromTerminalFrame(msg as Record<string, unknown>, {
+          clientMessageId: failedTurnId,
+          status: errorOutcome,
+          allowFallbackRunning: turnWasInFlight,
+        });
+      }
       // Persist genuine failures on the user turn so the error survives lane
       // status cleanup and page reloads, and so the turn can be retried in
       // place. Intentional user aborts remain lane status only. The record
@@ -2577,15 +2976,6 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       // hint`) so replay and live events converge on one retry target.
       if (!isUserAbort && !isNoActiveTurn) {
         const failureCardContent = errorInfo?.code ? `[${errorInfo.code}] ${userMessage}` : userMessage;
-        const runningPromptId = firstWireText(
-          rt.queuedPrompts.value.find((prompt) => prompt.deliveryStatus === "running")?.clientMessageId,
-        ).trim();
-        const failedTurnId = firstWireText(
-          (msg as { clientMessageId?: unknown }).clientMessageId,
-          (msg as { client_message_id?: unknown }).client_message_id,
-          terminalPromptId,
-          runningPromptId,
-        ).trim();
         // Without an explicit identity only an in-flight turn can own the
         // failure. Attaching to the newest user message otherwise put retry
         // buttons on prompts that had never run.

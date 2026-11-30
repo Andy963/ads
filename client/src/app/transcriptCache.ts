@@ -1,5 +1,6 @@
 import { ref, watch } from "vue";
 
+import { isValidTurnTiming } from "../lib/workDuration";
 import type { ChatItem, ProjectRuntime } from "./controllerTypes";
 
 export type TranscriptViewport = {
@@ -78,6 +79,7 @@ function validMessage(value: unknown): value is ChatItem {
       if (value.execution[field] !== undefined && typeof value.execution[field] !== "string") return false;
     }
   }
+  if (value.turnTiming !== undefined && !isValidTurnTiming(value.turnTiming)) return false;
   if (value.patch !== undefined) {
     const patch = value.patch;
     if (!record(patch) || typeof patch.diff !== "string" || !Array.isArray(patch.files)) return false;
@@ -193,7 +195,14 @@ export function createTranscriptCache() {
     rt.transcriptAuthoritative.value = false;
     const cached = readCachedTranscript(key);
     if (cached) {
-      rt.messages.value = cached.messages.map((message) => message.streaming ? { ...message, streaming: false } : message);
+      rt.messages.value = cached.messages.map((message) => {
+        const dropRunningTiming = message.turnTiming?.status === "running";
+        if (!message.streaming && !dropRunningTiming) return message;
+        const next = { ...message };
+        if (next.streaming) next.streaming = false;
+        if (dropRunningTiming) delete next.turnTiming;
+        return next;
+      });
       rt.transcriptViewport.value = cached.viewport &&
         (!cached.scopeKey || cached.scopeKey === scopeKey) &&
         (!cached.viewport.scopeKey || cached.viewport.scopeKey === scopeKey)

@@ -1309,6 +1309,7 @@ fn build_handoff_lane_turn_with_registry(
         payload,
         history_display_text: Some(display_text),
         created_at: message.created_at,
+        started_at: message.claimed_at,
     }
 }
 
@@ -1350,6 +1351,8 @@ fn agent_message_event_payload(message: &AgentMessageRecord) -> Value {
         "sourceCreatedAt": message.source_created_at,
         "createdAt": message.created_at,
         "updatedAt": message.updated_at,
+        "startedAt": message.claimed_at,
+        "completedAt": message.delivered_at,
     })
 }
 

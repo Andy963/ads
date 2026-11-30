@@ -1105,6 +1105,7 @@ async fn handoff_turns_abort_scheduler_model_collision_and_multiplexed_broadcast
         payload: handoff_payload,
         history_display_text: None,
         created_at: 1_000,
+        started_at: None,
     };
     let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
     let emitted_clone = Arc::clone(&emitted);
@@ -2718,6 +2719,7 @@ for line in sys.stdin:
                 payload: codex_payload,
                 history_display_text: None,
                 created_at: 2_000,
+                started_at: None,
             },
             PromptRunContext::new(Arc::new(move |ev| {
                 codex_events_h.lock().expect("evs").push(ev);
@@ -2770,6 +2772,7 @@ for line in sys.stdin:
                 payload: agy_actions_payload,
                 history_display_text: None,
                 created_at: 3_000,
+                started_at: None,
             },
             PromptRunContext::new(Arc::new(move |ev| {
                 agy_events_h.lock().expect("evs").push(ev);
@@ -2813,6 +2816,7 @@ for line in sys.stdin:
                 payload: forbidden_payload,
                 history_display_text: None,
                 created_at: 4_000,
+                started_at: None,
             },
             PromptRunContext::new(Arc::new(move |ev| {
                 forbidden_events_h.lock().expect("evs").push(ev);
@@ -2866,6 +2870,7 @@ for line in sys.stdin:
                 payload: iso_payload,
                 history_display_text: None,
                 created_at: 5_000,
+                started_at: None,
             },
             PromptRunContext::new(Arc::new(move |ev| {
                 iso_events_h.lock().expect("evs").push(ev);
@@ -4157,4 +4162,93 @@ async fn acopilot_role_profile_supports_runtime_first_selection_and_lane_default
     drop(acopilot_b);
     drop(acopilot_b_logged_out);
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routing_prompt_runner_emits_turn_timing_when_runtime_is_unavailable() {
+    let fixture = build_runtime_fixture();
+    fixture.registry.probe_all().await;
+    let routing = RoutingPromptRunner::new(Arc::clone(&fixture.registry));
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_sink = Arc::clone(&events);
+
+    let now = ads_contract::time::now_unix_millis();
+    let started_at = now - 350;
+    let mut payload = serde_json::Map::new();
+    payload.insert("agentId".to_string(), json!(CODEX_AGENT_ID));
+    payload.insert("text".to_string(), json!("run on missing codex"));
+
+    // Pre-seed a persisted user history entry to verify retry failure metadata is also updated.
+    {
+        let conn = fixture.db.connect().expect("conn");
+        ads_state::HistoryStore::new(ads_state::WEB_ACOPILOT_NAMESPACE, 100, 10_000)
+            .add(
+                &conn,
+                "user-1::proj-777-unavail::acopilot",
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "run on missing codex".to_string(),
+                    ts: started_at - 10_000,
+                    kind: Some(ads_state::build_client_message_history_kind(
+                        "cm-unavail-777",
+                        Some(&ads_state::PromptExecutionMetadata {
+                            agent_id: Some(CODEX_AGENT_ID.to_string()),
+                            turn_started_at: Some(started_at - 5_000),
+                            ..ads_state::PromptExecutionMetadata::default()
+                        }),
+                    )),
+                },
+            )
+            .expect("seed history");
+    }
+
+    let outcome = routing
+        .run_lane_turn(
+            LaneTurn {
+                kind: LaneTurnKind::UserPrompt,
+                key: LaneTurnKey::PromptQueue(777),
+                client_message_id: "cm-unavail-777".to_string(),
+                auth_user_id: "user-1".to_string(),
+                user_id: 1,
+                session_id: "proj-777-unavail".to_string(),
+                chat_session_id: "acopilot".to_string(),
+                history_key: "user-1::proj-777-unavail::acopilot".to_string(),
+                logical_history_key: "user-1::proj-777-unavail::acopilot".to_string(),
+                lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+                lane_generation: 1,
+                workspace_root: "/tmp/ws".to_string(),
+                payload,
+                history_display_text: None,
+                created_at: started_at - 10_000,
+                started_at: Some(started_at),
+            },
+            PromptRunContext::new(Arc::new(move |ev| {
+                events_sink.lock().expect("events").push(ev);
+            })),
+        )
+        .await
+        .expect("routing run_lane_turn");
+    assert!(!outcome.ok);
+
+    let recorded = events.lock().expect("events").clone();
+    let err = recorded
+        .iter()
+        .find(|ev| ev["type"] == json!("error"))
+        .expect("terminal error frame");
+    assert_eq!(err["clientMessageId"], json!("cm-unavail-777"));
+    assert_eq!(err["aborted"], json!(false));
+    assert_eq!(err["outcome"], json!("failed"));
+    assert_eq!(err["startedAt"], json!(started_at));
+    let completed_at = err["completedAt"].as_i64().expect("error completedAt");
+    assert_eq!(err["ts"].as_i64(), Some(completed_at));
+    assert_eq!(err["elapsedMs"].as_i64(), Some(completed_at - started_at));
+
+    let conn = fixture.db.connect().expect("conn");
+    let entries = ads_state::HistoryStore::new(ads_state::WEB_ACOPILOT_NAMESPACE, 100, 10_000)
+        .get(&conn, "user-1::proj-777-unavail::acopilot")
+        .expect("history");
+    let meta = ads_state::parse_prompt_execution_metadata(entries[0].kind.as_deref());
+    assert_eq!(meta.turn_started_at, Some(started_at));
+    assert_eq!(meta.turn_completed_at, Some(completed_at));
+    assert_eq!(meta.turn_outcome.as_deref(), Some("failed"));
 }

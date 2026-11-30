@@ -27,12 +27,13 @@ use ads_runtime::{
     PromptQueueRunner, PromptRunContext,
 };
 use ads_state::{
-    CONVERSATION_SERVICE, REASONING_EFFORTS, ROLE_ACOPILOT, ROLE_REVIEWER, SaveRoleProfile,
-    StateDb, StateError,
-    StateResult, UpstreamCredentialStore, UpstreamCredentials, WEB_ACTIONS_NAMESPACE,
-    get_default_role_profile, get_model_config, get_model_config_by_agent_model_id,
-    get_role_profile_by_id, initialize_model_services, list_service_models,
-    resolve_conversation_model, save_role_profile_with_agent,
+    CONVERSATION_SERVICE, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+    DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryStore, PromptExecutionMetadata, REASONING_EFFORTS,
+    ROLE_ACOPILOT, ROLE_REVIEWER, SaveRoleProfile, StateDb, StateError, StateResult,
+    UpstreamCredentialStore, UpstreamCredentials, WEB_ACTIONS_NAMESPACE, get_default_role_profile,
+    get_model_config, get_model_config_by_agent_model_id, get_role_profile_by_id,
+    initialize_model_services, list_service_models, resolve_conversation_model,
+    save_role_profile_with_agent,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -2704,17 +2705,49 @@ impl PromptQueueRunner for RoutingPromptRunner {
                 Err(message) => {
                     let is_auth = message.to_ascii_lowercase().contains("sign in")
                         || message.to_ascii_lowercase().contains("auth");
+                    let now = now_unix_millis();
+                    let started_at = entry
+                        .started_at
+                        .filter(|value| *value > 0)
+                        .unwrap_or(now);
+                    let completed_at = now.max(started_at);
+                    let elapsed_ms = completed_at.saturating_sub(started_at);
+                    if entry.payload.get("skipHistoryPersist") != Some(&Value::Bool(true))
+                        && let Ok(connection) = self.registry.db.connect()
+                    {
+                        let _ = HistoryStore::new(
+                            &entry.lane_namespace,
+                            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+                            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+                        )
+                        .update_prompt_execution_metadata(
+                            &connection,
+                            &entry.history_key,
+                            &entry.client_message_id,
+                            &PromptExecutionMetadata {
+                                turn_started_at: Some(started_at),
+                                turn_completed_at: Some(completed_at),
+                                turn_outcome: Some("failed".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            },
+                        );
+                    }
                     context.emit(json!({
                         "type": "error",
                         "clientMessageId": entry.client_message_id,
                         "message": message,
                         "authRequired": is_auth,
+                        "aborted": false,
+                        "outcome": "failed",
+                        "startedAt": started_at,
+                        "completedAt": completed_at,
+                        "elapsedMs": elapsed_ms,
                         "errorInfo": {
                             "code": if is_auth { "acp_auth_required" } else { "runtime_unavailable" },
                             "retryable": false,
                             "needsReset": false,
                         },
-                        "ts": now_unix_millis(),
+                        "ts": completed_at,
                     }));
                     return Ok(PromptQueueRunOutcome::failure(message));
                 }

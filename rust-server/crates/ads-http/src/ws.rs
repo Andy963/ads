@@ -2022,7 +2022,7 @@ pub(crate) fn emit_lane_turn_event_with(
         .to_string();
     if matches!(
         event_type.as_str(),
-        "delta" | "assistant_item" | "result" | "error"
+        "in_flight" | "delta" | "assistant_item" | "result" | "error"
     ) {
         let turn_client_message_id = turn.client_message_id.trim();
         if !turn_client_message_id.is_empty()
@@ -2450,6 +2450,10 @@ fn build_welcome(
     }
     frame.insert("activeAgentId".to_string(), json!(active_agent_id));
     frame.insert("contextMode".to_string(), json!("fresh"));
+    frame.insert(
+        "serverNowMs".to_string(),
+        json!(ads_contract::time::now_unix_millis()),
+    );
     Value::Object(frame)
 }
 
@@ -6783,6 +6787,7 @@ mod tests {
             payload: Map::new(),
             history_display_text: None,
             created_at: 1_000,
+            started_at: None,
         };
 
         emit_lane_turn_event_with(

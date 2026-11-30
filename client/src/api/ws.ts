@@ -31,6 +31,7 @@ type WsMessage =
       bootstrapHistory?: boolean;
       historyMode?: "resume" | "snapshot";
       completedClientMessageIds?: string[];
+      serverNowMs?: number;
     }
   | { type: "ack"; client_message_id?: string; duplicate?: boolean }
   | {
@@ -38,10 +39,31 @@ type WsMessage =
       items: Array<{ role: string; text: string; ts: number; kind?: string }>;
       laneGeneration?: number;
     }
-  | { type: "in_flight"; inFlight?: boolean }
+  | { type: "in_flight"; inFlight?: boolean; clientMessageId?: string; startedAt?: number }
   | { type: "delta"; delta?: string; source?: "chat" | "step" }
-  | { type: "result"; ok: boolean; output: string; kind?: string }
-  | { type: "error"; message?: string }
+  | {
+      type: "result";
+      ok: boolean;
+      output: string;
+      kind?: string;
+      clientMessageId?: string;
+      startedAt?: number;
+      completedAt?: number;
+      elapsedMs?: number;
+      outcome?: string;
+      ts?: number;
+    }
+  | {
+      type: "error";
+      message?: string;
+      clientMessageId?: string;
+      aborted?: boolean;
+      startedAt?: number;
+      completedAt?: number;
+      elapsedMs?: number;
+      outcome?: string;
+      ts?: number;
+    }
   | {
       type: "session_reset";
       source?: string;

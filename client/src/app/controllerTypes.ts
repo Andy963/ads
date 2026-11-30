@@ -1,6 +1,7 @@
 import type { Ref } from "vue";
 
 import type { createLiveActivityWindow } from "../lib/live_activity";
+import type { TurnTiming } from "../lib/workDuration";
 import type { TranscriptViewport } from "./transcriptCache";
 
 export type WorkspaceState = { path?: string; modified?: string[]; branch?: string };
@@ -156,6 +157,7 @@ export type ChatItem = {
   ts?: number;
   streaming?: boolean;
   execution?: ChatExecutionContext;
+  turnTiming?: TurnTiming;
   agentHandoff?: {
     messageId: string;
     status: "pending" | "running" | "delivered" | "failed" | "superseded" | "unknown";
@@ -203,6 +205,8 @@ export type ProjectRuntime = {
   connected: Ref<boolean>;
   /** Terminal WebSocket/bootstrap error only; operational failures remain in wsError. */
   connectionError: Ref<string | null>;
+  /** Server clock minus local clock in ms (derived from welcome.serverNowMs). */
+  serverClockOffsetMs?: Ref<number>;
   /** Invalidates the derived connection phase for non-reactive runtime fields. */
   connectionPhaseRevision: Ref<number>;
   needsChatSync: boolean;

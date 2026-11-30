@@ -40,6 +40,10 @@ const zhCN = {
   "webPush.disable": "关闭此设备的通知",
   "webPush.enabled": "此设备已启用通知。",
   "webPush.notEnabled": "此浏览器没有有效的通知订阅。点击“启用通知”即可重新订阅。",
+  "turnDuration.working": "已运行 {duration}",
+  "turnDuration.worked": "工作了 {duration}",
+  "turnDuration.stopped": "已停止（用时 {duration}）",
+  "turnDuration.failed": "失败（用时 {duration}）",
 } as const;
 
 export default zhCN;
