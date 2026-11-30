@@ -2070,8 +2070,10 @@ impl RuntimeRegistry {
             .await
             .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
         let agent_id = agy_agent_id(account_id);
+        let new_generation = self.alloc_generation();
         let mut entries = self.agy_entries.write().expect("agy entries write lock");
         if let Some(entry) = entries.get_mut(&agent_id) {
+            entry.generation = new_generation;
             entry.usage_quota = None;
         }
         Ok(())
@@ -2089,8 +2091,12 @@ impl RuntimeRegistry {
         if candidate.eq_ignore_ascii_case(AGY_DEFAULT_AGENT_ID) {
             return Ok(AGY_DEFAULT_ACCOUNT_ID.to_string());
         }
-        if candidate.len() >= 4 && candidate[..4].eq_ignore_ascii_case("agy:") {
-            return normalize_target_account_id(&candidate[4..]);
+        if let Some(rest) = candidate
+            .get(..4)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("agy:"))
+            .and_then(|_| candidate.get(4..))
+        {
+            return normalize_target_account_id(rest);
         }
         Ok(AGY_DEFAULT_ACCOUNT_ID.to_string())
     }

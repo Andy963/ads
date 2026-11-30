@@ -4348,6 +4348,15 @@ if "-p" in args and "/usage" in args:
     if os.path.exists(MODE_PATH):
         with open(MODE_PATH) as fh:
             mode = fh.read().strip() or "ok"
+    if mode.startswith("gate:"):
+        _, started_path, release_path = mode.split(":", 2)
+        with open(started_path, "w") as fh:
+            fh.write("started\n")
+        import time
+        deadline = time.time() + 15.0
+        while not os.path.exists(release_path) and time.time() < deadline:
+            time.sleep(0.02)
+        mode = "ok"
     if mode == "auth_required":
         print("Authentication required. Please visit the URL to log in:", flush=True)
         print("Waiting for authentication (timeout 60s)...", flush=True)
@@ -4830,7 +4839,30 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
         "delete must delete cached quota row from kv_state"
     );
 
-    // 8. When host-default CLI reports unauthenticated, query fails with 503 and clears stale cache.
+    // 8. Non-ASCII multi-byte activeAgentId must not panic on UTF-8 char boundaries and falls back cleanly.
+    let (status, utf8_fallback) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/usage",
+        &cookie,
+        Some(json!({ "activeAgentId": "你好" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(utf8_fallback["id"], json!("default"));
+
+    let (status, emoji_fallback) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/usage",
+        &cookie,
+        Some(json!({ "activeAgentId": "a🔥" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(emoji_fallback["id"], json!("default"));
+
+    // 9. When host-default CLI reports unauthenticated, query fails with 503 and clears stale cache.
     fs::write(&usage_mode, "auth_required").expect("set auth_required mode");
     let (status, unauth_err) = authed_request(
         &restarted_app,
@@ -4851,6 +4883,93 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
         count_quota_rows("default"),
         0,
         "unauthenticated host CLI must clear stale cached quota"
+    );
+
+    // 10. In-flight host-default /usage query across complete_agy_account_login must return 409 Conflict
+    // and never resurrect stale pre-login quota in kv_state or memory.
+    let started_gate = dir.path().join("usage-gate-started.txt");
+    let release_gate = dir.path().join("usage-gate-release.txt");
+    let (status, _) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    fs::write(
+        &usage_mode,
+        format!("gate:{}:{}", started_gate.display(), release_gate.display()),
+    )
+    .expect("set gate mode");
+
+    let app_for_inflight = restarted_app.clone();
+    let cookie_for_inflight = cookie.clone();
+    let inflight = tokio::spawn(async move {
+        authed_request(
+            &app_for_inflight,
+            "POST",
+            "/api/runtimes/agy/usage",
+            &cookie_for_inflight,
+            Some(json!({ "activeAgentId": "agy" })),
+        )
+        .await
+    });
+
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !started_gate.exists() && std::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        started_gate.exists(),
+        "in-flight /usage CLI subprocess should have started"
+    );
+
+    // Re-authenticate host-default while /usage is still running.
+    let (status, completed_login) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(completed_login.get("usageQuota").is_none());
+
+    // Release the stale in-flight CLI and verify it is rejected with 409 Conflict without persisting.
+    fs::write(&release_gate, "go\n").expect("release gate");
+    let (inflight_status, _) = inflight.await.expect("join inflight usage");
+    assert_eq!(
+        inflight_status,
+        StatusCode::CONFLICT,
+        "stale in-flight /usage query across re-auth must fail with 409 Conflict"
+    );
+    assert_eq!(
+        count_quota_rows("default"),
+        0,
+        "stale in-flight /usage query must not resurrect kv_state quota after re-auth"
+    );
+    let (status, post_reauth_accounts) = authed_request(
+        &restarted_app,
+        "GET",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let post_reauth_default = post_reauth_accounts
+        .as_array()
+        .expect("accounts array")
+        .iter()
+        .find(|entry| entry["id"] == json!("default"))
+        .expect("default account");
+    assert!(
+        post_reauth_default.get("usageQuota").is_none(),
+        "stale in-flight /usage query must not overwrite in-memory usageQuota after re-auth"
     );
 
     registry.shutdown_all().await;

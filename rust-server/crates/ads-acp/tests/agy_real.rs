@@ -1852,6 +1852,16 @@ fn parse_agy_usage_quota_json_keeps_only_5h_and_weekly_and_discards_tokens() {
     .expect_err("error status must fail");
     assert!(matches!(err_status, AgyUsageQuotaError::Failed(_)));
 
+    let multiline_auth_err = parse_agy_usage_quota_json(
+        r#"{"status":"ERROR","error":"Usage lookup aborted\nAuthentication required for this account"}"#,
+        1,
+    )
+    .expect_err("multiline auth error status must classify as AuthenticationRequired");
+    assert!(matches!(
+        multiline_auth_err,
+        AgyUsageQuotaError::AuthenticationRequired(_)
+    ));
+
     let wrong_cmd = parse_agy_usage_quota_json(
         r#"{"status":"SUCCESS","command":{"name":"models","data":{"groups":[]}}}"#,
         1,

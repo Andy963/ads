@@ -2581,20 +2581,14 @@ pub fn parse_agy_usage_quota_json(
         .filter(|value| !value.is_empty())
         && !status.eq_ignore_ascii_case("SUCCESS")
     {
-        let detail = envelope
-            .error
-            .as_deref()
-            .or(envelope.response.as_deref())
-            .and_then(sanitize_usage_error_detail);
-        if detail
-            .as_deref()
-            .is_some_and(looks_like_usage_auth_error_text)
-        {
+        let raw_detail = envelope.error.as_deref().or(envelope.response.as_deref());
+        if raw_detail.is_some_and(looks_like_usage_auth_error_text) {
             return Err(AgyUsageQuotaError::AuthenticationRequired(
                 "Host-default Antigravity CLI is not signed in. Sign in with `agy` on the host before querying quota."
                     .to_string(),
             ));
         }
+        let detail = raw_detail.and_then(sanitize_usage_error_detail);
         let message = match detail {
             Some(detail) => format!("Antigravity /usage failed ({status}): {detail}"),
             None => format!("Antigravity /usage returned non-success status '{status}'."),
@@ -2803,7 +2797,11 @@ pub async fn query_agy_usage_quota(
     let mut group_guard = ProcessGroupGuard { pid: child.id() };
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let timeout = config.probe_timeout;
+    let timeout = if config.probe_timeout.is_zero() {
+        resolve_acp_probe_timeout()
+    } else {
+        config.probe_timeout
+    };
 
     let run_result = tokio::time::timeout(timeout, async {
         let mut stdout_buf = Vec::new();
@@ -2835,7 +2833,7 @@ pub async fn query_agy_usage_quota(
                             if take < n {
                                 truncated = true;
                             }
-                            if contains_usage_auth_prompt(&stdout_buf, true) {
+                            if take > 0 && contains_usage_auth_prompt(&stdout_buf, true) {
                                 return Ok((UsageReadOutcome::AuthPromptDetected, None));
                             }
                         }
@@ -2861,7 +2859,7 @@ pub async fn query_agy_usage_quota(
                             if take < n {
                                 truncated = true;
                             }
-                            if contains_usage_auth_prompt(&stderr_buf, false) {
+                            if take > 0 && contains_usage_auth_prompt(&stderr_buf, false) {
                                 return Ok((UsageReadOutcome::AuthPromptDetected, None));
                             }
                         }
