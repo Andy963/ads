@@ -168,17 +168,6 @@ async fn oversized_json_bodies_match_the_typescript_route_responses() {
 
     let (status, response) = send(
         &app.router,
-        "PUT",
-        "/api/role-profiles/worker",
-        &cookie,
-        body.clone(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(response, json!({"error": "Invalid JSON body"}));
-
-    let (status, response) = send(
-        &app.router,
         "POST",
         "/api/models/upstream/discover",
         &cookie,
@@ -223,17 +212,6 @@ async fn malformed_json_matches_the_route_error_contract() {
     let (status, response) = send(&app.router, "POST", "/api/projects", &cookie, "{").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(response, json!({"error": "Internal Server Error"}));
-
-    let (status, response) = send(
-        &app.router,
-        "PUT",
-        "/api/role-profiles/worker",
-        &cookie,
-        "{",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(response, json!({"error": "Invalid JSON body"}));
 
     let (status, response) = send(
         &app.router,
@@ -288,7 +266,6 @@ async fn authentication_precedes_json_body_validation() {
         ("POST", "/api/projects"),
         ("POST", "/api/model-configs"),
         ("POST", "/api/model-providers"),
-        ("PUT", "/api/role-profiles/worker"),
         ("POST", "/api/models/upstream/discover"),
         ("PUT", "/api/model-services/conversation"),
     ] {

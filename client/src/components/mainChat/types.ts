@@ -1,14 +1,15 @@
-import type { ChatPatch, ChatPlan } from "../../app/controllerTypes";
+import type { ChatPatch, ChatPlan, SubagentCardData } from "../../app/controllerTypes";
 import type { TurnTiming } from "../../lib/workDuration";
 
 export type ChatMessage = {
   id: string;
   role: "user" | "assistant" | "system";
-  kind: "text" | "command" | "execute" | "patch" | "error" | "plan" | "thought" | "divider" | "agent_handoff";
+  kind: "text" | "command" | "execute" | "patch" | "error" | "plan" | "thought" | "divider" | "agent_handoff" | "subagent";
   content: string;
   fullContent?: string;
   patch?: ChatPatch;
   plan?: ChatPlan;
+  subagent?: SubagentCardData;
   command?: string;
   hiddenLineCount?: number;
   commandsTotal?: number;

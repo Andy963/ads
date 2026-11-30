@@ -5,7 +5,7 @@ import MainChatPendingImageViewer from "./MainChatPendingImageViewer.vue";
 import MainChatModelSelectors from "./MainChatModelSelectors.vue";
 import type { ModelConfig } from "../api/types";
 import { resolveComposerImagePreview } from "./mainChat/attachmentPreview";
-import type { IncomingImage, PendingAgentHandoff, QueuedPrompt } from "./mainChat/types";
+import type { IncomingImage, QueuedPrompt } from "./mainChat/types";
 import { useMainChatComposer } from "./mainChat/useComposer";
 import { useComposerActionMenu } from "./mainChat/useComposerActionMenu";
 import { createTapActivation } from "../lib/tapActivation";
@@ -33,7 +33,6 @@ const props = withDefaults(defineProps<{
   draft?: string;
   latestPromptKey?: string;
   queuedPrompts: QueuedPrompt[];
-  pendingAgentHandoffs?: PendingAgentHandoff[];
   pendingImages: IncomingImage[];
   connected: boolean;
   busy: boolean;
@@ -58,7 +57,7 @@ const props = withDefaults(defineProps<{
   connectionPhase?: "connecting" | "syncing" | "reconnecting" | "error" | null;
   connectionPhaseMessage?: string | null;
   operationalError?: string | null;
-}>(), { voiceInputActive: true, pendingAgentHandoffs: () => [] });
+}>(), { voiceInputActive: true });
 
 const emit = defineEmits<{
   (e: "update:draft", value: string): void;
@@ -76,24 +75,6 @@ const emit = defineEmits<{
 
 const canInterrupt = computed(() => props.busy && props.connected);
 const visibleQueuedPrompts = computed(() => props.queuedPrompts.filter((prompt) => prompt.origin !== "system"));
-const visiblePendingAgentHandoffs = computed(() =>
-  (props.pendingAgentHandoffs ?? []).filter((handoff) => handoff.status === "pending"),
-);
-
-function pendingHandoffTarget(handoff: PendingAgentHandoff): string {
-  const issue = handoff.issueId ? `Issue #${handoff.issueId}` : "当前 Issue";
-  const pr = handoff.prNumber ? ` · PR #${handoff.prNumber}` : "";
-  return `${issue}${pr}`;
-}
-
-function pendingHandoffIssueUrl(handoff: PendingAgentHandoff): string {
-  const value = String(handoff.issueUrl ?? "").trim();
-  return value.startsWith("https://github.com/") ? value : "";
-}
-
-function pendingHandoffShortSha(value: string | undefined): string {
-  return String(value ?? "").trim().slice(0, 12);
-}
 
 const normalizedConnectionStatusKind = computed(() => props.connectionStatusKind ?? "info");
 const latestPrompt = ref("");
@@ -539,40 +520,6 @@ onBeforeUnmount(() => {
     >
       <span class="laneStatusDot" aria-hidden="true" />
       <span class="laneStatusText">{{ operationalError }}</span>
-    </div>
-
-    <div
-      v-if="visiblePendingAgentHandoffs.length"
-      class="pendingHandoffs"
-      aria-label="待执行交付"
-      data-testid="pending-agent-handoff-inbox"
-    >
-      <div
-        v-for="handoff in visiblePendingAgentHandoffs"
-        :key="handoff.messageId"
-        class="pendingHandoffItem"
-        :data-message-id="handoff.messageId"
-        data-testid="pending-agent-handoff-item"
-      >
-        <div class="pendingHandoffHeader">
-          <span class="pendingHandoffRoute">Reviewer <span aria-hidden="true">→</span> Acopilot</span>
-          <span class="pendingHandoffStatus">等待执行</span>
-        </div>
-        <div class="pendingHandoffMetaRow">
-          <a
-            v-if="pendingHandoffIssueUrl(handoff)"
-            class="pendingHandoffTarget"
-            :href="pendingHandoffIssueUrl(handoff)"
-            target="_blank"
-            rel="noopener noreferrer"
-          >{{ pendingHandoffTarget(handoff) }}</a>
-          <span v-else class="pendingHandoffTarget">{{ pendingHandoffTarget(handoff) }}</span>
-          <span v-if="handoff.headSha" class="pendingHandoffSha">
-            head {{ pendingHandoffShortSha(handoff.headSha) }}
-          </span>
-        </div>
-        <div v-if="handoff.content" class="pendingHandoffSummary">{{ handoff.content }}</div>
-      </div>
     </div>
 
     <div v-if="visibleQueuedPrompts.length" class="queue" aria-label="排队消息">

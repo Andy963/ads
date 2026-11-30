@@ -11,7 +11,6 @@ mod middleware;
 mod model;
 mod responses;
 mod retry;
-mod reviewer;
 mod runner;
 mod schedule_compiler;
 mod tools;
@@ -56,23 +55,9 @@ pub use retry::{
     is_transient_upstream_payload, max_attempts, resolve_transient_model_retry_count,
     resolve_transient_retry_delay_ms,
 };
-pub use reviewer::{
-    DEFAULT_REVIEWER_SYSTEM_PROMPT, DetachedReviewOptions, EnsembleReviewer, FnReviewModel,
-    IssueVerdictCommentInput, IssueVerdictStatus, ReviewAdr, ReviewContextOmission, ReviewDefect,
-    ReviewDiffRange, ReviewIssue, ReviewModel, ReviewPayload, ReviewRelatedContext, ReviewSeverity,
-    ReviewTestReport, ReviewVerdict, ReviewVerdictStatus, ReviewerComplete, ReviewerError,
-    ReviewerInspectionOptions, ReviewerInspectionTools, build_issue_verdict_comment,
-    build_review_prompt, build_review_verdict_narration_prompt, filter_diff,
-    find_review_protocol_start, find_review_protocol_stream_boundary,
-    format_review_verdict_details, format_review_verdict_presentation, format_review_verdict_text,
-    normalize_review_verdict_narration, parse_issue_verdict_comment, parse_review_verdict,
-    parse_review_verdict_text, present_review_verdict_text, reviewer_tools, run_detached_review,
-    run_ensemble_reviews, run_reviewer_inspection, should_exclude_file_from_diff,
-};
 pub use runner::{NativePromptRunOutcome, NativePromptRunner, NativePromptRunnerOptions};
 pub use schedule_compiler::{NativeScheduleCompiler, NativeScheduleCompilerOptions};
-pub use tools::command_has_executable;
-pub use tools::{ActionTools, ActionToolsFactory, find_security_violation};
+pub use tools::{command_has_executable, find_security_violation};
 pub use types::{
     NativeChatMessage, NativeCompletion, NativeCompletionRequest, NativeContentPart,
     NativeImageUrl, NativeMessageContent, NativeRequestOptions, NativeTextDelta, NativeToolCall,

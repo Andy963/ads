@@ -88,4 +88,5 @@
 - 0077 - [ADR 0077: Activity-Aware Liveness Watchdogs and Resilient Transport Timeouts Across Native and ACP Runtimes](0077-activity-aware-liveness-and-resilient-timeouts.md)
 - 0078 - [ADR 0078: Host-Owned `review_action` Agent Handoff for ACP Runtimes and User-Initiated Actions Turns](0078-host-owned-review-action-handoff-for-acp.md)
 - 0079 - [ADR 0079: Harden Web Authentication Boundary and Require Non-Empty Session Pepper](0079-harden-web-auth-boundary-and-require-session-pepper.md)
+- 0080 - [ADR 0080: Single-Lane Workspace with Inline Read-Only Reviewer Subagent and 2-Level Collapsible Cards](0080-single-lane-workspace-with-inline-reviewer-subagent.md)
 <!-- ADS:ADR_INDEX_END -->

@@ -370,6 +370,11 @@ pub enum AcpStreamEvent {
     },
 }
 
+struct SubagentTrackState {
+    started_at: i64,
+    revision: i64,
+}
+
 /// Stateful per-turn bridge translating ACP `session/update` notifications into
 /// ordered `AcpStreamEvent`s and ADS `PromptRunContext` frames.
 pub struct AcpEventBridge {
@@ -381,6 +386,7 @@ pub struct AcpEventBridge {
     response_text: String,
     thought_text: String,
     tool_calls: HashMap<String, ToolCallInfo>,
+    subagents: HashMap<String, SubagentTrackState>,
     usage: Option<UsageUpdateInfo>,
     events: Vec<AcpStreamEvent>,
 }
@@ -396,6 +402,7 @@ impl AcpEventBridge {
             response_text: String::new(),
             thought_text: String::new(),
             tool_calls: HashMap::new(),
+            subagents: HashMap::new(),
             usage: None,
             events: Vec::new(),
         }
@@ -644,7 +651,13 @@ impl AcpEventBridge {
         entry.clone()
     }
 
-    fn emit_tool_call_frame(&self, tool_call: &ToolCallInfo, ts: i64) {
+    fn emit_tool_call_frame(&mut self, tool_call: &ToolCallInfo, ts: i64) {
+        if self.subagents.contains_key(&tool_call.tool_call_id)
+            || is_subagent_tool_call(tool_call)
+        {
+            self.emit_subagent_frame(tool_call, ts);
+            return;
+        }
         let command_label = tool_call
             .title
             .as_deref()
@@ -694,9 +707,315 @@ impl AcpEventBridge {
         }));
     }
 
+    fn emit_subagent_frame(&mut self, tool_call: &ToolCallInfo, ts: i64) {
+        let state = self
+            .subagents
+            .entry(tool_call.tool_call_id.clone())
+            .or_insert_with(|| SubagentTrackState {
+                started_at: ts,
+                revision: 0,
+            });
+        state.revision += 1;
+        let started_at = state.started_at;
+        let revision = state.revision;
+
+        let input_obj = tool_call.raw_input.as_ref().and_then(Value::as_object);
+        let role = input_obj
+            .and_then(|obj| {
+                first_non_empty_str(
+                    obj,
+                    &["role", "Role", "subagent_type", "typeName", "TypeName", "agent_type"],
+                )
+            })
+            .unwrap_or("subagent")
+            .to_string();
+        let prompt = input_obj
+            .and_then(|obj| first_non_empty_str(obj, &["prompt", "Prompt", "task", "instruction"]))
+            .map(str::to_string);
+        let title = input_obj
+            .and_then(|obj| first_non_empty_str(obj, &["title", "description", "Role"]))
+            .map(str::to_string)
+            .or_else(|| {
+                tool_call
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "Subagent".to_string());
+
+        let status = normalize_acp_subagent_status(tool_call.status.as_deref());
+        let is_terminal = status != "running";
+
+        let output = extract_subagent_output(tool_call);
+        let summary = tool_call
+            .raw_output
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|obj| first_non_empty_str(obj, &["summary"]))
+            .map(str::to_string)
+            .or_else(|| {
+                output
+                    .as_deref()
+                    .and_then(|text| text.lines().map(str::trim).find(|l| !l.is_empty()))
+                    .map(|line| truncate_bridge_chars(line, 200))
+            });
+        let steps = extract_subagent_steps(tool_call);
+
+        let mut subagent = Map::new();
+        subagent.insert("id".to_string(), json!(tool_call.tool_call_id));
+        subagent.insert("role".to_string(), json!(role));
+        subagent.insert("title".to_string(), json!(title));
+        subagent.insert("status".to_string(), json!(status));
+        if let Some(prompt) = prompt {
+            subagent.insert("prompt".to_string(), json!(prompt));
+        }
+        subagent.insert("startedAt".to_string(), json!(started_at));
+        if is_terminal {
+            let completed_at = ts.max(started_at);
+            subagent.insert("completedAt".to_string(), json!(completed_at));
+            subagent.insert(
+                "elapsedMs".to_string(),
+                json!(completed_at.saturating_sub(started_at)),
+            );
+        }
+        if let Some(model) = input_obj
+            .and_then(|obj| first_non_empty_str(obj, &["model", "Model"]))
+        {
+            subagent.insert("modelId".to_string(), json!(model));
+        }
+        if let Some(summary) = summary {
+            subagent.insert("summary".to_string(), json!(summary));
+        }
+        if let Some(output) = output {
+            subagent.insert("output".to_string(), json!(output));
+        }
+        subagent.insert("steps".to_string(), json!(steps));
+
+        self.emit_ads(json!({
+            "type": "subagent",
+            "clientMessageId": self.client_message_id,
+            "eventId": format!("subagent:{}", tool_call.tool_call_id),
+            "revision": revision,
+            "ts": ts,
+            "subagent": Value::Object(subagent),
+        }));
+    }
+
     fn emit_ads(&self, payload: Value) {
         if let Some(context) = self.context.as_ref() {
             context.emit(payload);
         }
+    }
+}
+
+fn is_subagent_tool_call(tool_call: &ToolCallInfo) -> bool {
+    let matches_name = |raw: &str| {
+        let lower = raw.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "subagent"
+                | "agent"
+                | "delegate"
+                | "delegate_task"
+                | "invoke_subagent"
+                | "spawn_agent"
+                | "run_subagent"
+        ) || lower.starts_with("subagent:")
+            || lower.starts_with("subagent ")
+            || lower.starts_with("invoke_subagent")
+            || lower.starts_with("spawn_agent")
+            || lower.starts_with("delegate_task")
+    };
+    if tool_call.kind.as_deref().is_some_and(matches_name) {
+        return true;
+    }
+    if tool_call.title.as_deref().is_some_and(matches_name) {
+        return true;
+    }
+    if let Some(name) = tool_call
+        .extra
+        .get("toolName")
+        .or_else(|| tool_call.extra.get("name"))
+        .or_else(|| tool_call.extra.get("tool"))
+        .and_then(Value::as_str)
+        && matches_name(name)
+    {
+        return true;
+    }
+    if let Some(input) = tool_call.raw_input.as_ref().and_then(Value::as_object) {
+        let has_prompt =
+            first_non_empty_str(input, &["prompt", "Prompt", "task", "instruction"]).is_some();
+        let has_agent_role = first_non_empty_str(
+            input,
+            &["role", "Role", "subagent_type", "typeName", "TypeName", "agent_type"],
+        )
+        .is_some();
+        if has_prompt && has_agent_role {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_acp_subagent_status(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim).unwrap_or("in_progress").to_ascii_lowercase().as_str() {
+        "completed" | "done" | "ok" | "succeeded" | "success" => "completed",
+        "failed" | "error" => "failed",
+        "cancelled" | "canceled" => "cancelled",
+        _ => "running",
+    }
+}
+
+fn first_non_empty_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|key| obj.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+}
+
+fn extract_subagent_output(tool_call: &ToolCallInfo) -> Option<String> {
+    let mut parts = Vec::new();
+    for block in &tool_call.content {
+        let text = match block {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(obj) => obj
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    obj.get("content")
+                        .and_then(Value::as_object)
+                        .and_then(|inner| inner.get("text"))
+                        .and_then(Value::as_str)
+                })
+                .or_else(|| obj.get("content").and_then(Value::as_str)),
+            _ => None,
+        };
+        if let Some(trimmed) = text.map(str::trim).filter(|v| !v.is_empty()) {
+            parts.push(trimmed.to_string());
+        }
+    }
+    if !parts.is_empty() {
+        return Some(parts.join("\n\n"));
+    }
+    match tool_call.raw_output.as_ref()? {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Object(obj) => first_non_empty_str(
+            obj,
+            &["output", "result", "text", "content", "summary", "error", "message"],
+        )
+        .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn extract_subagent_steps(tool_call: &ToolCallInfo) -> Vec<Value> {
+    let steps = tool_call
+        .raw_output
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("steps"))
+        .or_else(|| tool_call.extra.get("steps"))
+        .and_then(Value::as_array);
+    steps.cloned().unwrap_or_default()
+}
+
+fn truncate_bridge_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridges_acp_subagent_tool_calls_to_coalesced_subagent_events() {
+        let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        let ctx = PromptRunContext::new(Arc::new(move |payload| {
+            sink.lock().expect("emitted").push(payload);
+        }));
+        let mut bridge = AcpEventBridge::new("msg-1", Some(ctx));
+
+        bridge.handle_update(SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "sub-1".to_string(),
+            title: Some("invoke_subagent".to_string()),
+            kind: Some("subagent".to_string()),
+            status: Some("in_progress".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: Some(json!({
+                "role": "research",
+                "title": "Inspect auth middleware",
+                "prompt": "Find all cookie auth entry points"
+            })),
+            raw_output: None,
+            extra: Map::new(),
+        }));
+
+        bridge.handle_update(SessionUpdate::ToolCallUpdate(ToolCallInfo {
+            tool_call_id: "sub-1".to_string(),
+            title: None,
+            kind: None,
+            status: Some("completed".to_string()),
+            content: vec![json!({
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "Checked all 4 routes; cookies are verified."
+                }
+            })],
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: Map::new(),
+        }));
+
+        // Regular non-subagent tool call still emits type="command"
+        bridge.handle_update(SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "cmd-1".to_string(),
+            title: Some("cargo test".to_string()),
+            kind: Some("execute".to_string()),
+            status: Some("completed".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: Map::new(),
+        }));
+
+        let frames = emitted.lock().expect("emitted").clone();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["type"], "subagent");
+        assert_eq!(frames[0]["eventId"], "subagent:sub-1");
+        assert_eq!(frames[0]["revision"], 1);
+        assert_eq!(frames[0]["subagent"]["status"], "running");
+        assert_eq!(frames[0]["subagent"]["role"], "research");
+        assert_eq!(frames[0]["subagent"]["title"], "Inspect auth middleware");
+        assert_eq!(frames[0]["subagent"]["prompt"], "Find all cookie auth entry points");
+
+        assert_eq!(frames[1]["type"], "subagent");
+        assert_eq!(frames[1]["eventId"], "subagent:sub-1");
+        assert_eq!(frames[1]["revision"], 2);
+        assert_eq!(frames[1]["subagent"]["status"], "completed");
+        assert_eq!(
+            frames[1]["subagent"]["output"],
+            "Checked all 4 routes; cookies are verified."
+        );
+        assert!(frames[1]["subagent"]["completedAt"].is_i64());
+
+        assert_eq!(frames[2]["type"], "command");
     }
 }

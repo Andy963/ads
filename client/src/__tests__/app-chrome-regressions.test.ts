@@ -147,11 +147,6 @@ function getLaneTextarea(wrapper: any, lane: "acopilot" | "actions"): any {
   return wrapper.get(`[data-testid="lane-panel-${lane}"] textarea.composer-input`);
 }
 
-async function switchLane(wrapper: any, lane: "acopilot" | "actions"): Promise<void> {
-  await wrapper.get(`[data-testid="lane-tab-${lane}"]`).trigger("click");
-  await settleUi(wrapper);
-}
-
 function nextTickDelay(): Promise<void> {
   return new Promise((resolve) => {
     window.setTimeout(resolve, 0);
@@ -347,54 +342,48 @@ describe("default project websocket session", () => {
 });
 
 describe("mobile navigation shell (mobile-pane-tabs)", () => {
-  it("renders Advisor and Worker tabs in one shared tab list and switches panels on tab click", async () => {
+  it("renders Acopilot and PRs tabs in one shared tab list and switches panels on tab click", async () => {
     const wrapper = await mountApp();
 
     const tablist = wrapper.get('[role="tablist"]');
     const tabs = tablist.findAll('[role="tab"]');
-    expect(tabs.map((tab) => tab.get(".laneTabLabel").text())).toEqual(["Acopilot", "Actions", "PRs"]);
-    expect(tabs.map((tab) => tab.attributes("aria-selected"))).toEqual(["true", "false", "false"]);
+    expect(tabs.map((tab) => tab.get(".laneTabLabel").text())).toEqual(["Acopilot", "PRs"]);
+    expect(tabs.map((tab) => tab.attributes("aria-selected"))).toEqual(["true", "false"]);
+    expect(wrapper.find('[data-testid="lane-tab-actions"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="lane-tab-tasks"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="lane-tab-reviewer"]').exists()).toBe(false);
 
-    // Both lane panels stay mounted; the inactive one is hidden from view.
     expect(wrapper.find('[data-testid="lane-panel-acopilot"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="lane-panel-actions"]').exists()).toBe(true);
-    expect((wrapper.find('[data-testid="lane-panel-actions"]').element as HTMLElement).style.display).toBe("none");
+    expect(wrapper.find('[data-testid="lane-panel-actions"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="lane-panel-prs"]').exists()).toBe(true);
+    expect((wrapper.find('[data-testid="lane-panel-prs"]').element as HTMLElement).style.display).toBe("none");
     expect((wrapper.find('[data-testid="lane-panel-acopilot"]').element as HTMLElement).style.display).toBe("");
 
-    await wrapper.get('[data-testid="lane-tab-actions"]').trigger("click");
+    await wrapper.get('[data-testid="lane-tab-prs"]').trigger("click");
     await settleUi(wrapper);
 
-    expect((wrapper.find('[data-testid="lane-panel-actions"]').element as HTMLElement).style.display).toBe("");
+    expect((wrapper.find('[data-testid="lane-panel-prs"]').element as HTMLElement).style.display).toBe("");
     expect((wrapper.find('[data-testid="lane-panel-acopilot"]').element as HTMLElement).style.display).toBe("none");
-    expect(wrapper.get('[data-testid="lane-tab-actions"]').attributes("aria-selected")).toBe("true");
+    expect(wrapper.get('[data-testid="lane-tab-prs"]').attributes("aria-selected")).toBe("true");
     expect(wrapper.get('[data-testid="lane-tab-acopilot"]').attributes("aria-selected")).toBe("false");
 
     await wrapper.get('[data-testid="lane-tab-acopilot"]').trigger("click");
     await settleUi(wrapper);
 
     expect((wrapper.find('[data-testid="lane-panel-acopilot"]').element as HTMLElement).style.display).toBe("");
-    expect((wrapper.find('[data-testid="lane-panel-actions"]').element as HTMLElement).style.display).toBe("none");
+    expect((wrapper.find('[data-testid="lane-panel-prs"]').element as HTMLElement).style.display).toBe("none");
 
     wrapper.unmount();
   });
 });
 
 describe("lane connection phase", () => {
-  it("uses real runtime state for both lanes and suppresses duplicate reconnect notices", async () => {
+  it("uses real runtime state for the Acopilot lane and suppresses duplicate reconnect notices", async () => {
     const wrapper = await mountApp({ MainChatView: false, MainChatComposerPanel: false });
     const pid = String((wrapper.vm as any).activeProjectId ?? "").trim();
-    const actions = (wrapper.vm as any).getRuntime(pid) as any;
     const acopilot = (wrapper.vm as any).getAcopilotRuntime(pid) as any;
 
-    actions.connected.value = false;
-    actions.transcriptAuthoritative.value = false;
-    actions.syncInProgress = false;
-    actions.reconnectTimer = null;
-    actions.reconnectAttempts = 0;
-    actions.wsError.value = null;
-    acopilot.connected.value = true;
+    acopilot.connected.value = false;
     acopilot.transcriptAuthoritative.value = false;
     setLaneSyncInProgress(acopilot, false);
     acopilot.reconnectTimer = null;
@@ -403,19 +392,19 @@ describe("lane connection phase", () => {
     acopilot.connectionError.value = null;
     await settleUi(wrapper);
 
-    const actionsPanel = wrapper.get('[data-testid="lane-panel-actions"]');
     const acopilotPanel = wrapper.get('[data-testid="lane-panel-acopilot"]');
-    expect(actionsPanel.find('[data-testid="lane-connection-phase"]').exists()).toBe(false);
     expect(acopilotPanel.find('[data-testid="lane-connection-phase"]').exists()).toBe(false);
 
-    actions.ws = { isConnecting: () => true };
-    touchLaneConnectionPhase(actions);
+    acopilot.ws = { isConnecting: () => true };
+    touchLaneConnectionPhase(acopilot);
     await settleUi(wrapper);
-    expect(actionsPanel.get('[data-testid="lane-connection-phase"]').attributes("data-connection-phase")).toBe("connecting");
-    expect(actionsPanel.get(".connectionPhaseSpinner").exists()).toBe(true);
-    expect(acopilotPanel.find('[data-testid="lane-connection-phase"]').exists()).toBe(false);
+    expect(acopilotPanel.get('[data-testid="lane-connection-phase"]').attributes("data-connection-phase")).toBe("connecting");
+    expect(acopilotPanel.get(".connectionPhaseSpinner").exists()).toBe(true);
 
+    acopilot.ws = { isConnecting: () => false };
+    acopilot.connected.value = true;
     acopilot.transcriptAuthoritative.value = true;
+    touchLaneConnectionPhase(acopilot);
     await settleUi(wrapper);
     expect(acopilotPanel.find('[data-testid="lane-connection-phase"]').exists()).toBe(false);
 
@@ -459,42 +448,29 @@ describe("lane connection phase", () => {
     expect(errorPill.find(".connectionPhaseSpinner").exists()).toBe(false);
     expect(acopilotPanel.get('[data-testid="lane-connection-status"]').text()).toContain("Model switch failed");
     expect(acopilotPanel.find('[data-testid="lane-operational-error"]').exists()).toBe(false);
-
-    await wrapper.get('[data-testid="lane-tab-actions"]').trigger("click");
-    await settleUi(wrapper);
-    expect(wrapper.get('[data-testid="lane-panel-actions"] [data-testid="lane-connection-phase"]').attributes("data-connection-phase")).toBe("connecting");
     wrapper.unmount();
   });
 });
 
 describe("project status spinner", () => {
-  it("shows lane-specific and combined project activity states", async () => {
+  it("shows Acopilot project activity states", async () => {
     const wrapper = await mountApp();
 
     const pid = String((wrapper.vm as any).activeProjectId ?? "").trim();
     expect(pid).not.toBe("");
 
-    const actionsRuntime = (wrapper.vm as any).getRuntime(pid) as {
-      busy: { value: boolean };
-      connected: { value: boolean };
-      transcriptAuthoritative: { value: boolean };
-    };
     const acopilotRuntime = (wrapper.vm as any).getAcopilotRuntime(pid) as {
       busy: { value: boolean };
       connected: { value: boolean };
       transcriptAuthoritative: { value: boolean };
     };
-    actionsRuntime.busy.value = false;
     acopilotRuntime.busy.value = false;
-    actionsRuntime.connected.value = true;
     acopilotRuntime.connected.value = true;
-    actionsRuntime.transcriptAuthoritative.value = true;
     acopilotRuntime.transcriptAuthoritative.value = true;
     await settleUi(wrapper);
 
     expect(wrapper.find(".projectStatus").classes("spinning")).toBe(false);
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes("laneTabStatusDot--busy-acopilot")).toBe(false);
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes("laneTabStatusDot--busy-actions")).toBe(false);
 
     acopilotRuntime.busy.value = true;
     await settleUi(wrapper);
@@ -502,21 +478,8 @@ describe("project status spinner", () => {
     expect(projectStatus.classes()).toEqual(expect.arrayContaining(["spinning", "spinning--acopilot"]));
     expect(projectStatus.attributes("title")).toBe("Acopilot 正在处理…");
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes()).toContain("laneTabStatusDot--busy-acopilot");
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes("laneTabStatusDot--busy-actions")).toBe(false);
-
-    actionsRuntime.busy.value = true;
-    await settleUi(wrapper);
-    expect(projectStatus.classes()).toEqual(expect.arrayContaining(["spinning", "spinning--both"]));
-    expect(projectStatus.attributes("title")).toBe("Acopilot 与 Actions 均在运行中…");
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes()).toContain("laneTabStatusDot--busy-actions");
 
     acopilotRuntime.busy.value = false;
-    await settleUi(wrapper);
-    expect(projectStatus.classes()).toEqual(expect.arrayContaining(["spinning", "spinning--actions"]));
-    expect(projectStatus.classes("spinning--acopilot")).toBe(false);
-    expect(projectStatus.attributes("title")).toBe("Actions 正在执行…");
-
-    actionsRuntime.busy.value = false;
     await settleUi(wrapper);
     expect(projectStatus.classes("spinning")).toBe(false);
     expect(projectStatus.attributes("title")).toBeUndefined();
@@ -530,21 +493,13 @@ describe("project status spinner", () => {
     const pid = String((wrapper.vm as any).activeProjectId ?? "").trim();
     expect(pid).not.toBe("");
 
-    const actionsRuntime = (wrapper.vm as any).getRuntime(pid) as {
-      busy: { value: boolean };
-      connected: { value: boolean };
-      transcriptAuthoritative: { value: boolean };
-    };
     const acopilotRuntime = (wrapper.vm as any).getAcopilotRuntime(pid) as {
       busy: { value: boolean };
       connected: { value: boolean };
       transcriptAuthoritative: { value: boolean };
     };
-    actionsRuntime.connected.value = false;
     acopilotRuntime.connected.value = false;
-    actionsRuntime.transcriptAuthoritative.value = false;
     acopilotRuntime.transcriptAuthoritative.value = false;
-    actionsRuntime.busy.value = true;
     acopilotRuntime.busy.value = true;
     await settleUi(wrapper);
 
@@ -553,8 +508,6 @@ describe("project status spinner", () => {
     expect(projectStatus.attributes("title")).toBeUndefined();
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes()).toContain("laneTabStatusDot--disconnected");
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes("laneTabStatusDot--busy-acopilot")).toBe(false);
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes()).toContain("laneTabStatusDot--disconnected");
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes("laneTabStatusDot--busy-actions")).toBe(false);
 
     acopilotRuntime.connected.value = true;
     acopilotRuntime.transcriptAuthoritative.value = true;
@@ -562,7 +515,6 @@ describe("project status spinner", () => {
 
     expect(projectStatus.classes()).toEqual(expect.arrayContaining(["spinning", "spinning--acopilot"]));
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes()).toContain("laneTabStatusDot--busy-acopilot");
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes("laneTabStatusDot--busy-actions")).toBe(false);
 
     wrapper.unmount();
   });
@@ -571,65 +523,43 @@ describe("project status spinner", () => {
     const wrapper = await mountApp();
 
     const pid = String((wrapper.vm as any).activeProjectId ?? "").trim();
-    const actionsRuntime = (wrapper.vm as any).getRuntime(pid) as {
-      busy: { value: boolean };
-      connected: { value: boolean };
-      transcriptAuthoritative: { value: boolean };
-    };
     const acopilotRuntime = (wrapper.vm as any).getAcopilotRuntime(pid) as {
       busy: { value: boolean };
       connected: { value: boolean };
       transcriptAuthoritative: { value: boolean };
     };
-    actionsRuntime.connected.value = true;
     acopilotRuntime.connected.value = true;
-    actionsRuntime.transcriptAuthoritative.value = false;
     acopilotRuntime.transcriptAuthoritative.value = false;
-    actionsRuntime.busy.value = true;
     acopilotRuntime.busy.value = true;
     await settleUi(wrapper);
 
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes()).toContain("laneTabStatusDot--disconnected");
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes("laneTabStatusDot--busy-acopilot")).toBe(false);
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes()).toContain("laneTabStatusDot--disconnected");
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes("laneTabStatusDot--busy-actions")).toBe(false);
 
     wrapper.unmount();
   });
 
-  it("marks both lanes disconnected on a browser offline event", async () => {
+  it("marks the lane disconnected on a browser offline event", async () => {
     const wrapper = await mountApp();
 
     const pid = String((wrapper.vm as any).activeProjectId ?? "").trim();
-    const actionsRuntime = (wrapper.vm as any).getRuntime(pid) as {
-      busy: { value: boolean };
-      connected: { value: boolean };
-      transcriptAuthoritative: { value: boolean };
-    };
     const acopilotRuntime = (wrapper.vm as any).getAcopilotRuntime(pid) as {
       busy: { value: boolean };
       connected: { value: boolean };
       transcriptAuthoritative: { value: boolean };
     };
-    actionsRuntime.connected.value = true;
     acopilotRuntime.connected.value = true;
-    actionsRuntime.transcriptAuthoritative.value = true;
     acopilotRuntime.transcriptAuthoritative.value = true;
-    actionsRuntime.busy.value = true;
     acopilotRuntime.busy.value = true;
     await settleUi(wrapper);
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes()).toContain("laneTabStatusDot--busy-acopilot");
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes()).toContain("laneTabStatusDot--busy-actions");
 
     window.dispatchEvent(new Event("offline"));
     await settleUi(wrapper);
 
-    expect(actionsRuntime.connected.value).toBe(false);
     expect(acopilotRuntime.connected.value).toBe(false);
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes()).toContain("laneTabStatusDot--disconnected");
     expect(wrapper.find('[data-testid="lane-tab-status-acopilot"]').classes("laneTabStatusDot--busy-acopilot")).toBe(false);
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes()).toContain("laneTabStatusDot--disconnected");
-    expect(wrapper.find('[data-testid="lane-tab-status-actions"]').classes("laneTabStatusDot--busy-actions")).toBe(false);
 
     wrapper.unmount();
   });
@@ -649,29 +579,21 @@ describe("project and lane composer draft isolation (project-switch-clears-compo
     localStorage.setItem("ADS_WEB_ACTIVE_PROJECT", "sess-a");
   });
 
-  it("preserves lane-local drafts across tab switches without leaking across projects", async () => {
+  it("preserves project-local drafts across tab and project switches without leaking across projects", async () => {
     const wrapper = await mountApp({ MainChatView: false, MainChatComposerPanel: false });
 
-    await switchLane(wrapper, "actions");
-    const workerTextareaA = getLaneTextarea(wrapper, "actions");
-    expect(workerTextareaA.exists()).toBe(true);
-    await workerTextareaA.setValue("worker draft text");
-    expect((workerTextareaA.element as HTMLTextAreaElement).value).toBe("worker draft text");
-
-    await switchLane(wrapper, "acopilot");
     const advisorTextareaA = getLaneTextarea(wrapper, "acopilot");
+    expect(advisorTextareaA.exists()).toBe(true);
     await advisorTextareaA.setValue("advisor draft line 1\nadvisor draft line 2");
     expect((advisorTextareaA.element as HTMLTextAreaElement).value).toBe("advisor draft line 1\nadvisor draft line 2");
 
-    await switchLane(wrapper, "actions");
-    expect((getLaneTextarea(wrapper, "actions").element as HTMLTextAreaElement).value).toBe("worker draft text");
-
-    await switchLane(wrapper, "acopilot");
+    await wrapper.get('[data-testid="lane-tab-prs"]').trigger("click");
+    await settleUi(wrapper);
+    await wrapper.get('[data-testid="lane-tab-acopilot"]').trigger("click");
+    await settleUi(wrapper);
     expect((getLaneTextarea(wrapper, "acopilot").element as HTMLTextAreaElement).value).toBe(
       "advisor draft line 1\nadvisor draft line 2",
     );
-
-    await switchLane(wrapper, "actions");
 
     const projectRows = wrapper.findAll("button.projectRow");
     expect(projectRows.length).toBeGreaterThanOrEqual(2);
@@ -681,22 +603,17 @@ describe("project and lane composer draft isolation (project-switch-clears-compo
     await settleUi(wrapper);
 
     expect((wrapper.vm as any).activeProjectId).toBe("sess-b");
-
-    const workerTextareaB = getLaneTextarea(wrapper, "actions");
-    expect(workerTextareaB.exists()).toBe(true);
-    expect((workerTextareaB.element as HTMLTextAreaElement).value).toBe("");
-
-    await switchLane(wrapper, "acopilot");
     expect((getLaneTextarea(wrapper, "acopilot").element as HTMLTextAreaElement).value).toBe("");
 
-    const rowA = projectRows.find((row) => row.text().includes("A")) ?? null;
+    await getLaneTextarea(wrapper, "acopilot").setValue("project B draft");
+    expect((getLaneTextarea(wrapper, "acopilot").element as HTMLTextAreaElement).value).toBe("project B draft");
+
+    const rowA = wrapper.findAll("button.projectRow").find((row) => row.text().includes("A")) ?? null;
     expect(rowA).toBeTruthy();
     await rowA!.trigger("click");
     await settleUi(wrapper);
 
-    await switchLane(wrapper, "actions");
-    expect((getLaneTextarea(wrapper, "actions").element as HTMLTextAreaElement).value).toBe("worker draft text");
-    await switchLane(wrapper, "acopilot");
+    expect((wrapper.vm as any).activeProjectId).toBe("sess-a");
     expect((getLaneTextarea(wrapper, "acopilot").element as HTMLTextAreaElement).value).toBe(
       "advisor draft line 1\nadvisor draft line 2",
     );
@@ -704,12 +621,9 @@ describe("project and lane composer draft isolation (project-switch-clears-compo
     wrapper.unmount();
   }, 30_000);
 
-  it("restores the remembered lane on project switches instead of resetting to actions", async () => {
+  it("keeps acopilot as the active lane across project switches", async () => {
     const wrapper = await mountApp({ MainChatView: false, MainChatComposerPanel: false });
 
-    await switchLane(wrapper, "actions");
-    await getLaneTextarea(wrapper, "actions").setValue("worker context A");
-    await switchLane(wrapper, "acopilot");
     await getLaneTextarea(wrapper, "acopilot").setValue("advisor draft A");
     expect((wrapper.vm as any).activeChatLane).toBe("acopilot");
 
@@ -720,8 +634,6 @@ describe("project and lane composer draft isolation (project-switch-clears-compo
     await settleUi(wrapper);
 
     expect((wrapper.vm as any).activeProjectId).toBe("sess-b");
-    // No remembered lane for project B: both viewports fall back to the
-    // documented default lane instead of the retired hardcoded actions reset.
     expect((wrapper.vm as any).activeChatLane).toBe("acopilot");
     expect((getLaneTextarea(wrapper, "acopilot").element as HTMLTextAreaElement).value).toBe("");
 
@@ -731,12 +643,8 @@ describe("project and lane composer draft isolation (project-switch-clears-compo
     await settleUi(wrapper);
 
     expect((wrapper.vm as any).activeProjectId).toBe("sess-a");
-    // Project A last had the acopilot lane selected, so that lane is restored...
     expect((wrapper.vm as any).activeChatLane).toBe("acopilot");
     expect((getLaneTextarea(wrapper, "acopilot").element as HTMLTextAreaElement).value).toBe("advisor draft A");
-    // ...and the preserved lane-local drafts are still intact.
-    await switchLane(wrapper, "actions");
-    expect((getLaneTextarea(wrapper, "actions").element as HTMLTextAreaElement).value).toBe("worker context A");
 
     wrapper.unmount();
   }, 30_000);

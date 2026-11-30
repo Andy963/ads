@@ -827,16 +827,6 @@ impl SchedulerRuntime {
             );
         }
 
-        if schedule_requests_telegram(&schedule) && self.options.notifier.is_none() {
-            self.warn(
-                "bind-task-telegram",
-                &payload.workspace_root,
-                &payload.schedule_id,
-                Some(&payload.external_id),
-                "Telegram delivery unavailable: connector is not implemented in the Rust runtime",
-            );
-        }
-
         let effective_prompt = payload
             .prompt
             .clone()

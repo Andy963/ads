@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import MainChatComposerPanel from "./MainChatComposerPanel.vue";
 import MainChatMessageList from "./MainChatMessageList.vue";
 
-import type { ChatMessage, IncomingImage, PendingAgentHandoff, QueuedPrompt } from "./mainChat/types";
+import type { ChatMessage, IncomingImage, QueuedPrompt } from "./mainChat/types";
 import type { ModelConfig } from "../api/types";
 import { useCopyMessage } from "./mainChat/useCopyMessage";
 import { loadMarkdown, loadedMarkdown } from "../lib/markdown/loader";
@@ -17,7 +17,6 @@ const props = withDefaults(defineProps<{
   viewport?: TranscriptViewport | null;
   transcriptAlignSeq?: number;
   queuedPrompts: QueuedPrompt[];
-  pendingAgentHandoffs?: PendingAgentHandoff[];
   pendingImages: IncomingImage[];
   draft?: string;
   latestPromptKey?: string;
@@ -52,7 +51,7 @@ const props = withDefaults(defineProps<{
   connectionPhase?: "connecting" | "syncing" | "reconnecting" | "error" | null;
   connectionPhaseMessage?: string | null;
   operationalError?: string | null;
-}>(), { voiceInputActive: true, serverClockOffsetMs: 0, transcriptAlignSeq: 0, transcriptAuthoritativeSeq: 0, transcriptResetSeq: 0, pendingAgentHandoffs: () => [] });
+}>(), { voiceInputActive: true, serverClockOffsetMs: 0, transcriptAlignSeq: 0, transcriptAuthoritativeSeq: 0, transcriptResetSeq: 0 });
 
 const emit = defineEmits<{
   (e: "update:draft", value: string): void;
@@ -60,7 +59,6 @@ const emit = defineEmits<{
   (e: "update:viewport", value: TranscriptViewport): void;
   (e: "send", content: string): void;
   (e: "retryMessage", message: ChatMessage): void;
-  (e: "retryAgentHandoff", messageId: string): void;
   (e: "interrupt"): void;
   (e: "clear"): void;
   (e: "addImages", images: IncomingImage[]): void;
@@ -1233,7 +1231,6 @@ onBeforeUnmount(() => {
           :workspace-root="workspaceRoot"
           @copy-message="onCopyMessage($event)"
           @retry-message="emit('retryMessage', $event)"
-          @retry-agent-handoff="emit('retryAgentHandoff', $event)"
           @toggle-live-step-expanded="toggleLiveStepExpanded"
           @before-history-prepend="pauseChatAutoScroll"
         />
@@ -1257,7 +1254,6 @@ onBeforeUnmount(() => {
       :latest-prompt-key="latestPromptKey"
       :voice-input-active="voiceInputActive"
       :queued-prompts="queuedPrompts"
-      :pending-agent-handoffs="pendingAgentHandoffs"
       :pending-images="pendingImages"
       :connected="connected"
       :busy="busy"

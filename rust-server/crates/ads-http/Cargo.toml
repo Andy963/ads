@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 ads-acp.workspace = true
-ads-actions.workspace = true
 ads-auth.workspace = true
 ads-contract.workspace = true
 ads-native.workspace = true
@@ -37,7 +36,6 @@ url.workspace = true
 tower-http.workspace = true
 
 [dev-dependencies]
-ads-reviewer.workspace = true
 flate2.workspace = true
 http-body-util.workspace = true
 tempfile.workspace = true

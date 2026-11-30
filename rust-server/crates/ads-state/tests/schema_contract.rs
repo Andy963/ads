@@ -446,7 +446,7 @@ fn checked_in_state_contract_matches_the_runtime_version() {
         STATE_SCHEMA_VERSION
     );
     assert!(
-        manifest.contains("\"rust_state_contract_migration_count\": 10"),
+        manifest.contains("\"rust_state_contract_migration_count\": 11"),
         "checked-in manifest must record the Rust-only state contract migrations"
     );
     assert!(contract_sql.contains("rework_declaration_json TEXT"));
@@ -608,7 +608,8 @@ fn migrates_state_40_through_42() {
             |row| row.get(0),
         )
         .expect("prompt");
-    assert!(prompt.contains("call review_action to enqueue the read-only Actions Reviewer"));
+    assert!(prompt.contains("call review_action to run the isolated, read-only Reviewer subagent inline inside this turn"));
+    assert!(!prompt.contains("call review_action to enqueue the read-only Actions Reviewer"));
     assert!(!prompt.contains("begin_implementation with its issue_id"));
 }
 

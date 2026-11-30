@@ -1,4 +1,3 @@
-mod actions;
 mod attachments;
 mod audio;
 mod auth;
@@ -7,7 +6,6 @@ mod notes;
 mod projects;
 mod providers;
 pub mod pull_requests;
-mod role_profiles;
 mod runtimes;
 mod schedules;
 mod web_push;
@@ -17,7 +15,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ads_actions::ReviewQueue;
 use ads_auth::{AuthError, AuthService, RequestMetadata};
 use ads_runtime::scheduler::{ScheduleCompiler, SchedulerRuntime};
 use ads_runtime::{PromptQueueRunner, PromptQueueService, PromptQueueServiceOptions};
@@ -58,7 +55,6 @@ pub struct RouterConfig {
     pub schedule_compiler: Option<Arc<dyn ScheduleCompiler>>,
     pub scheduler: Option<Arc<SchedulerRuntime>>,
     pub websocket_hub: Option<Arc<WebSocketHub>>,
-    pub review_queue: Option<Arc<ReviewQueue>>,
     pub gh_runner: Option<Arc<dyn pull_requests::GhRunner>>,
     pub web_push_service: Option<Arc<WebPushService>>,
     pub runtime_registry: Option<Arc<crate::runtimes::RuntimeRegistry>>,
@@ -84,7 +80,6 @@ impl RouterConfig {
             schedule_compiler: None,
             scheduler: None,
             websocket_hub: None,
-            review_queue: None,
             gh_runner: None,
             web_push_service: None,
             runtime_registry: None,
@@ -118,11 +113,6 @@ impl RouterConfig {
 
     pub fn with_websocket_hub(mut self, hub: Arc<WebSocketHub>) -> Self {
         self.websocket_hub = Some(hub);
-        self
-    }
-
-    pub fn with_review_queue(mut self, queue: Arc<ReviewQueue>) -> Self {
-        self.review_queue = Some(queue);
         self
     }
 
@@ -175,17 +165,14 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         workspace_state_dir: Arc::new(config.workspace_state_dir),
         ws,
         prompt_queue: None,
-        agent_messages: None,
         schedule_compiler: config.schedule_compiler,
         scheduler: config.scheduler,
-        review_queue: config.review_queue,
         pull_request_manager,
         web_push,
         runtime_registry: config.runtime_registry,
     };
     if let Some(runner) = config.prompt_queue_runner {
-        start_prompt_queue(&mut state, Arc::clone(&runner));
-        start_agent_messages(&mut state, runner);
+        start_prompt_queue(&mut state, runner);
     }
     spawn_delta_flush_ticker(state.clone());
     let json_api = Router::new()
@@ -241,11 +228,6 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         .route(
             "/api/models/upstream/discover",
             post(providers::discover_upstream),
-        )
-        .route("/api/role-profiles", get(role_profiles::list))
-        .route(
-            "/api/role-profiles/{profile_id}",
-            put(role_profiles::update),
         )
         .route("/api/runtimes", get(runtimes::list_runtimes))
         .route("/api/runtimes/refresh", post(runtimes::refresh_runtimes))
@@ -304,10 +286,6 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
             get(audio::get_settings).put(audio::save_settings),
         )
         .route("/api/voice/correction", put(audio::save_correction))
-        .route("/api/actions/jobs", get(actions::list))
-        .route("/api/actions/dispatch", post(actions::retired_dispatch))
-        .route("/api/actions/queue/start", post(actions::retired_queue))
-        .route("/api/actions/{*rest}", post(actions::retired))
         .layer(DefaultBodyLimit::max(JSON_BODY_LIMIT))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
@@ -408,21 +386,6 @@ fn start_prompt_queue(state: &mut AppState, runner: Arc<dyn PromptQueueRunner>) 
             eprintln!("[ads-prompts] failed to start prompt queue: {error}");
         }
     });
-}
-
-fn start_agent_messages(state: &mut AppState, runner: Arc<dyn PromptQueueRunner>) {
-    let Some(prompt_queue) = state.prompt_queue.as_ref().cloned() else {
-        return;
-    };
-    let service = crate::AgentMessageService::new_with_runtime_registry(
-        state.auth.db().clone(),
-        Arc::clone(&state.ws),
-        prompt_queue,
-        runner,
-        state.runtime_registry.clone(),
-    );
-    service.start();
-    state.agent_messages = Some(service);
 }
 
 fn process_is_alive(pid: i64) -> bool {
@@ -609,44 +572,15 @@ fn map_state_error(error: StateError) -> ApiError {
     }
 }
 
-pub(crate) struct AuthenticatedRequest {
-    pub session: ads_auth::AuthenticatedSession,
-    pub connector: bool,
-}
-
-pub(crate) async fn authenticate_request(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<AuthenticatedRequest, ApiError> {
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let auth = state.auth.clone();
-    if let Some(session) =
-        run_auth(move || auth.authenticate_connector(authorization.as_deref())).await?
-    {
-        return Ok(AuthenticatedRequest {
-            session,
-            connector: true,
-        });
-    }
-
-    let token = read_session_cookie(headers).ok_or_else(ApiError::unauthorized)?;
-    let auth = state.auth.clone();
-    let metadata = request_metadata(headers);
-    match run_auth(move || auth.authenticate(&token, &metadata)).await? {
-        Some(session) => Ok(AuthenticatedRequest {
-            session,
-            connector: false,
-        }),
-        None => Err(ApiError::unauthorized()),
-    }
-}
-
 pub(crate) async fn require_session(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<ads_auth::AuthenticatedSession, ApiError> {
-    Ok(authenticate_request(state, headers).await?.session)
+    let token = read_session_cookie(headers).ok_or_else(ApiError::unauthorized)?;
+    let auth = state.auth.clone();
+    let metadata = request_metadata(headers);
+    match run_auth(move || auth.authenticate(&token, &metadata)).await? {
+        Some(session) => Ok(session),
+        None => Err(ApiError::unauthorized()),
+    }
 }

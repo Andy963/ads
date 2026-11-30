@@ -93,15 +93,14 @@ describe("cached app bootstrap and authentication", () => {
     expect(wrapper.find("[data-testid='lane-connection-status']").text()).toContain(t("auth.serverRequestFailedCached"));
   });
 
-  it("restores the selected mobile lane before its first render", () => {
+  it("normalizes legacy worker tab storage to acopilot before its first render", () => {
     const width = window.innerWidth;
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
     localStorage.setItem("ads.mobileWorkspaceTab.default", "worker");
     state.get.mockReturnValue(new Promise(() => {}));
     try {
       const wrapper = mountApp();
-      // Both lane panels stay mounted; the restored actions lane shows its own cache.
-      expect(wrapper.find('[data-testid="lane-panel-actions"] .chat').text()).toContain("Cached main answer");
+      expect(wrapper.find('[data-testid="lane-panel-actions"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="lane-panel-acopilot"] .chat').text()).toContain("Cached acopilot answer");
     } finally {
       Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
@@ -115,9 +114,10 @@ describe("cached app bootstrap and authentication", () => {
     try {
       const wrapper = mountApp();
       await wrapper.find('[data-testid="mobile-drawer-toggle"]').trigger("click");
-      for (const testId of ["mobile-drawer-section-models", "mobile-drawer-section-prompts"]) {
+      for (const testId of ["mobile-drawer-section-models", "mobile-drawer-section-notifications"]) {
         expect(wrapper.find(`[data-testid="${testId}"]`).attributes("disabled")).toBeDefined();
       }
+      expect(wrapper.find('[data-testid="mobile-drawer-section-prompts"]').exists()).toBe(false);
       expect(wrapper.find(".projectAdd").attributes("disabled")).toBeDefined();
       expect(wrapper.find(".projectDragHandle").exists()).toBe(false);
     } finally {
@@ -144,7 +144,7 @@ describe("cached app bootstrap and authentication", () => {
     const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
     try {
       const wrapper = mountApp();
-      await wrapper.find('[data-testid="lane-tab-actions"]').trigger("click");
+      await wrapper.find('[data-testid="lane-tab-prs"]').trigger("click");
       await wrapper.find('[data-testid="lane-tab-acopilot"]').trigger("click");
       await vi.advanceTimersByTimeAsync(400);
       expect(wrapper.find(".chat").text()).toContain("Cached acopilot answer");

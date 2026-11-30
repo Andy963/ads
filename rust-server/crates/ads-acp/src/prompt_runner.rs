@@ -16,9 +16,8 @@ use ads_runtime::{
 };
 use ads_state::{
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
-    HistoryStore, PromptExecutionMetadata, ROLE_ACOPILOT, ROLE_REVIEWER, StateDb, StateError,
-    StateResult, WEB_ACOPILOT_NAMESPACE, WEB_ACTIONS_NAMESPACE, build_client_message_history_kind,
-    get_default_role_profile, history_client_message_id,
+    HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult,
+    build_client_message_history_kind, history_client_message_id,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -26,14 +25,9 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use crate::bridge::{AcpStreamEvent, AutoApprovePermissionHandler, AutoDenyPermissionHandler};
+use crate::bridge::{AcpStreamEvent, AutoApprovePermissionHandler};
 use crate::driver::AcpDriver;
 use crate::protocol::{ConfigOptionsState, ContentBlock, SessionMode, StopReason};
-use crate::review_handoff::{
-    MAX_REVIEW_HANDOFF_REPAIR_ROUNDS, build_review_action_handoff_instructions,
-    build_review_action_repair_prompt, extract_review_action_directives, format_review_action_ack,
-    format_review_action_failure, parse_review_action_arguments, strip_review_action_directives,
-};
 use crate::session::{
     AcpPromptRequest, AcpTurnLiveness, DesiredConfigAlignment, spawn_inactivity_watchdog,
 };
@@ -43,7 +37,6 @@ use crate::supervisor::{
 };
 
 pub const ACP_THREAD_NAMESPACE: &str = "web_acp_thread";
-const ACP_REVIEW_PROTOCOL_NAMESPACE: &str = "web_acp_review_protocol";
 
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -64,7 +57,6 @@ pub struct AcpPromptRunnerConfig {
     pub retry_backoff_ms: Option<Vec<u64>>,
     pub max_history_entries_per_session: usize,
     pub max_history_text_length: usize,
-    pub action_tools_factory: Option<ads_native::ActionToolsFactory>,
 }
 
 impl AcpPromptRunnerConfig {
@@ -82,7 +74,6 @@ impl AcpPromptRunnerConfig {
             retry_backoff_ms: None,
             max_history_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
             max_history_text_length: DEFAULT_HISTORY_MAX_TEXT_LENGTH,
-            action_tools_factory: None,
         }
     }
 
@@ -128,14 +119,6 @@ impl AcpPromptRunnerConfig {
         self.supervisor_config = config;
         self
     }
-
-    pub fn with_action_tools_factory(
-        mut self,
-        factory: ads_native::ActionToolsFactory,
-    ) -> Self {
-        self.action_tools_factory = Some(factory);
-        self
-    }
 }
 
 struct ActiveTurnRegistration<'a> {
@@ -155,7 +138,6 @@ pub struct AcpPromptRunner {
     db: StateDb,
     config: AcpPromptRunnerConfig,
     workspace_supervisor: Arc<AcpSessionSupervisor>,
-    readonly_supervisor: Arc<AcpSessionSupervisor>,
     active_turns: StdMutex<HashMap<LaneTurnKey, watch::Sender<bool>>>,
 }
 
@@ -166,16 +148,10 @@ impl AcpPromptRunner {
             Arc::new(AutoApprovePermissionHandler),
             config.supervisor_config.clone(),
         );
-        let readonly_supervisor = AcpSessionSupervisor::new(
-            Arc::clone(&config.driver),
-            Arc::new(AutoDenyPermissionHandler),
-            config.supervisor_config.clone(),
-        );
         Self {
             db,
             config,
             workspace_supervisor,
-            readonly_supervisor,
             active_turns: StdMutex::new(HashMap::new()),
         }
     }
@@ -190,7 +166,6 @@ impl AcpPromptRunner {
 
     pub async fn shutdown(&self) {
         self.workspace_supervisor.shutdown_all().await;
-        self.readonly_supervisor.shutdown_all().await;
     }
 
     fn history(&self, namespace: &str) -> HistoryStore {
@@ -199,16 +174,6 @@ impl AcpPromptRunner {
             self.config.max_history_entries_per_session,
             self.config.max_history_text_length,
         )
-    }
-
-    fn load_role_instructions(&self, role: Option<&str>) -> StateResult<Option<String>> {
-        let Some(role) = role.map(str::trim).filter(|value| !value.is_empty()) else {
-            return Ok(None);
-        };
-        let connection = self.db.connect()?;
-        Ok(get_default_role_profile(&connection, role)?
-            .map(|profile| profile.system_prompt.trim().to_string())
-            .filter(|value| !value.is_empty()))
     }
 
     fn add_error_history(&self, entry: &LaneTurn, message: &str) -> StateResult<()> {
@@ -370,8 +335,6 @@ impl AcpPromptRunner {
             .map(str::to_string)
             .or_else(|| self.config.default_thought_level.clone());
 
-        let (role, is_readonly) = role_and_readonly_for(&entry.lane_namespace);
-        let role_instructions = self.load_role_instructions(role)?;
         let skip_history_persist = payload.get("skipHistoryPersist") == Some(&Value::Bool(true));
 
         let history_kind = build_client_message_history_kind(
@@ -456,42 +419,14 @@ impl AcpPromptRunner {
             "startedAt": turn_started_at,
         }));
 
-        let action_tools = self
-            .config
-            .action_tools_factory
-            .as_ref()
-            .and_then(|factory| factory(&entry));
-        let supervisor = if is_readonly {
-            &self.readonly_supervisor
-        } else {
-            &self.workspace_supervisor
-        };
+        let supervisor = &self.workspace_supervisor;
         let storage_key = session_storage_key(
             &entry,
             self.config.driver.id(),
             self.config.account_id.as_deref(),
-            role,
         );
         let saved_acp_session_id = load_acp_session_id(&self.db, &storage_key)?;
-        let bootstrapped_session_id = load_review_protocol_session_id(&self.db, &storage_key)?;
-        let review_protocol_matches_saved = saved_acp_session_id
-            .as_deref()
-            .is_some_and(|saved| bootstrapped_session_id.as_deref() == Some(saved));
-        let has_live_session = supervisor.has_live_session(&storage_key);
-        let base_include_review_protocol = action_tools.is_some()
-            && (saved_acp_session_id.is_none()
-                || !has_live_session
-                || !review_protocol_matches_saved
-                || entry.kind == LaneTurnKind::AgentHandoff);
-        let review_protocol_text = action_tools.is_some().then(|| {
-            build_review_action_handoff_instructions(entry.lane_namespace == WEB_ACTIONS_NAMESPACE)
-        });
-
-        let desired_mode = if is_readonly {
-            SessionMode::Plan
-        } else {
-            SessionMode::AcceptEdits
-        };
+        let desired_mode = SessionMode::AcceptEdits;
 
         let mut session_req = SupervisedSessionRequest::new(
             storage_key.clone(),
@@ -501,293 +436,83 @@ impl AcpPromptRunner {
             session_req = session_req.with_preferred_session_id(saved_id);
         }
 
-        let mut final_supervised: Option<SupervisedTurnResult> = None;
-        let mut first_attach_mode: Option<SessionAttachMode> = None;
-        let mut accumulated_prose: Vec<String> = Vec::new();
-        let mut accumulated_extra_results: Vec<String> = Vec::new();
-        let mut accumulated_phases: Vec<(String, String)> = Vec::new();
-        let mut phase_index_offset: usize = 0;
-        let mut repair_prompt_text: Option<String> = None;
-
-        for handoff_round in 0..=MAX_REVIEW_HANDOFF_REPAIR_ROUNDS {
-            let saw_fresh_attach = AtomicBool::new(false);
-            let sent_review_protocol = AtomicBool::new(false);
-            let round_repair_prompt = repair_prompt_text.as_deref();
-            let build_round_blocks = |attach_mode: SessionAttachMode| -> Vec<ContentBlock> {
-                if attach_mode.is_fresh_session() {
-                    saw_fresh_attach.store(true, Ordering::Release);
-                }
-                let attached_fresh =
-                    attach_mode.is_fresh_session() || saw_fresh_attach.load(Ordering::Acquire);
-                if let Some(repair_text) = round_repair_prompt {
-                    let include_protocol = action_tools.is_some() && attached_fresh;
-                    if include_protocol {
-                        sent_review_protocol.store(true, Ordering::Release);
-                    }
-                    let composed = compose_acp_prompt_text(
-                        repair_text,
-                        attached_fresh,
-                        role_instructions.as_deref(),
-                        include_protocol
-                            .then_some(review_protocol_text.as_deref())
-                            .flatten(),
-                        &prior_entries,
-                        &entry.client_message_id,
-                    );
-                    return vec![ContentBlock::text(composed)];
-                }
-
-                let include_bootstrap = saved_acp_session_id.is_none() || attached_fresh;
-                let include_protocol =
-                    action_tools.is_some() && (base_include_review_protocol || attached_fresh);
-                if include_protocol {
-                    sent_review_protocol.store(true, Ordering::Release);
-                }
-                let prompt_text_for_acp = compose_acp_prompt_text(
-                    &user_text,
-                    include_bootstrap,
-                    role_instructions.as_deref(),
-                    include_protocol
-                        .then_some(review_protocol_text.as_deref())
-                        .flatten(),
-                    &prior_entries,
-                    &entry.client_message_id,
-                );
-                let mut blocks = images.clone();
-                if !prompt_text_for_acp.is_empty() || blocks.is_empty() {
-                    blocks.push(ContentBlock::text(prompt_text_for_acp));
-                }
-                blocks
-            };
-
-            let supervised = match self
-                .execute_supervised_turn(
-                    supervisor,
-                    &storage_key,
-                    &entry,
-                    &context,
-                    turn_started_at,
-                    &session_req,
-                    &build_round_blocks,
-                    &desired_mode,
-                    requested_model.as_deref(),
-                    requested_thought.as_deref(),
-                    phase_index_offset,
-                    &cancel_tx,
-                    &cancel_rx,
-                )
-                .await?
-            {
-                Ok(supervised) => supervised,
-                Err(outcome) => return Ok(outcome),
-            };
-
-            if first_attach_mode.is_none() {
-                first_attach_mode = Some(supervised.attach_mode);
+        let saw_fresh_attach = AtomicBool::new(false);
+        let build_round_blocks = |attach_mode: SessionAttachMode| -> Vec<ContentBlock> {
+            if attach_mode.is_fresh_session() {
+                saw_fresh_attach.store(true, Ordering::Release);
             }
-            if !supervised.turn.session_id.trim().is_empty() {
-                save_acp_session_id(&self.db, &storage_key, &supervised.turn.session_id)?;
-                session_req = session_req.with_preferred_session_id(&supervised.turn.session_id);
-                if sent_review_protocol.load(Ordering::Acquire) {
-                    save_review_protocol_session_id(
-                        &self.db,
-                        &storage_key,
-                        &supervised.turn.session_id,
-                    )?;
-                }
+            let attached_fresh =
+                attach_mode.is_fresh_session() || saw_fresh_attach.load(Ordering::Acquire);
+            let include_bootstrap = saved_acp_session_id.is_none() || attached_fresh;
+            let prompt_text_for_acp = compose_acp_prompt_text(
+                &user_text,
+                include_bootstrap,
+                &prior_entries,
+                &entry.client_message_id,
+            );
+            let mut blocks = images.clone();
+            if !prompt_text_for_acp.is_empty() || blocks.is_empty() {
+                blocks.push(ContentBlock::text(prompt_text_for_acp));
             }
+            blocks
+        };
 
-            let mut round_phases = collect_raw_assistant_phases(&supervised.turn.events);
-            phase_index_offset += round_phases.len();
-            let mut review_directives = Vec::new();
-            let mut directive_results = Vec::new();
-
-            if round_phases.is_empty() {
-                let raw_output = supervised.turn.response_text.trim().to_string();
-                let extracted = extract_review_action_directives(&raw_output);
-                let without_review = if extracted.is_empty() {
-                    raw_output
-                } else {
-                    strip_review_action_directives(&raw_output)
-                };
-                review_directives.extend(extracted);
-                directive_results.extend(ads_native::execute_tool_directives_in(
-                    state_dir,
-                    &entry.workspace_root,
-                    &without_review,
-                ));
-                let cleaned = ads_native::strip_tool_directives(&without_review);
-                if !cleaned.is_empty() {
-                    accumulated_prose.push(cleaned);
-                }
-            } else {
-                for (_, phase_text) in &mut round_phases {
-                    let extracted = extract_review_action_directives(phase_text);
-                    let without_review = if extracted.is_empty() {
-                        phase_text.clone()
-                    } else {
-                        strip_review_action_directives(phase_text)
-                    };
-                    review_directives.extend(extracted);
-                    directive_results.extend(ads_native::execute_tool_directives_in(
-                        state_dir,
-                        &entry.workspace_root,
-                        &without_review,
-                    ));
-                    let cleaned = ads_native::strip_tool_directives(&without_review);
-                    *phase_text = cleaned.clone();
-                    if !cleaned.is_empty() {
-                        accumulated_prose.push(cleaned);
-                    }
-                }
-                accumulated_phases.extend(round_phases);
-            }
-            let had_review_directives = !review_directives.is_empty();
-            accumulated_extra_results.extend(directive_results);
-
-            let mut handoff_error: Option<String> = None;
-            if had_review_directives && let Some(tools) = action_tools.as_ref() {
-                for (directive_idx, directive) in review_directives.iter().enumerate() {
-                    if *cancel_rx.borrow() {
-                        return self.fail_after_user_persisted(
-                            &entry,
-                            &context,
-                            turn_started_at,
-                            "已中断，输出可能不完整".to_string(),
-                            "turn_cancelled",
-                            false,
-                            false,
-                        );
-                    }
-                    let command_id = format!(
-                        "{}:review_action:{}:{}",
-                        entry.client_message_id,
-                        handoff_round + 1,
-                        directive_idx + 1
-                    );
-                    context.emit(json!({
-                        "type": "command",
-                        "clientMessageId": entry.client_message_id,
-                        "command": {
-                            "id": command_id,
-                            "command": "review_action",
-                            "status": "in_progress",
-                        },
-                        "ts": now_unix_millis(),
-                    }));
-                    let dispatch_result = match parse_review_action_arguments(&directive.body) {
-                        Ok(arguments) => tools
-                            .review_action_with_arguments(arguments)
-                            .await
-                            .map_err(|error| error.to_string()),
-                        Err(error) => Err(error),
-                    };
-                    if *cancel_rx.borrow() {
-                        return self.fail_after_user_persisted(
-                            &entry,
-                            &context,
-                            turn_started_at,
-                            "已中断，输出可能不完整".to_string(),
-                            "turn_cancelled",
-                            false,
-                            false,
-                        );
-                    }
-                    match dispatch_result {
-                        Ok(ack) => {
-                            let formatted = format_review_action_ack(&ack);
-                            context.emit(json!({
-                                "type": "command",
-                                "clientMessageId": entry.client_message_id,
-                                "command": {
-                                    "id": command_id,
-                                    "command": "review_action",
-                                    "status": "completed",
-                                    "exit_code": 0,
-                                    "aggregated_output": formatted,
-                                },
-                                "ts": now_unix_millis(),
-                            }));
-                            context.emit(json!({
-                                "type": "review_action_handoff",
-                                "clientMessageId": entry.client_message_id,
-                                "ok": true,
-                                "attempt": handoff_round + 1,
-                                "jobId": ack.get("jobId").cloned().unwrap_or(Value::Null),
-                                "status": ack.get("status").cloned().unwrap_or(Value::Null),
-                                "issueId": ack.get("issueId").cloned().unwrap_or(Value::Null),
-                                "branch": ack.get("branch").cloned().unwrap_or(Value::Null),
-                                "ack": ack,
-                                "ts": now_unix_millis(),
-                            }));
-                            accumulated_extra_results.push(formatted);
-                        }
-                        Err(error) => {
-                            let formatted_err = format_review_action_failure(&error);
-                            let will_retry = handoff_round < MAX_REVIEW_HANDOFF_REPAIR_ROUNDS
-                                && !*cancel_rx.borrow();
-                            context.emit(json!({
-                                "type": "command",
-                                "clientMessageId": entry.client_message_id,
-                                "command": {
-                                    "id": command_id,
-                                    "command": "review_action",
-                                    "status": "failed",
-                                    "exit_code": 1,
-                                    "aggregated_output": formatted_err,
-                                },
-                                "ts": now_unix_millis(),
-                            }));
-                            context.emit(json!({
-                                "type": "review_action_handoff",
-                                "clientMessageId": entry.client_message_id,
-                                "ok": false,
-                                "attempt": handoff_round + 1,
-                                "error": error,
-                                "retrying": will_retry,
-                                "ts": now_unix_millis(),
-                            }));
-                            handoff_error = Some(error);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if let Some(error) = handoff_error {
-                if *cancel_rx.borrow() {
-                    return self.fail_after_user_persisted(
-                        &entry,
-                        &context,
-                        turn_started_at,
-                        "已中断，输出可能不完整".to_string(),
-                        "turn_cancelled",
-                        false,
-                        false,
-                    );
-                }
-                if handoff_round < MAX_REVIEW_HANDOFF_REPAIR_ROUNDS {
-                    repair_prompt_text = Some(build_review_action_repair_prompt(&error));
-                    continue;
-                }
-                accumulated_extra_results.push(format_review_action_failure(&error));
-            }
-
-            final_supervised = Some(supervised);
-            break;
-        }
-
-        let Some(supervised) = final_supervised else {
-            return self.fail_after_user_persisted(
+        let supervised = match self
+            .execute_supervised_turn(
+                supervisor,
+                &storage_key,
                 &entry,
                 &context,
                 turn_started_at,
-                "ACP review_action handoff loop exhausted".to_string(),
-                "acp_runtime_error",
-                false,
-                false,
-            );
+                &session_req,
+                &build_round_blocks,
+                &desired_mode,
+                requested_model.as_deref(),
+                requested_thought.as_deref(),
+                0,
+                &cancel_tx,
+                &cancel_rx,
+            )
+            .await?
+        {
+            Ok(supervised) => supervised,
+            Err(outcome) => return Ok(outcome),
         };
+
+        if !supervised.turn.session_id.trim().is_empty() {
+            save_acp_session_id(&self.db, &storage_key, &supervised.turn.session_id)?;
+        }
+
+        let mut accumulated_prose: Vec<String> = Vec::new();
+        let mut accumulated_extra_results: Vec<String> = Vec::new();
+        let mut accumulated_phases = collect_raw_assistant_phases(&supervised.turn.events);
+
+        if accumulated_phases.is_empty() {
+            let raw_output = supervised.turn.response_text.trim().to_string();
+            accumulated_extra_results.extend(ads_native::execute_tool_directives_in(
+                state_dir,
+                &entry.workspace_root,
+                &raw_output,
+            ));
+            let cleaned = ads_native::strip_tool_directives(&raw_output);
+            if !cleaned.is_empty() {
+                accumulated_prose.push(cleaned);
+            }
+        } else {
+            for (_, phase_text) in &mut accumulated_phases {
+                accumulated_extra_results.extend(ads_native::execute_tool_directives_in(
+                    state_dir,
+                    &entry.workspace_root,
+                    phase_text,
+                ));
+                let cleaned = ads_native::strip_tool_directives(phase_text);
+                *phase_text = cleaned.clone();
+                if !cleaned.is_empty() {
+                    accumulated_prose.push(cleaned);
+                }
+            }
+        }
+
         let combined_prose = accumulated_prose.join("\n\n");
         let output = if accumulated_extra_results.is_empty() {
             combined_prose
@@ -872,7 +597,7 @@ impl AcpPromptRunner {
             .into_iter()
             .map(|(id, text)| json!({ "id": id, "text": text }))
             .collect();
-        let context_mode = match first_attach_mode.unwrap_or(supervised.attach_mode) {
+        let context_mode = match supervised.attach_mode {
             SessionAttachMode::ReusedLive | SessionAttachMode::Resumed => "resumed",
             SessionAttachMode::Loaded => "loaded",
             SessionAttachMode::CreatedNew | SessionAttachMode::CreatedAfterResumeFallback => {
@@ -1410,27 +1135,23 @@ fn emit_error_event(
     }));
 }
 
-fn role_and_readonly_for(lane_namespace: &str) -> (Option<&'static str>, bool) {
-    match lane_namespace.trim() {
-        WEB_ACTIONS_NAMESPACE => (Some(ROLE_REVIEWER), true),
-        WEB_ACOPILOT_NAMESPACE => (Some(ROLE_ACOPILOT), false),
-        _ => (None, false),
-    }
-}
-
 fn session_storage_key(
     entry: &LaneTurn,
     driver_id: &str,
     account_id: Option<&str>,
-    role: Option<&str>,
 ) -> String {
+    let lane_suffix = if entry.lane_namespace.trim() == ads_state::WEB_ACOPILOT_NAMESPACE {
+        "acopilot"
+    } else {
+        "default"
+    };
     format!(
         "{}::{}::{}::{}::{}",
         entry.history_key,
         entry.workspace_root,
         driver_id,
         account_id.unwrap_or("default"),
-        role.unwrap_or("default")
+        lane_suffix,
     )
 }
 
@@ -1459,41 +1180,11 @@ fn save_acp_session_id(db: &StateDb, key: &str, session_id: &str) -> StateResult
     Ok(())
 }
 
-fn load_review_protocol_session_id(db: &StateDb, key: &str) -> StateResult<Option<String>> {
-    let connection = db.connect()?;
-    connection
-        .query_row(
-            "SELECT value FROM kv_state WHERE namespace = ?1 AND key = ?2",
-            params![ACP_REVIEW_PROTOCOL_NAMESPACE, key],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(StateError::from)
-}
-
-fn save_review_protocol_session_id(db: &StateDb, key: &str, session_id: &str) -> StateResult<()> {
-    let connection = db.connect()?;
-    connection.execute(
-        "INSERT INTO kv_state (namespace, key, value, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(namespace, key) DO UPDATE SET
-           value = excluded.value,
-           updated_at = excluded.updated_at",
-        params![
-            ACP_REVIEW_PROTOCOL_NAMESPACE,
-            key,
-            session_id,
-            now_unix_millis()
-        ],
-    )?;
-    Ok(())
-}
-
 fn clear_acp_session_state(db: &StateDb, key: &str) -> StateResult<()> {
     let connection = db.connect()?;
     connection.execute(
-        "DELETE FROM kv_state WHERE namespace IN (?1, ?2) AND key = ?3",
-        params![ACP_THREAD_NAMESPACE, ACP_REVIEW_PROTOCOL_NAMESPACE, key],
+        "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+        params![ACP_THREAD_NAMESPACE, key],
     )?;
     Ok(())
 }
@@ -1517,29 +1208,14 @@ fn resolve_acp_idle_timeout() -> Option<Duration> {
 fn compose_acp_prompt_text(
     user_text: &str,
     include_bootstrap: bool,
-    role_instructions: Option<&str>,
-    review_protocol_instructions: Option<&str>,
     prior_entries: &[HistoryEntry],
     current_client_message_id: &str,
 ) -> String {
     let mut sections = Vec::new();
-    if include_bootstrap {
-        if let Some(instructions) = role_instructions
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            sections.push(format!("[Role Instructions]\n{instructions}"));
-        }
-        if let Some(history_block) = format_prior_history(prior_entries, current_client_message_id)
-        {
-            sections.push(format!("[Recent Conversation History]\n{history_block}"));
-        }
-    }
-    if let Some(protocol) = review_protocol_instructions
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    if include_bootstrap
+        && let Some(history_block) = format_prior_history(prior_entries, current_client_message_id)
     {
-        sections.push(format!("[Review Action Handoff Protocol]\n{protocol}"));
+        sections.push(format!("[Recent Conversation History]\n{history_block}"));
     }
     if sections.is_empty() {
         return user_text.to_string();

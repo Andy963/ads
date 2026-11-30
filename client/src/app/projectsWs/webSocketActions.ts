@@ -44,6 +44,7 @@ const TERMINAL_BOOTSTRAP_COVERED_EVENT_TYPES = new Set([
   "explored",
   "plan",
   "agent",
+  "subagent",
   "phase_complete",
 ]);
 const BOOTSTRAP_HISTORY_WATCHDOG_MS = 5000;

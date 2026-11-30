@@ -1,19 +1,13 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ads_acp::{
     ACP_THREAD_NAMESPACE, AcpDriver, AcpPromptRequest, AcpPromptRunner, AcpPromptRunnerConfig,
-    AcpReviewRequest, AcpSessionConfig, AcpSessionSupervisor, AcpSupervisorConfig,
-    AcpTransportConfig, AgyDriver, AgyDriverConfig, AutoApprovePermissionHandler, CodexDriver,
-    CodexDriverConfig, GenericAcpDriver, SessionAttachMode, SupervisedSessionRequest,
-    run_acp_review,
-};
-use ads_native::Cancellation;
-use ads_reviewer::{
-    ReviewDiffRange, ReviewIssue, ReviewPayload, ReviewVerdictStatus, ReviewVerificationReport,
-    ReviewerError,
+    AcpSessionConfig, AcpSessionSupervisor, AcpSupervisorConfig, AcpTransportConfig, AgyDriver,
+    AgyDriverConfig, AutoApprovePermissionHandler, CodexDriver, CodexDriverConfig,
+    GenericAcpDriver, SessionAttachMode, SupervisedSessionRequest,
 };
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueRunner, PromptRunContext};
 use ads_state::{StateDb, WEB_ACOPILOT_NAMESPACE};
@@ -461,96 +455,6 @@ async fn acp_supervisor_recycles_and_falls_back_to_new_session_on_resume_timeout
     supervisor.shutdown_all().await;
 }
 
-#[tokio::test]
-async fn acp_reviewer_pauses_inactivity_for_verification_and_reports_incomplete_on_stall_or_cap() {
-    let temp = TempDir::new().expect("temp dir");
-    let script = write_mock_script(&temp, "mock_reviewer_liveness.py");
-    let repo_path = temp.path().join("repo");
-    fs::create_dir_all(&repo_path).expect("repo dir");
-    let db = StateDb::open(temp.path().join("state.db")).expect("db");
-    {
-        let conn = db.connect().expect("conn");
-        conn.execute(
-            "UPDATE role_profiles SET model_id = 'mock-model', reasoning_effort = 'high' WHERE id = 'profile-default-reviewer'",
-            [],
-        )
-        .expect("update reviewer profile");
-    }
-
-    let driver: Arc<dyn AcpDriver> = Arc::new(GenericAcpDriver::new(
-        "mock-liveness",
-        script.to_string_lossy().to_string(),
-    ));
-    let make_payload = |marker: &str| ReviewPayload {
-        issue: ReviewIssue {
-            id: Some(757),
-            title: format!("Liveness test {marker}"),
-            description: Some(marker.to_string()),
-            acceptance_criteria: Some(vec!["Reviewer survives active tools".to_string()]),
-        },
-        adrs: Some(Vec::new()),
-        rework_declaration: None,
-        diff_range: Some(ReviewDiffRange {
-            base_ref: "dev".to_string(),
-            head_ref: "fix/757".to_string(),
-            base_commit: Some("1111111".to_string()),
-            head_commit: Some("2222222".to_string()),
-            range: "1111111..2222222".to_string(),
-        }),
-        diff: "diff --git a/a.rs b/a.rs\n+fn ok() {}\n".to_string(),
-        diff_stat: Some("a.rs | 1 +".to_string()),
-        diff_capture_error: None,
-        related_contexts: Some(Vec::new()),
-        related_context_omissions: Some(Vec::new()),
-        verification_report: None,
-    };
-
-    // 1. Active tool running 350ms with 150ms idle_timeout and no hard max_duration -> PASS.
-    let report = Arc::new(Mutex::new(ReviewVerificationReport::default()));
-    let verdict = run_acp_review(AcpReviewRequest {
-        db: db.clone(),
-        driver: Arc::clone(&driver),
-        payload: make_payload("tool_pause_pass review_mode"),
-        repo_path: repo_path.clone(),
-        profile_id: None,
-        job_id: "job-757-pass".to_string(),
-        idle_timeout: Some(Duration::from_millis(150)),
-        max_duration: None,
-        cancellation: Cancellation::new(),
-        verification_report: Arc::clone(&report),
-    })
-    .await
-    .expect("active tool execution must pause reviewer inactivity watchdog");
-    assert_eq!(verdict.status, ReviewVerdictStatus::Pass);
-    assert_eq!(report.lock().expect("report").commands.len(), 1);
-
-    // 2. Opt-in max_duration hard cap bounds even a completely silent hung review as Incomplete.
-    let started = Instant::now();
-    let cap_err = run_acp_review(AcpReviewRequest {
-        db: db.clone(),
-        driver: Arc::clone(&driver),
-        payload: make_payload("hang_silent"),
-        repo_path: repo_path.clone(),
-        profile_id: None,
-        job_id: "job-757-cap".to_string(),
-        idle_timeout: Some(Duration::from_secs(60)),
-        max_duration: Some(Duration::from_millis(250)),
-        cancellation: Cancellation::new(),
-        verification_report: Arc::new(Mutex::new(ReviewVerificationReport::default())),
-    })
-    .await
-    .expect_err("opt-in max_duration should terminate wedged review");
-    assert!(
-        matches!(cap_err, ReviewerError::Incomplete(_)),
-        "expected Incomplete on max_duration cap, got {cap_err:?}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "max_duration shutdown should not block for full cancel drain; elapsed={:?}",
-        started.elapsed()
-    );
-}
-
 #[test]
 fn drivers_do_not_misclassify_transient_32000_rpc_errors_as_auth_required() {
     let agy = AgyDriver::new(AgyDriverConfig::default());
@@ -816,8 +720,9 @@ for raw in sys.stdin:
         .and_then(|v| v["text"].as_str())
         .unwrap_or("");
     assert!(
-        second_prompt_text.contains("[Role Instructions]\nISSUE_754_ROLE_INSTRUCTIONS"),
-        "turn following cancelled first turn must still inject [Role Instructions]: {second_prompt_text}"
+        !second_prompt_text.contains("[Role Instructions]")
+            && !second_prompt_text.contains("ISSUE_754_ROLE_INSTRUCTIONS"),
+        "legacy role instructions must not be injected: {second_prompt_text}"
     );
     assert!(
         second_prompt_text.contains("[Recent Conversation History]")
@@ -897,8 +802,9 @@ for raw in sys.stdin:
         .and_then(|v| v["text"].as_str())
         .unwrap_or("");
     assert!(
-        recovery_prompt_text.contains("[Role Instructions]\nISSUE_754_ROLE_INSTRUCTIONS"),
-        "turn following timed-out first turn must still inject [Role Instructions]: {recovery_prompt_text}"
+        !recovery_prompt_text.contains("[Role Instructions]")
+            && !recovery_prompt_text.contains("ISSUE_754_ROLE_INSTRUCTIONS"),
+        "legacy role instructions must not be injected: {recovery_prompt_text}"
     );
     assert!(
         recovery_prompt_text.contains("[Recent Conversation History]")
@@ -1156,8 +1062,9 @@ for raw in sys.stdin:
         .and_then(|ev| ev["text"].as_str())
         .expect("fallback prompt text");
     assert!(
-        fallback_prompt.contains("[Role Instructions]\nISSUE_752_ROLE_INSTRUCTIONS"),
-        "CreatedAfterResumeFallback (resume) must inject [Role Instructions]: {fallback_prompt}"
+        !fallback_prompt.contains("[Role Instructions]")
+            && !fallback_prompt.contains("ISSUE_752_ROLE_INSTRUCTIONS"),
+        "legacy role instructions must not be injected: {fallback_prompt}"
     );
     assert!(
         fallback_prompt.contains("[Recent Conversation History]")
@@ -1255,8 +1162,9 @@ for raw in sys.stdin:
         .and_then(|ev| ev["text"].as_str())
         .expect("load fallback prompt text");
     assert!(
-        load_fallback_prompt.contains("[Role Instructions]\nISSUE_752_ROLE_INSTRUCTIONS"),
-        "CreatedAfterResumeFallback (load) must inject [Role Instructions]: {load_fallback_prompt}"
+        !load_fallback_prompt.contains("[Role Instructions]")
+            && !load_fallback_prompt.contains("ISSUE_752_ROLE_INSTRUCTIONS"),
+        "legacy role instructions must not be injected: {load_fallback_prompt}"
     );
     assert!(
         load_fallback_prompt.contains("[Recent Conversation History]")
