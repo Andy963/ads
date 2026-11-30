@@ -250,6 +250,10 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         .route("/api/runtimes", get(runtimes::list_runtimes))
         .route("/api/runtimes/refresh", post(runtimes::refresh_runtimes))
         .route(
+            "/api/runtimes/agy/usage",
+            post(runtimes::query_active_agy_usage),
+        )
+        .route(
             "/api/runtimes/agy/accounts",
             get(runtimes::list_agy_accounts).post(runtimes::upsert_agy_account),
         )
@@ -276,6 +280,10 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         .route(
             "/api/runtimes/agy/accounts/{account_id}/refresh",
             post(runtimes::refresh_agy_account),
+        )
+        .route(
+            "/api/runtimes/agy/accounts/{account_id}/usage",
+            post(runtimes::query_agy_account_usage),
         )
         .route(
             "/api/schedules",
@@ -319,13 +327,14 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
         ));
-    let api = json_api
-        .merge(attachment_api)
-        .merge(audio_api)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_origin,
-        ));
+    let api =
+        json_api
+            .merge(attachment_api)
+            .merge(audio_api)
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                enforce_origin,
+            ));
     let app = Router::new()
         .route("/ws", get(crate::ws::handler))
         .merge(api)

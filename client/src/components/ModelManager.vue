@@ -364,7 +364,7 @@ onBeforeUnmount(() => {
             <p v-if="!group.provider" class="settingsNote">Choose a provider when editing these legacy models.</p>
           </article>
         </div>
-        <AntigravityAccountsPanel v-else-if="section === 'runtimes'" :api="api" @changed="emit('changed')" />
+        <AntigravityAccountsPanel v-else-if="section === 'runtimes'" :api="api" :active-agent-id="props.agent" @changed="emit('changed')" />
         <ModelServicePicker v-else-if="section === 'conversation'" :api="api" service="conversation" @changed="emit('changed')" />
         <VoiceSettings v-else :key="section" :api="api" :section="section === 'correction' ? 'correction' : 'transcription'" @changed="emit('changed')" />
       </div>

@@ -73,6 +73,26 @@ export type AgyAuthMethod =
   | "gemini-api-key"
   | "agent-platform";
 
+export interface AgyUsageQuotaBucket {
+  id: string;
+  name: string;
+  window: "5h" | "weekly";
+  remainingFraction: number;
+  remainingPercent: number;
+  resetTime?: string | null;
+}
+
+export interface AgyUsageQuotaGroup {
+  name: string;
+  description?: string | null;
+  buckets: AgyUsageQuotaBucket[];
+}
+
+export interface AgyUsageQuotaSnapshot {
+  groups: AgyUsageQuotaGroup[];
+  queriedAt: number;
+}
+
 export interface AgyAccountView {
   id: string;
   agentId: string;
@@ -91,6 +111,9 @@ export interface AgyAccountView {
   modelCount: number;
   loginPending: boolean;
   authorizationUrl?: string | null;
+  usageQuotaSupported?: boolean;
+  usageQuotaUnsupportedReason?: string | null;
+  usageQuota?: AgyUsageQuotaSnapshot | null;
 }
 
 export interface AgyLoginStartView {
