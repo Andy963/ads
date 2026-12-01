@@ -490,4 +490,267 @@ describe("turn work duration tracking & UI", () => {
       status: "running",
     });
   });
+
+  it("clears stuck working state and running turn timing on terminal prompt_queue and empty prompt_queue_snapshot", () => {
+    const startMs = 1_700_000_500_000;
+    const endMs = startMs + 6_200;
+
+    // Case 1: Reconnect landed between result persistence and prompt_queue completion:
+    // welcome reported inFlight=true, history already included the AI reply,
+    // prompt_queue_snapshot still showed the turn as running, and then
+    // prompt_queue(completed) arrives as the sole live terminal frame.
+    const fromQueue = createTestHarness();
+    fromQueue.handler({ type: "welcome", inFlight: true, serverNowMs: endMs });
+    fromQueue.handler({
+      type: "history",
+      authoritative: true,
+      items: [
+        {
+          role: "user",
+          text: "reply via agy",
+          ts: startMs - 1_000,
+          kind: "client_message_id:turn-race-1;prompt_meta:agent=agy",
+        },
+        { role: "ai", text: "finished answer", ts: endMs },
+      ],
+    });
+    fromQueue.handler({
+      type: "prompt_queue_snapshot",
+      entries: [
+        {
+          clientMessageId: "turn-race-1",
+          status: "running",
+          laneGeneration: 1,
+          createdAt: startMs - 1_000,
+          startedAt: startMs,
+        },
+      ],
+    });
+    expect(fromQueue.rt.busy.value).toBe(true);
+    expect(fromQueue.rt.turnInFlight).toBe(true);
+    expect(fromQueue.rt.messages.value[0]?.turnTiming?.status).toBe("running");
+
+    fromQueue.handler({
+      type: "prompt_queue",
+      seq: 51,
+      entry: {
+        clientMessageId: "turn-race-1",
+        status: "completed",
+        laneGeneration: 1,
+        startedAt: startMs,
+        completedAt: endMs,
+      },
+      entries: [],
+    });
+
+    expect(fromQueue.rt.busy.value).toBe(false);
+    expect(fromQueue.rt.turnInFlight).toBe(false);
+    expect(fromQueue.rt.laneStatus.value).toBeNull();
+    expect(fromQueue.rt.messages.value[0]?.turnTiming).toEqual({
+      startedAt: startMs,
+      completedAt: endMs,
+      elapsedMs: 6_200,
+      status: "completed",
+    });
+    // Stale pre-terminal delta carrying afterSeq <= 51 must be fenced off.
+    fromQueue.handler({ type: "delta", delta: "stale trailing chunk", afterSeq: 50 });
+    expect(fromQueue.rt.busy.value).toBe(false);
+    expect(fromQueue.rt.turnInFlight).toBe(false);
+
+    // Case 2: welcome reported inFlight=true (or a previous running timing survived),
+    // then prompt_queue_snapshot arrives with zero running entries.
+    const fromSnapshot = createTestHarness();
+    fromSnapshot.handler({ type: "welcome", inFlight: true, serverNowMs: endMs });
+    fromSnapshot.handler({
+      type: "history",
+      authoritative: true,
+      items: [
+        {
+          role: "user",
+          text: "reply via agy 2",
+          ts: startMs - 1_000,
+          kind: "client_message_id:turn-race-2;prompt_meta:agent=agy",
+        },
+        { role: "ai", text: "finished answer 2", ts: endMs },
+      ],
+    });
+    fromSnapshot.handler({
+      type: "in_flight",
+      inFlight: true,
+      clientMessageId: "turn-race-2",
+      startedAt: startMs,
+    });
+    expect(fromSnapshot.rt.busy.value).toBe(true);
+    expect(fromSnapshot.rt.turnInFlight).toBe(true);
+    expect(fromSnapshot.rt.messages.value[0]?.turnTiming?.status).toBe("running");
+
+    fromSnapshot.handler({
+      type: "prompt_queue_snapshot",
+      entries: [],
+    });
+
+    expect(fromSnapshot.rt.busy.value).toBe(false);
+    expect(fromSnapshot.rt.turnInFlight).toBe(false);
+    expect(fromSnapshot.rt.laneStatus.value).toBeNull();
+    expect(fromSnapshot.rt.messages.value[0]?.turnTiming).toBeUndefined();
+
+    // Case 3: prompt_queue(completed) for turn A while turn B is already running in `entries`
+    // must keep working state active for turn B.
+    const nextRunning = createTestHarness();
+    nextRunning.handler({ type: "welcome", inFlight: true, serverNowMs: endMs });
+    nextRunning.handler({
+      type: "history",
+      authoritative: true,
+      items: [
+        {
+          role: "user",
+          text: "first",
+          ts: startMs - 2_000,
+          kind: "client_message_id:turn-a;prompt_meta:agent=agy",
+        },
+        { role: "ai", text: "first reply", ts: endMs },
+        {
+          role: "user",
+          text: "second",
+          ts: endMs + 100,
+          kind: "client_message_id:turn-b;prompt_meta:agent=agy",
+        },
+      ],
+    });
+    nextRunning.handler({
+      type: "prompt_queue_snapshot",
+      entries: [
+        {
+          clientMessageId: "turn-b",
+          status: "running",
+          laneGeneration: 1,
+          createdAt: endMs + 100,
+          startedAt: endMs + 200,
+        },
+      ],
+    });
+    nextRunning.handler({
+      type: "prompt_queue",
+      seq: 60,
+      entry: {
+        clientMessageId: "turn-a",
+        status: "completed",
+        laneGeneration: 1,
+        startedAt: startMs,
+        completedAt: endMs,
+      },
+      entries: [
+        {
+          clientMessageId: "turn-b",
+          status: "running",
+          laneGeneration: 1,
+          startedAt: endMs + 200,
+        },
+      ],
+    });
+
+    expect(nextRunning.rt.busy.value).toBe(true);
+    expect(nextRunning.rt.turnInFlight).toBe(true);
+    expect(nextRunning.rt.messages.value.find((m) => m.id === "turn-a")?.turnTiming?.status).toBe("completed");
+    expect(nextRunning.rt.messages.value.find((m) => m.id === "turn-b")?.turnTiming?.status).toBe("running");
+
+    // Case 4: prompt_queue(failed) reconciles idle state, settles failed timing, and preserves error status.
+    const fromFailed = createTestHarness();
+    fromFailed.handler({ type: "welcome", inFlight: true, serverNowMs: endMs });
+    fromFailed.rt.laneStatus.value = { kind: "error", message: "Backend failed" };
+    fromFailed.handler({
+      type: "history",
+      authoritative: true,
+      items: [
+        {
+          role: "user",
+          text: "failing prompt",
+          ts: startMs - 1_000,
+          kind: `client_message_id:turn-fail-1;prompt_meta:agent=agy,started_at=${startMs}`,
+        },
+      ],
+    });
+    fromFailed.handler({
+      type: "prompt_queue",
+      seq: 70,
+      entry: {
+        clientMessageId: "turn-fail-1",
+        status: "failed",
+        lastError: "Upstream crashed",
+        laneGeneration: 1,
+        startedAt: startMs,
+        completedAt: endMs,
+      },
+      entries: [],
+    });
+
+    expect(fromFailed.rt.busy.value).toBe(false);
+    expect(fromFailed.rt.turnInFlight).toBe(false);
+    expect(fromFailed.rt.laneStatus.value).toEqual({ kind: "error", message: "Backend failed" });
+    expect(fromFailed.rt.messages.value[0]?.turnTiming).toEqual({
+      startedAt: startMs,
+      completedAt: endMs,
+      elapsedMs: 6_200,
+      status: "failed",
+    });
+
+    // Case 5: Consecutive prompt P2 dispatched with pendingAckClientMessageId="P2" after P1's
+    // result arrived must NOT be clobbered when P1's trailing prompt_queue(completed, entries: []) lands.
+    const consecutive = createTestHarness();
+    consecutive.rt.messages.value = [
+      { id: "turn-p1", role: "user", kind: "text", content: "first", ts: startMs - 1_000 },
+      { id: "a-p1", role: "assistant", kind: "text", content: "first reply", ts: endMs },
+      { id: "turn-p2", role: "user", kind: "text", content: "second", ts: endMs + 10 },
+      { id: "stream-p2", role: "assistant", kind: "text", content: "", streaming: true, ts: endMs + 10 },
+    ];
+    consecutive.rt.busy.value = true;
+    consecutive.rt.turnInFlight = true;
+    consecutive.rt.pendingAckClientMessageId = "turn-p2";
+    consecutive.rt.laneStatus.value = { kind: "progress", message: "正在发送…" };
+
+    consecutive.handler({
+      type: "prompt_queue",
+      seq: 80,
+      entry: {
+        clientMessageId: "turn-p1",
+        status: "completed",
+        laneGeneration: 1,
+        startedAt: startMs,
+        completedAt: endMs,
+      },
+      entries: [],
+    });
+
+    expect(consecutive.rt.busy.value).toBe(true);
+    expect(consecutive.rt.turnInFlight).toBe(true);
+    expect(consecutive.rt.pendingAckClientMessageId).toBe("turn-p2");
+    expect(consecutive.rt.laneStatus.value).toEqual({ kind: "progress", message: "正在发送…" });
+    expect(consecutive.rt.messages.value.find((m) => m.id === "turn-p1")?.turnTiming).toEqual({
+      startedAt: startMs,
+      completedAt: endMs,
+      elapsedMs: 6_200,
+      status: "completed",
+    });
+
+    // Case 6: Prompt P1 dispatched between welcome(inFlight: false) and prompt_queue_snapshot([])
+    // must keep working state active while awaiting server ack.
+    const preSnapshot = createTestHarness();
+    preSnapshot.handler({ type: "welcome", inFlight: false, serverNowMs: endMs });
+    preSnapshot.rt.messages.value = [
+      { id: "turn-pending-1", role: "user", kind: "text", content: "new prompt", ts: endMs + 20 },
+      { id: "stream-pending-1", role: "assistant", kind: "text", content: "", streaming: true, ts: endMs + 20 },
+    ];
+    preSnapshot.rt.busy.value = true;
+    preSnapshot.rt.turnInFlight = true;
+    preSnapshot.rt.pendingAckClientMessageId = "turn-pending-1";
+
+    preSnapshot.handler({
+      type: "prompt_queue_snapshot",
+      entries: [],
+    });
+
+    expect(preSnapshot.rt.busy.value).toBe(true);
+    expect(preSnapshot.rt.turnInFlight).toBe(true);
+    expect(preSnapshot.rt.pendingAckClientMessageId).toBe("turn-pending-1");
+  });
 });

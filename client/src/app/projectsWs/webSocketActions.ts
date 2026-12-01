@@ -538,6 +538,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
     let deferredBootstrapHistory: DeferredBootstrapHistory[] = [];
     let bootstrapHistoryArrivalOrder = 0;
     let bootstrapHistoryApplyScheduled = false;
+    let deferredBootstrapPromptQueueSnapshots: Record<string, unknown>[] = [];
     let deferredRuntimeSnapshots: Record<string, unknown>[] = [];
     let bootstrapBoundarySeq = 0;
     let bootstrapReportedInFlight: boolean | null = null;
@@ -614,6 +615,19 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       deferredBootstrapHistory = [];
     };
 
+    const clearDeferredBootstrapPromptQueueSnapshots = (): void => {
+      deferredBootstrapPromptQueueSnapshots = [];
+    };
+
+    const applyDeferredBootstrapPromptQueueSnapshots = (): void => {
+      if (deferredBootstrapPromptQueueSnapshots.length === 0) return;
+      const snapshots = deferredBootstrapPromptQueueSnapshots.slice();
+      deferredBootstrapPromptQueueSnapshots = [];
+      for (const snapshot of snapshots) {
+        handleWsPayload?.(snapshot);
+      }
+    };
+
     const clearDeferredRuntimeSnapshots = (): void => {
       deferredRuntimeSnapshots = [];
     };
@@ -669,19 +683,29 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       finishBootstrapHistoryWait();
       bootstrapHistoryWait = null;
       clearBootstrapHistoryWatchdog();
+      let hadDeferredQueueSnapshots = false;
       if (snapshotBootstrapPending) {
         sequencer.replaceWithSnapshot(bootstrapBoundarySeq, () => applyAuthoritativeHistory(history));
+        hadDeferredQueueSnapshots = deferredBootstrapPromptQueueSnapshots.length > 0;
+        applyDeferredBootstrapPromptQueueSnapshots();
         snapshotBootstrapPending = false;
         sequencer.completeCatchUp();
         setLaneSyncInProgress(rt, false);
         rt.needsChatSync = false;
       } else {
         handleWsPayload?.(history);
+        hadDeferredQueueSnapshots = deferredBootstrapPromptQueueSnapshots.length > 0;
+        applyDeferredBootstrapPromptQueueSnapshots();
       }
       markTranscriptAuthoritative();
       rt.transcriptCache?.schedule();
+      const bootstrapQueueReconciledIdle =
+        hadDeferredQueueSnapshots && !rt.busy.value && !rt.turnInFlight;
       const terminalBootstrapFence =
-        bootstrapReportedInFlight === false && hasTerminalAssistantHistory(history) ? bootstrapBoundarySeq : 0;
+        (bootstrapReportedInFlight === false && hasTerminalAssistantHistory(history)) ||
+        bootstrapQueueReconciledIdle
+          ? bootstrapBoundarySeq
+          : 0;
       applyDeferredRuntimeSnapshots(Math.max(terminalBootstrapFence, observedTerminalSeq));
       if (wasNearBottomBeforeDisconnect) {
         triggerBottomAlignmentPass();
@@ -793,6 +817,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       sequencer.abortCatchUp();
       sequencer = createChatSequencer(syncChatSessionId);
       clearDeferredBootstrapHistory();
+      clearDeferredBootstrapPromptQueueSnapshots();
       clearDeferredRuntimeSnapshots();
       bootstrapBoundarySeq = 0;
       bootstrapReportedInFlight = null;
@@ -820,6 +845,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       sequencer.abortCatchUp();
       sequencer.resetCursor();
       clearDeferredBootstrapHistory();
+      clearDeferredBootstrapPromptQueueSnapshots();
       clearDeferredRuntimeSnapshots();
       bootstrapBoundarySeq = 0;
       bootstrapReportedInFlight = null;
@@ -902,8 +928,43 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       }, 3000);
     };
 
+    const isTerminalPromptQueuePayload = (payload: Record<string, unknown>): boolean => {
+      if (payload.type !== "prompt_queue") return false;
+      const entry =
+        payload.entry && typeof payload.entry === "object" && !Array.isArray(payload.entry)
+          ? (payload.entry as Record<string, unknown>)
+          : null;
+      if (!entry) return false;
+      const status = String(entry.status ?? "").trim();
+      if (status !== "completed" && status !== "failed") return false;
+      const entryGen = Number(entry.laneGeneration);
+      if (entryGen > 0 && Number(rt.laneGeneration) > 0 && entryGen !== Number(rt.laneGeneration)) {
+        return false;
+      }
+      if (Array.isArray(payload.entries)) {
+        const entryId = String(entry.clientMessageId ?? "").trim();
+        const hasOtherRunning = payload.entries.some((raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+          const record = raw as Record<string, unknown>;
+          const id = String(record.clientMessageId ?? "").trim();
+          if (id && id === entryId) return false;
+          const gen = Number(record.laneGeneration);
+          if (gen > 0 && Number(rt.laneGeneration) > 0 && gen !== Number(rt.laneGeneration)) {
+            return false;
+          }
+          return String(record.status ?? "").trim() === "running";
+        });
+        if (hasOtherRunning) return false;
+      }
+      return true;
+    };
+
     const applySyncPayload = (payload: Record<string, unknown>): void => {
-      if ((payload.type === "result" && !payload.kind) || (payload.type === "error" && !payload.transient)) {
+      if (
+        (payload.type === "result" && !payload.kind) ||
+        (payload.type === "error" && !payload.transient) ||
+        isTerminalPromptQueuePayload(payload)
+      ) {
         observedTerminalSeq = Math.max(observedTerminalSeq, Number(payload.seq) || 0);
       }
       handleWsPayload?.(payload);
@@ -989,6 +1050,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
             );
             showSyncRecoveryNotice();
             clearDeferredBootstrapHistory();
+            applyDeferredBootstrapPromptQueueSnapshots();
             applyDeferredRuntimeSnapshots(snapshot && hasTerminalAssistantHistory(snapshot) ? Number(response.latestSeq) : 0);
             bootstrapHistoryExpected = false;
             bootstrapHistoryWait = null;
@@ -1119,6 +1181,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
             }
           });
         }
+        applyDeferredBootstrapPromptQueueSnapshots();
         activeSequencer.completeCatchUp();
         markTranscriptAuthoritative();
         if (wasNearBottomBeforeDisconnect) {
@@ -1128,7 +1191,13 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
         // history stream. Apply them only after the baseline and all cursor
         // events have committed, so a stale snapshot cannot overwrite a newer
         // live update.
-        applyDeferredRuntimeSnapshots(terminalFenceSeq || (terminalBootstrapIsAuthoritative ? bootstrapBoundarySeq : 0));
+        applyDeferredRuntimeSnapshots(
+          Math.max(
+            terminalFenceSeq,
+            terminalBootstrapIsAuthoritative ? bootstrapBoundarySeq : 0,
+            observedTerminalSeq,
+          ),
+        );
         syncRetryAttempts = 0;
         clearSyncRetryTimer();
       } catch {
@@ -1389,15 +1458,25 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
           return;
         }
         if (
+          rec.type === "prompt_queue_snapshot" &&
+          (snapshotBootstrapPending || deferredBootstrapHistory.length > 0 || sequencer.isBuffering() || rt.syncInProgress)
+        ) {
+          deferredBootstrapPromptQueueSnapshots.push(rec);
+          if (snapshotBootstrapPending && deferredBootstrapHistory.length > 0) {
+            scheduleIdleBootstrapHistory();
+          }
+          return;
+        }
+        if (
           rec.bootstrap === true &&
-          (rec.type === "delta_snapshot" || rec.type === "command_snapshot")
+          (rec.type === "delta_snapshot" || rec.type === "command_snapshot" || rec.type === "status")
         ) {
           deferredRuntimeSnapshots.push(rec);
           if (snapshotBootstrapPending && deferredBootstrapHistory.length > 0) {
             scheduleIdleBootstrapHistory();
           } else if (!sequencer.isBuffering() && !rt.syncInProgress) {
             if (deferredBootstrapHistory.length > 0) scheduleIdleBootstrapHistory();
-            else applyDeferredRuntimeSnapshots();
+            else applyDeferredRuntimeSnapshots(observedTerminalSeq);
           }
           return;
         }
