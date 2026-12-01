@@ -3,7 +3,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde_json::{Map, Value};
 
-use crate::{StateError, StateResult};
+use crate::{StateError, StateResult, write_transaction};
 
 pub const DELTA_SNAPSHOT_EVENT_TYPE: &str = "delta_snapshot";
 pub const EPHEMERAL_SYNC_EVENT_TYPES: [&str; 5] = [
@@ -101,7 +101,7 @@ impl SyncEventStore {
             StateError::InvalidInput(format!("Failed to serialize sync event payload: {error}"))
         })?;
 
-        let transaction = connection.unchecked_transaction()?;
+        let transaction = write_transaction(connection)?;
         if let Some(event_id) = coalesced_event_id {
             let current_revision: Option<i64> = transaction
                 .query_row(
@@ -279,7 +279,7 @@ impl SyncEventStore {
             return Ok(());
         }
         let placeholders = placeholders(lane_keys.len(), 2);
-        let transaction = connection.unchecked_transaction()?;
+        let transaction = write_transaction(connection)?;
         let mut event_params = vec![SqlValue::Text(namespace.to_string())];
         event_params.extend(lane_keys.iter().cloned().map(SqlValue::Text));
         transaction.execute(

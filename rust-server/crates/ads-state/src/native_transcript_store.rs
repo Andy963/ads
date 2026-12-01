@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::{Map, Number, Value, json};
 
-use crate::{StateError, StateResult};
+use crate::{StateError, StateResult, write_transaction};
 
 const INTERRUPTED_ERROR: &str = "Native turn was interrupted before completion.";
 const MAX_TRANSCRIPT_ERROR_LENGTH: usize = 64 * 1024;
@@ -67,7 +67,7 @@ impl<'a> NativeTranscriptStore<'a> {
     }
 
     pub fn claim_transcript(&self, transcript_id: &str, writer_id: &str) -> StateResult<()> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(self.connection)?;
         claim_transcript_on(&transaction, transcript_id, writer_id, now_ms())?;
         transaction.commit()?;
         Ok(())
@@ -78,7 +78,7 @@ impl<'a> NativeTranscriptStore<'a> {
         transcript_id: &str,
         writer_id: &str,
     ) -> StateResult<()> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(self.connection)?;
         claim_transcript_on(&transaction, transcript_id, writer_id, now_ms())?;
         clear_on(&transaction, transcript_id, Some(writer_id))?;
         transaction.commit()?;
@@ -87,7 +87,10 @@ impl<'a> NativeTranscriptStore<'a> {
 
     pub fn begin_turn(&self, input: BeginNativeTurn) -> StateResult<()> {
         let writer_id = input.writer_id.as_deref().unwrap_or("");
-        let transaction = self.connection.unchecked_transaction()?;
+        let messages_json = self.stringify_messages(&input.messages)?;
+        let entries_json = self.stringify_entries(&input.entries)?;
+        let provider_json = self.stringify(&input.provider)?;
+        let transaction = write_transaction(self.connection)?;
         let lease = transaction
             .query_row(
                 "SELECT writer_id FROM native_transcript_leases WHERE transcript_id = ?1",
@@ -99,9 +102,6 @@ impl<'a> NativeTranscriptStore<'a> {
             return Err(StateError::NativeTranscriptWriterSuperseded);
         }
         let now = now_ms();
-        let messages_json = self.stringify_messages(&input.messages)?;
-        let entries_json = self.stringify_entries(&input.entries)?;
-        let provider_json = self.stringify(&input.provider)?;
         transaction.execute(
             "INSERT INTO native_transcript_turns (
                transcript_id, turn_id, status, messages_json, entries_json,
@@ -145,7 +145,6 @@ impl<'a> NativeTranscriptStore<'a> {
 
     pub fn update_turn(&self, input: UpdateNativeTurn) -> StateResult<()> {
         let writer_id = input.writer_id.as_deref().unwrap_or("");
-        let transaction = self.connection.unchecked_transaction()?;
         let error_message = input
             .error_message
             .as_deref()
@@ -156,6 +155,14 @@ impl<'a> NativeTranscriptStore<'a> {
                     MAX_TRANSCRIPT_ERROR_LENGTH,
                 )
             });
+        let messages_json = self.stringify_messages(&input.messages)?;
+        let entries_json = self.stringify_entries(&input.entries)?;
+        let usage_json = input
+            .usage
+            .as_ref()
+            .map(|usage| self.stringify(usage))
+            .transpose()?;
+        let transaction = write_transaction(self.connection)?;
         let changed = transaction.execute(
             "UPDATE native_transcript_turns
              SET status = ?1, messages_json = ?2, entries_json = ?3,
@@ -173,13 +180,9 @@ impl<'a> NativeTranscriptStore<'a> {
                )",
             params![
                 input.status.as_str(),
-                self.stringify_messages(&input.messages)?,
-                self.stringify_entries(&input.entries)?,
-                input
-                    .usage
-                    .as_ref()
-                    .map(|usage| self.stringify(usage))
-                    .transpose()?,
+                messages_json,
+                entries_json,
+                usage_json,
                 error_message,
                 now_ms(),
                 input.transcript_id,
@@ -215,24 +218,14 @@ impl<'a> NativeTranscriptStore<'a> {
     }
 
     pub fn append_turn(&self, input: AppendNativeTurn) -> StateResult<()> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let row_id = running_row_on(
-            &transaction,
-            &input.transcript_id,
-            &input.turn_id,
-            &input.writer_id,
-        )?;
-        if json_len(&input.messages) > 0 || json_len(&input.entries) > 0 {
-            transaction.execute(
-                "INSERT INTO native_transcript_chunks (turn_row_id, messages_json, entries_json)
-                 VALUES (?1, ?2, ?3)",
-                params![
-                    row_id,
-                    self.stringify_messages(&input.messages)?,
-                    self.stringify_entries(&input.entries)?
-                ],
-            )?;
-        }
+        let chunk_payload = if json_len(&input.messages) > 0 || json_len(&input.entries) > 0 {
+            Some((
+                self.stringify_messages(&input.messages)?,
+                self.stringify_entries(&input.entries)?,
+            ))
+        } else {
+            None
+        };
         let error_message = input
             .error_message
             .as_deref()
@@ -243,6 +236,30 @@ impl<'a> NativeTranscriptStore<'a> {
                     MAX_TRANSCRIPT_ERROR_LENGTH,
                 )
             });
+        let usage_json = input
+            .usage
+            .as_ref()
+            .map(|usage| self.stringify(usage))
+            .transpose()?;
+        let loop_guard_json = input
+            .loop_guard
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let transaction = write_transaction(self.connection)?;
+        let row_id = running_row_on(
+            &transaction,
+            &input.transcript_id,
+            &input.turn_id,
+            &input.writer_id,
+        )?;
+        if let Some((messages_json, entries_json)) = chunk_payload {
+            transaction.execute(
+                "INSERT INTO native_transcript_chunks (turn_row_id, messages_json, entries_json)
+                 VALUES (?1, ?2, ?3)",
+                params![row_id, messages_json, entries_json],
+            )?;
+        }
         transaction.execute(
             "UPDATE native_transcript_turns
              SET status = ?1, usage_json = ?2, error_message = ?3,
@@ -250,17 +267,9 @@ impl<'a> NativeTranscriptStore<'a> {
              WHERE id = ?6",
             params![
                 input.status.as_str(),
-                input
-                    .usage
-                    .as_ref()
-                    .map(|usage| self.stringify(usage))
-                    .transpose()?,
+                usage_json,
                 error_message,
-                input
-                    .loop_guard
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?,
+                loop_guard_json,
                 now_ms(),
                 row_id
             ],
@@ -276,14 +285,15 @@ impl<'a> NativeTranscriptStore<'a> {
         writer_id: &str,
         messages: &Value,
     ) -> StateResult<()> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let messages_json = self.stringify_messages(messages)?;
+        let transaction = write_transaction(self.connection)?;
         let row_id = running_row_on(&transaction, transcript_id, turn_id, writer_id)?;
         transaction.execute(
             "UPDATE native_transcript_turns
              SET messages_json = ?1, projection_seq =
                (SELECT COALESCE(MAX(id), 0) FROM native_transcript_chunks WHERE turn_row_id = ?2)
              WHERE id = ?2",
-            params![self.stringify_messages(messages)?, row_id],
+            params![messages_json, row_id],
         )?;
         transaction.commit()?;
         Ok(())
@@ -383,34 +393,48 @@ impl<'a> NativeTranscriptStore<'a> {
         writer_id: Option<&str>,
         projection: bool,
     ) -> StateResult<Vec<NativeTranscriptTurnRecord>> {
-        let transaction = self.connection.unchecked_transaction()?;
-        mark_running_turns_interrupted_on(&transaction, transcript_id, writer_id, now_ms())?;
-        let rows = {
-            let mut statement = transaction.prepare(
-                "SELECT id, projection_seq, turn_id, status, messages_json, entries_json,
-                        usage_json, provider_json, error_message, created_at, updated_at
-                 FROM native_transcript_turns
-                 WHERE transcript_id = ?1
-                 ORDER BY id ASC",
-            )?;
-            statement
-                .query_map(params![transcript_id], TurnRow::from_row)?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let mut turns = Vec::with_capacity(rows.len());
-        for row in rows {
-            let chunks = {
+        if has_interruptible_running_turns_on(self.connection, transcript_id, writer_id)? {
+            let transaction = write_transaction(self.connection)?;
+            mark_running_turns_interrupted_on(&transaction, transcript_id, writer_id, now_ms())?;
+            transaction.commit()?;
+        }
+        let raw_turns = {
+            // Read turns and chunks in a read-only snapshot transaction and close
+            // it before JSON deserialization so no write lock or long snapshot is held.
+            let transaction = self.connection.unchecked_transaction()?;
+            let rows = {
                 let mut statement = transaction.prepare(
-                    "SELECT messages_json, entries_json FROM native_transcript_chunks
-                     WHERE turn_row_id = ?1 AND id > ?2 ORDER BY id",
+                    "SELECT id, projection_seq, turn_id, status, messages_json, entries_json,
+                            usage_json, provider_json, error_message, created_at, updated_at
+                     FROM native_transcript_turns
+                     WHERE transcript_id = ?1
+                     ORDER BY id ASC",
                 )?;
                 statement
-                    .query_map(
-                        params![row.id, if projection { row.projection_seq } else { 0 }],
-                        |chunk| Ok((chunk.get::<_, String>(0)?, chunk.get::<_, String>(1)?)),
-                    )?
+                    .query_map(params![transcript_id], TurnRow::from_row)?
                     .collect::<Result<Vec<_>, _>>()?
             };
+            let mut raw = Vec::with_capacity(rows.len());
+            for row in rows {
+                let chunks = {
+                    let mut statement = transaction.prepare(
+                        "SELECT messages_json, entries_json FROM native_transcript_chunks
+                         WHERE turn_row_id = ?1 AND id > ?2 ORDER BY id",
+                    )?;
+                    statement
+                        .query_map(
+                            params![row.id, if projection { row.projection_seq } else { 0 }],
+                            |chunk| Ok((chunk.get::<_, String>(0)?, chunk.get::<_, String>(1)?)),
+                        )?
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                raw.push((row, chunks));
+            }
+            transaction.commit()?;
+            raw
+        };
+        let mut turns = Vec::with_capacity(raw_turns.len());
+        for (row, chunks) in raw_turns {
             let mut messages = Vec::new();
             if projection || chunks.is_empty() {
                 if let Some(items) = parse_json(&row.messages_json, json!([])).as_array() {
@@ -459,7 +483,6 @@ impl<'a> NativeTranscriptStore<'a> {
                 updated_at: row.updated_at,
             });
         }
-        transaction.commit()?;
         Ok(turns)
     }
 
@@ -696,6 +719,42 @@ fn clear_on(
         }
     }
     Ok(())
+}
+
+fn has_interruptible_running_turns_on(
+    connection: &Connection,
+    transcript_id: &str,
+    writer_id: Option<&str>,
+) -> StateResult<bool> {
+    let found: Option<i64> = match writer_id {
+        None => connection
+            .query_row(
+                "SELECT 1 FROM native_transcript_turns
+                 WHERE transcript_id = ?1 AND status = 'running'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM native_transcript_leases WHERE transcript_id = ?1
+                   )
+                 LIMIT 1",
+                params![transcript_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        Some(writer_id) => connection
+            .query_row(
+                "SELECT 1 FROM native_transcript_turns
+                 WHERE transcript_id = ?1 AND status = 'running'
+                   AND writer_id != ?2
+                   AND EXISTS (
+                     SELECT 1 FROM native_transcript_leases
+                     WHERE transcript_id = ?1 AND writer_id = ?2
+                   )
+                 LIMIT 1",
+                params![transcript_id, writer_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
+    Ok(found.is_some())
 }
 
 fn mark_running_turns_interrupted_on(

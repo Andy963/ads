@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{StateError, StateResult};
+use crate::{StateError, StateResult, write_transaction};
 
 const AGENT_MESSAGE_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS agent_messages (
@@ -519,7 +519,7 @@ impl<'a> AgentMessageStore<'a> {
         input: NewAgentMessage,
         now: i64,
     ) -> StateResult<EnqueueAgentMessageResult> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(self.connection)?;
         let result = self.enqueue_on(&transaction, input, now, true)?;
         transaction.commit()?;
         Ok(result)
@@ -1023,7 +1023,7 @@ impl<'a> AgentMessageStore<'a> {
         &self,
         now: i64,
     ) -> StateResult<Vec<AgentMessageRecord>> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(self.connection)?;
         let mut statement = transaction.prepare(
             "SELECT message_id FROM agent_messages
              WHERE kind = 'review_verdict'
@@ -1070,7 +1070,7 @@ impl<'a> AgentMessageStore<'a> {
         worker_id: &str,
         now: i64,
     ) -> StateResult<Option<AgentMessageRecord>> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(self.connection)?;
         let superseded = transaction.execute(
             "UPDATE agent_messages
              SET status = 'superseded', updated_at = ?1,
@@ -1115,7 +1115,7 @@ impl<'a> AgentMessageStore<'a> {
         error: Option<&str>,
         now: i64,
     ) -> StateResult<Option<AgentMessageRecord>> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(self.connection)?;
         let review_superseded = transaction.query_row(
             "SELECT EXISTS (
                    SELECT 1 FROM agent_messages m

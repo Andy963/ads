@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ads_auth::{
     AuthConfig, AuthConfigError, AuthService, DEFAULT_LOGIN_MAX_CONCURRENCY, DUMMY_SCRYPT_HASH,
@@ -9,7 +9,7 @@ use ads_auth::{
     verify_password_scrypt,
 };
 use ads_contract::auth::LoginRequest;
-use ads_state::{StateDb, insert_user};
+use ads_state::{StateDb, insert_user, lookup_session_by_token_hash};
 use tempfile::TempDir;
 
 fn setup_db_with_active_and_disabled_users() -> (StateDb, TempDir, String) {
@@ -288,4 +288,78 @@ fn server_config_requires_non_empty_session_pepper_and_pepper_changes_session_ha
         hash_session_token(sample_token, "different-pepper"),
         "changing session pepper must invalidate previous session token hashes"
     );
+}
+
+#[test]
+fn authenticate_token_throttles_redundant_session_touches_within_window() {
+    let (db, _dir, _active_hash) = setup_db_with_active_and_disabled_users();
+    let config = AuthConfig {
+        session_pepper: "throttle-test-pepper".to_string(),
+        ..AuthConfig::default()
+    };
+    let auth = AuthService::new(db.clone(), config);
+    let metadata = RequestMetadata {
+        ip: Some("198.51.100.42".to_string()),
+        user_agent: Some("ads-test-agent/1.0".to_string()),
+    };
+
+    let token = match auth
+        .login_at(
+            &LoginRequest {
+                username: "active".to_string(),
+                password: "correct-password".to_string(),
+            },
+            &metadata,
+            1_700_001_000,
+        )
+        .expect("login")
+    {
+        LoginOutcome::Success { token, .. } => token,
+        other => panic!("expected successful login, got {other:?}"),
+    };
+    let token_hash = hash_session_token(&token, "throttle-test-pepper");
+
+    // Hold a SQLite write lock while authenticating within the 60s touch window with unchanged metadata.
+    // Because touch_session is throttled, authentication stays read-only and returns immediately.
+    let writer = db.connect().expect("writer conn");
+    writer.execute_batch("BEGIN IMMEDIATE").expect("write lock");
+    let started = Instant::now();
+    let authed = auth
+        .authenticate_at(&token, &metadata, 1_700_001_030)
+        .expect("throttled auth")
+        .expect("valid session");
+    assert_eq!(authed.user.username, "active");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "throttled authenticate_at must not block on SQLite write lock"
+    );
+    writer.execute_batch("ROLLBACK").expect("release lock");
+
+    let stored = lookup_session_by_token_hash(&db, &token_hash)
+        .expect("lookup")
+        .expect("session row");
+    assert_eq!(stored.last_seen_at, Some(1_700_001_000));
+
+    // Past the 60s window, last_seen_at is persisted.
+    auth.authenticate_at(&token, &metadata, 1_700_001_061)
+        .expect("auth past window")
+        .expect("valid session");
+    let stored = lookup_session_by_token_hash(&db, &token_hash)
+        .expect("lookup")
+        .expect("session row");
+    assert_eq!(stored.last_seen_at, Some(1_700_001_061));
+
+    // Metadata change (e.g. client IP change) persists immediately even within the 60s window.
+    let changed_ip = RequestMetadata {
+        ip: Some("198.51.100.99".to_string()),
+        user_agent: metadata.user_agent.clone(),
+    };
+    auth.authenticate_at(&token, &changed_ip, 1_700_001_065)
+        .expect("auth with changed ip")
+        .expect("valid session");
+    let stored = lookup_session_by_token_hash(&db, &token_hash)
+        .expect("lookup")
+        .expect("session row");
+    assert_eq!(stored.last_seen_at, Some(1_700_001_065));
+    assert_eq!(stored.last_seen_ip.as_deref(), Some("198.51.100.99"));
 }

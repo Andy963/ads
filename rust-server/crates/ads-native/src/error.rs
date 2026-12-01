@@ -64,6 +64,7 @@ impl NativeError {
                 ..
             } => status.is_none_or(crate::is_retryable_http_status),
             Self::ProviderHttp { status } => crate::is_retryable_http_status(*status),
+            Self::Storage(error) => error.is_busy(),
             _ => false,
         }
     }

@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{StateError, StateResult};
+use crate::{StateError, StateResult, write_transaction};
 
 pub const INTERRUPTED_PROMPT_ERROR: &str = "Prompt execution was interrupted before completion. Retry explicitly to resume with incomplete-turn recovery.";
 
@@ -1123,11 +1123,4 @@ fn is_cancelled_on(
 
 fn truncate_error(message: String) -> String {
     message.chars().take(2_000).collect()
-}
-
-fn write_transaction(connection: &Connection) -> StateResult<Transaction<'_>> {
-    Ok(Transaction::new_unchecked(
-        connection,
-        TransactionBehavior::Immediate,
-    )?)
 }

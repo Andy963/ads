@@ -1,7 +1,7 @@
 use ads_contract::projects::WebProjectRecord;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::{StateError, StateResult, column_exists};
+use crate::{StateError, StateResult, column_exists, write_transaction};
 
 pub const DEFAULT_PROJECT_ID: &str = "default";
 pub const DEFAULT_PROJECT_CHAT_SESSION_ID: &str = "main";
@@ -94,7 +94,7 @@ fn backfill_sort_order(connection: &Connection) -> StateResult<()> {
         return Ok(());
     }
 
-    let transaction = connection.unchecked_transaction()?;
+    let transaction = write_transaction(connection)?;
     for user_id in candidates {
         let project_ids = {
             let mut statement = transaction.prepare(

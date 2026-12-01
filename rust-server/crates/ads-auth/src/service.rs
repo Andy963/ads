@@ -29,6 +29,7 @@ use crate::rate_limit::{
 pub const DEFAULT_LOGIN_MAX_CONCURRENCY: usize = 4;
 pub const LOGIN_MAX_CONCURRENCY_ENV: &str = "ADS_WEB_LOGIN_MAX_CONCURRENCY";
 pub const SESSION_PEPPER_ENV: &str = "ADS_WEB_SESSION_PEPPER";
+const SESSION_TOUCH_INTERVAL_SECONDS: i64 = 60;
 
 pub type PasswordVerifier = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
@@ -505,14 +506,22 @@ impl AuthService {
         } else {
             None
         };
-        touch_session(
-            &self.db,
-            &session.token_hash,
-            now_seconds,
-            metadata.ip.as_deref(),
-            metadata.user_agent.as_deref(),
-            refresh_expires_at,
-        )?;
+        let should_touch = refresh_expires_at.is_some()
+            || session.last_seen_ip.as_deref() != metadata.ip.as_deref()
+            || session.user_agent.as_deref() != metadata.user_agent.as_deref()
+            || session.last_seen_at.is_none_or(|seen| {
+                now_seconds.saturating_sub(seen) >= SESSION_TOUCH_INTERVAL_SECONDS
+            });
+        if should_touch {
+            touch_session(
+                &self.db,
+                &session.token_hash,
+                now_seconds,
+                metadata.ip.as_deref(),
+                metadata.user_agent.as_deref(),
+                refresh_expires_at,
+            )?;
+        }
 
         Ok(Some(AuthenticatedSession {
             user,

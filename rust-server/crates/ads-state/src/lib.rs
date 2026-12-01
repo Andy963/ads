@@ -28,7 +28,7 @@ use migrations::{migrate_state, migrate_workspace};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -194,6 +194,29 @@ pub enum StateError {
 }
 
 pub type StateResult<T> = Result<T, StateError>;
+
+impl StateError {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    }
+}
+
+/// Starts a `BEGIN IMMEDIATE` write transaction so SQLite acquires the write
+/// lock upfront and honors `busy_timeout`, preventing `SQLITE_BUSY_SNAPSHOT`
+/// lock-upgrade failures in WAL mode.
+pub(crate) fn write_transaction(connection: &Connection) -> StateResult<Transaction<'_>> {
+    Ok(Transaction::new_unchecked(
+        connection,
+        TransactionBehavior::Immediate,
+    )?)
+}
 
 #[derive(Debug, Clone)]
 pub struct StateDb {

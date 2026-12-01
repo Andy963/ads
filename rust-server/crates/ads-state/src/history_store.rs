@@ -1,7 +1,7 @@
 use ads_contract::ws::HistoryEntry;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::StateResult;
+use crate::{StateResult, write_transaction};
 
 pub const DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION: usize = 200;
 pub const DEFAULT_HISTORY_MAX_TEXT_LENGTH: usize = 64 * 1024;
@@ -69,7 +69,7 @@ impl HistoryStore {
             return Ok(HistoryAddOutcome::Invalid);
         };
 
-        let transaction = connection.unchecked_transaction()?;
+        let transaction = write_transaction(connection)?;
         let inserted = transaction.execute(
             "INSERT OR IGNORE INTO history_entries
                (namespace, session_id, role, text, ts, kind)
@@ -148,7 +148,7 @@ impl HistoryStore {
             .filter_map(|entry| self.normalize(entry.clone()))
             .collect::<Vec<_>>();
 
-        let transaction = connection.unchecked_transaction()?;
+        let transaction = write_transaction(connection)?;
         transaction.execute(
             "DELETE FROM history_entries WHERE namespace = ?1 AND session_id = ?2",
             params![&self.namespace, session_id],
@@ -178,7 +178,7 @@ impl HistoryStore {
         if session_id.is_empty() {
             return Ok(0);
         }
-        let transaction = connection.unchecked_transaction()?;
+        let transaction = write_transaction(connection)?;
         let deleted = transaction.execute(
             "DELETE FROM history_entries WHERE namespace = ?1 AND session_id = ?2",
             params![&self.namespace, session_id],
@@ -217,7 +217,7 @@ impl HistoryStore {
             return Ok(0);
         }
 
-        let transaction = connection.unchecked_transaction()?;
+        let transaction = write_transaction(connection)?;
         let mut deleted = 0;
         for key in keys {
             deleted += transaction.execute(
