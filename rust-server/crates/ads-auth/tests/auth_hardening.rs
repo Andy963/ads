@@ -362,4 +362,48 @@ fn authenticate_token_throttles_redundant_session_touches_within_window() {
         .expect("session row");
     assert_eq!(stored.last_seen_at, Some(1_700_001_065));
     assert_eq!(stored.last_seen_ip.as_deref(), Some("198.51.100.99"));
+
+    // Sliding-session expiry refresh bypasses the 60s throttle immediately.
+    let sliding_auth = AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_pepper: "throttle-test-pepper".to_string(),
+            sliding_sessions: true,
+            session_ttl_seconds: 3_600,
+            ..AuthConfig::default()
+        },
+    );
+    let sliding_token = match sliding_auth
+        .login_at(
+            &LoginRequest {
+                username: "active".to_string(),
+                password: "correct-password".to_string(),
+            },
+            &metadata,
+            1_700_002_000,
+        )
+        .expect("sliding login")
+    {
+        LoginOutcome::Success { token, .. } => token,
+        other => panic!("expected successful login, got {other:?}"),
+    };
+    let sliding_hash = hash_session_token(&sliding_token, "throttle-test-pepper");
+    // Touch just before half-TTL (at +1750s, expires at +3600s -> 1850s remaining > 1800s half-TTL).
+    let pre_half = sliding_auth
+        .authenticate_at(&sliding_token, &metadata, 1_700_003_750)
+        .expect("pre-half sliding auth")
+        .expect("valid sliding session");
+    assert_eq!(pre_half.refresh_expires_at, None);
+    // 55s later (< 60s throttle window!), remaining TTL is 1795s < 1800s half-TTL, so
+    // sliding refresh triggers and must bypass the 60s touch throttle immediately.
+    let refreshed = sliding_auth
+        .authenticate_at(&sliding_token, &metadata, 1_700_003_805)
+        .expect("sliding refresh auth")
+        .expect("valid sliding session");
+    assert_eq!(refreshed.refresh_expires_at, Some(1_700_007_405));
+    let stored = lookup_session_by_token_hash(&db, &sliding_hash)
+        .expect("lookup sliding")
+        .expect("sliding row");
+    assert_eq!(stored.last_seen_at, Some(1_700_003_805));
+    assert_eq!(stored.expires_at, 1_700_007_405);
 }
