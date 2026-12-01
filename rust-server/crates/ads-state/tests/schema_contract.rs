@@ -29,6 +29,7 @@ fn opens_state_database_at_the_contract_version() {
         "sync_events",
         "native_transcript_turns",
         "web_push_subscriptions",
+        "subagent_sessions",
     ] {
         let exists: i64 = connection
             .query_row(
@@ -39,6 +40,40 @@ fn opens_state_database_at_the_contract_version() {
             .expect("table count");
         assert_eq!(exists, 1, "missing state table {table}");
     }
+}
+
+#[test]
+fn migrates_state_53_to_54_with_subagent_sessions() {
+    let directory = tempdir().expect("temp dir");
+    let path = directory.path().join("state.db");
+    StateDb::open(&path).expect("state db");
+    let connection = Connection::open(&path).expect("connection");
+    connection
+        .execute_batch(
+            "DROP TABLE IF EXISTS subagent_sessions;
+             UPDATE schema_version SET version = 53 WHERE id = 1;",
+        )
+        .expect("version 53 fixture");
+    drop(connection);
+
+    let db = StateDb::open(&path).expect("migrated state db");
+    let connection = db.connect().expect("connection");
+    let version: i64 = connection
+        .query_row(
+            "SELECT version FROM schema_version WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("version");
+    assert_eq!(version, STATE_SCHEMA_VERSION);
+    let table_exists: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'subagent_sessions'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("table check");
+    assert_eq!(table_exists, 1);
 }
 
 #[test]
@@ -446,18 +481,24 @@ fn checked_in_state_contract_matches_the_runtime_version() {
         STATE_SCHEMA_VERSION
     );
     assert!(
-        manifest.contains("\"rust_state_contract_migration_count\": 11"),
+        manifest.contains("\"rust_state_contract_migration_count\": 12"),
         "checked-in manifest must record the Rust-only state contract migrations"
     );
     assert!(contract_sql.contains("rework_declaration_json TEXT"));
     assert!(contract_sql.contains("rework_root_job_id TEXT"));
     assert!(contract_sql.contains("CREATE TABLE project_notes"));
+    assert!(contract_sql.contains("CREATE TABLE subagent_sessions"));
 
     let contract_connection = Connection::open_in_memory().expect("contract database");
     contract_connection
         .execute_batch(contract_sql)
         .expect("execute checked-in SQLite contract");
-    for table in ["action_jobs", "agent_messages", "project_notes"] {
+    for table in [
+        "action_jobs",
+        "agent_messages",
+        "project_notes",
+        "subagent_sessions",
+    ] {
         let columns = |connection: &Connection| {
             let mut statement = connection
                 .prepare(&format!("PRAGMA table_info({table})"))

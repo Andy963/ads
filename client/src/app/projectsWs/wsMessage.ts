@@ -14,6 +14,7 @@ import type {
   ResumableSession,
   SubagentCardData,
   SubagentStep,
+  SubagentTranscriptMode,
   WorkspaceState,
 } from "../controllerTypes";
 import {
@@ -190,11 +191,27 @@ function normalizeSubagentStatus(raw: unknown): SubagentCardData["status"] {
   return "failed";
 }
 
+function normalizeSubagentTranscriptMode(raw: unknown): SubagentTranscriptMode | undefined {
+  const mode = String(raw ?? "").trim().toLowerCase();
+  if (mode === "full_stream" || mode === "acp_bridged" || mode === "upstream_snapshot") {
+    return mode;
+  }
+  return undefined;
+}
+
+function subagentCardItemId(subagent: SubagentCardData): string {
+  const childSessionId = String(subagent.childSessionId ?? "").trim();
+  return childSessionId ? `subagent:${childSessionId}` : `subagent:${subagent.id}`;
+}
+
 function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardData | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const id = String(obj.id ?? "").trim();
   if (!id) return null;
+  const childSessionId = typeof obj.childSessionId === "string" && obj.childSessionId.trim()
+    ? obj.childSessionId.trim()
+    : undefined;
   const role = String(obj.role ?? "subagent").trim() || "subagent";
   const title = String(obj.title ?? "Subagent").trim() || "Subagent";
   const status = normalizeSubagentStatus(obj.status);
@@ -204,6 +221,8 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
   const elapsedMs = typeof obj.elapsedMs === "number" && Number.isFinite(obj.elapsedMs) ? obj.elapsedMs : undefined;
   const runtimeId = typeof obj.runtimeId === "string" && obj.runtimeId.trim() ? obj.runtimeId.trim() : undefined;
   const modelId = typeof obj.modelId === "string" && obj.modelId.trim() ? obj.modelId.trim() : undefined;
+  const readOnly = typeof obj.readOnly === "boolean" ? obj.readOnly : undefined;
+  const transcriptMode = normalizeSubagentTranscriptMode(obj.transcriptMode);
   const summary = typeof obj.summary === "string" && obj.summary.trim() ? obj.summary.trim() : undefined;
   const output = typeof obj.output === "string" && obj.output.trim() ? obj.output.trim() : undefined;
 
@@ -228,6 +247,7 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
 
   return {
     id,
+    ...(childSessionId ? { childSessionId } : {}),
     role,
     title,
     status,
@@ -237,6 +257,8 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
     elapsedMs,
     runtimeId,
     modelId,
+    ...(readOnly !== undefined ? { readOnly } : {}),
+    ...(transcriptMode ? { transcriptMode } : {}),
     summary,
     output,
     steps,
@@ -251,7 +273,7 @@ function subagentCardFromHistory(kind: string, text: string, ts?: number): ChatI
     const subagent = parseSubagentCardData(parsed);
     if (!subagent) return null;
     return {
-      id: `subagent:${subagent.id}`,
+      id: subagentCardItemId(subagent),
       role: "system",
       kind: "subagent",
       content: subagent.summary ?? subagent.title,
@@ -1776,7 +1798,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       const revision = Number.isFinite(revisionRaw) ? Math.floor(revisionRaw) : undefined;
       const subagent = parseSubagentCardData((msg as { subagent?: unknown }).subagent, revision);
       if (!subagent) return;
-      const itemId = `subagent:${subagent.id}`;
+      const itemId = subagentCardItemId(subagent);
       const ts = finiteTimestamp((msg as { ts?: unknown }).ts) ?? subagent.completedAt ?? subagent.startedAt ?? Date.now();
       const streaming = subagent.status === "running";
       const existing = rt.messages.value;

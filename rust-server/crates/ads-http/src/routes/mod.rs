@@ -8,6 +8,7 @@ mod providers;
 pub mod pull_requests;
 mod runtimes;
 mod schedules;
+mod subagents;
 mod web_push;
 
 use std::collections::HashSet;
@@ -208,6 +209,8 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
             "/api/notes/{note_id}",
             patch(notes::update).delete(notes::delete),
         )
+        .route("/api/subagents", get(subagents::list))
+        .route("/api/subagents/{child_session_id}", get(subagents::detail))
         .route("/api/model-configs", get(models::list).post(models::create))
         .route(
             "/api/model-configs/{model_id}",

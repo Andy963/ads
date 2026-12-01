@@ -6,7 +6,7 @@ import MainChatPendingImageViewer from "./MainChatPendingImageViewer.vue";
 import SubagentCard from "./SubagentCard.vue";
 import ThinkingDots from "./mainChat/ThinkingDots.vue";
 import type { ChatMessage, RenderMessage } from "./mainChat/types";
-import type { ChatItem } from "../app/controllerTypes";
+import type { ChatItem, SubagentCardData } from "../app/controllerTypes";
 import { PATCH_DIFF_FALLBACK_KEY, splitUnifiedDiffByPath } from "../lib/patchDiff";
 import { normalizeTurnSemanticOrder } from "../lib/chat_sync";
 import { TURN_FAILURE_CARD_PREFIX, turnFailureCardId } from "../lib/turnFailure";
@@ -120,18 +120,23 @@ const props = defineProps<{
   initialFirstLoadedId?: string;
   initialAnchorId?: string;
   autoScroll?: boolean;
+  subagentView?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "copyMessage", message: RenderMessage): void;
   (e: "retryMessage", message: RenderMessage): void;
   (e: "retryAgentHandoff", messageId: string): void;
+  (e: "openSubagent", subagent: SubagentCardData): void;
   (e: "toggleLiveStepExpanded"): void;
   (e: "beforeHistoryPrepend"): void;
 }>();
 
 const openCommandTrees = ref<Set<string>>(new Set());
 const expandedPatchKeys = ref<Set<string>>(new Set());
+const collapsedThoughtIds = ref<Set<string>>(new Set());
+const collapsedFailedToolIds = ref<Set<string>>(new Set());
+const expandedSubagentToolIds = ref<Set<string>>(new Set());
 const messageImageViewerOpen = ref(false);
 const messageImageViewerPreviews = ref<Array<{ key: string; src: string; href: string }>>([]);
 
@@ -312,6 +317,10 @@ function togglePatchExpanded(messageId: string, rowKey: string): void {
 }
 
 const renderMessages = computed<RenderMessage[]>(() => {
+  if (props.subagentView) {
+    return props.messages.map((msg) => ({ ...msg }));
+  }
+
   const rawOrdered = normalizeTurnSemanticOrder(props.messages as ChatItem[]) as ChatMessage[];
   const turns: ChatMessage[][] = [];
   let currentTurn: ChatMessage[] = [];
@@ -708,6 +717,63 @@ function toggleCommandTree(id: string): void {
   openCommandTrees.value = next;
 }
 
+function isThoughtExpanded(id: string): boolean {
+  return !collapsedThoughtIds.value.has(id);
+}
+
+function toggleThoughtExpanded(id: string): void {
+  const next = new Set(collapsedThoughtIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  collapsedThoughtIds.value = next;
+}
+
+function subagentToolHasBody(m: RenderMessage): boolean {
+  const meta = m.commandMeta;
+  if (!meta) return false;
+  return Boolean(String(meta.detail ?? "").trim() || String(meta.output ?? "").trim());
+}
+
+function isSubagentToolExpanded(m: RenderMessage): boolean {
+  if (expandedSubagentToolIds.value.has(m.id)) return true;
+  return m.commandMeta?.status === "failed" && !collapsedFailedToolIds.value.has(m.id);
+}
+
+function toggleSubagentToolExpanded(m: RenderMessage): void {
+  if (!subagentToolHasBody(m)) return;
+  const currentlyOpen = isSubagentToolExpanded(m);
+  const nextExpanded = new Set(expandedSubagentToolIds.value);
+  const nextCollapsed = new Set(collapsedFailedToolIds.value);
+  if (currentlyOpen) {
+    nextExpanded.delete(m.id);
+    if (m.commandMeta?.status === "failed") nextCollapsed.add(m.id);
+  } else {
+    nextExpanded.add(m.id);
+    nextCollapsed.delete(m.id);
+  }
+  expandedSubagentToolIds.value = nextExpanded;
+  collapsedFailedToolIds.value = nextCollapsed;
+}
+
+function subagentToolKindLabel(kind: string | undefined): string {
+  switch (String(kind ?? "").trim().toLowerCase()) {
+    case "read":
+    case "inspection":
+      return "Read";
+    case "search":
+      return "Search";
+    case "edit":
+    case "write":
+      return "Edit";
+    case "command":
+    case "execute":
+    case "shell":
+      return "Cmd";
+    default:
+      return "Tool";
+  }
+}
+
 function caretPath(open: boolean): string {
   return open ? "M6 8l4 4 4-4" : "M8 6l4 4-4 4";
 }
@@ -797,7 +863,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
     :data-loaded-start="loadedStart"
   >
     <div v-if="messages.length === 0" class="chat-empty">
-      <span>直接开始对话…</span>
+      <span>{{ subagentView ? "暂无子会话消息…" : "直接开始对话…" }}</span>
     </div>
     <div
       v-if="hasEarlierMessages"
@@ -814,7 +880,104 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
         :data-kind="m.kind"
         :data-tint="getAssistantTint(m)"
       >
-        <div v-if="m.kind === 'command'" class="command-block">
+        <div v-if="subagentView && m.kind === 'thought'" class="subagentThoughtCard" data-testid="subagent-thought-block">
+          <button
+            type="button"
+            class="subagentThoughtHeader"
+            :aria-expanded="isThoughtExpanded(m.id)"
+            :data-testid="`subagent-thought-toggle-${m.id}`"
+            @click="toggleThoughtExpanded(m.id)"
+          >
+            <span class="command-caret" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path :d="caretPath(isThoughtExpanded(m.id))" />
+              </svg>
+            </span>
+            <span class="subagentThoughtLabel">思考过程</span>
+            <span v-if="m.streaming" class="thoughtSpinner" aria-label="Thinking..."></span>
+          </button>
+          <div v-if="isThoughtExpanded(m.id)" class="subagentThoughtBody" :data-testid="`subagent-thought-body-${m.id}`">
+            <MarkdownContent :content="m.content" />
+          </div>
+        </div>
+        <div
+          v-else-if="subagentView && m.kind === 'command' && m.commandMeta"
+          class="subagentToolCard"
+          :class="[`subagentToolCard--${m.commandMeta.status ?? 'completed'}`, { 'subagentToolCard--expandable': subagentToolHasBody(m) }]"
+          :data-tool-id="m.commandMeta.id"
+          data-testid="subagent-tool-card"
+        >
+          <button
+            type="button"
+            class="subagentToolHeader"
+            :disabled="!subagentToolHasBody(m)"
+            :aria-expanded="subagentToolHasBody(m) ? isSubagentToolExpanded(m) : undefined"
+            :data-testid="`subagent-tool-toggle-${m.commandMeta.id ?? m.id}`"
+            @click="toggleSubagentToolExpanded(m)"
+          >
+            <span class="subagentToolChevron" aria-hidden="true">
+              <svg v-if="subagentToolHasBody(m)" width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path :d="caretPath(isSubagentToolExpanded(m))" />
+              </svg>
+            </span>
+            <span class="subagentToolKind">{{ subagentToolKindLabel(m.commandMeta.kind) }}</span>
+            <span class="subagentToolTitle" :title="m.commandMeta.title || m.content">{{ m.commandMeta.title || m.content }}</span>
+            <span class="subagentToolRight">
+              <span v-if="m.commandMeta.status === 'running' || m.commandMeta.status === 'in_progress'" class="subagentToolBadge subagentToolBadge--running">running</span>
+              <span
+                v-else-if="typeof m.commandMeta.exitCode === 'number'"
+                class="subagentToolBadge"
+                :class="m.commandMeta.exitCode === 0 ? 'subagentToolBadge--ok' : 'subagentToolBadge--failed'"
+              >
+                exit {{ m.commandMeta.exitCode }}
+              </span>
+              <span
+                v-else
+                class="subagentToolBadge"
+                :class="m.commandMeta.status === 'failed' ? 'subagentToolBadge--failed' : 'subagentToolBadge--ok'"
+              >
+                {{ m.commandMeta.status === "failed" ? "failed" : "done" }}
+              </span>
+            </span>
+          </button>
+          <div
+            v-if="subagentToolHasBody(m) && isSubagentToolExpanded(m)"
+            class="subagentToolBody"
+            :data-testid="`subagent-tool-body-${m.commandMeta.id ?? m.id}`"
+          >
+            <div v-if="m.commandMeta.detail" class="subagentToolDetail">{{ m.commandMeta.detail }}</div>
+            <pre v-if="m.commandMeta.output" class="subagentToolOutput">{{ m.commandMeta.output }}</pre>
+          </div>
+        </div>
+        <div
+          v-else-if="subagentView && m.kind === 'patch' && m.patch && buildPatchRows(m).length > 0"
+          class="patchCard subagentStandalonePatch"
+          data-testid="subagent-patch-card"
+        >
+          <div v-for="(row, rowIdx) in buildPatchRows(m)" :key="row.key" class="patchCardRow">
+            <div class="patchCardHeader">
+              <div class="patchCardSummary">
+                <div class="patchCardTitle" :title="patchRowTitle(row)">{{ patchRowTitle(row) }}</div>
+                <div v-if="patchRowMeta(row)" class="patchCardMeta" v-html="patchRowMeta(row)"></div>
+              </div>
+              <button
+                v-if="row.diff"
+                class="patchCardToggle"
+                type="button"
+                :aria-expanded="isPatchExpanded(m.id, row.key)"
+                :data-testid="`patch-toggle-${m.id}-${rowIdx}`"
+                @click.stop="togglePatchExpanded(m.id, row.key)"
+              >
+                {{ isPatchExpanded(m.id, row.key) ? "收起" : "展开" }}
+              </button>
+            </div>
+            <div v-if="row.diff && isPatchExpanded(m.id, row.key)" class="patchCardBody">
+              <pre class="patchCardDiff" v-html="renderPatchDiffHtml(row.diff)"></pre>
+            </div>
+          </div>
+          <div v-if="m.patch?.truncated" class="patchCardNote">Diff 已截断，避免刷屏。</div>
+        </div>
+        <div v-else-if="m.kind === 'command'" class="command-block">
         <button
           class="command-tree-header"
           type="button"
@@ -884,6 +1047,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
           v-else-if="m.kind === 'subagent' && m.subagent"
           :subagent="m.subagent"
           :server-clock-offset-ms="serverClockOffsetMs"
+          @open-subagent="emit('openSubagent', $event)"
         />
         <div
           v-else-if="m.kind === 'agent_handoff'"
@@ -2162,5 +2326,190 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   to {
     transform: rotate(360deg);
   }
+}
+
+.subagentThoughtCard {
+  width: 100%;
+  max-width: 100%;
+  border-radius: 10px;
+  border: 1px solid rgba(139, 92, 246, 0.24);
+  background: rgba(245, 243, 255, 0.65);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.subagentThoughtHeader {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border: 0;
+  background: transparent;
+  color: #5b21b6;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  text-align: left;
+  cursor: pointer;
+}
+
+.subagentThoughtHeader:hover {
+  background: rgba(139, 92, 246, 0.08);
+}
+
+.subagentThoughtLabel {
+  letter-spacing: 0.01em;
+}
+
+.subagentThoughtBody {
+  border-top: 1px solid rgba(139, 92, 246, 0.16);
+  padding: 9px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #3b3556;
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.subagentToolCard {
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #ffffff;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.subagentToolCard--running,
+.subagentToolCard--in_progress {
+  border-color: rgba(9, 105, 218, 0.35);
+}
+
+.subagentToolCard--failed {
+  border-color: rgba(207, 34, 46, 0.34);
+}
+
+.subagentToolHeader {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 12.5px;
+  color: #0f172a;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.subagentToolHeader:disabled {
+  cursor: default;
+}
+
+.subagentToolCard--expandable .subagentToolHeader:hover {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+.subagentToolChevron {
+  width: 12px;
+  height: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #64748b;
+  flex: 0 0 auto;
+}
+
+.subagentToolKind {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #475569;
+  background: #f1f5f9;
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+
+.subagentToolTitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagentToolRight {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.subagentToolBadge {
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+
+.subagentToolBadge--running {
+  background: rgba(9, 105, 218, 0.12);
+  color: #0969da;
+}
+
+.subagentToolBadge--ok {
+  background: rgba(26, 127, 55, 0.12);
+  color: #1a7f37;
+}
+
+.subagentToolBadge--failed {
+  background: rgba(207, 34, 46, 0.12);
+  color: #cf222e;
+}
+
+.subagentToolBody {
+  border-top: 1px solid #f1f5f9;
+  padding: 8px 11px 10px;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subagentToolDetail {
+  font-size: 12px;
+  color: #475569;
+  word-break: break-word;
+}
+
+.subagentToolOutput {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 300px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.subagentStandalonePatch {
+  width: 100%;
+  margin-top: 0;
 }
 </style>

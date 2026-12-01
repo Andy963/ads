@@ -1,4 +1,4 @@
-import type { ChatPatch, ChatPlan, SubagentCardData } from "../../app/controllerTypes";
+import type { ChatCommandMeta, ChatPatch, ChatPlan, SubagentCardData } from "../../app/controllerTypes";
 import type { TurnTiming } from "../../lib/workDuration";
 
 export type ChatMessage = {
@@ -10,6 +10,7 @@ export type ChatMessage = {
   patch?: ChatPatch;
   plan?: ChatPlan;
   subagent?: SubagentCardData;
+  commandMeta?: ChatCommandMeta;
   command?: string;
   hiddenLineCount?: number;
   commandsTotal?: number;

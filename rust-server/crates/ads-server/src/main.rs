@@ -43,6 +43,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let db_path = resolve_state_db_path();
     let state_db = StateDb::open(&db_path)?;
+    if let Ok(connection) = state_db.connect() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(1);
+        if let Err(error) = ads_state::fail_interrupted_subagent_sessions(&connection, now) {
+            eprintln!("[ads-rust] failed to reconcile interrupted subagent sessions: {error}");
+        }
+    }
     let workspaces_db_path = resolve_workspaces_db_path();
     let workspace_db = Arc::new(WorkspaceDb::open(&workspaces_db_path)?);
     let websocket_hub = Arc::new(WebSocketHub::new(WebSocketConfig::from_env()));

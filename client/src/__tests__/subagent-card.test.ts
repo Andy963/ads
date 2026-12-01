@@ -12,6 +12,7 @@ import { createAppContext, type AppContext } from "../app/controller";
 function sampleSubagent(overrides: Partial<SubagentCardData> = {}): SubagentCardData {
   return {
     id: "subagent-abc123",
+    childSessionId: "subagent-0123456789abcdef0123",
     role: "research",
     title: "Inspect authentication middleware",
     status: "completed",
@@ -21,6 +22,8 @@ function sampleSubagent(overrides: Partial<SubagentCardData> = {}): SubagentCard
     elapsedMs: 15_000,
     runtimeId: "native",
     modelId: "gpt-5.3-codex",
+    readOnly: true,
+    transcriptMode: "full_stream",
     summary: "Validated cookie auth flow and unit test coverage.",
     output: "All auth handlers call `authenticate_request` and reject expired cookies.",
     steps: [
@@ -48,68 +51,34 @@ function sampleSubagent(overrides: Partial<SubagentCardData> = {}): SubagentCard
   };
 }
 
-describe("SubagentCard 2-level collapsible UI", () => {
-  it("renders collapsed by default and supports independent Level-1 and Level-2 folding", async () => {
+describe("SubagentCard click-through entry and legacy fallback", () => {
+  it("renders a clickable preview card for first-class child threads and emits openSubagent", async () => {
+    const subagent = sampleSubagent({ transcriptMode: "upstream_snapshot" });
     const wrapper = mount(SubagentCard, {
-      global: {
-        stubs: {
-          MarkdownContent: {
-            props: ["content"],
-            template: "<div class='md-stub'>{{ content }}</div>",
-          },
-        },
-      },
-      props: {
-        subagent: sampleSubagent(),
-      },
+      props: { subagent },
     });
 
-    // Level 1 collapsed by default
+    // Must not render an inline-only accordion when childSessionId is present
     expect(wrapper.find("[data-testid='subagent-card-body']").exists()).toBe(false);
+    expect(wrapper.find("[data-testid='subagent-card-toggle']").exists()).toBe(false);
+
+    expect(wrapper.find("[data-testid='subagent-card-open']").exists()).toBe(true);
     expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("Done");
+    expect(wrapper.find("[data-testid='subagent-readonly-badge']").text()).toBe("只读");
+    expect(wrapper.find("[data-testid='subagent-snapshot-badge']").text()).toBe("上游快照");
+    expect(wrapper.find("[data-testid='subagent-open-cta']").text()).toContain("查看子会话");
     expect(wrapper.text()).toContain("Subagent · Research");
     expect(wrapper.text()).toContain("Inspect authentication middleware");
     expect(wrapper.text()).toContain("2 步");
 
-    // Expand Level 1
-    await wrapper.find("[data-testid='subagent-card-toggle']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-card-body']").exists()).toBe(true);
-    expect(wrapper.findAll("[data-testid='subagent-step']")).toHaveLength(2);
-
-    // Level 2 prompt section starts collapsed and expands independently
-    expect(wrapper.find("[data-testid='subagent-prompt-body']").exists()).toBe(false);
-    await wrapper.find("[data-testid='subagent-prompt-toggle']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-prompt-body']").text()).toContain(
-      "Check how session cookies are validated",
-    );
-
-    // Level 2 step bodies stay collapsed until toggled
-    expect(wrapper.find("[data-testid='subagent-step-body-step-cmd']").exists()).toBe(false);
-    await wrapper.find("[data-testid='subagent-step-toggle-step-cmd']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-step-body-step-cmd']").exists()).toBe(true);
-    expect(wrapper.find("[data-testid='subagent-step-body-step-cmd']").text()).toContain(
-      "test result: ok. 18 passed; 0 failed",
-    );
-
-    // Collapse Level 2 step back
-    await wrapper.find("[data-testid='subagent-step-toggle-step-cmd']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-step-body-step-cmd']").exists()).toBe(false);
-
-    // Toggle Level 2 output section
-    expect(wrapper.find("[data-testid='subagent-output-body']").exists()).toBe(false);
-    await wrapper.find("[data-testid='subagent-output-toggle']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-output-body']").exists()).toBe(true);
-    expect(wrapper.find("[data-testid='subagent-output-body']").text()).toContain(
-      "All auth handlers call `authenticate_request`",
-    );
-
-    // Collapse Level 1 hides the whole nested body
-    await wrapper.find("[data-testid='subagent-card-toggle']").trigger("click");
-    expect(wrapper.find("[data-testid='subagent-card-body']").exists()).toBe(false);
+    await wrapper.find("[data-testid='subagent-card-open']").trigger("click");
+    const emitted = wrapper.emitted("openSubagent");
+    expect(emitted).toHaveLength(1);
+    expect(emitted?.[0]?.[0]).toEqual(subagent);
     wrapper.unmount();
   });
 
-  it("auto-expands the Level-2 output section when a subagent fails", async () => {
+  it("retains graceful expandable fallback for legacy cards persisted without childSessionId", async () => {
     const wrapper = mount(SubagentCard, {
       global: {
         stubs: {
@@ -121,6 +90,7 @@ describe("SubagentCard 2-level collapsible UI", () => {
       },
       props: {
         subagent: sampleSubagent({
+          childSessionId: undefined,
           status: "failed",
           summary: "Subagent tool loop timed out.",
           output: "Error: command exceeded timeout limit.",
@@ -128,6 +98,7 @@ describe("SubagentCard 2-level collapsible UI", () => {
       },
     });
 
+    expect(wrapper.find("[data-testid='subagent-card-open']").exists()).toBe(false);
     expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("Failed");
     await wrapper.find("[data-testid='subagent-card-toggle']").trigger("click");
     expect(wrapper.find("[data-testid='subagent-output-body']").exists()).toBe(true);
@@ -135,7 +106,8 @@ describe("SubagentCard 2-level collapsible UI", () => {
     wrapper.unmount();
   });
 
-  it("renders subagent messages inline inside MainChatMessageList", async () => {
+  it("forwards openSubagent events from SubagentCard inside MainChatMessageList", async () => {
+    const subagent = sampleSubagent();
     const wrapper = mount(MainChatMessageList, {
       global: {
         stubs: {
@@ -152,11 +124,11 @@ describe("SubagentCard 2-level collapsible UI", () => {
             ts: 1_700_000_000_000,
           },
           {
-            id: "subagent:subagent-abc123",
+            id: `subagent:${subagent.childSessionId}`,
             role: "system",
             kind: "subagent",
             content: "Validated cookie auth flow and unit test coverage.",
-            subagent: sampleSubagent(),
+            subagent,
             ts: 1_700_000_015_000,
           },
         ],
@@ -173,13 +145,14 @@ describe("SubagentCard 2-level collapsible UI", () => {
 
     await nextTick();
     expect(wrapper.find("[data-testid='subagent-card']").exists()).toBe(true);
-    expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("Done");
+    await wrapper.find("[data-testid='subagent-card-open']").trigger("click");
+    expect(wrapper.emitted("openSubagent")).toEqual([[subagent]]);
     wrapper.unmount();
   });
 });
 
 describe("wsMessage subagent streaming and history hydration", () => {
-  it("upserts live subagent events by revision and hydrates terminal subagent cards from history", () => {
+  it("upserts live subagent events with childSessionId/metadata and avoids cross-turn id collisions", () => {
     const ctx = createAppContext();
     const chat = createChatActions(ctx as AppContext);
     const rt = ctx.getAcopilotRuntime("default");
@@ -231,7 +204,9 @@ describe("wsMessage subagent streaming and history hydration", () => {
     expect(rt.messages.value).toHaveLength(1);
     expect(rt.messages.value[0]?.kind).toBe("subagent");
     expect(rt.messages.value[0]?.streaming).toBe(true);
-    expect(rt.messages.value[0]?.subagent?.status).toBe("running");
+    expect(rt.messages.value[0]?.subagent?.childSessionId).toBe("subagent-0123456789abcdef0123");
+    expect(rt.messages.value[0]?.subagent?.readOnly).toBe(true);
+    expect(rt.messages.value[0]?.subagent?.transcriptMode).toBe("full_stream");
 
     // 2. Live terminal update (revision 2)
     handler({
@@ -248,31 +223,49 @@ describe("wsMessage subagent streaming and history hydration", () => {
     handler({
       type: "subagent",
       revision: 1,
-      ts: 1_700_000_000_000,
+      ts: 1_700_000_001_000,
       subagent: sampleSubagent({ status: "running" }),
     });
     expect(rt.messages.value[0]?.subagent?.status).toBe("completed");
 
-    // 4. Reload history hydration restores subagent card from status entry
+    // 4. Second turn reusing the same upstream subagent.id gets a distinct card via childSessionId
+    handler({
+      type: "subagent",
+      revision: 1,
+      ts: 1_700_000_020_000,
+      subagent: sampleSubagent({
+        childSessionId: "subagent-fedcba9876543210fedc",
+        title: "Second turn review",
+        status: "completed",
+      }),
+    });
+    expect(rt.messages.value).toHaveLength(2);
+
+    // 5. History hydration restores childSessionId, readOnly, transcriptMode on a fresh reload
     rt.messages.value = [];
+    const persisted = sampleSubagent({
+      id: "subagent-hist-1",
+      childSessionId: "subagent-aaaaaaaaaaaaaaaaaaaa",
+      transcriptMode: "acp_bridged",
+      readOnly: false,
+      title: "Persisted ACP audit",
+    });
     handler({
       type: "history",
-      authoritative: true,
       items: [
-        { role: "user", kind: "client_message_id:turn-1", text: "Check auth middleware", ts: 1_700_000_000_000 },
+        { role: "user", text: "Audit security", ts: 1_700_000_000_000 },
         {
           role: "status",
-          kind: "subagent:subagent-abc123",
-          text: JSON.stringify(sampleSubagent()),
+          kind: `subagent:${persisted.childSessionId}`,
+          text: JSON.stringify(persisted),
           ts: 1_700_000_015_000,
         },
-        { role: "ai", kind: "text", text: "Done checking auth.", ts: 1_700_000_016_000 },
+        { role: "ai", text: "Completed audit.", ts: 1_700_000_016_000 },
       ],
     });
-    const subagentMsg = rt.messages.value.find((m) => m.kind === "subagent");
-    expect(subagentMsg).toBeDefined();
-    expect(subagentMsg?.subagent?.status).toBe("completed");
-    expect(subagentMsg?.subagent?.steps).toHaveLength(2);
-    expect(subagentMsg?.subagent?.output).toContain("authenticate_request");
+    const card = rt.messages.value.find((m) => m.kind === "subagent");
+    expect(card?.subagent?.childSessionId).toBe("subagent-aaaaaaaaaaaaaaaaaaaa");
+    expect(card?.subagent?.transcriptMode).toBe("acp_bridged");
+    expect(card?.subagent?.readOnly).toBe(false);
   });
 });

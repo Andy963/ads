@@ -63,7 +63,7 @@ function record(value: unknown): value is Record<string, unknown> {
 function validMessage(value: unknown): value is ChatItem {
   if (!record(value) || typeof value.id !== "string" || !value.id || typeof value.content !== "string") return false;
   if (!["user", "assistant", "system"].includes(String(value.role))) return false;
-  if (!["text", "command", "execute", "patch", "error", "divider"].includes(String(value.kind))) return false;
+  if (!["text", "command", "execute", "patch", "error", "divider", "subagent"].includes(String(value.kind))) return false;
   for (const field of ["fullContent", "command"]) {
     if (value[field] !== undefined && typeof value[field] !== "string") return false;
   }
@@ -86,6 +86,19 @@ function validMessage(value: unknown): value is ChatItem {
     if (patch.truncated !== undefined && typeof patch.truncated !== "boolean") return false;
     if (!patch.files.every((file) => record(file) && typeof file.path === "string" &&
       [file.added, file.removed].every((count) => count === null || (typeof count === "number" && Number.isFinite(count))))) return false;
+  }
+  if (value.subagent !== undefined) {
+    const sub = value.subagent;
+    if (!record(sub) || typeof sub.id !== "string" || !sub.id.trim() ||
+      typeof sub.role !== "string" || typeof sub.title !== "string" ||
+      !["running", "completed", "failed", "cancelled"].includes(String(sub.status)) ||
+      !Array.isArray(sub.steps)) return false;
+    if (sub.childSessionId !== undefined && typeof sub.childSessionId !== "string") return false;
+    if (sub.readOnly !== undefined && typeof sub.readOnly !== "boolean") return false;
+    if (sub.transcriptMode !== undefined &&
+      !["full_stream", "acp_bridged", "upstream_snapshot"].includes(String(sub.transcriptMode))) return false;
+  } else if (value.kind === "subagent") {
+    return false;
   }
   if (value.plan !== undefined) return false;
   return true;

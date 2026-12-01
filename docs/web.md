@@ -7,10 +7,11 @@ ADS Web Console 是一个轻量级、响应式的 AI 辅助编程浏览器端界
 ## 核心功能与工作流
 
 ### 1. 单车道工作区与通用 Subagent (`Acopilot` + `PRs`)
-Web Console 采用简洁的两栏工作区结构（见 [ADR 0080](adr/0080-single-lane-workspace-with-inline-reviewer-subagent.md)）：
+Web Console 采用简洁的两栏工作区结构（见 [ADR 0080](adr/0080-single-lane-workspace-with-inline-reviewer-subagent.md)、[ADR 0081](adr/0081-first-class-clickable-subagent-child-threads.md)）：
 - **Acopilot（主对话工作区）**：
   - 统一负责方案讨论、调研、编码实现、验证测试、代码审查委派与 PR 管理。
-  - 支持在当前 turn 内按需拉起隔离上下文的通用 Subagent（Native `invoke_subagent` 或 ACP 原生子代理），在对话流中以两级可折叠 `SubagentCard` 实时展示任务指令、执行步骤与最终结果。
+  - 支持在当前 turn 内按需拉起隔离上下文的通用 Subagent（Native `invoke_subagent` 或 ACP 原生子代理），在父对话流中渲染可点击的 `SubagentCard` 预览入口；点击后进入独立只读子会话视图（复用 `MainChat` / `MainChatMessageList`），完整查看子代理的任务指令、思考链、工具输出、Patch diff 与流式回复，并通过顶部面包屑随时返回父对话。
+  - 当上游 ACP 驱动未暴露内部子会话事件流时，子会话界面会显式标注 `上游快照` 并如实展示捕获到的步骤与结果。
   - 支持输出 `ads-schedule` 声明式定时任务指令，由内置 Scheduler 独立调度执行。
   - 实时展示结构化执行活动、最新执行命令和文件变更；文件变更由 Patch 卡片展示。
 - **PRs（Pull Request 视图）**：

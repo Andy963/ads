@@ -201,6 +201,7 @@ pub(crate) async fn complete_responses(
     request: &NativeCompletionRequest,
     cancellation: &crate::Cancellation,
     on_delta: Option<NativeTextDelta>,
+    on_thought: Option<NativeTextDelta>,
 ) -> NativeResult<NativeCompletion> {
     cancellation.check()?;
     let base_url = normalize_upstream_base_url(&request.base_url)?;
@@ -265,14 +266,30 @@ pub(crate) async fn complete_responses(
         )
         .await?;
         cancellation.check()?;
-        return parse_terminal(&payload, &scope);
+        let completion = parse_terminal(&payload, &scope)?;
+        if let (Some(callback), Some(reasoning)) =
+            (on_thought.as_ref(), completion.reasoning.as_deref())
+        {
+            if !reasoning.is_empty() {
+                callback(reasoning);
+            }
+        }
+        return Ok(completion);
     }
     if !is_sse {
         return Err(NativeError::malformed(
             "returned a non-SSE response for a streaming request",
         ));
     }
-    parse_response_stream(response, cancellation, stream_idle_timeout, on_delta, &scope).await
+    parse_response_stream(
+        response,
+        cancellation,
+        stream_idle_timeout,
+        on_delta,
+        on_thought,
+        &scope,
+    )
+    .await
 }
 
 fn responses_scope(base_url: &str, model: &str, api_key: &str) -> String {
@@ -541,6 +558,7 @@ fn parse_terminal(payload: &Value, scope: &str) -> NativeResult<NativeCompletion
         },
     )?;
     let mut text = String::new();
+    let mut reasoning_parts = Vec::new();
     let mut calls = Vec::new();
     for item in &items {
         match item {
@@ -555,7 +573,14 @@ fn parse_terminal(payload: &Value, scope: &str) -> NativeResult<NativeCompletion
                 arguments,
                 ..
             } => calls.push(NativeToolCall::new(call_id, name, arguments)),
-            ResponsesOutputItem::Reasoning { .. } => {}
+            ResponsesOutputItem::Reasoning { summary, .. } => {
+                for part in summary {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        reasoning_parts.push(trimmed.to_string());
+                    }
+                }
+            }
         }
     }
     if incomplete && !calls.is_empty() {
@@ -566,8 +591,10 @@ fn parse_terminal(payload: &Value, scope: &str) -> NativeResult<NativeCompletion
     if !calls.is_empty() {
         finish_reason = "tool_calls".to_string();
     }
+    let reasoning = (!reasoning_parts.is_empty()).then(|| reasoning_parts.join("\n\n"));
     Ok(NativeCompletion {
         text,
+        reasoning,
         tool_calls: calls,
         finish_reason: Some(finish_reason),
         usage: parse_responses_usage(response.get("usage"))?,
@@ -829,9 +856,10 @@ async fn parse_response_stream(
     cancellation: &crate::Cancellation,
     stream_idle_timeout: Option<Duration>,
     on_delta: Option<NativeTextDelta>,
+    on_thought: Option<NativeTextDelta>,
     scope: &str,
 ) -> NativeResult<NativeCompletion> {
-    let mut stream = ResponseStream::new(scope, on_delta);
+    let mut stream = ResponseStream::new(scope, on_delta, on_thought);
     let mut buffer = Vec::new();
     loop {
         cancellation.check()?;
@@ -951,19 +979,29 @@ impl StreamItem {
 struct ResponseStream {
     items: BTreeMap<usize, StreamItem>,
     text: String,
+    reasoning_summary: String,
+    reasoning_raw: String,
     response_id: Option<String>,
     scope: String,
     on_delta: Option<NativeTextDelta>,
+    on_thought: Option<NativeTextDelta>,
 }
 
 impl ResponseStream {
-    fn new(scope: &str, on_delta: Option<NativeTextDelta>) -> Self {
+    fn new(
+        scope: &str,
+        on_delta: Option<NativeTextDelta>,
+        on_thought: Option<NativeTextDelta>,
+    ) -> Self {
         Self {
             items: BTreeMap::new(),
             text: String::new(),
+            reasoning_summary: String::new(),
+            reasoning_raw: String::new(),
             response_id: None,
             scope: scope.to_string(),
             on_delta,
+            on_thought,
         }
     }
 
@@ -1044,7 +1082,14 @@ impl ResponseStream {
                     ));
                 }
                 let response_value = Value::Object(response.clone());
-                let completion = parse_terminal(&response_value, &self.scope)?;
+                let mut completion = parse_terminal(&response_value, &self.scope)?;
+                if completion.reasoning.is_none() {
+                    if !self.reasoning_summary.trim().is_empty() {
+                        completion.reasoning = Some(self.reasoning_summary.clone());
+                    } else if !self.reasoning_raw.trim().is_empty() {
+                        completion.reasoning = Some(self.reasoning_raw.clone());
+                    }
+                }
                 let output = parse_output(
                     response.get("output").unwrap_or(&Value::Null),
                     if expected == "completed" {
@@ -1146,6 +1191,34 @@ impl ResponseStream {
                     return self.consume_content(event, other, delta);
                 }
                 if is_reasoning_event(other) {
+                    if other == "response.reasoning_summary_part.added"
+                        && !self.reasoning_summary.is_empty()
+                        && !self.reasoning_summary.ends_with("\n\n")
+                    {
+                        self.reasoning_summary.push_str("\n\n");
+                    } else if other == "response.reasoning_summary_text.delta"
+                        && let Some(delta) = event
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                    {
+                        self.reasoning_summary.push_str(delta);
+                        if let Some(callback) = self.on_thought.as_ref() {
+                            callback(&self.reasoning_summary);
+                        }
+                    } else if other == "response.reasoning_text.delta"
+                        && let Some(delta) = event
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                    {
+                        self.reasoning_raw.push_str(delta);
+                        if self.reasoning_summary.is_empty()
+                            && let Some(callback) = self.on_thought.as_ref()
+                        {
+                            callback(&self.reasoning_raw);
+                        }
+                    }
                     return Ok(None);
                 }
                 Err(NativeError::malformed(
@@ -1600,7 +1673,7 @@ mod tests {
 
     #[test]
     fn streams_text_and_reconciles_terminal_output() {
-        let mut stream = ResponseStream::new("scope", None);
+        let mut stream = ResponseStream::new("scope", None, None);
         for event in [
             json!({"type":"response.created","response":{"id":"resp-1","status":"in_progress"}}),
             json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","status":"in_progress","content":[]}}),
@@ -1663,7 +1736,7 @@ mod tests {
                 .expect("snapshots")
                 .push(text.to_string());
         });
-        let mut stream = ResponseStream::new("scope", Some(callback));
+        let mut stream = ResponseStream::new("scope", Some(callback), None);
         for event in [
             json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"commentary","role":"assistant","status":"in_progress","phase":"commentary","content":[]}}),
             json!({"type":"response.output_text.delta","item_id":"commentary","output_index":0,"content_index":0,"delta":"hidden"}),
@@ -1687,7 +1760,7 @@ mod tests {
 
     #[test]
     fn rejects_terminal_output_that_contradicts_streamed_text() {
-        let mut stream = ResponseStream::new("scope", None);
+        let mut stream = ResponseStream::new("scope", None, None);
         stream
             .consume(&json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"a","annotations":[]}]}}))
             .expect("snapshot");
@@ -1755,5 +1828,35 @@ mod tests {
         }));
         assert!(rate_err.is_transient());
         assert!(crate::is_retryable_model_error(&rate_err));
+    }
+
+    #[test]
+    fn response_stream_separates_reasoning_summary_parts_and_prefers_summary_over_raw() {
+        let snapshots = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&snapshots);
+        let on_thought: NativeTextDelta = Arc::new(move |text: &str| {
+            recorded.lock().unwrap().push(text.to_string());
+        });
+        let mut stream = ResponseStream::new("scope", None, Some(on_thought));
+        stream
+            .consume(&json!({ "type": "response.reasoning_summary_part.added" }))
+            .unwrap();
+        stream
+            .consume(&json!({ "type": "response.reasoning_summary_text.delta", "delta": "Part A" }))
+            .unwrap();
+        stream
+            .consume(&json!({ "type": "response.reasoning_text.delta", "delta": "Raw CoT noise" }))
+            .unwrap();
+        stream
+            .consume(&json!({ "type": "response.reasoning_summary_part.added" }))
+            .unwrap();
+        stream
+            .consume(&json!({ "type": "response.reasoning_summary_text.delta", "delta": "Part B" }))
+            .unwrap();
+
+        let recorded = snapshots.lock().unwrap();
+        assert_eq!(recorded.as_slice(), &["Part A", "Part A\n\nPart B"]);
+        assert_eq!(stream.reasoning_summary, "Part A\n\nPart B");
+        assert_eq!(stream.reasoning_raw, "Raw CoT noise");
     }
 }

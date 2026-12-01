@@ -231,6 +231,7 @@ fn merge_counter(target: &mut Option<u64>, value: Option<u64>) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeCompletion {
     pub text: String,
+    pub reasoning: Option<String>,
     pub tool_calls: Vec<NativeToolCall>,
     pub finish_reason: Option<String>,
     pub usage: Option<NativeUsage>,

@@ -101,6 +101,7 @@ pub(crate) struct NativeToolExecutor {
     middleware_context: Option<TurnContext>,
     commands: CommandManager,
     command_output: Mutex<HashMap<String, String>>,
+    subagent_call_counts: Mutex<HashMap<String, usize>>,
 }
 
 impl NativeToolExecutor {
@@ -134,6 +135,7 @@ impl NativeToolExecutor {
             middleware: None,
             middleware_context: None,
             command_output: Mutex::new(HashMap::new()),
+            subagent_call_counts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -211,7 +213,26 @@ impl NativeToolExecutor {
                         "invoke_subagent is unavailable in this context.".to_string(),
                     ));
                 };
-                let output = Box::pin(subagent::run_subagent(subagent, &call.id, args)).await?;
+                let effective_call_id = {
+                    let base = call.id.trim();
+                    if base.is_empty() {
+                        String::new()
+                    } else {
+                        let mut counts = self
+                            .subagent_call_counts
+                            .lock()
+                            .expect("subagent call count lock");
+                        let count = counts.entry(base.to_string()).or_insert(0);
+                        *count += 1;
+                        if *count == 1 {
+                            base.to_string()
+                        } else {
+                            format!("{base}#{}", *count)
+                        }
+                    }
+                };
+                let output =
+                    Box::pin(subagent::run_subagent(subagent, &effective_call_id, args)).await?;
                 Ok(NativeToolExecutionResult::output(self.redact(&output)))
             }
             _ => Err(NativeError::Tool("Unknown native tool".to_string())),

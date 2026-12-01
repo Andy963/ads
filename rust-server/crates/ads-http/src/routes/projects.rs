@@ -5,9 +5,9 @@ use ads_contract::projects::{
 };
 use ads_contract::time::now_unix_millis;
 use ads_state::{
-    DEFAULT_PROJECT_ID, UpdateWebProject, UpsertWebProject, delete_web_project,
-    derive_project_session_id, get_active_project_id, list_web_projects, reorder_web_projects,
-    set_active_project_id, update_web_project, upsert_web_project,
+    DEFAULT_PROJECT_ID, UpdateWebProject, UpsertWebProject, derive_project_session_id,
+    get_active_project_id, list_web_projects, reorder_web_projects, set_active_project_id,
+    update_web_project, upsert_web_project,
 };
 use axum::Json;
 use axum::extract::{Path, Request, State};
@@ -194,6 +194,13 @@ pub(super) async fn update(
             return Err(ApiError::bad_request("Invalid payload"));
         }
     }
+    if let Some(chat_session_id) = request.chat_session_id.as_deref()
+        && ads_state::is_subagent_chat_session_id(chat_session_id)
+    {
+        return Err(ApiError::bad_request(
+            "chatSessionId cannot reference a subagent child session",
+        ));
+    }
 
     let user_id = session.user.id;
     let db = state.auth.db().clone();
@@ -232,8 +239,9 @@ pub(super) async fn delete(
 
     let user_id = session.user.id;
     let db = state.auth.db().clone();
-    let (success, active_project_id) = run_db(db, move |connection| {
-        let deleted = delete_web_project(&connection, &user_id, &project_id)?;
+    let (success, active_project_id, deleted_subagent_keys) = run_db(db, move |connection| {
+        let (deleted, deleted_subagent_keys) =
+            ads_state::delete_web_project_with_subagents(&connection, &user_id, &project_id)?;
         let current = get_active_project_id(&connection, &user_id)?;
         let mut next_active = current.clone();
         if deleted && current.as_deref() == Some(project_id.as_str()) {
@@ -245,9 +253,12 @@ pub(super) async fn delete(
             set_active_project_id(&connection, &user_id, Some(&next), now_unix_millis())?;
             next_active = Some(next);
         }
-        Ok((deleted, next_active))
+        Ok((deleted, next_active, deleted_subagent_keys))
     })
     .await?;
+    if !deleted_subagent_keys.is_empty() {
+        state.ws.retire_subagent_lanes(&deleted_subagent_keys);
+    }
 
     Ok(Json(DeleteProjectResponse {
         success,

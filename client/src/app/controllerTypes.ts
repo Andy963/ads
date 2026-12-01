@@ -145,8 +145,11 @@ export type SubagentStep = {
   completedAt?: number;
 };
 
+export type SubagentTranscriptMode = "full_stream" | "acp_bridged" | "upstream_snapshot";
+
 export type SubagentCardData = {
   id: string;
+  childSessionId?: string;
   role: string;
   title: string;
   status: "running" | "completed" | "failed" | "cancelled";
@@ -156,10 +159,22 @@ export type SubagentCardData = {
   elapsedMs?: number;
   runtimeId?: string;
   modelId?: string;
+  readOnly?: boolean;
+  transcriptMode?: SubagentTranscriptMode;
   summary?: string;
   output?: string;
   steps: SubagentStep[];
   revision?: number;
+};
+
+export type ChatCommandMeta = {
+  id?: string;
+  kind?: string;
+  title?: string;
+  detail?: string;
+  status?: "running" | "in_progress" | "completed" | "failed";
+  exitCode?: number;
+  output?: string;
 };
 
 export type ChatItem = {
@@ -175,6 +190,7 @@ export type ChatItem = {
   patch?: ChatPatch;
   plan?: ChatPlan;
   subagent?: SubagentCardData;
+  commandMeta?: ChatCommandMeta;
   command?: string;
   hiddenLineCount?: number;
   // When commands are truncated for UI safety, preserve the real count so the UI can

@@ -4,6 +4,7 @@ import MainChatComposerPanel from "./MainChatComposerPanel.vue";
 import MainChatMessageList from "./MainChatMessageList.vue";
 
 import type { ChatMessage, IncomingImage, QueuedPrompt } from "./mainChat/types";
+import type { SubagentCardData } from "../app/controllerTypes";
 import type { ModelConfig } from "../api/types";
 import { useCopyMessage } from "./mainChat/useCopyMessage";
 import { loadMarkdown, loadedMarkdown } from "../lib/markdown/loader";
@@ -25,6 +26,7 @@ const props = withDefaults(defineProps<{
   busy: boolean;
   inputLocked?: boolean;
   readOnly?: boolean;
+  subagentView?: boolean;
   apiToken?: string;
   runningTaskCount?: number;
   agents?: Array<{
@@ -69,6 +71,7 @@ const emit = defineEmits<{
   (e: "switchAgent", agentId: string): void;
   (e: "setModel", modelId: string): void;
   (e: "setReasoningEffort", effort: string): void;
+  (e: "openSubagent", subagent: SubagentCardData): void;
 }>();
 
 const listRef = ref<HTMLElement | null>(null);
@@ -1229,8 +1232,10 @@ onBeforeUnmount(() => {
           :live-step-outline-hidden-count="liveStepOutlineHiddenCount"
           :live-step-collapsed-trivial-outline="liveStepCollapsedTrivialOutline"
           :workspace-root="workspaceRoot"
+          :subagent-view="props.subagentView"
           @copy-message="onCopyMessage($event)"
           @retry-message="emit('retryMessage', $event)"
+          @open-subagent="emit('openSubagent', $event)"
           @toggle-live-step-expanded="toggleLiveStepExpanded"
           @before-history-prepend="pauseChatAutoScroll"
         />
