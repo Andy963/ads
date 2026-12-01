@@ -340,12 +340,6 @@ async fn subagent_child_threads_persist_stream_enforce_ownership_and_cleanup_on_
         workspace,
     )
     .with_workspace_state_dir(directory.path().join("state"))
-    .with_websocket_hub(Arc::new(ads_http::WebSocketHub::new(
-        ads_http::WebSocketConfig {
-            outbound_queue_capacity: 4_096,
-            ..ads_http::WebSocketConfig::default()
-        },
-    )))
     .with_prompt_queue_runner(runner);
     let router = build_router(auth, config);
     let alice_cookie = login_cookie_for(&router, "alice", "secret", origin).await;
@@ -1121,6 +1115,7 @@ async fn subagent_default_workspace_allowlist_multiplex_switch_and_project_delet
 }
 
 struct MultiPhaseEdgeCaseRunner {
+    db: StateDb,
     phase1_ready: Arc<Notify>,
     allow_finish: Arc<Notify>,
 }
@@ -1132,12 +1127,32 @@ impl PromptQueueRunner for MultiPhaseEdgeCaseRunner {
         context: PromptRunContext,
     ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
         let cmid = entry.client_message_id.clone();
+        let db = self.db.clone();
         let phase1_ready = Arc::clone(&self.phase1_ready);
         let allow_finish = Arc::clone(&self.allow_finish);
         Box::pin(async move {
             let subagent_id = "sub-803-race";
             let child_session_id = subagent_chat_session_id(&cmid, subagent_id);
             let ts = ads_contract::time::now_unix_millis();
+
+            // Persist the user row just like real AcpPromptRunner/NativePromptRunner so
+            // collect_completed_client_message_ids and prompt_history_status genuinely inspect this turn.
+            let history = ads_state::HistoryStore::new(
+                &entry.lane_namespace,
+                ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+                ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+            );
+            let conn = db.connect()?;
+            history.add(
+                &conn,
+                &entry.history_key,
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "Run multi-phase review".to_string(),
+                    ts,
+                    kind: Some(ads_state::build_client_message_history_kind(&cmid, None)),
+                },
+            )?;
 
             // 1. Flood main-lane `thought` tokens (> 2050) to prove Durable sync_events are never evicted.
             for idx in 0..2_050 {
@@ -1311,6 +1326,7 @@ async fn multi_phase_assistant_persistence_thought_sync_hygiene_and_metadata_onl
     let phase1_ready = Arc::new(Notify::new());
     let allow_finish = Arc::new(Notify::new());
     let runner = Arc::new(MultiPhaseEdgeCaseRunner {
+        db: db.clone(),
         phase1_ready: Arc::clone(&phase1_ready),
         allow_finish: Arc::clone(&allow_finish),
     });
@@ -1420,6 +1436,38 @@ async fn multi_phase_assistant_persistence_thought_sync_hygiene_and_metadata_onl
     assert!(
         !completed_ids.iter().any(|v| v == "cm-803-e2e"),
         "intermediate assistant_phase must NOT prematurely mark turn completed mid-flight: {completed_ids:?}"
+    );
+
+    // Resending the in-flight client_message_id mid-turn must report queue_status="running",
+    // NOT "completed" (exercises prompt_history_status with persisted user + assistant_phase rows).
+    mid_ws
+        .send(Message::Text(
+            json!({
+                "type": "prompt",
+                "client_message_id": "cm-803-e2e",
+                "payload": { "text": "Run multi-phase review" },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("resend in-flight prompt");
+    let duplicate_ack = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = mid_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "ack" && parsed["client_message_id"] == "cm-803-e2e" {
+                return parsed;
+            }
+        }
+        panic!("mid_ws closed before duplicate ack");
+    })
+    .await
+    .expect("duplicate ack timeout");
+    assert_eq!(duplicate_ack["duplicate"], json!(true));
+    assert_eq!(
+        duplicate_ack["queue_status"],
+        json!("running"),
+        "intermediate assistant_phase must keep prompt_history_status='running', got {duplicate_ack}"
     );
 
     // Verify sync_events contain 0 main-lane `thought` rows and are NOT truncated.

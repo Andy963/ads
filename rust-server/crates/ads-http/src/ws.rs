@@ -3691,7 +3691,9 @@ fn prompt_history_status(
         if !in_turn {
             continue;
         }
-        if entry.role == "ai" {
+        if entry.role == "ai"
+            && !ads_state::is_intermediate_assistant_history_kind(entry.kind.as_deref())
+        {
             last_terminal = Some("completed");
         } else if entry.role == "status" && entry.kind.as_deref() == Some("error") {
             last_terminal = Some("failed");
@@ -6900,6 +6902,29 @@ mod tests {
                     entry("user", Some("client_message_id:cm-1")),
                     entry("status", Some("error")),
                     entry("ai", None),
+                ],
+                "cm-1"
+            ),
+            Some("completed")
+        );
+        let phase_kind = ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-1", false);
+        let terminal_kind = ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-2", true);
+        assert_eq!(
+            prompt_history_status(
+                &[
+                    entry("user", Some("client_message_id:cm-1")),
+                    entry("ai", Some(phase_kind.as_str())),
+                ],
+                "cm-1"
+            ),
+            Some("running")
+        );
+        assert_eq!(
+            prompt_history_status(
+                &[
+                    entry("user", Some("client_message_id:cm-1")),
+                    entry("ai", Some(phase_kind.as_str())),
+                    entry("ai", Some(terminal_kind.as_str())),
                 ],
                 "cm-1"
             ),

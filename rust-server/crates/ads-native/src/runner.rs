@@ -18,6 +18,7 @@ use ads_state::{
     DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome, HistoryStore, NativeTranscriptStore,
     PromptExecutionMetadata, StateDb, StateResult, UpdateNativeTurn,
     build_client_message_history_kind, history_client_message_id,
+    is_intermediate_assistant_history_kind,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -655,7 +656,6 @@ impl NativePromptRunner {
                         "clientMessageId": entry.client_message_id,
                         "assistantItemId": item_id,
                         "assistantItemText": intermediate_text,
-                        "persistHistory": true,
                         "terminal": false,
                         "ts": phase_ts,
                     }));
@@ -981,7 +981,6 @@ impl NativePromptRunner {
                     "clientMessageId": entry.client_message_id,
                     "assistantItemId": item_id,
                     "assistantItemText": partial_stream,
-                    "persistHistory": true,
                     "terminal": false,
                     "ts": completed_at,
                 }));
@@ -1648,8 +1647,8 @@ impl NativePromptRunner {
         let emit: crate::PromptEventEmitter =
             Arc::new(
                 move |event: Value| match event.get("type").and_then(Value::as_str) {
-                    Some("assistant_item") => {
-                        if let Some(text) = event.get("assistantItemText").and_then(Value::as_str) {
+                    Some("result") => {
+                        if let Some(text) = event.get("output").and_then(Value::as_str) {
                             *output_handle.lock().expect("schedule output") = text.to_string();
                         }
                     }
@@ -1919,7 +1918,7 @@ fn prompt_history_outcome(
         if !in_turn {
             continue;
         }
-        if entry.role == "ai" {
+        if entry.role == "ai" && !is_intermediate_assistant_history_kind(entry.kind.as_deref()) {
             terminal = Some(PromptHistoryOutcome::Completed);
         } else if entry.role == "status" && entry.kind.as_deref() == Some("error") {
             terminal = Some(PromptHistoryOutcome::Failed);

@@ -378,16 +378,17 @@ describe("Issue #803: multi-phase assistant message preservation around subagent
     });
     expect(rt.streamEndOffsets.get("s-803")).toBe(10);
 
-    // Disconnect marks tail with disconnect notice and clears stale streamEndOffsets
+    // Disconnect marks tail with disconnect notice and clears stale stream tracking
     sock1.onClose?.(new CloseEvent("close", { code: 1006 }));
     expect(rt.streamEndOffsets.size).toBe(0);
     expect(rt.streamSnapshotRevisions.size).toBe(0);
+    expect(rt.streamLiveSuffixes?.size ?? 0).toBe(0);
 
-    // Reconnect: welcome triggers HTTP catch-up (`syncChatEvents`); server sends
-    // bootstrap delta_snapshot(0..12) AND a live buffered delta(10..16) arrives
-    // while catch-up HTTP sync is in flight! Even though delta(10..16) runs in
-    // completeCatchUp() before deferred delta_snapshot(0..12) and overlaps by
-    // 2 chars ("AB"), prefix reconciliation restores "0123456789ABCDEF" cleanly.
+    // Reconnect: welcome triggers HTTP catch-up (`syncChatEvents`); server emitted
+    // chars 10..12 ("AB") while offline, so bootstrap delta_snapshot covers 0..12
+    // ("0123456789AB") while a live buffered delta(12..16, "CDEF") arrives first
+    // during HTTP catch-up! Exact live-suffix tracking must restore "0123456789ABCDEF"
+    // WITHOUT duplicating pre-disconnect chars "0123456789".
     await wsActions.connectAcopilotWs(project.id);
     const sock2 = mockSockets[1]!;
     sock2.onOpen?.();
@@ -413,16 +414,16 @@ describe("Issue #803: multi-phase assistant message preservation around subagent
       text: "0123456789AB",
       ts: 1_200,
     });
-    // Live delta(10..16) arrives while catch-up is still buffering
+    // Live delta(12..16) with a 2-char gap after pre-disconnect 0..10 arrives while buffering
     sock2.onMessage?.({
       type: "delta",
       afterSeq: 12,
       clientMessageId: "cm-803-3",
       assistantItemId: "cm-803-3-assistant-1",
       streamId: "s-803",
-      startOffset: 10,
+      startOffset: 12,
       endOffset: 16,
-      delta: "ABCDEF",
+      delta: "CDEF",
       ts: 1_300,
     });
 
@@ -437,11 +438,14 @@ describe("Issue #803: multi-phase assistant message preservation around subagent
       (m) => m.id === assistantMessageId("cm-803-3", "cm-803-3-assistant-1"),
     );
     expect(restored?.content).toBe("0123456789ABCDEF");
+    expect(rt.streamLiveSuffixes?.size ?? 0).toBe(0);
 
-    // Also verify snapshot-mode reconnect where alignAndBackfillHistory removes
-    // the disconnect-marked tail, a buffered live delta(12..18, "CDEFGH") runs
-    // in completeCatchUp(), and deferred bootstrap delta_snapshot(0..16) reconciles
-    // the prefix cleanly without losing 0..12 or duplicating overlap "CDEF".
+    // Also verify snapshot-mode reconnect where:
+    // (a) alignAndBackfillHistory removes the disconnect-marked tail, buffered live
+    //     delta(12..18, "CDEFGH") runs before deferred bootstrap delta_snapshot(0..16),
+    //     reconciling overlap cleanly to "0123456789ABCDEFGH"; and
+    // (b) a repeated prefix ("---" in delta_snapshot 0..3 + live delta 3..6 "---")
+    //     is NOT falsely skipped by naive startsWith checks.
     sock2.onClose?.(new CloseEvent("close", { code: 1006 }));
     await wsActions.connectAcopilotWs(project.id);
     const sock3 = mockSockets[2]!;
@@ -459,7 +463,10 @@ describe("Issue #803: multi-phase assistant message preservation around subagent
     sock3.onMessage?.({
       type: "history",
       laneGeneration: 1,
-      items: [{ role: "user", kind: "client_message_id:cm-803-3", text: "Explain fix", ts: 1_000 }],
+      items: [
+        { role: "user", kind: "client_message_id:cm-803-3;prompt_meta:started_at=1000", text: "Explain fix", ts: 1_000 },
+        { role: "ai", kind: "assistant_phase:[\"cm-803-3\",\"cm-803-3-assistant-0\"]", text: "Checking context...", ts: 1_050 },
+      ],
     });
     sock3.onMessage?.({
       type: "delta_snapshot",
@@ -485,6 +492,30 @@ describe("Issue #803: multi-phase assistant message preservation around subagent
       delta: "CDEFGH",
       ts: 1_450,
     });
+    sock3.onMessage?.({
+      type: "delta_snapshot",
+      bootstrap: true,
+      afterSeq: 15,
+      clientMessageId: "cm-803-3",
+      assistantItemId: "cm-803-3-assistant-2",
+      streamId: "s-803-rep",
+      startOffset: 0,
+      endOffset: 3,
+      revision: 1,
+      text: "---",
+      ts: 1_460,
+    });
+    sock3.onMessage?.({
+      type: "delta",
+      afterSeq: 15,
+      clientMessageId: "cm-803-3",
+      assistantItemId: "cm-803-3-assistant-2",
+      streamId: "s-803-rep",
+      startOffset: 3,
+      endOffset: 6,
+      delta: "---",
+      ts: 1_470,
+    });
     await nextTick();
     await Promise.resolve();
     await nextTick();
@@ -493,6 +524,15 @@ describe("Issue #803: multi-phase assistant message preservation around subagent
       (m) => m.id === assistantMessageId("cm-803-3", "cm-803-3-assistant-1"),
     );
     expect(afterSnapshotReconnect?.content).toBe("0123456789ABCDEFGH");
+
+    const repeatedPrefixMsg = rt.messages.value.find(
+      (m) => m.id === assistantMessageId("cm-803-3", "cm-803-3-assistant-2"),
+    );
+    expect(repeatedPrefixMsg?.content).toBe("------");
+
+    // Intermediate assistant_phase row must NOT break activeTailUserIndex running timer hydration
+    const userMsg = rt.messages.value.find((m) => m.role === "user" && m.id === "cm-803-3");
+    expect(userMsg?.turnTiming?.status).toBe("running");
   });
 
   it("RC6: chatStreaming treats subagent cards as phase boundaries for reading lock and fallback streaming", () => {

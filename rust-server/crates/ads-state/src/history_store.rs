@@ -487,6 +487,21 @@ pub fn is_intermediate_assistant_history_kind(kind: Option<&str>) -> bool {
         .is_some_and(|value| value.starts_with(ASSISTANT_PHASE_HISTORY_PREFIX))
 }
 
+pub fn assistant_phase_client_message_id(kind: Option<&str>) -> Option<String> {
+    let raw = kind.map(str::trim)?;
+    let rest = raw
+        .strip_prefix(ASSISTANT_PHASE_HISTORY_PREFIX)
+        .or_else(|| raw.strip_prefix(ASSISTANT_ITEM_HISTORY_PREFIX))?;
+    if let Ok(parts) = serde_json::from_str::<Vec<String>>(rest) {
+        let cmid = parts.first().map(|value| value.trim()).unwrap_or("");
+        if !cmid.is_empty() {
+            return Some(cmid.to_string());
+        }
+    }
+    let cmid = rest.split(':').next().map(str::trim).unwrap_or("");
+    (!cmid.is_empty()).then(|| cmid.to_string())
+}
+
 pub fn build_client_message_history_kind(
     client_message_id: &str,
     metadata: Option<&PromptExecutionMetadata>,

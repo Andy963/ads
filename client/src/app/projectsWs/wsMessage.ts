@@ -799,12 +799,10 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     return !rt.busy.value && !rt.turnInFlight;
   };
 
-  const streamFirstStartOffsets = new Map<string, number>();
-
   const clearStreamTracking = (): void => {
     rt.streamEndOffsets?.clear();
     rt.streamSnapshotRevisions?.clear();
-    streamFirstStartOffsets.clear();
+    rt.streamLiveSuffixes?.clear();
     legacyCommandTracks.clear();
     explicitCommandIdentities.clear();
     seenCommandFrameIds.clear();
@@ -870,14 +868,21 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     let chunk = delta;
     if (streamId && startOffset !== null && endOffset !== null) {
       rt.streamEndOffsets ??= new Map<string, number>();
+      rt.streamLiveSuffixes ??= new Map<string, { startOffset: number; text: string }>();
       const hadStream = rt.streamEndOffsets.has(streamId);
       const currentEnd = rt.streamEndOffsets.get(streamId) ?? 0;
       if (endOffset <= currentEnd) return;
       if (startOffset < currentEnd) {
-        chunk = Array.from(delta).slice(Math.min(Array.from(delta).length, currentEnd - startOffset)).join("");
+        const chars = Array.from(delta);
+        chunk = chars.slice(Math.min(chars.length, currentEnd - startOffset)).join("");
       }
-      if (!hadStream) {
-        streamFirstStartOffsets.set(streamId, startOffset);
+      if (!hadStream && startOffset > 0) {
+        rt.streamLiveSuffixes.set(streamId, { startOffset, text: chunk });
+      } else if (hadStream) {
+        const pendingSuffix = rt.streamLiveSuffixes.get(streamId);
+        if (pendingSuffix) {
+          pendingSuffix.text += chunk;
+        }
       }
       rt.streamEndOffsets.set(streamId, endOffset);
       if (!chunk) return;
@@ -916,40 +921,44 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       : [...rt.messages.value]
           .reverse()
           .find((message) => message.role === "assistant" && message.kind === "text" && message.streaming);
-    const existingText = stripStreamingDisconnectNotice(String(existingTarget?.content ?? ""));
     let resolvedText = text;
     const snapStart = startOffset ?? 0;
 
     if (streamId) {
       rt.streamSnapshotRevisions ??= new Map<string, number>();
       rt.streamEndOffsets ??= new Map<string, number>();
-      const hadStream = rt.streamEndOffsets.has(streamId);
+      rt.streamLiveSuffixes ??= new Map<string, { startOffset: number; text: string }>();
       const previousRevision = rt.streamSnapshotRevisions.get(streamId) ?? 0;
       const previousEnd = rt.streamEndOffsets.get(streamId) ?? 0;
-      const appliedStart = hadStream ? (streamFirstStartOffsets.get(streamId) ?? 0) : null;
-      const alreadyHasSnapshotPrefix = existingText.startsWith(text);
+      const pendingSuffix = rt.streamLiveSuffixes.get(streamId);
       const missingPrefix =
         !existingTarget ||
-        (appliedStart !== null && appliedStart > snapStart && !alreadyHasSnapshotPrefix);
+        Boolean(pendingSuffix && pendingSuffix.startOffset > snapStart);
       if (revision > 0 && revision < previousRevision && !missingPrefix) return;
       if (endOffset !== null && endOffset <= previousEnd) {
         if (revision > 0) rt.streamSnapshotRevisions.set(streamId, Math.max(previousRevision, revision));
         if (!missingPrefix) return;
-        if (appliedStart !== null && appliedStart > snapStart && existingText && !alreadyHasSnapshotPrefix) {
-          // Live suffix deltas starting at `appliedStart` landed before this
-          // bootstrap delta_snapshot covering `[snapStart, endOffset)`.
-          // Prepend only the exact non-overlapping prefix so chars 0..appliedStart
-          // are restored without duplicating any overlap.
+        if (pendingSuffix && pendingSuffix.startOffset > snapStart) {
+          // Exact live suffix deltas starting at `pendingSuffix.startOffset`
+          // landed before this bootstrap delta_snapshot covering `[snapStart, endOffset)`.
+          // Combine only the non-overlapping prefix from `text` with `pendingSuffix.text`
+          // so pre-disconnect text is never duplicated and repeated prefixes are never lost.
           const chars = Array.from(text);
-          const needed = Math.max(0, appliedStart - snapStart);
+          const needed = Math.max(0, pendingSuffix.startOffset - snapStart);
           const prefix = chars.slice(0, Math.min(chars.length, needed)).join("");
-          resolvedText = `${prefix}${existingText}`;
-          streamFirstStartOffsets.set(streamId, Math.min(appliedStart, snapStart));
-        } else {
-          streamFirstStartOffsets.set(streamId, snapStart);
+          resolvedText = `${prefix}${pendingSuffix.text}`;
+          if (snapStart === 0) {
+            rt.streamLiveSuffixes.delete(streamId);
+          } else {
+            rt.streamLiveSuffixes.set(streamId, { startOffset: snapStart, text: resolvedText });
+          }
         }
       } else {
-        streamFirstStartOffsets.set(streamId, snapStart);
+        if (snapStart === 0) {
+          rt.streamLiveSuffixes.delete(streamId);
+        } else {
+          rt.streamLiveSuffixes.set(streamId, { startOffset: snapStart, text: resolvedText });
+        }
       }
       if (revision > 0) rt.streamSnapshotRevisions.set(streamId, Math.max(previousRevision, revision));
       if (endOffset !== null) rt.streamEndOffsets.set(streamId, Math.max(previousEnd, endOffset));
@@ -2504,7 +2513,10 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           const kind = String(entry?.kind ?? "");
           const text = normalizeWireText(entry?.text).trim();
           if (!text) continue;
-          if (role === "ai" || role === "assistant" || (role === "status" && kind === "error")) {
+          if (
+            ((role === "ai" || role === "assistant") && !isIntermediateAssistantHistoryKind(kind)) ||
+            (role === "status" && kind === "error")
+          ) {
             break;
           }
           if (role === "user" && !isSystemOriginHistoryKind(kind)) {

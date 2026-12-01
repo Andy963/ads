@@ -975,6 +975,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       finalizeCommandBlock(rt, { skipMessageUpdate: true });
       rt.streamEndOffsets?.clear();
       rt.streamSnapshotRevisions?.clear();
+      rt.streamLiveSuffixes?.clear();
       rt.ignoreNextHistory = false;
       rt.ignoreNextHistoryGeneration = undefined;
       applySyncPayload({ ...payload, authoritative: true });
@@ -1274,6 +1275,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       // that restores chars 0..N.
       rt.streamEndOffsets?.clear();
       rt.streamSnapshotRevisions?.clear();
+      rt.streamLiveSuffixes?.clear();
       // Keep command previews across a transport disconnect. They are runtime
       // state and the coalesced command snapshot will reconcile them after the
       // next connection; clearing them here loses the old block before that
@@ -1543,6 +1545,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
             rt.turnCommandCount = 0;
             rt.streamEndOffsets?.clear();
             rt.streamSnapshotRevisions?.clear();
+            rt.streamLiveSuffixes?.clear();
             rt.activeThreadId.value = null;
             rt.threadWarning.value = null;
             rt.ignoreNextHistory = false;

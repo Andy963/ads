@@ -17,8 +17,8 @@ use ads_runtime::{
 use ads_state::{
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
     HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult,
-    build_client_message_history_kind, history_client_message_id,
-    is_intermediate_assistant_history_kind,
+    assistant_phase_client_message_id, build_client_message_history_kind,
+    history_client_message_id, is_intermediate_assistant_history_kind,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -870,18 +870,55 @@ impl AcpPromptRunner {
             )?));
         };
 
-        if is_timed_out {
-            return Ok(Err(self.fail_after_user_persisted(
-                entry,
-                context,
-                turn_started_at,
-                timeout_message(),
-                "acp_timeout",
-                false,
-                false,
-            )?));
-        }
-        if is_signal_cancelled || supervised.turn.stop_reason == StopReason::Cancelled {
+        if is_timed_out
+            || is_signal_cancelled
+            || supervised.turn.stop_reason == StopReason::Cancelled
+        {
+            let skip_history_persist =
+                entry.payload.get("skipHistoryPersist") == Some(&Value::Bool(true));
+            let seal_ts = now_unix_millis();
+            for (phase_id, raw_text) in collect_raw_assistant_phases(&supervised.turn.events) {
+                let trimmed = raw_text.trim();
+                if trimmed.is_empty() || emitted_assistant_items.contains_key(&phase_id) {
+                    continue;
+                }
+                if !skip_history_persist {
+                    let _ = upsert_assistant_phase_with_retry(
+                        &self.db,
+                        &self.history(&entry.lane_namespace),
+                        &entry.history_key,
+                        &entry.client_message_id,
+                        &phase_id,
+                        trimmed,
+                        seal_ts,
+                        false,
+                    );
+                }
+                context.emit(json!({
+                    "type": "assistant_item",
+                    "clientMessageId": entry.client_message_id,
+                    "assistantItemId": phase_id,
+                    "assistantItemText": trimmed,
+                    "terminal": false,
+                    "ts": seal_ts,
+                }));
+                context.emit(json!({
+                    "type": "phase_complete",
+                    "phase": "assistant",
+                    "ts": seal_ts,
+                }));
+            }
+            if is_timed_out {
+                return Ok(Err(self.fail_after_user_persisted(
+                    entry,
+                    context,
+                    turn_started_at,
+                    timeout_message(),
+                    "acp_timeout",
+                    false,
+                    false,
+                )?));
+            }
             return Ok(Err(self.fail_after_user_persisted(
                 entry,
                 context,
@@ -1110,6 +1147,57 @@ fn finalize_assistant_phases(
     phases
 }
 
+#[allow(clippy::too_many_arguments)]
+fn upsert_assistant_phase_with_retry(
+    db: &StateDb,
+    history: &HistoryStore,
+    history_key: &str,
+    client_message_id: &str,
+    assistant_item_id: &str,
+    text: &str,
+    ts: i64,
+    terminal: bool,
+) -> StateResult<bool> {
+    for delay_ms in [0u64, 10, 25, 60, 120] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let result = db.connect().and_then(|connection| {
+            history.upsert_assistant_phase(
+                &connection,
+                history_key,
+                client_message_id,
+                assistant_item_id,
+                text,
+                ts,
+                terminal,
+            )
+        });
+        match result {
+            Ok(updated) => return Ok(updated),
+            Err(StateError::Sqlite(ref err)) if is_sqlite_busy(err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let connection = db.connect()?;
+    history.upsert_assistant_phase(
+        &connection,
+        history_key,
+        client_message_id,
+        assistant_item_id,
+        text,
+        ts,
+        terminal,
+    )
+}
+
+fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 fn wrap_context_with_activity(
     inner: &PromptRunContext,
     liveness: Arc<AcpTurnLiveness>,
@@ -1117,54 +1205,63 @@ fn wrap_context_with_activity(
     emitted_assistant_items: Arc<StdMutex<HashMap<String, String>>>,
 ) -> PromptRunContext {
     let inner = inner.clone();
-    PromptRunContext::new(Arc::new(move |payload: Value| {
+    PromptRunContext::new(Arc::new(move |mut payload: Value| {
         liveness.touch();
         if payload.get("type").and_then(Value::as_str) == Some("assistant_item") {
             let item_id = payload
                 .get("assistantItemId")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_string();
             let item_text = payload
                 .get("assistantItemText")
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_string();
+            let wants_persist =
+                payload.get("persistHistory").and_then(Value::as_bool) == Some(true);
             if !item_id.is_empty() {
                 emitted_assistant_items
                     .lock()
                     .expect("emitted assistant items")
-                    .insert(item_id.to_string(), item_text.to_string());
+                    .insert(item_id.clone(), item_text.clone());
             }
-            if let Some((db, history, history_key, default_cmid)) = history_target.as_ref()
-                && payload.get("persistHistory").and_then(Value::as_bool) == Some(true)
-                && !item_id.is_empty()
-                && !item_text.trim().is_empty()
-            {
-                let cmid = payload
-                    .get("clientMessageId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or(default_cmid.as_str());
-                let terminal = payload
-                    .get("terminal")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let ts = payload
-                    .get("ts")
-                    .and_then(Value::as_i64)
-                    .filter(|value| *value > 0)
-                    .unwrap_or_else(now_unix_millis);
-                if let Ok(connection) = db.connect() {
-                    let _ = history.upsert_assistant_phase(
-                        &connection,
+            if wants_persist {
+                if let Some((db, history, history_key, default_cmid)) = history_target.as_ref()
+                    && !item_id.is_empty()
+                    && !item_text.trim().is_empty()
+                {
+                    let cmid = payload
+                        .get("clientMessageId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(default_cmid.as_str());
+                    let terminal = payload
+                        .get("terminal")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let ts = payload
+                        .get("ts")
+                        .and_then(Value::as_i64)
+                        .filter(|value| *value > 0)
+                        .unwrap_or_else(now_unix_millis);
+                    let _ = upsert_assistant_phase_with_retry(
+                        db,
+                        history,
                         history_key,
                         cmid,
-                        item_id,
-                        item_text,
+                        &item_id,
+                        &item_text,
                         ts,
                         terminal,
                     );
+                }
+                // Strip persistHistory once handled (or suppressed by skipHistoryPersist)
+                // so ads-http does not issue a redundant duplicate DB write.
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("persistHistory");
                 }
             }
         }
@@ -1337,6 +1434,8 @@ fn format_prior_history(
         let text = entry.text.trim();
         if text.is_empty()
             || history_client_message_id(entry.kind.as_deref()) == current_client_message_id
+            || assistant_phase_client_message_id(entry.kind.as_deref()).as_deref()
+                == Some(current_client_message_id)
         {
             continue;
         }

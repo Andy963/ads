@@ -2989,5 +2989,52 @@ async fn preserves_intermediate_assistant_prose_around_subagent_and_on_mid_turn_
             .any(|e| e.role == "status" && e.kind.as_deref() == Some("error")),
         "expected error entry after preserved intermediate prose"
     );
+
+    // Verify reconcile_lane_turn treats a turn with ONLY an intermediate assistant_phase row
+    // (e.g. crashed mid-turn before completion or error) as still incomplete (None), NOT Completed.
+    let crashed_entry = harness.enqueue("cm-native-803-crashed", "Crashed mid-turn");
+    {
+        let conn = harness.db.connect().expect("conn");
+        let history = ads_state::HistoryStore::new(
+            &crashed_entry.lane_namespace,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        history
+            .add(
+                &conn,
+                &crashed_entry.history_key,
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "Crashed mid-turn".to_string(),
+                    ts: 90_000,
+                    kind: Some(ads_state::build_client_message_history_kind(
+                        "cm-native-803-crashed",
+                        None,
+                    )),
+                },
+            )
+            .expect("add user");
+        history
+            .upsert_assistant_phase(
+                &conn,
+                &crashed_entry.history_key,
+                "cm-native-803-crashed",
+                "cm-native-803-crashed-message-0",
+                "Mid-turn prose before crash.",
+                90_001,
+                false,
+            )
+            .expect("upsert phase");
+    }
+    let reconciled = harness
+        .runner
+        .reconcile_before_run(&crashed_entry)
+        .await
+        .expect("reconcile");
+    assert!(
+        reconciled.is_none(),
+        "intermediate assistant_phase must NOT reconcile crashed native turn as Completed: {reconciled:?}"
+    );
     harness.drain().await;
 }

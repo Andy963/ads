@@ -58,6 +58,7 @@ export function createProjectRuntime(options: { maxLiveActivitySteps: number }):
     seenCommandIds: new Set(),
     streamEndOffsets: new Map(),
     streamSnapshotRevisions: new Map(),
+    streamLiveSuffixes: new Map(),
     pendingImages: ref([]),
     queuedPrompts: ref([]),
     pendingAgentHandoffs: ref([]),
