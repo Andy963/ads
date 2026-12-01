@@ -105,10 +105,19 @@ pub async fn complete_native_model(
     cancellation: &Cancellation,
     on_delta: Option<NativeTextDelta>,
 ) -> NativeResult<NativeCompletion> {
+    complete_native_model_with_thought(request, cancellation, on_delta, None).await
+}
+
+pub async fn complete_native_model_with_thought(
+    request: &NativeCompletionRequest,
+    cancellation: &Cancellation,
+    on_delta: Option<NativeTextDelta>,
+    on_thought: Option<NativeTextDelta>,
+) -> NativeResult<NativeCompletion> {
     match request.wire_api {
-        WireApi::Chat => complete_chat(request, cancellation, on_delta).await,
+        WireApi::Chat => complete_chat(request, cancellation, on_delta, on_thought).await,
         WireApi::Responses => {
-            crate::responses::complete_responses(request, cancellation, on_delta).await
+            crate::responses::complete_responses(request, cancellation, on_delta, on_thought).await
         }
     }
 }
@@ -117,6 +126,7 @@ async fn complete_chat(
     request: &NativeCompletionRequest,
     cancellation: &Cancellation,
     on_delta: Option<NativeTextDelta>,
+    on_thought: Option<NativeTextDelta>,
 ) -> NativeResult<NativeCompletion> {
     cancellation.check()?;
     let body = build_chat_body(request)?;
@@ -151,7 +161,14 @@ async fn complete_chat(
         return Err(http_error(status.as_u16()));
     }
     if request.streaming {
-        parse_chat_stream(response, cancellation, stream_idle_timeout, on_delta).await
+        parse_chat_stream(
+            response,
+            cancellation,
+            stream_idle_timeout,
+            on_delta,
+            on_thought,
+        )
+        .await
     } else {
         let payload = await_with_stream_idle_timeout(
             response.json::<Value>(),
@@ -161,7 +178,13 @@ async fn complete_chat(
             |error| NativeError::malformed(error.to_string()),
         )
         .await?;
-        parse_chat_response(&payload)
+        let completion = parse_chat_response(&payload)?;
+        if let (Some(callback), Some(reasoning)) = (on_thought.as_ref(), completion.reasoning.as_deref()) {
+            if !reasoning.is_empty() {
+                callback(reasoning);
+            }
+        }
+        Ok(completion)
     }
 }
 
@@ -278,6 +301,13 @@ fn parse_chat_response(payload: &Value) -> NativeResult<NativeCompletion> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let reasoning = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let tool_calls = parse_tool_calls(message.get("tool_calls"))?;
     let finish_reason = choice
         .get("finish_reason")
@@ -286,6 +316,7 @@ fn parse_chat_response(payload: &Value) -> NativeResult<NativeCompletion> {
     validate_finish_reason(finish_reason.as_deref(), &tool_calls)?;
     Ok(NativeCompletion {
         text,
+        reasoning,
         tool_calls,
         finish_reason,
         usage: parse_usage(root.get("usage")),
@@ -298,9 +329,11 @@ async fn parse_chat_stream(
     cancellation: &Cancellation,
     stream_idle_timeout: Option<Duration>,
     on_delta: Option<NativeTextDelta>,
+    on_thought: Option<NativeTextDelta>,
 ) -> NativeResult<NativeCompletion> {
     let mut buffer = Vec::new();
     let mut text = String::new();
+    let mut reasoning_text = String::new();
     let mut usage = None;
     let mut finish_reason = None;
     let mut content_chunks = Vec::new();
@@ -399,6 +432,17 @@ async fn parse_chat_stream(
                         "legacy function_call deltas are unsupported",
                     ));
                 }
+                if let Some(reasoning_delta) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    reasoning_text.push_str(reasoning_delta);
+                    if let Some(callback) = on_thought.as_ref() {
+                        callback(&reasoning_text);
+                    }
+                }
                 if let Some(content) = delta.get("content") {
                     if !content.is_null() {
                         let content = content
@@ -452,6 +496,7 @@ async fn parse_chat_stream(
     }
     Ok(NativeCompletion {
         text,
+        reasoning: (!reasoning_text.trim().is_empty()).then_some(reasoning_text),
         tool_calls,
         finish_reason,
         usage,

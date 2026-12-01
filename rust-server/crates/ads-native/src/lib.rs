@@ -28,7 +28,8 @@ pub use cfmem::{
 pub use compact::compact_execution;
 pub use completion::{
     DEFAULT_NATIVE_STREAM_IDLE_TIMEOUT, NATIVE_STREAM_IDLE_TIMEOUT_ENV, complete_native_model,
-    normalize_upstream_base_url, resolve_native_stream_idle_timeout,
+    complete_native_model_with_thought, normalize_upstream_base_url,
+    resolve_native_stream_idle_timeout,
 };
 pub use context::{
     ContextBudget, ContextDiagnostic, ContextProjection, TokenCalibration,

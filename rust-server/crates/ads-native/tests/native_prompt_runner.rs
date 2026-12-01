@@ -712,43 +712,18 @@ fn chat_subagent_router(requests: Arc<Mutex<Vec<Value>>>) -> Router {
             let requests = Arc::clone(&requests);
             async move {
                 let payload: Value = serde_json::from_str(&body).expect("chat request body");
-                let is_stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                assert_eq!(
+                    payload.get("stream").and_then(Value::as_bool),
+                    Some(true),
+                    "both parent and child Native turns should stream"
+                );
                 let round = {
                     let mut guard = requests.lock().expect("requests");
                     guard.push(payload);
                     guard.len()
                 };
-                if !is_stream {
-                    // Subagent child rounds (non-streaming)
-                    let message = if round == 2 {
-                        json!({
-                            "role": "assistant",
-                            "content": null,
-                            "tool_calls": [{
-                                "id": "child-read-1",
-                                "type": "function",
-                                "function": {
-                                    "name": "read_file",
-                                    "arguments": json!({"file": "hello.txt"}).to_string()
-                                }
-                            }]
-                        })
-                    } else {
-                        json!({
-                            "role": "assistant",
-                            "content": "hello.txt contains: subagent verified"
-                        })
-                    };
-                    return axum::Json(json!({
-                        "choices": [{
-                            "message": message,
-                            "finish_reason": if round == 2 { "tool_calls" } else { "stop" }
-                        }]
-                    }))
-                    .into_response();
-                }
-                let responses = if round == 1 {
-                    vec![
+                let responses = match round {
+                    1 => vec![
                         json!({"choices": [{"delta": {"tool_calls": [{
                             "index": 0,
                             "type": "function",
@@ -764,11 +739,27 @@ fn chat_subagent_router(requests: Arc<Mutex<Vec<Value>>>) -> Router {
                             }
                         }]}, "finish_reason": null}]}),
                         json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
-                    ]
-                } else {
-                    vec![
+                    ],
+                    2 => vec![
+                        json!({"choices": [{"delta": {"reasoning_content": "I should read hello.txt first."}, "finish_reason": null}]}),
+                        json!({"choices": [{"delta": {"tool_calls": [{
+                            "index": 0,
+                            "type": "function",
+                            "id": "child-read-1",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": json!({"file": "hello.txt"}).to_string()
+                            }
+                        }]}, "finish_reason": null}]}),
+                        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+                    ],
+                    3 => vec![
+                        json!({"choices": [{"delta": {"content": "hello.txt contains: "}, "finish_reason": null}]}),
+                        json!({"choices": [{"delta": {"content": "subagent verified"}, "finish_reason": "stop"}]}),
+                    ],
+                    _ => vec![
                         json!({"choices": [{"delta": {"content": "Subagent confirmed: subagent verified"}, "finish_reason": "stop"}]}),
-                    ]
+                    ],
                 };
                 let body = responses
                     .into_iter()
@@ -1868,11 +1859,22 @@ async fn executes_generic_invoke_subagent_and_streams_subagent_events() {
         "expected running + step + completed subagent events, got {}",
         subagent_events.len()
     );
+    let expected_child_session_id =
+        ads_state::subagent_chat_session_id("cm-subagent", "subagent-call-1");
     assert_eq!(subagent_events[0]["eventId"], "subagent:subagent-call-1");
     assert_eq!(subagent_events[0]["revision"], 1);
     assert_eq!(subagent_events[0]["subagent"]["status"], "running");
     assert_eq!(subagent_events[0]["subagent"]["role"], "research");
     assert_eq!(subagent_events[0]["subagent"]["title"], "Inspect hello.txt");
+    assert_eq!(
+        subagent_events[0]["subagent"]["childSessionId"],
+        expected_child_session_id
+    );
+    assert_eq!(subagent_events[0]["subagent"]["readOnly"], true);
+    assert_eq!(
+        subagent_events[0]["subagent"]["transcriptMode"],
+        ads_state::SUBAGENT_TRANSCRIPT_FULL_STREAM
+    );
 
     let final_event = subagent_events.last().expect("final subagent event");
     assert_eq!(final_event["subagent"]["status"], "completed");
@@ -1888,8 +1890,32 @@ async fn executes_generic_invoke_subagent_and_streams_subagent_events() {
     assert_eq!(steps[0]["status"], "completed");
     assert!(steps[0]["title"].as_str().unwrap_or("").contains("hello.txt"));
 
+    // Verify full-fidelity child thread events streamed to childSessionId.
+    let child_events = harness.events_of("subagent_child_event");
+    assert!(
+        child_events
+            .iter()
+            .all(|e| e["childSessionId"] == expected_child_session_id),
+        "all child events must route to the deterministic childSessionId"
+    );
+    let child_types: Vec<&str> = child_events
+        .iter()
+        .filter_map(|e| e["event"]["type"].as_str())
+        .collect();
+    assert!(child_types.contains(&"user"));
+    assert!(child_types.contains(&"in_flight"));
+    assert!(child_types.contains(&"thought"));
+    assert!(child_types.contains(&"command"));
+    assert!(child_types.contains(&"delta"));
+    assert!(child_types.contains(&"assistant_item"));
+    assert!(child_types.contains(&"result"));
+
     let bodies = harness.request_bodies();
     assert_eq!(bodies.len(), 4);
+    // Strict LLM context isolation: child messages must not contain parent prompt text.
+    let child_messages_json = bodies[1]["messages"].to_string();
+    assert!(!child_messages_json.contains("delegate file check"));
+    assert!(child_messages_json.contains("Read hello.txt and report its contents."));
     let child_tools: Vec<&str> = bodies[1]["tools"]
         .as_array()
         .expect("child tools")

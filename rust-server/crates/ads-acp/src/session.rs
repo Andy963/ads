@@ -1440,34 +1440,51 @@ fn handle_session_update(
         return;
     };
     notification.update = update;
-    let (bridge, liveness) = {
+    let (bridge, liveness, is_child_session) = {
         let mut guard = state.lock().expect("session state lock");
-        if let Some(active_session_id) = guard.session_id.as_deref()
-            && active_session_id != notification.session_id
-        {
-            return;
-        }
-        match &notification.update {
-            SessionUpdate::ConfigOptionUpdate { config_options } => {
-                guard.config_options.replace_all(config_options.clone());
-            }
-            SessionUpdate::AvailableCommandsUpdate { available_commands } => {
-                guard.available_commands = available_commands.clone();
-            }
-            SessionUpdate::CurrentModeUpdate { current_mode_id } => {
-                if let Some(modes) = guard.modes.as_mut() {
-                    modes.current_mode_id = current_mode_id.clone();
-                } else {
-                    guard.modes = Some(SessionModeState {
-                        current_mode_id: current_mode_id.clone(),
-                        available_modes: Vec::new(),
-                    });
+        let is_child_session = guard
+            .session_id
+            .as_deref()
+            .is_some_and(|active_session_id| active_session_id != notification.session_id);
+        if !is_child_session {
+            match &notification.update {
+                SessionUpdate::ConfigOptionUpdate { config_options } => {
+                    guard.config_options.replace_all(config_options.clone());
                 }
+                SessionUpdate::AvailableCommandsUpdate { available_commands } => {
+                    guard.available_commands = available_commands.clone();
+                }
+                SessionUpdate::CurrentModeUpdate { current_mode_id } => {
+                    if let Some(modes) = guard.modes.as_mut() {
+                        modes.current_mode_id = current_mode_id.clone();
+                    } else {
+                        guard.modes = Some(SessionModeState {
+                            current_mode_id: current_mode_id.clone(),
+                            available_modes: Vec::new(),
+                        });
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-        (guard.active_bridge.clone(), guard.active_liveness.clone())
+        (
+            guard.active_bridge.clone(),
+            guard.active_liveness.clone(),
+            is_child_session,
+        )
     };
+    if is_child_session {
+        if let Some(bridge) = bridge {
+            let bridged = bridge
+                .lock()
+                .expect("acp bridge lock")
+                .handle_child_session_update(&notification.session_id, notification.update.clone());
+            if bridged && let Some(liveness) = liveness {
+                liveness.observe_update(&notification.update);
+            }
+        }
+        return;
+    }
     if let Some(liveness) = liveness {
         liveness.observe_update(&notification.update);
     }

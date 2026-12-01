@@ -149,6 +149,7 @@ mod tests {
             async move {
                 Ok(NativeCompletion {
                     text: "summary of earlier work".to_string(),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                     finish_reason: Some("stop".to_string()),
                     usage: None,
@@ -193,6 +194,7 @@ mod tests {
             #[allow(unreachable_code)]
             Ok(NativeCompletion {
                 text: String::new(),
+                reasoning: None,
                 tool_calls: Vec::new(),
                 finish_reason: None,
                 usage: None,
@@ -209,6 +211,7 @@ mod tests {
         let error = compact_execution(&history(), &[], &budget(), "hint", |_| async {
             Ok(NativeCompletion {
                 text: "partial".to_string(),
+                reasoning: None,
                 tool_calls: Vec::new(),
                 finish_reason: Some("length".to_string()),
                 usage: None,

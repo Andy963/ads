@@ -1,0 +1,191 @@
+use ads_contract::ws::HistoryEntry;
+use ads_state::{
+    DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryStore,
+    SubagentSessionRecord, SyncEventStore, WEB_SUBAGENT_NAMESPACE, get_subagent_session,
+    list_subagent_sessions_for_parent, logical_history_key,
+};
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use rusqlite::TransactionBehavior;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{PeerIp, require_session, run_db};
+use crate::AppState;
+use crate::error::ApiError;
+use crate::ws::frame_sync_event_for_namespace;
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SubagentListQuery {
+    #[serde(rename = "sessionId", alias = "session_id")]
+    session_id: Option<String>,
+    #[serde(rename = "parentChatSessionId", alias = "parent_chat_session_id")]
+    parent_chat_session_id: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct SubagentDetailQuery {
+    #[serde(rename = "sessionId", alias = "session_id")]
+    session_id: Option<String>,
+    #[serde(rename = "afterSeq", alias = "after_seq")]
+    after_seq: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SubagentListResponse {
+    sessions: Vec<SubagentSessionRecord>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SubagentDetailResponse {
+    session: SubagentSessionRecord,
+    in_flight: bool,
+    latest_seq: i64,
+    history: Vec<HistoryEntry>,
+    events: Vec<Value>,
+    has_more: bool,
+    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta_snapshot: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command_snapshot: Option<Value>,
+}
+
+pub(super) async fn list(
+    State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    Query(query): Query<SubagentListQuery>,
+) -> Result<Json<SubagentListResponse>, ApiError> {
+    let session = require_session(&state, &headers, peer_ip).await?;
+    let session_id = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("sessionId is required"))?
+        .to_string();
+    let user_id = session.user.id;
+    let parent_logical_key = query
+        .parent_chat_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|chat_id| logical_history_key(&user_id, &session_id, chat_id));
+    let limit = query.limit.unwrap_or(50);
+
+    let sessions = run_db(state.auth.db().clone(), move |connection| {
+        list_subagent_sessions_for_parent(
+            &connection,
+            &user_id,
+            &session_id,
+            parent_logical_key.as_deref(),
+            limit,
+        )
+    })
+    .await?;
+
+    Ok(Json(SubagentListResponse { sessions }))
+}
+
+pub(super) async fn detail(
+    State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+    Path(child_session_id): Path<String>,
+    Query(query): Query<SubagentDetailQuery>,
+) -> Result<Json<SubagentDetailResponse>, ApiError> {
+    let session = require_session(&state, &headers, peer_ip).await?;
+    let child_session_id = child_session_id.trim().to_string();
+    if child_session_id.is_empty() {
+        return Err(ApiError::bad_request("childSessionId is required"));
+    }
+    let session_id = query
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("sessionId is required"))?
+        .to_string();
+    let user_id = session.user.id;
+    let after_seq = query.after_seq.map(|value| value.max(0));
+    let limit = query.limit.map(|value| value.clamp(1, 1000)).or(Some(1000));
+
+    let loaded = run_db(state.auth.db().clone(), move |mut connection| {
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let Some(record) =
+            get_subagent_session(&tx, &user_id, &session_id, &child_session_id)?
+        else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let history_store = HistoryStore::new(
+            WEB_SUBAGENT_NAMESPACE,
+            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        let history = history_store.get(&tx, &record.child_history_key)?;
+        let sync_store = SyncEventStore::default();
+        let read_result = sync_store.read_after(
+            &tx,
+            WEB_SUBAGENT_NAMESPACE,
+            &record.child_history_key,
+            after_seq,
+            limit,
+        )?;
+        let events = read_result
+            .events
+            .iter()
+            .map(|event| frame_sync_event_for_namespace(WEB_SUBAGENT_NAMESPACE, event))
+            .collect::<Vec<_>>();
+        tx.commit()?;
+        Ok(Some((
+            record,
+            read_result.latest_seq,
+            history,
+            events,
+            read_result.has_more,
+            read_result.truncated,
+        )))
+    })
+    .await?;
+
+    let Some((record, latest_seq, history, events, has_more, truncated)) = loaded else {
+        return Err(ApiError::not_found("Subagent session not found"));
+    };
+
+    let in_flight = state.ws.is_subagent_active(&record.child_history_key);
+    let delta_snapshot = if in_flight {
+        state
+            .ws
+            .delta_snapshot_for(state.auth.db(), WEB_SUBAGENT_NAMESPACE, &record.child_history_key)
+    } else {
+        None
+    };
+    let command_snapshot = if in_flight {
+        state.ws.command_snapshot_for(
+            state.auth.db(),
+            WEB_SUBAGENT_NAMESPACE,
+            &record.child_history_key,
+        )
+    } else {
+        None
+    };
+
+    Ok(Json(SubagentDetailResponse {
+        session: record,
+        in_flight,
+        latest_seq,
+        history,
+        events,
+        has_more,
+        truncated,
+        delta_snapshot,
+        command_snapshot,
+    }))
+}

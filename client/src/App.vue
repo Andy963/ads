@@ -7,6 +7,7 @@ const appVersion = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "0
 import LoginGate from "./components/LoginGate.vue";
 import MainChatView from "./components/MainChat.vue";
 import PullRequestsWorkspace from "./components/PullRequestsWorkspace.vue";
+import SubagentThreadView from "./components/SubagentThreadView.vue";
 import { lazyComponent } from "./lib/asyncComponent";
 
 // Settings and session pickers sit behind modals/drawers; keep them out of the
@@ -21,6 +22,7 @@ import { createAppController } from "./app/controller";
 import { useLaneRuntimeBridge, type ChatLane } from "./composables/app/useLaneRuntimeBridge";
 import { useNoticeSpace } from "./composables/app/useNoticeSpace";
 import { useProjectSidebar } from "./composables/app/useProjectSidebar";
+import { useSubagentThread } from "./composables/app/useSubagentThread";
 import { createTapActivation } from "./lib/tapActivation";
 import { crumb } from "./lib/diagBreadcrumbs";
 import { errorRecoveryGeneration } from "./lib/errorRecovery";
@@ -47,7 +49,7 @@ import { t } from "./lib/i18n";
 import { RECONNECT_BUSY_MESSAGE } from "./app/projectsWs/reconnectNotice";
 import { resolveLaneConnectionPhase, type LaneConnectionPhase } from "./lib/laneConnectionPhase";
 import { clearPendingAgyLoginView, hasPendingAgyLoginView } from "./lib/agyPendingLogin";
-import type { LaneStatus, ProjectRuntime } from "./app/controllerTypes";
+import type { LaneStatus, ProjectRuntime, SubagentCardData } from "./app/controllerTypes";
 const {
   loggedIn,
   cachedTranscriptAvailable,
@@ -270,6 +272,23 @@ type MainChatHandle = {
 
 const acopilotChatRef = ref<MainChatHandle | null>(null);
 const actionsChatRef = ref<MainChatHandle | null>(null);
+const subagentThread = useSubagentThread();
+
+function openSubagentThread(card: SubagentCardData): void {
+  const sessionId =
+    activeProject.value?.sessionId?.trim() ||
+    activeAcopilotRuntime.value.projectSessionId?.trim() ||
+    activeProjectId.value.trim();
+  if (!sessionId || !card.childSessionId?.trim()) return;
+  void subagentThread.openSubagent(sessionId, card);
+}
+
+async function closeSubagentThread(): Promise<void> {
+  if (!subagentThread.isOpen.value) return;
+  subagentThread.closeSubagent();
+  await nextTick();
+  await acopilotChatRef.value?.refreshAfterVisibility?.();
+}
 
 const activeLaneAgents = computed(() =>
   activeWorkspaceTab.value === "acopilot" ? acopilotAgents.value : actionsAgents.value,
@@ -1141,8 +1160,21 @@ watch(isMobile, (mobile) => {
 
 watch(activeProjectId, (projectId, previousProjectId) => {
   if (!projectId.trim() || projectId === previousProjectId) return;
+  subagentThread.closeSubagent();
   restoreWorkspaceTab();
 });
+
+watch(acopilotMessages, (items) => {
+  if (!subagentThread.isOpen.value) return;
+  subagentThread.syncFromParentMessages(items);
+});
+
+watch(
+  () => activeAcopilotRuntime.value.transcriptResetSeq?.value,
+  () => {
+    subagentThread.closeSubagent();
+  },
+);
 
 watch(activeChatLane, (lane) => {
   if (activeWorkspaceView.value !== "prs") activeWorkspaceView.value = lane;
@@ -1157,6 +1189,7 @@ watch(activeWorkspaceTab, (lane) => {
 const DRAFT_STASH_KEY = "ADS_WEB_DRAFT_STASH";
 
 watch(accountGeneration, () => {
+  subagentThread.closeSubagent();
   settingsOpen.value = false;
   mobileDrawerSection.value = "projects";
   clearPendingAgyLoginView();
@@ -2068,7 +2101,21 @@ const acopilotOperationalError = computed(() => loggedIn.value
               <div v-if="apiNotice && activeWorkspaceTab === 'acopilot'" ref="acopilotNoticeRef" class="noticeToast" role="status" aria-live="polite" aria-atomic="true" tabindex="0">
                 <span class="noticeToastText">{{ apiNotice }}</span>
               </div>
+              <SubagentThreadView
+                v-if="subagentThread.activeSubagent.value"
+                :subagent="subagentThread.activeSubagent.value"
+                :messages="subagentThread.messages.value"
+                :loading="subagentThread.loading.value"
+                :load-error="subagentThread.loadError.value"
+                :connected="subagentThread.connected.value"
+                :busy="subagentThread.busy.value"
+                :server-clock-offset-ms="subagentThread.serverClockOffsetMs.value"
+                :workspace-root="resolveActiveWorkspaceRoot()"
+                @back="closeSubagentThread"
+                @reload="subagentThread.reloadSubagent()"
+              />
               <MainChatView
+                v-show="!subagentThread.isOpen.value"
                 ref="acopilotChatRef"
                 :key="`${acopilotPanelKey}:${errorRecoveryGeneration}:${accountGeneration}`"
                 class="chatHost chatHost--advisor"
@@ -2083,7 +2130,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 :viewport-scope-key="acopilotViewportScopeKey"
                 :draft="acopilotComposerDraft"
                 :latest-prompt-key="acopilotChatKey"
-                :voice-input-active="activeWorkspaceTab === 'acopilot' && loggedIn && !settingsOpen && !mobileDrawerOpen"
+                :voice-input-active="activeWorkspaceTab === 'acopilot' && !subagentThread.isOpen.value && loggedIn && !settingsOpen && !mobileDrawerOpen"
                 :queued-prompts="acopilotQueuedPrompts"
                 :pending-images="acopilotPendingImages"
                 :connected="acopilotReady"
@@ -2115,6 +2162,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 @switch-agent="handleActiveLaneSwitchAgent"
                 @set-model="handleActiveLaneSetModel"
                 @set-reasoning-effort="handleActiveLaneSetReasoningEffort"
+                @open-subagent="openSubagentThread"
               />
             </section>
 

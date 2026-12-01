@@ -48,6 +48,34 @@ describe("atomic transcript cache", () => {
     expect(restored.transcriptViewport.value).toEqual(rt.transcriptViewport.value);
   });
 
+  it("round-trips persisted subagent cards with childSessionId and rejects corrupt subagent records", () => {
+    const { cache, rt, key } = seed();
+    const subagentMsg = {
+      id: "subagent:subagent-0123456789abcdef0123",
+      role: "system" as const,
+      kind: "subagent" as const,
+      content: "Review complete",
+      subagent: {
+        id: "sub-1",
+        childSessionId: "subagent-0123456789abcdef0123",
+        role: "reviewer",
+        title: "Audit diff",
+        status: "completed" as const,
+        readOnly: true,
+        transcriptMode: "full_stream" as const,
+        steps: [],
+      },
+    };
+    rt.messages.value = [message, subagentMsg];
+    cache.flush();
+    expect(readCachedTranscript(key)?.messages).toEqual([message, subagentMsg]);
+
+    const stored = JSON.parse(localStorage.getItem(key)!);
+    stored.messages[1].subagent.transcriptMode = "bogus_mode";
+    localStorage.setItem(key, JSON.stringify(stored));
+    expect(readCachedTranscript(key)).toBeNull();
+  });
+
   it.each([
     { streaming: "true" }, { transient: [] }, { ts: -1 }, { commandsTotal: "many" },
     { execution: [] }, { execution: { model: {} } }, { kind: "thought" },

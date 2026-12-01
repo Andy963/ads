@@ -12,17 +12,22 @@ const props = withDefaults(
   { serverClockOffsetMs: 0 },
 );
 
-// Level 1: Outer subagent card collapse state (collapsed by default for clean single-lane flow).
-const expanded = ref(false);
-// Level 2: Per-section & per-step collapse state.
-const promptExpanded = ref(false);
-const expandedStepIds = ref<Set<string>>(new Set());
-const outputExpanded = ref(false);
+const emit = defineEmits<{
+  (e: "openSubagent", subagent: SubagentCardData): void;
+}>();
+
+// Legacy fallback fold state (only used for old persisted cards that predate childSessionId).
+const legacyExpanded = ref(false);
+const legacyPromptExpanded = ref(false);
+const legacyExpandedStepIds = ref<Set<string>>(new Set());
+const legacyOutputExpanded = ref(false);
 
 const nowMs = ref(Date.now());
 let timer: ReturnType<typeof setInterval> | null = null;
 
 const isRunning = computed(() => props.subagent.status === "running");
+const hasChildThread = computed(() => Boolean(String(props.subagent.childSessionId ?? "").trim()));
+const isUpstreamSnapshot = computed(() => props.subagent.transcriptMode === "upstream_snapshot");
 
 function syncTimer(): void {
   if (isRunning.value) {
@@ -43,7 +48,7 @@ watch(
   () => props.subagent.status,
   (status) => {
     if (status === "failed") {
-      outputExpanded.value = true;
+      legacyOutputExpanded.value = true;
     }
   },
   { immediate: true },
@@ -127,8 +132,13 @@ const hasOutputSection = computed(() => {
   return Boolean(outputContent.value);
 });
 
-function toggleOuter(): void {
-  expanded.value = !expanded.value;
+function openChildThread(): void {
+  if (!hasChildThread.value) return;
+  emit("openSubagent", props.subagent);
+}
+
+function toggleLegacyOuter(): void {
+  legacyExpanded.value = !legacyExpanded.value;
 }
 
 function stepHasBody(step: SubagentStep): boolean {
@@ -136,15 +146,15 @@ function stepHasBody(step: SubagentStep): boolean {
 }
 
 function isStepExpanded(stepId: string): boolean {
-  return expandedStepIds.value.has(stepId);
+  return legacyExpandedStepIds.value.has(stepId);
 }
 
 function toggleStep(step: SubagentStep): void {
   if (!stepHasBody(step)) return;
-  const next = new Set(expandedStepIds.value);
+  const next = new Set(legacyExpandedStepIds.value);
   if (next.has(step.id)) next.delete(step.id);
   else next.add(step.id);
-  expandedStepIds.value = next;
+  legacyExpandedStepIds.value = next;
 }
 
 function stepKindLabel(kind: string): string {
@@ -189,140 +199,186 @@ function chevronPath(open: boolean): string {
 <template>
   <section
     class="subagentCard"
-    :class="[`subagentCard--${subagent.status}`, { 'subagentCard--expanded': expanded }]"
+    :class="[
+      `subagentCard--${subagent.status}`,
+      {
+        'subagentCard--clickable': hasChildThread,
+        'subagentCard--expanded': !hasChildThread && legacyExpanded,
+      },
+    ]"
     :data-subagent-id="subagent.id"
+    :data-child-session-id="subagent.childSessionId || undefined"
+    :data-transcript-mode="subagent.transcriptMode || undefined"
     :data-status="subagent.status"
     data-testid="subagent-card"
   >
-    <!-- Level 1: Outer collapsible card header -->
+    <!-- Primary T3-Code-style click-through entry for first-class child threads -->
     <button
+      v-if="hasChildThread"
       type="button"
-      class="subagentCardHeader"
-      :aria-expanded="expanded"
-      data-testid="subagent-card-toggle"
-      @click="toggleOuter"
+      class="subagentCardTrigger"
+      data-testid="subagent-card-open"
+      @click="openChildThread"
     >
-      <span class="subagentChevron" aria-hidden="true">
-        <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path :d="chevronPath(expanded)" />
-        </svg>
-      </span>
-      <span v-if="isRunning" class="subagentPulseDot" aria-hidden="true"></span>
-      <span class="subagentRoleTag">{{ roleBadge }}</span>
-      <span class="subagentTitle" :title="subagent.title">{{ subagent.title }}</span>
-      <span v-if="modelBadge" class="subagentModelBadge" :title="modelBadge">{{ modelBadge }}</span>
-      <span class="subagentHeaderRight">
-        <span v-if="durationLabel" class="subagentDuration" data-testid="subagent-duration">{{ durationLabel }}</span>
-        <span class="subagentStatusPill" :class="`subagentStatusPill--${subagent.status}`" data-testid="subagent-status">
-          {{ statusLabel }}
+      <div class="subagentCardHeaderRow">
+        <span v-if="isRunning" class="subagentPulseDot" aria-hidden="true"></span>
+        <span class="subagentRoleTag">{{ roleBadge }}</span>
+        <span class="subagentTitle" :title="subagent.title">{{ subagent.title }}</span>
+        <span v-if="modelBadge" class="subagentModelBadge" :title="modelBadge">{{ modelBadge }}</span>
+        <span v-if="subagent.readOnly" class="subagentMetaPill" data-testid="subagent-readonly-badge">只读</span>
+        <span
+          v-if="isUpstreamSnapshot"
+          class="subagentMetaPill subagentMetaPill--snapshot"
+          data-testid="subagent-snapshot-badge"
+        >上游快照</span>
+        <span class="subagentHeaderRight">
+          <span v-if="durationLabel" class="subagentDuration" data-testid="subagent-duration">{{ durationLabel }}</span>
+          <span class="subagentStatusPill" :class="`subagentStatusPill--${subagent.status}`" data-testid="subagent-status">
+            {{ statusLabel }}
+          </span>
         </span>
-      </span>
+      </div>
+      <div class="subagentPreviewRow">
+        <span v-if="collapsedPreview" class="subagentPreviewText" :title="collapsedPreview">{{ collapsedPreview }}</span>
+        <span v-else class="subagentPreviewText subagentPreviewText--muted">
+          {{ isRunning ? "正在独立子会话中执行…" : "查看完整独立子会话记录" }}
+        </span>
+        <span v-if="steps.length > 0" class="subagentStepCountBadge">{{ steps.length }} 步</span>
+        <span class="subagentOpenCta" data-testid="subagent-open-cta">
+          查看子会话
+          <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7 5l5 5-5 5" />
+          </svg>
+        </span>
+      </div>
     </button>
 
-    <!-- Collapsed 1-line summary bar -->
-    <div v-if="!expanded && (collapsedPreview || steps.length > 0)" class="subagentCollapsedPreview">
-      <span v-if="collapsedPreview" class="subagentPreviewText" :title="collapsedPreview">{{ collapsedPreview }}</span>
-      <span v-if="steps.length > 0" class="subagentStepCountBadge">{{ steps.length }} 步</span>
-    </div>
-
-    <!-- Level 1 expanded body containing Level 2 collapsible items -->
-    <div v-if="expanded" class="subagentCardBody" data-testid="subagent-card-body">
-      <!-- Level 2: Collapsible Prompt / Task section -->
-      <div v-if="promptText" class="subagentSection" data-testid="subagent-prompt-section">
-        <button
-          type="button"
-          class="subagentSectionHeader"
-          :aria-expanded="promptExpanded"
-          data-testid="subagent-prompt-toggle"
-          @click="promptExpanded = !promptExpanded"
-        >
-          <span class="subagentStepChevron" aria-hidden="true">
-            <svg width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path :d="chevronPath(promptExpanded)" />
-            </svg>
+    <!-- Legacy fallback for historical cards saved prior to childSessionId -->
+    <template v-else>
+      <button
+        type="button"
+        class="subagentCardHeader"
+        :aria-expanded="legacyExpanded"
+        data-testid="subagent-card-toggle"
+        @click="toggleLegacyOuter"
+      >
+        <span class="subagentChevron" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path :d="chevronPath(legacyExpanded)" />
+          </svg>
+        </span>
+        <span v-if="isRunning" class="subagentPulseDot" aria-hidden="true"></span>
+        <span class="subagentRoleTag">{{ roleBadge }}</span>
+        <span class="subagentTitle" :title="subagent.title">{{ subagent.title }}</span>
+        <span v-if="modelBadge" class="subagentModelBadge" :title="modelBadge">{{ modelBadge }}</span>
+        <span class="subagentHeaderRight">
+          <span v-if="durationLabel" class="subagentDuration" data-testid="subagent-duration">{{ durationLabel }}</span>
+          <span class="subagentStatusPill" :class="`subagentStatusPill--${subagent.status}`" data-testid="subagent-status">
+            {{ statusLabel }}
           </span>
-          <span class="subagentSectionTitle">任务指令</span>
-        </button>
+        </span>
+      </button>
 
-        <div v-if="promptExpanded" class="subagentSectionBody" data-testid="subagent-prompt-body">
-          <pre class="subagentPromptPre">{{ promptText }}</pre>
-        </div>
+      <div v-if="!legacyExpanded && (collapsedPreview || steps.length > 0)" class="subagentCollapsedPreview">
+        <span v-if="collapsedPreview" class="subagentPreviewText" :title="collapsedPreview">{{ collapsedPreview }}</span>
+        <span v-if="steps.length > 0" class="subagentStepCountBadge">{{ steps.length }} 步</span>
       </div>
 
-      <!-- Level 2: Nested collapsible tool/execution step rows -->
-      <div v-if="steps.length > 0" class="subagentStepList" data-testid="subagent-step-list">
-        <div
-          v-for="step in steps"
-          :key="step.id"
-          class="subagentStepCard"
-          :class="[`subagentStepCard--${step.status}`, { 'subagentStepCard--expandable': stepHasBody(step) }]"
-          :data-step-id="step.id"
-          data-testid="subagent-step"
-        >
+      <div v-if="legacyExpanded" class="subagentCardBody" data-testid="subagent-card-body">
+        <div v-if="promptText" class="subagentSection" data-testid="subagent-prompt-section">
           <button
             type="button"
-            class="subagentStepHeader"
-            :disabled="!stepHasBody(step)"
-            :aria-expanded="stepHasBody(step) ? isStepExpanded(step.id) : undefined"
-            :data-testid="`subagent-step-toggle-${step.id}`"
-            @click="toggleStep(step)"
+            class="subagentSectionHeader"
+            :aria-expanded="legacyPromptExpanded"
+            data-testid="subagent-prompt-toggle"
+            @click="legacyPromptExpanded = !legacyPromptExpanded"
           >
-            <span class="subagentStepChevron" :class="{ 'subagentStepChevron--placeholder': !stepHasBody(step) }" aria-hidden="true">
-              <svg v-if="stepHasBody(step)" width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path :d="chevronPath(isStepExpanded(step.id))" />
+            <span class="subagentStepChevron" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path :d="chevronPath(legacyPromptExpanded)" />
               </svg>
             </span>
-            <span class="subagentStepKind">{{ stepKindLabel(step.kind) }}</span>
-            <span class="subagentStepTitle" :title="step.title">{{ step.title }}</span>
-            <span class="subagentStepRight">
-              <span v-if="stepDurationLabel(step)" class="subagentStepDuration">{{ stepDurationLabel(step) }}</span>
-              <span v-if="step.status === 'running'" class="subagentStepBadge subagentStepBadge--running">running</span>
-              <span
-                v-else-if="typeof step.exitCode === 'number'"
-                class="subagentStepBadge"
-                :class="step.exitCode === 0 ? 'subagentStepBadge--ok' : 'subagentStepBadge--failed'"
-              >
-                exit {{ step.exitCode }}
-              </span>
-              <span v-else class="subagentStepBadge" :class="step.status === 'failed' ? 'subagentStepBadge--failed' : 'subagentStepBadge--ok'">
-                {{ step.status === "failed" ? "failed" : "done" }}
-              </span>
-            </span>
+            <span class="subagentSectionTitle">任务指令</span>
           </button>
 
+          <div v-if="legacyPromptExpanded" class="subagentSectionBody" data-testid="subagent-prompt-body">
+            <pre class="subagentPromptPre">{{ promptText }}</pre>
+          </div>
+        </div>
+
+        <div v-if="steps.length > 0" class="subagentStepList" data-testid="subagent-step-list">
           <div
-            v-if="stepHasBody(step) && isStepExpanded(step.id)"
-            class="subagentStepBody"
-            :data-testid="`subagent-step-body-${step.id}`"
+            v-for="step in steps"
+            :key="step.id"
+            class="subagentStepCard"
+            :class="[`subagentStepCard--${step.status}`, { 'subagentStepCard--expandable': stepHasBody(step) }]"
+            :data-step-id="step.id"
+            data-testid="subagent-step"
           >
-            <div v-if="step.detail" class="subagentStepDetail">{{ step.detail }}</div>
-            <pre v-if="step.output" class="subagentStepOutput">{{ step.output }}</pre>
+            <button
+              type="button"
+              class="subagentStepHeader"
+              :disabled="!stepHasBody(step)"
+              :aria-expanded="stepHasBody(step) ? isStepExpanded(step.id) : undefined"
+              :data-testid="`subagent-step-toggle-${step.id}`"
+              @click="toggleStep(step)"
+            >
+              <span class="subagentStepChevron" :class="{ 'subagentStepChevron--placeholder': !stepHasBody(step) }" aria-hidden="true">
+                <svg v-if="stepHasBody(step)" width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path :d="chevronPath(isStepExpanded(step.id))" />
+                </svg>
+              </span>
+              <span class="subagentStepKind">{{ stepKindLabel(step.kind) }}</span>
+              <span class="subagentStepTitle" :title="step.title">{{ step.title }}</span>
+              <span class="subagentStepRight">
+                <span v-if="stepDurationLabel(step)" class="subagentStepDuration">{{ stepDurationLabel(step) }}</span>
+                <span v-if="step.status === 'running'" class="subagentStepBadge subagentStepBadge--running">running</span>
+                <span
+                  v-else-if="typeof step.exitCode === 'number'"
+                  class="subagentStepBadge"
+                  :class="step.exitCode === 0 ? 'subagentStepBadge--ok' : 'subagentStepBadge--failed'"
+                >
+                  exit {{ step.exitCode }}
+                </span>
+                <span v-else class="subagentStepBadge" :class="step.status === 'failed' ? 'subagentStepBadge--failed' : 'subagentStepBadge--ok'">
+                  {{ step.status === "failed" ? "failed" : "done" }}
+                </span>
+              </span>
+            </button>
+
+            <div
+              v-if="stepHasBody(step) && isStepExpanded(step.id)"
+              class="subagentStepBody"
+              :data-testid="`subagent-step-body-${step.id}`"
+            >
+              <div v-if="step.detail" class="subagentStepDetail">{{ step.detail }}</div>
+              <pre v-if="step.output" class="subagentStepOutput">{{ step.output }}</pre>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="hasOutputSection" class="subagentSection" data-testid="subagent-output-section">
+          <button
+            type="button"
+            class="subagentSectionHeader"
+            :aria-expanded="legacyOutputExpanded"
+            data-testid="subagent-output-toggle"
+            @click="legacyOutputExpanded = !legacyOutputExpanded"
+          >
+            <span class="subagentStepChevron" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path :d="chevronPath(legacyOutputExpanded)" />
+              </svg>
+            </span>
+            <span class="subagentSectionTitle">返回结果</span>
+          </button>
+
+          <div v-if="legacyOutputExpanded" class="subagentSectionBody" data-testid="subagent-output-body">
+            <MarkdownContent :content="outputContent" />
           </div>
         </div>
       </div>
-
-      <!-- Level 2: Collapsible Output / Result section -->
-      <div v-if="hasOutputSection" class="subagentSection" data-testid="subagent-output-section">
-        <button
-          type="button"
-          class="subagentSectionHeader"
-          :aria-expanded="outputExpanded"
-          data-testid="subagent-output-toggle"
-          @click="outputExpanded = !outputExpanded"
-        >
-          <span class="subagentStepChevron" aria-hidden="true">
-            <svg width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path :d="chevronPath(outputExpanded)" />
-            </svg>
-          </span>
-          <span class="subagentSectionTitle">返回结果</span>
-        </button>
-
-        <div v-if="outputExpanded" class="subagentSectionBody" data-testid="subagent-output-body">
-          <MarkdownContent :content="outputContent" />
-        </div>
-      </div>
-    </div>
+    </template>
   </section>
 </template>
 
@@ -335,6 +391,12 @@ function chevronPath(open: boolean): string {
   background: rgba(255, 255, 255, 0.96);
   overflow: hidden;
   box-sizing: border-box;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.subagentCard--clickable:hover {
+  border-color: rgba(9, 105, 218, 0.48);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
 }
 
 .subagentCard--running {
@@ -351,6 +413,82 @@ function chevronPath(open: boolean): string {
 
 .subagentCard--cancelled {
   border-color: rgba(100, 116, 139, 0.34);
+}
+
+.subagentCardTrigger {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  color: #0f172a;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.subagentCardTrigger:hover {
+  background: rgba(15, 23, 42, 0.02);
+}
+
+.subagentCardTrigger:focus-visible {
+  outline: 2px solid var(--accent, #0969da);
+  outline-offset: -2px;
+}
+
+.subagentCardHeaderRow {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.subagentPreviewRow {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #64748b;
+  min-width: 0;
+}
+
+.subagentPreviewText--muted {
+  color: #94a3b8;
+}
+
+.subagentMetaPill {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #475569;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 999px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+
+.subagentMetaPill--snapshot {
+  color: #9a3412;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.32);
+}
+
+.subagentOpenCta {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent, #0969da);
+  white-space: nowrap;
 }
 
 .subagentCardHeader {
@@ -700,7 +838,8 @@ function chevronPath(open: boolean): string {
 }
 
 @media (max-width: 640px) {
-  .subagentCardHeader {
+  .subagentCardHeader,
+  .subagentCardHeaderRow {
     flex-wrap: wrap;
     row-gap: 4px;
   }

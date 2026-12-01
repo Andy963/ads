@@ -1,7 +1,13 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ads_runtime::PromptRunContext;
+use ads_state::{
+    PromptExecutionMetadata, SUBAGENT_TRANSCRIPT_FULL_STREAM, build_client_message_history_kind,
+    subagent_chat_session_id,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -11,14 +17,15 @@ use crate::tools::{
 };
 use crate::{
     Cancellation, ContextBudget, MiddlewarePipeline, NativeChatMessage, NativeCompletionRequest,
-    NativeError, NativeMessageContent, NativeModelConfig, NativeProviderCapabilityStatus,
-    NativeRequestOptions, NativeResult, NativeToolCall, NativeToolDefinition,
-    NativeToolFunctionDefinition, TurnContext, complete_native_model, context::project_messages,
+    NativeError, NativeMessageContent, NativeModelConfig, NativeRequestOptions, NativeResult,
+    NativeTextDelta, NativeToolCall, NativeToolDefinition, NativeToolFunctionDefinition,
+    TurnContext, complete_native_model_with_thought, context::project_messages,
 };
 
 const MAX_SUBAGENT_ROUNDS: usize = 16;
 const MAX_SUBAGENT_STEP_OUTPUT_CHARS: usize = 8_192;
 const MAX_SUBAGENT_SUMMARY_CHARS: usize = 200;
+const MAX_SUBAGENT_PATCH_DIFF_CHARS: usize = 24_000;
 
 #[derive(Clone)]
 pub(crate) struct SubagentContext {
@@ -56,29 +63,39 @@ struct SubagentStepRecord {
 struct SubagentProgressEmitter<'a> {
     ctx: &'a SubagentContext,
     id: String,
+    child_session_id: String,
+    child_client_message_id: String,
     role: String,
     title: String,
     prompt: String,
+    read_only: bool,
     started_at: i64,
     revision: i64,
     steps: Vec<SubagentStepRecord>,
 }
 
 impl<'a> SubagentProgressEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &'a SubagentContext,
         id: String,
         role: String,
         title: String,
         prompt: String,
+        read_only: bool,
         started_at: i64,
     ) -> Self {
+        let child_session_id = subagent_chat_session_id(&ctx.client_message_id, &id);
+        let child_client_message_id = format!("subagent:{id}");
         Self {
             ctx,
             id,
+            child_session_id,
+            child_client_message_id,
             role,
             title,
             prompt,
+            read_only,
             started_at,
             revision: 0,
             steps: Vec::new(),
@@ -97,10 +114,16 @@ impl<'a> SubagentProgressEmitter<'a> {
         let elapsed_ms = completed_at.map(|done| done.saturating_sub(self.started_at));
         let mut subagent = Map::new();
         subagent.insert("id".to_string(), json!(self.id));
+        subagent.insert("childSessionId".to_string(), json!(self.child_session_id));
         subagent.insert("role".to_string(), json!(self.role));
         subagent.insert("title".to_string(), json!(self.title));
         subagent.insert("status".to_string(), json!(status));
         subagent.insert("prompt".to_string(), json!(self.prompt));
+        subagent.insert("readOnly".to_string(), json!(self.read_only));
+        subagent.insert(
+            "transcriptMode".to_string(),
+            json!(SUBAGENT_TRANSCRIPT_FULL_STREAM),
+        );
         subagent.insert("startedAt".to_string(), json!(self.started_at));
         if let Some(done) = completed_at {
             subagent.insert("completedAt".to_string(), json!(done));
@@ -131,6 +154,174 @@ impl<'a> SubagentProgressEmitter<'a> {
             "subagent": Value::Object(subagent),
         }));
     }
+
+    fn emit_child_event(&self, event: Value, persist_history: Option<Value>) {
+        emit_child_envelope(
+            &self.ctx.prompt_context,
+            &self.id,
+            &self.child_session_id,
+            event,
+            persist_history,
+        );
+    }
+
+    fn emit_child_start(&self) {
+        let history_kind = build_client_message_history_kind(
+            &self.child_client_message_id,
+            Some(&PromptExecutionMetadata {
+                agent_id: (!self.ctx.agent_id.trim().is_empty())
+                    .then(|| self.ctx.agent_id.clone()),
+                model: (!self.ctx.model.model.trim().is_empty())
+                    .then(|| self.ctx.model.model.clone()),
+                model_reasoning_effort: self.ctx.request_options.reasoning_effort.clone(),
+                origin: Some("subagent".to_string()),
+                turn_started_at: Some(self.started_at),
+                ..PromptExecutionMetadata::default()
+            }),
+        );
+        self.emit_child_event(
+            json!({
+                "type": "user",
+                "clientMessageId": self.child_client_message_id,
+                "text": self.prompt,
+                "ts": self.started_at,
+                "eventId": format!("user:{}", self.child_client_message_id),
+                "kind": history_kind,
+            }),
+            Some(json!({
+                "role": "user",
+                "text": self.prompt,
+                "ts": self.started_at,
+                "kind": history_kind,
+            })),
+        );
+        self.emit_child_event(
+            json!({
+                "type": "in_flight",
+                "inFlight": true,
+                "clientMessageId": self.child_client_message_id,
+                "startedAt": self.started_at,
+                "ts": self.started_at,
+            }),
+            None,
+        );
+    }
+
+    fn emit_child_command(&self, event: ChildCommandEvent<'_>) {
+        let mut command = Map::new();
+        command.insert("id".to_string(), json!(event.step_id));
+        command.insert("identity".to_string(), json!(event.step_id));
+        command.insert("kind".to_string(), json!(event.kind));
+        command.insert("title".to_string(), json!(event.title));
+        command.insert("command".to_string(), json!(event.title));
+        command.insert("status".to_string(), json!(event.status));
+        if let Some(detail) = event.detail.map(str::trim).filter(|v| !v.is_empty()) {
+            command.insert("detail".to_string(), json!(detail));
+        }
+        if let Some(exit_code) = event.exit_code {
+            command.insert("exit_code".to_string(), json!(exit_code));
+        }
+        if let Some(output) = event.output.map(str::trim).filter(|v| !v.is_empty()) {
+            command.insert("output".to_string(), json!(output));
+            command.insert("outputStartOffset".to_string(), json!(0));
+            command.insert(
+                "outputEndOffset".to_string(),
+                json!(output.chars().count() as i64),
+            );
+        }
+        let command_value = Value::Object(command);
+        let persist_history = event.persist.then(|| {
+            json!({
+                "role": "status",
+                "text": command_value.to_string(),
+                "ts": event.ts,
+                "kind": "command",
+            })
+        });
+        self.emit_child_event(
+            json!({
+                "type": "command",
+                "clientMessageId": self.child_client_message_id,
+                "eventId": format!("command:{}:{}:{}", self.id, event.step_id, event.status),
+                "ts": event.ts,
+                "command": command_value,
+            }),
+            persist_history,
+        );
+    }
+
+    fn emit_child_patch(
+        &self,
+        step_id: &str,
+        changed_files: &[crate::tools::ChangedFile],
+        diff: &str,
+        ts: i64,
+    ) {
+        if changed_files.is_empty() {
+            return;
+        }
+        let files = changed_files
+            .iter()
+            .map(|file| {
+                json!({
+                    "path": file.path,
+                    "kind": file.kind,
+                })
+            })
+            .collect::<Vec<_>>();
+        let truncated = diff.chars().count() > MAX_SUBAGENT_PATCH_DIFF_CHARS;
+        let bounded_diff = truncate_chars(diff, MAX_SUBAGENT_PATCH_DIFF_CHARS);
+        let patch = json!({
+            "files": files,
+            "diff": bounded_diff,
+            "truncated": truncated,
+        });
+        self.emit_child_event(
+            json!({
+                "type": "patch",
+                "clientMessageId": self.child_client_message_id,
+                "eventId": format!("patch:{}:{step_id}", self.id),
+                "ts": ts,
+                "patch": patch,
+            }),
+            Some(json!({
+                "role": "status",
+                "text": patch.to_string(),
+                "ts": ts,
+                "kind": "file_change",
+            })),
+        );
+    }
+}
+
+struct ChildCommandEvent<'a> {
+    step_id: &'a str,
+    kind: &'a str,
+    title: &'a str,
+    detail: Option<&'a str>,
+    status: &'a str,
+    exit_code: Option<i32>,
+    output: Option<&'a str>,
+    ts: i64,
+    persist: bool,
+}
+
+fn emit_child_envelope(
+    prompt_context: &PromptRunContext,
+    subagent_id: &str,
+    child_session_id: &str,
+    event: Value,
+    persist_history: Option<Value>,
+) {
+    let mut envelope = Map::new();
+    envelope.insert("type".to_string(), json!("subagent_child_event"));
+    envelope.insert("subagentId".to_string(), json!(subagent_id));
+    envelope.insert("childSessionId".to_string(), json!(child_session_id));
+    envelope.insert("event".to_string(), event);
+    if let Some(history) = persist_history {
+        envelope.insert("persistHistory".to_string(), history);
+    }
+    prompt_context.emit(Value::Object(envelope));
 }
 
 pub(crate) fn subagent_tool_definition() -> NativeToolDefinition {
@@ -199,17 +390,64 @@ pub(crate) async fn run_subagent(
         role.clone(),
         title.clone(),
         prompt.clone(),
+        read_only,
         started_at,
     );
     emitter.emit("running", Some("Running subagent task..."), None, None);
+    emitter.emit_child_start();
 
     let outcome = execute_subagent_loop(ctx, &role, &prompt, read_only, &mut emitter).await;
     let completed_at = now_ms().max(started_at);
+    let elapsed_ms = completed_at.saturating_sub(started_at);
 
     match outcome {
-        Ok(output) => {
+        Ok((output, final_item_id)) => {
             let trimmed = output.trim().to_string();
             let summary = first_line_summary(&trimmed);
+            if !trimmed.is_empty() {
+                emitter.emit_child_event(
+                    json!({
+                        "type": "assistant_item",
+                        "clientMessageId": emitter.child_client_message_id,
+                        "assistantItemId": final_item_id,
+                        "assistantItemText": trimmed,
+                        "ts": completed_at,
+                    }),
+                    Some(json!({
+                        "role": "ai",
+                        "text": trimmed,
+                        "ts": completed_at,
+                    })),
+                );
+            }
+            emitter.emit_child_event(
+                json!({
+                    "type": "phase_complete",
+                    "phase": "assistant",
+                    "ts": completed_at,
+                }),
+                None,
+            );
+            emitter.emit_child_event(
+                json!({
+                    "type": "result",
+                    "ok": true,
+                    "clientMessageId": emitter.child_client_message_id,
+                    "output": trimmed,
+                    "assistantItems": [{ "id": final_item_id, "text": trimmed }],
+                    "threadId": emitter.child_session_id,
+                    "effectiveModel": ctx.model.model,
+                    "effectiveModelReasoningEffort": ctx.request_options.reasoning_effort,
+                    "activeAgentId": ctx.agent_id,
+                    "contextMode": "fresh",
+                    "outcome": "completed",
+                    "startedAt": started_at,
+                    "completedAt": completed_at,
+                    "elapsedMs": elapsed_ms,
+                    "ts": completed_at,
+                }),
+                None,
+            );
             emitter.emit(
                 "completed",
                 summary.as_deref().or(Some("Subagent completed.")),
@@ -223,6 +461,31 @@ pub(crate) async fn run_subagent(
             })
         }
         Err(NativeError::Cancelled) => {
+            let cancel_message = "已中断，输出可能不完整";
+            emitter.emit_child_event(
+                json!({
+                    "type": "error",
+                    "clientMessageId": emitter.child_client_message_id,
+                    "message": cancel_message,
+                    "aborted": true,
+                    "outcome": "stopped",
+                    "startedAt": started_at,
+                    "completedAt": completed_at,
+                    "elapsedMs": elapsed_ms,
+                    "ts": completed_at,
+                    "errorInfo": {
+                        "code": "turn_cancelled",
+                        "retryable": false,
+                        "needsReset": false,
+                    }
+                }),
+                Some(json!({
+                    "role": "status",
+                    "text": cancel_message,
+                    "ts": completed_at,
+                    "kind": "error",
+                })),
+            );
             emitter.emit(
                 "cancelled",
                 Some("Subagent cancelled."),
@@ -234,6 +497,30 @@ pub(crate) async fn run_subagent(
         Err(error) => {
             let message = redact_secret(&error.to_string(), &ctx.model.api_key);
             let summary = first_line_summary(&message);
+            emitter.emit_child_event(
+                json!({
+                    "type": "error",
+                    "clientMessageId": emitter.child_client_message_id,
+                    "message": message,
+                    "aborted": false,
+                    "outcome": "failed",
+                    "startedAt": started_at,
+                    "completedAt": completed_at,
+                    "elapsedMs": elapsed_ms,
+                    "ts": completed_at,
+                    "errorInfo": {
+                        "code": "native_runtime_error",
+                        "retryable": error.is_transient(),
+                        "needsReset": false,
+                    }
+                }),
+                Some(json!({
+                    "role": "status",
+                    "text": message,
+                    "ts": completed_at,
+                    "kind": "error",
+                })),
+            );
             emitter.emit(
                 "failed",
                 summary.as_deref().or(Some("Subagent failed.")),
@@ -251,7 +538,7 @@ async fn execute_subagent_loop(
     prompt: &str,
     read_only: bool,
     emitter: &mut SubagentProgressEmitter<'_>,
-) -> NativeResult<String> {
+) -> NativeResult<(String, String)> {
     let mut executor = NativeToolExecutor::new(
         ctx.workspace_root.clone(),
         vec![ctx.model.api_key.clone()],
@@ -285,13 +572,12 @@ async fn execute_subagent_loop(
         NativeChatMessage::user(NativeMessageContent::Text(prompt.to_string())),
     ];
     let mut loop_guard = ToolLoopGuard::new();
-    let streaming =
-        ctx.model.capabilities.non_streaming != NativeProviderCapabilityStatus::Supported;
 
-    let result: NativeResult<String> = async {
+    let result: NativeResult<(String, String)> = async {
         for round in 0..MAX_SUBAGENT_ROUNDS {
             ctx.cancellation.check()?;
             let projection = project_messages(&messages, &tools, &budget)?;
+            let item_id = format!("{}-message-{round}", emitter.child_client_message_id);
             let request = NativeCompletionRequest {
                 wire_api: ctx.model.wire_api,
                 base_url: ctx.model.base_url.clone(),
@@ -299,12 +585,143 @@ async fn execute_subagent_loop(
                 model: ctx.model.model.clone(),
                 messages: projection.messages,
                 tools: tools.clone(),
-                streaming,
+                streaming: true,
                 output_schema: None,
                 options: request_options.clone(),
             };
-            let mut completion = complete_subagent_with_retry(ctx, &request).await?;
+
+            let streamed_text = Arc::new(AtomicBool::new(false));
+            let streamed_thought = Arc::new(AtomicBool::new(false));
+            let make_delta = {
+                let prompt_context = ctx.prompt_context.clone();
+                let subagent_id = emitter.id.clone();
+                let child_session_id = emitter.child_session_id.clone();
+                let child_client_message_id = emitter.child_client_message_id.clone();
+                let item_id = item_id.clone();
+                let streamed_text = Arc::clone(&streamed_text);
+                move |emitted: Arc<AtomicBool>| -> NativeTextDelta {
+                    let prompt_context = prompt_context.clone();
+                    let subagent_id = subagent_id.clone();
+                    let child_session_id = child_session_id.clone();
+                    let child_client_message_id = child_client_message_id.clone();
+                    let item_id = item_id.clone();
+                    let streamed_text = Arc::clone(&streamed_text);
+                    let previous = Arc::new(Mutex::new(String::new()));
+                    Arc::new(move |snapshot: &str| {
+                        let mut previous = previous.lock().expect("subagent delta lock");
+                        if !snapshot.starts_with(previous.as_str()) {
+                            return;
+                        }
+                        let delta = snapshot[previous.len()..].to_string();
+                        *previous = snapshot.to_string();
+                        if !delta.is_empty() {
+                            emitted.store(true, Ordering::SeqCst);
+                            streamed_text.store(true, Ordering::SeqCst);
+                            emit_child_envelope(
+                                &prompt_context,
+                                &subagent_id,
+                                &child_session_id,
+                                json!({
+                                    "type": "delta",
+                                    "clientMessageId": child_client_message_id,
+                                    "delta": delta,
+                                    "assistantItemId": item_id,
+                                    "ts": now_ms(),
+                                }),
+                                None,
+                            );
+                        }
+                    })
+                }
+            };
+            let make_thought = {
+                let prompt_context = ctx.prompt_context.clone();
+                let subagent_id = emitter.id.clone();
+                let child_session_id = emitter.child_session_id.clone();
+                let child_client_message_id = emitter.child_client_message_id.clone();
+                let api_key = ctx.model.api_key.clone();
+                let streamed_thought = Arc::clone(&streamed_thought);
+                move |emitted: Arc<AtomicBool>| -> NativeTextDelta {
+                    let prompt_context = prompt_context.clone();
+                    let subagent_id = subagent_id.clone();
+                    let child_session_id = child_session_id.clone();
+                    let child_client_message_id = child_client_message_id.clone();
+                    let api_key = api_key.clone();
+                    let streamed_thought = Arc::clone(&streamed_thought);
+                    let previous = Arc::new(Mutex::new(String::new()));
+                    Arc::new(move |snapshot: &str| {
+                        let mut previous = previous.lock().expect("subagent thought lock");
+                        if !snapshot.starts_with(previous.as_str()) {
+                            return;
+                        }
+                        let delta = redact_secret(&snapshot[previous.len()..], &api_key);
+                        *previous = snapshot.to_string();
+                        if !delta.is_empty() {
+                            emitted.store(true, Ordering::SeqCst);
+                            streamed_thought.store(true, Ordering::SeqCst);
+                            emit_child_envelope(
+                                &prompt_context,
+                                &subagent_id,
+                                &child_session_id,
+                                json!({
+                                    "type": "thought",
+                                    "clientMessageId": child_client_message_id,
+                                    "delta": delta,
+                                    "ts": now_ms(),
+                                }),
+                                None,
+                            );
+                        }
+                    })
+                }
+            };
+
+            let mut completion =
+                complete_subagent_with_retry(ctx, &request, make_delta, make_thought).await?;
             ctx.cancellation.check()?;
+
+            if let Some(reasoning) = completion
+                .reasoning
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let redacted = redact_secret(reasoning, &ctx.model.api_key);
+                let thought_ts = now_ms();
+                if !streamed_thought.load(Ordering::SeqCst) {
+                    emitter.emit_child_event(
+                        json!({
+                            "type": "thought",
+                            "clientMessageId": emitter.child_client_message_id,
+                            "delta": redacted,
+                            "ts": thought_ts,
+                        }),
+                        Some(json!({
+                            "role": "status",
+                            "text": redacted,
+                            "ts": thought_ts,
+                            "kind": "thought",
+                        })),
+                    );
+                } else {
+                    emitter.emit_child_event(
+                        json!({
+                            "type": "thought",
+                            "clientMessageId": emitter.child_client_message_id,
+                            "delta": "",
+                            "text": redacted,
+                            "done": true,
+                            "ts": thought_ts,
+                        }),
+                        Some(json!({
+                            "role": "status",
+                            "text": redacted,
+                            "ts": thought_ts,
+                            "kind": "thought",
+                        })),
+                    );
+                }
+            }
 
             if completion.tool_calls.is_empty()
                 && let Some(pending) = executor.pending_command_ids().first()
@@ -322,7 +739,46 @@ async fn execute_subagent_loop(
                 NativeChatMessage::assistant(String::new(), completion.tool_calls.clone());
             assistant_message.native_responses = completion.native_responses.clone();
             if completion.tool_calls.is_empty() {
-                return Ok(completion.text);
+                if !completion.text.is_empty() && !streamed_text.load(Ordering::SeqCst) {
+                    emitter.emit_child_event(
+                        json!({
+                            "type": "delta",
+                            "clientMessageId": emitter.child_client_message_id,
+                            "delta": completion.text,
+                            "assistantItemId": item_id,
+                            "ts": now_ms(),
+                        }),
+                        None,
+                    );
+                }
+                return Ok((completion.text, item_id));
+            }
+
+            let intermediate_text = completion.text.trim();
+            if !intermediate_text.is_empty() {
+                let ts = now_ms();
+                emitter.emit_child_event(
+                    json!({
+                        "type": "assistant_item",
+                        "clientMessageId": emitter.child_client_message_id,
+                        "assistantItemId": item_id,
+                        "assistantItemText": intermediate_text,
+                        "ts": ts,
+                    }),
+                    Some(json!({
+                        "role": "ai",
+                        "text": intermediate_text,
+                        "ts": ts,
+                    })),
+                );
+                emitter.emit_child_event(
+                    json!({
+                        "type": "phase_complete",
+                        "phase": "assistant",
+                        "ts": ts,
+                    }),
+                    None,
+                );
             }
             messages.push(assistant_message);
 
@@ -344,6 +800,17 @@ async fn execute_subagent_loop(
                     completed_at: None,
                 });
                 emitter.emit("running", Some(&step_title), None, None);
+                emitter.emit_child_command(ChildCommandEvent {
+                    step_id: &step_id,
+                    kind: step_kind,
+                    title: &step_title,
+                    detail: step_detail.as_deref(),
+                    status: "in_progress",
+                    exit_code: None,
+                    output: None,
+                    ts: step_started_at,
+                    persist: false,
+                });
 
                 let exec_result = if loop_pause.is_some() {
                     Ok(crate::tools::NativeToolExecutionResult {
@@ -372,19 +839,43 @@ async fn execute_subagent_loop(
                             .as_ref()
                             .and_then(|cmd| cmd.aggregated_output.as_deref())
                             .unwrap_or(&res.output);
-                        if let Some(step) = emitter.steps.iter_mut().find(|s| s.id == step_id) {
-                            step.status = if res.failed { "failed" } else { "completed" }.to_string();
-                            step.exit_code = exit_code;
-                            step.completed_at = Some(step_completed_at);
+                        let status = if res.failed { "failed" } else { "completed" };
+                        let formatted_output = {
                             let trimmed = step_output.trim();
-                            if !trimmed.is_empty() {
-                                step.output = Some(truncate_chars(
+                            (!trimmed.is_empty()).then(|| {
+                                truncate_chars(
                                     &redact_secret(trimmed, &ctx.model.api_key),
                                     MAX_SUBAGENT_STEP_OUTPUT_CHARS,
-                                ));
-                            }
+                                )
+                            })
+                        };
+                        if let Some(step) = emitter.steps.iter_mut().find(|s| s.id == step_id) {
+                            step.status = status.to_string();
+                            step.exit_code = exit_code;
+                            step.completed_at = Some(step_completed_at);
+                            step.output = formatted_output.clone();
                         }
                         emitter.emit("running", Some(&step_title), None, None);
+                        emitter.emit_child_command(ChildCommandEvent {
+                            step_id: &step_id,
+                            kind: step_kind,
+                            title: &step_title,
+                            detail: step_detail.as_deref(),
+                            status,
+                            exit_code,
+                            output: formatted_output.as_deref(),
+                            ts: step_completed_at,
+                            persist: true,
+                        });
+                        if !res.changed_files.is_empty() {
+                            let patch_diff = extract_patch_diff(&call, &ctx.model.api_key);
+                            emitter.emit_child_patch(
+                                &step_id,
+                                &res.changed_files,
+                                &patch_diff,
+                                step_completed_at,
+                            );
+                        }
 
                         if loop_pause.is_none() {
                             let loop_result = res.loop_result.as_deref().unwrap_or(&res.output);
@@ -406,16 +897,39 @@ async fn execute_subagent_loop(
                             step.status = "failed".to_string();
                             step.completed_at = Some(step_completed_at);
                         }
+                        emitter.emit_child_command(ChildCommandEvent {
+                            step_id: &step_id,
+                            kind: step_kind,
+                            title: &step_title,
+                            detail: step_detail.as_deref(),
+                            status: "failed",
+                            exit_code: None,
+                            output: Some("Cancelled"),
+                            ts: step_completed_at,
+                            persist: true,
+                        });
                         return Err(NativeError::Cancelled);
                     }
                     Err(error) => {
                         let msg = redact_secret(&error.to_string(), &ctx.model.api_key);
+                        let bounded = truncate_chars(&msg, MAX_SUBAGENT_STEP_OUTPUT_CHARS);
                         if let Some(step) = emitter.steps.iter_mut().find(|s| s.id == step_id) {
                             step.status = "failed".to_string();
                             step.completed_at = Some(step_completed_at);
-                            step.output = Some(truncate_chars(&msg, MAX_SUBAGENT_STEP_OUTPUT_CHARS));
+                            step.output = Some(bounded.clone());
                         }
                         emitter.emit("running", Some(&step_title), None, None);
+                        emitter.emit_child_command(ChildCommandEvent {
+                            step_id: &step_id,
+                            kind: step_kind,
+                            title: &step_title,
+                            detail: step_detail.as_deref(),
+                            status: "failed",
+                            exit_code: None,
+                            output: Some(&bounded),
+                            ts: step_completed_at,
+                            persist: true,
+                        });
                         json!({ "error": msg }).to_string()
                     }
                 };
@@ -437,10 +951,16 @@ async fn execute_subagent_loop(
     result
 }
 
-async fn complete_subagent_with_retry(
+async fn complete_subagent_with_retry<FD, FT>(
     ctx: &SubagentContext,
     request: &NativeCompletionRequest,
-) -> NativeResult<crate::NativeCompletion> {
+    mut make_delta: FD,
+    mut make_thought: FT,
+) -> NativeResult<crate::NativeCompletion>
+where
+    FD: FnMut(Arc<AtomicBool>) -> NativeTextDelta,
+    FT: FnMut(Arc<AtomicBool>) -> NativeTextDelta,
+{
     let attempts = crate::max_attempts(ctx.upstream_retry_count);
     let mut last_error = None;
     for attempt in 1..=attempts {
@@ -452,21 +972,28 @@ async fn complete_subagent_with_retry(
             ctx.cancellation.cancel();
             return Err(NativeError::TimedOut);
         }
+        let emitted = Arc::new(AtomicBool::new(false));
+        let on_delta = Some(make_delta(Arc::clone(&emitted)));
+        let on_thought = Some(make_thought(Arc::clone(&emitted)));
         let outcome = if let Some(deadline) = ctx.turn_deadline {
             tokio::select! {
-                res = complete_native_model(request, &ctx.cancellation, None) => res,
+                res = complete_native_model_with_thought(request, &ctx.cancellation, on_delta, on_thought) => res,
                 _ = tokio::time::sleep_until(deadline) => {
                     ctx.cancellation.cancel();
                     Err(NativeError::TimedOut)
                 }
             }
         } else {
-            complete_native_model(request, &ctx.cancellation, None).await
+            complete_native_model_with_thought(request, &ctx.cancellation, on_delta, on_thought)
+                .await
         };
         match outcome {
             Ok(completion) => return Ok(completion),
             Err(error) => {
-                if attempt >= attempts || !crate::is_retryable_model_error(&error) {
+                if attempt >= attempts
+                    || emitted.load(Ordering::SeqCst)
+                    || !crate::is_retryable_model_error(&error)
+                {
                     return Err(error);
                 }
                 let delay = crate::resolve_transient_retry_delay_ms(
@@ -485,6 +1012,21 @@ async fn complete_subagent_with_retry(
     }
     Err(last_error
         .unwrap_or_else(|| NativeError::Io("Subagent model retry loop exhausted".to_string())))
+}
+
+fn extract_patch_diff(call: &NativeToolCall, secret: &str) -> String {
+    if call.function.name == "apply_patch" {
+        if let Ok(parsed) = serde_json::from_str::<Map<String, Value>>(&call.function.arguments) {
+            if let Some(patch) = parsed
+                .get("patch")
+                .or_else(|| parsed.get("input"))
+                .and_then(Value::as_str)
+            {
+                return redact_secret(patch, secret);
+            }
+        }
+    }
+    String::new()
 }
 
 fn describe_tool_call(call: &NativeToolCall) -> (&'static str, String, Option<String>) {

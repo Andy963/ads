@@ -234,6 +234,13 @@ pub(super) async fn delete(
     let db = state.auth.db().clone();
     let (success, active_project_id) = run_db(db, move |connection| {
         let deleted = delete_web_project(&connection, &user_id, &project_id)?;
+        if deleted {
+            let _ = ads_state::delete_subagent_sessions_for_project(
+                &connection,
+                &user_id,
+                &project_id,
+            );
+        }
         let current = get_active_project_id(&connection, &user_id)?;
         let mut next_active = current.clone();
         if deleted && current.as_deref() == Some(project_id.as_str()) {

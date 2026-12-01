@@ -72,7 +72,7 @@ Native Runtime 是默认后端，使用 **Settings → Providers** 中配置的 
 
 命令会话隔离在当前 turn，最多同时保留 16 个运行中或尚未取走结果的会话，这是进程／内存资源限制而非总轮数限制。模型提前结束时，运行时先收集未完成命令的真实退出结果再交还模型；运行中状态不会被记成验证成功。取消、turn deadline、重置或异常退出会清理进程组；重启只恢复历史证据，不恢复进程句柄，也不自动重跑命令。输出按完整行增量读取并脱敏，超长行／溢出明确标记截断。
 
-`read_file` 未指定 `line_count` 时默认读取 1,000 行，显式上限为 2,000 行；只读 `search` 的操作超时为 30 秒。Native Runtime 还内置通用 `invoke_subagent` 工具（见 [ADR 0080](adr/0080-single-lane-workspace-with-inline-reviewer-subagent.md)），可在当前 turn 内拉起隔离上下文的子完成循环（支持 `read_only` 模式），并将执行步骤流式渲染为二级折叠 Subagent 卡片。
+`read_file` 未指定 `line_count` 时默认读取 1,000 行，显式上限为 2,000 行；只读 `search` 的操作超时为 30 秒。Native Runtime 还内置通用 `invoke_subagent` 工具（见 [ADR 0080](adr/0080-single-lane-workspace-with-inline-reviewer-subagent.md)、[ADR 0081](adr/0081-first-class-clickable-subagent-child-threads.md)），可在当前 turn 内拉起严格隔离上下文的流式子完成循环（支持 `read_only` 模式），并将完整子对话独立持久化为可点击进入的 Subagent 子会话。
 
 ### 模型 Token 预算
 
@@ -88,7 +88,7 @@ Native Runtime 是默认后端，使用 **Settings → Providers** 中配置的 
 
 ### Native lifecycle 与 capability 边界
 
-- `durable` Web/Acopilot session 将 completed Native turn 保存到 ADS state store；通用 subagent 子完成循环作为当前 turn 内的隔离运行上下文，不单独持久化为独立会话。
+- `durable` Web/Acopilot session 将 completed Native turn 保存到 ADS state store；每次 subagent 调用保持独立空上下文推理，并以一等子会话记录持久化到 `subagent_sessions` 与 `WEB_SUBAGENT_NAMESPACE` 的 `HistoryStore` / `SyncEventStore`（支持刷新、重连与重启后完整审计，父会话清空或项目删除时级联清理）。
 - 只有 completed turn 才会恢复。interrupted、failed 和 cancelled turn 保留审计记录，但不会作为成功上下文重放；下一次 provider request 使用 durable transcript 的 token-budgeted projection。
 - Native command 直接在宿主机执行，保留现有 safety、allowlist、timeout、output 和 cancellation 检查，并继承宿主 environment 与 `$HOME`。运维不能把 `native` 视为外部 ACP 沙箱运行时的等价模式。
 - Provider capability 为 `supported`、`unsupported` 或 `unknown`。请求 unsupported 或 unknown 能力时，在 provider request 前以结构化 `NATIVE_CAPABILITY_UNSUPPORTED` error 失败，不做静默降级。
