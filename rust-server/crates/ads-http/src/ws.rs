@@ -14,8 +14,7 @@ use ads_state::{
     PromptQueueEntry, PromptQueueLane, PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS,
     ReconcilePromptIdentitiesInput, StateDb, StateError, SyncEventStore, UpdateWebProject,
     bump_lane_generation, get_lane_generation, get_web_project, history_client_message_id,
-    initialize_model_services, lane_history_keys, resolve_conversation_model,
-    update_web_project,
+    initialize_model_services, lane_history_keys, resolve_conversation_model, update_web_project,
 };
 use axum::body::Bytes;
 use axum::extract::State;
@@ -33,7 +32,7 @@ use crate::command::{
 use crate::command_snapshot::CommandSnapshotCoalescer;
 use crate::delta_stream::{DeltaStreamCoalescer, DeltaStreamIdentity};
 use crate::origin::is_origin_allowed_for_request;
-use crate::routes::require_session;
+use crate::routes::{PeerIp, require_session};
 use crate::{ApiError, AppState};
 
 const DEFAULT_MAX_CLIENTS: usize = 32;
@@ -1088,11 +1087,12 @@ impl<'a> LaneSocket<'a> {
 
 pub async fn handler(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     uri: Uri,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let session = match require_session(&state, &headers).await {
+    let session = match require_session(&state, &headers, peer_ip).await {
         Ok(session) => session,
         Err(error) => return error.into_response(),
     };
@@ -1144,10 +1144,8 @@ async fn serve(
     let mut lanes: Vec<LaneRuntime<'_>> = Vec::with_capacity(chat_session_ids.len());
 
     for (index, chat_session_id) in chat_session_ids.into_iter().enumerate() {
-        let logical_history_key = format!(
-            "{}::{}::{}",
-            session.user.id, session_id, chat_session_id
-        );
+        let logical_history_key =
+            format!("{}::{}::{}", session.user.id, session_id, chat_session_id);
         let resume = parse_resume(&query, &chat_session_id, multiplexed);
 
         let db = state.auth.db().clone();
@@ -1255,12 +1253,9 @@ async fn serve(
             sender: control_tx.clone(),
             overflow_notify: overflow_tx.clone(),
         });
-        let active_agent_id = resolve_lane_active_agent_async(
-            &state,
-            &lane.namespace,
-            &lane.logical_history_key,
-        )
-        .await;
+        let active_agent_id =
+            resolve_lane_active_agent_async(&state, &lane.namespace, &lane.logical_history_key)
+                .await;
         let connection = ConnectionContext {
             state: &state,
             lane,
@@ -1499,8 +1494,12 @@ fn load_bootstrap_for_lane(
     let store = SyncEventStore::default();
     let latest_seq = store.get_latest_seq(connection, &lane.namespace, &lane.history_key)?;
     initialize_model_services(connection)?;
-    let (effective_model, effective_model_reasoning_effort) =
-        effective_model_for_lane(connection, registry, &lane.namespace, &lane.logical_history_key);
+    let (effective_model, effective_model_reasoning_effort) = effective_model_for_lane(
+        connection,
+        registry,
+        &lane.namespace,
+        &lane.logical_history_key,
+    );
     let authoritative = false;
     let history_store = HistoryStore::new(
         &lane.namespace,
@@ -1933,7 +1932,8 @@ pub(crate) fn emit_lane_turn_event_with(
     }
     if event_type == "delta" {
         attach_delta_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
-    } else if event_type == "command" || event_type == "phase_complete" || event_type == "subagent" {
+    } else if event_type == "command" || event_type == "phase_complete" || event_type == "subagent"
+    {
         ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
             .finish_phase(db);
     } else if event_type == "result" || event_type == "error" {
@@ -2042,10 +2042,7 @@ fn persist_terminal_subagent_history(db: &ads_state::StateDb, turn: &LaneTurn, f
     let Some(subagent) = framed.get("subagent").and_then(Value::as_object) else {
         return;
     };
-    let status = subagent
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let status = subagent.get("status").and_then(Value::as_str).unwrap_or("");
     if !matches!(
         status,
         "completed" | "failed" | "cancelled" | "pass" | "reject" | "incomplete"
@@ -2078,7 +2075,9 @@ fn persist_terminal_subagent_history(db: &ads_state::StateDb, turn: &LaneTurn, f
         ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
     );
     if let Ok(existing) = store.get(&connection, &turn.history_key)
-        && existing.iter().any(|entry| entry.kind.as_deref() == Some(kind.as_str()))
+        && existing
+            .iter()
+            .any(|entry| entry.kind.as_deref() == Some(kind.as_str()))
     {
         return;
     }
@@ -2256,9 +2255,11 @@ async fn resolve_lane_active_agent_async(
     };
     let namespace = lane_namespace.to_string();
     let key = logical_history_key.to_string();
-    tokio::task::spawn_blocking(move || registry.resolve_active_agent_for_namespace(&namespace, &key))
-        .await
-        .unwrap_or_else(|_| "codex".to_string())
+    tokio::task::spawn_blocking(move || {
+        registry.resolve_active_agent_for_namespace(&namespace, &key)
+    })
+    .await
+    .unwrap_or_else(|_| "codex".to_string())
 }
 
 async fn save_lane_agent_async(
@@ -3174,9 +3175,7 @@ async fn handle_model_override(
             );
             frame.insert(
                 "output".to_string(),
-                json!(format!(
-                    "Model switched to {label} ({normalized_effort})"
-                )),
+                json!(format!("Model switched to {label} ({normalized_effort})")),
             );
             if let Some(id) = client_message_id {
                 frame.insert("client_message_id".to_string(), json!(id));
@@ -3188,10 +3187,7 @@ async fn handle_model_override(
         Err(error) => {
             send_json(
                 socket,
-                build_failure(
-                    format!("Model switch failed: {error}"),
-                    &requested_model,
-                ),
+                build_failure(format!("Model switch failed: {error}"), &requested_model),
             )
             .await
         }
@@ -5226,13 +5222,7 @@ mod tests {
     fn truncated_replay_falls_back_to_a_history_snapshot() {
         let (db, _directory) = test_state();
         let mut connection = db.connect().expect("connection");
-        let lane = LaneBinding::new(
-            "user-1",
-            "project-1",
-            "main",
-            "user-1::project-1::main",
-            1,
-        );
+        let lane = LaneBinding::new("user-1", "project-1", "main", "user-1::project-1::main", 1);
         HistoryStore::new(
             &lane.namespace,
             DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
@@ -5301,11 +5291,7 @@ mod tests {
                 Some("/work/a".to_string()),
                 matching_tx,
             ),
-            (
-                "physical-other",
-                Some("/work/b".to_string()),
-                other_tx,
-            ),
+            ("physical-other", Some("/work/b".to_string()), other_tx),
             ("physical-unscoped", None, unscoped_tx),
         ]
         .into_iter()
@@ -6106,6 +6092,7 @@ mod tests {
             auth,
             login_semaphore,
             cookie_secure: crate::CookieSecureMode::Never,
+            trusted_proxies: Arc::new(crate::TrustedProxies::default()),
             allowed_dirs: Arc::new(vec![dir.path().to_path_buf()]),
             allowed_origins: Arc::new(HashSet::new()),
             client_dir: None,

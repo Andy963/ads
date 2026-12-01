@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use super::{read_json_payload, require_session, run_db};
+use super::{PeerIp, read_json_payload, require_session, run_db};
 use crate::AppState;
 use crate::error::ApiError;
 
@@ -50,10 +50,11 @@ fn parse_bool_query(value: Option<&str>) -> bool {
 
 pub(super) async fn list(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Query(query): Query<NotesListQuery>,
 ) -> Result<Json<NotesListResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let user_id = session.user.id;
     let all = parse_bool_query(query.all.as_deref());
     let include_archived = parse_bool_query(query.include_archived.as_deref());
@@ -81,10 +82,11 @@ pub(super) async fn list(
 
 pub(super) async fn create(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Request,
 ) -> Result<(StatusCode, Json<ProjectNote>), ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<CreateNoteRequest>(body, &state).await?;
     let project_id = request.project_id.unwrap_or_default().trim().to_string();
     let content = request.content.unwrap_or_default();
@@ -104,11 +106,12 @@ pub(super) async fn create(
 
 pub(super) async fn update(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(note_id): Path<String>,
     body: Request,
 ) -> Result<Json<ProjectNote>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<UpdateNoteRequest>(body, &state).await?;
     if request.content.is_none() && request.is_archived.is_none() {
         return Err(ApiError::bad_request("No note fields provided to update"));
@@ -139,10 +142,11 @@ pub(super) async fn update(
 
 pub(super) async fn delete(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(note_id): Path<String>,
 ) -> Result<Json<SuccessResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let user_id = session.user.id;
     let deleted = run_db(state.auth.db().clone(), move |connection| {
         delete_project_note(&connection, &user_id, &note_id)

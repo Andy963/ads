@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{read_json_payload, require_session, run_workspace_db};
+use super::{PeerIp, read_json_payload, require_session, run_workspace_db};
 use crate::AppState;
 use crate::error::ApiError;
 use crate::paths::validate_workspace_path;
@@ -39,10 +39,11 @@ struct UpdateScheduleBody {
 
 pub(super) async fn list(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Query(query): Query<ScheduleQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_session(&state, &headers).await?;
+    require_session(&state, &headers, peer_ip).await?;
     let (workspace_root, workspace_id) = resolve_workspace(&state, &query)?;
     register_workspace(&state, &workspace_root);
     let limit = parse_limit(query.limit.as_deref());
@@ -55,11 +56,12 @@ pub(super) async fn list(
 
 pub(super) async fn create(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Query(query): Query<ScheduleQuery>,
     body: Request,
 ) -> Result<Response, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let body = read_json_payload::<CreateScheduleBody>(body, &state).await?;
     let instruction = body.instruction.trim().to_string();
     if instruction.is_empty() {
@@ -90,12 +92,13 @@ pub(super) async fn create(
 
 pub(super) async fn update(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(schedule_id): Path<String>,
     Query(query): Query<ScheduleQuery>,
     body: Request,
 ) -> Result<Response, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let body = read_json_payload::<UpdateScheduleBody>(body, &state).await?;
     let instruction = body.instruction.trim().to_string();
     if instruction.is_empty() {
@@ -134,11 +137,12 @@ pub(super) async fn update(
 
 pub(super) async fn enable(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(schedule_id): Path<String>,
     Query(query): Query<ScheduleQuery>,
 ) -> Result<Response, ApiError> {
-    require_session(&state, &headers).await?;
+    require_session(&state, &headers, peer_ip).await?;
     let schedule_id = schedule_id.trim().to_string();
     let (workspace_root, workspace_id) = resolve_workspace(&state, &query)?;
     register_workspace(&state, &workspace_root);
@@ -193,11 +197,12 @@ pub(super) async fn enable(
 
 pub(super) async fn disable(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(schedule_id): Path<String>,
     Query(query): Query<ScheduleQuery>,
 ) -> Result<Response, ApiError> {
-    require_session(&state, &headers).await?;
+    require_session(&state, &headers, peer_ip).await?;
     let schedule_id = schedule_id.trim().to_string();
     let (workspace_root, workspace_id) = resolve_workspace(&state, &query)?;
     register_workspace(&state, &workspace_root);
@@ -228,11 +233,12 @@ pub(super) async fn disable(
 
 pub(super) async fn runs(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(schedule_id): Path<String>,
     Query(query): Query<ScheduleQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require_session(&state, &headers).await?;
+    require_session(&state, &headers, peer_ip).await?;
     let (workspace_root, workspace_id) = resolve_workspace(&state, &query)?;
     register_workspace(&state, &workspace_root);
     let limit = parse_limit(query.limit.as_deref());

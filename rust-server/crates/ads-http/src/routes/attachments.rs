@@ -14,7 +14,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use url::form_urlencoded;
 
-use super::{read_request_bytes, require_session};
+use super::{PeerIp, read_request_bytes, require_session};
 use crate::AppState;
 use crate::error::ApiError;
 use crate::images::detect_image_info;
@@ -49,11 +49,12 @@ struct ImageAttachmentResponse {
 
 pub(super) async fn upload(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     uri: Uri,
     request: Request,
 ) -> Result<Response, ApiError> {
-    require_session(&state, &headers).await?;
+    require_session(&state, &headers, peer_ip).await?;
     let workspace_root = resolve_workspace_root(&state, &uri)?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -156,11 +157,12 @@ pub(super) async fn upload(
 
 pub(super) async fn raw(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     request: Request,
 ) -> Result<Response, ApiError> {
     let headers = request.headers().clone();
     let uri = request.uri().clone();
-    require_session(&state, &headers).await?;
+    require_session(&state, &headers, peer_ip).await?;
 
     let encoded_id = uri
         .path()

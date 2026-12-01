@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{read_json_payload, read_request_bytes, require_session};
+use super::{PeerIp, read_json_payload, read_request_bytes, require_session};
 use crate::AppState;
 use crate::error::ApiError;
 
@@ -47,9 +47,10 @@ static UPSTREAM_MODELS_CACHE: OnceLock<Mutex<HashMap<String, UpstreamModelsCache
 
 pub(super) async fn list_providers(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ModelProviderPayload>>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let db = state.auth.db().clone();
     let owner = session.user.id;
     let providers = spawn_db(db.clone(), move |connection| {
@@ -73,10 +74,11 @@ pub(super) async fn list_providers(
 
 pub(super) async fn create_provider(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Request,
 ) -> Result<Json<ModelProviderPayload>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<CreateModelProviderRequest>(body, &state).await?;
     let patch = validate_create(request)?;
     let db = state.auth.db().clone();
@@ -113,11 +115,12 @@ pub(super) async fn create_provider(
 
 pub(super) async fn update_provider(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(provider_id): Path<String>,
     body: Request,
 ) -> Result<Json<ModelProviderPayload>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let provider_id = provider_id.trim().to_string();
     let request = read_json_payload::<UpdateModelProviderRequest>(body, &state).await?;
     let patch = validate_update(request)?;
@@ -172,11 +175,12 @@ pub(super) async fn update_provider(
 
 pub(super) async fn delete_provider(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(provider_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<SuccessResponse>, ApiError> {
-    let _session = require_session(&state, &headers).await?;
+    let _session = require_session(&state, &headers, peer_ip).await?;
     let provider_id = provider_id.trim().to_string();
     let remove_references = query
         .get("removeReferences")
@@ -213,10 +217,11 @@ pub(super) async fn delete_provider(
 
 pub(super) async fn sync_provider_models(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(provider_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let provider_id = provider_id.trim().to_string();
     let owner = session.user.id;
     let db = state.auth.db().clone();
@@ -274,9 +279,10 @@ pub(super) async fn sync_provider_models(
 
 pub(super) async fn upstream_config(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Result<Json<UpstreamConfigResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let owner = session.user.id;
     let db = state.auth.db().clone();
     let response = spawn_db(db.clone(), move |connection| {
@@ -312,10 +318,11 @@ pub(super) async fn upstream_config(
 
 pub(super) async fn discover_upstream(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Request,
 ) -> Response {
-    let session = match require_session(&state, &headers).await {
+    let session = match require_session(&state, &headers, peer_ip).await {
         Ok(session) => session,
         Err(error) => return error.into_response(),
     };
@@ -371,9 +378,10 @@ pub(super) async fn discover_upstream(
 
 pub(super) async fn discover_saved_upstream(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Result<Json<UpstreamDiscoveryResult>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let owner = session.user.id;
     let db = state.auth.db().clone();
     let resolved = spawn_db(db.clone(), move |connection| {

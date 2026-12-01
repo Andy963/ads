@@ -1,9 +1,10 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ads_auth::{AuthConfig, AuthService, hash_password_scrypt};
-use ads_http::{CookieSecureMode, RouterConfig, build_router};
+use ads_http::{CookieSecureMode, RouterConfig, TrustedProxies, build_router};
 use ads_state::{StateDb, WorkspaceDb, insert_user};
 use axum::Router;
 use axum::body::Body;
@@ -11,6 +12,7 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 fn test_app(login_max_attempts: u32) -> (Router, TempDir) {
@@ -391,4 +393,201 @@ async fn simultaneous_http_login_burst_passing_rate_limit_never_exceeds_scrypt_c
         "observed peak HTTP login concurrency {observed_peak} exceeded cap {max_concurrency}"
     );
     assert_eq!(observed_peak, max_concurrency);
+}
+
+struct LiveAuthServer {
+    base_url: String,
+    db: StateDb,
+    _directory: TempDir,
+    server_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LiveAuthServer {
+    fn drop(&mut self) {
+        self.server_task.abort();
+    }
+}
+
+async fn spawn_auth_server(
+    login_max_attempts: u32,
+    trusted_proxies: TrustedProxies,
+) -> LiveAuthServer {
+    let directory = tempdir();
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts,
+            login_base_lockout: Duration::from_secs(60),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces db"));
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![],
+        HashSet::new(),
+        workspace_db,
+        workspace,
+    )
+    .with_workspace_state_dir(directory.path().join("state"))
+    .with_trusted_proxies(trusted_proxies);
+    let app = build_router(auth, config);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    LiveAuthServer {
+        base_url: format!("http://{addr}"),
+        db,
+        _directory: directory,
+        server_task,
+    }
+}
+
+fn latest_session_last_seen_ip(db: &StateDb) -> Option<String> {
+    let conn = db.connect().expect("db connect");
+    conn.query_row(
+        "SELECT last_seen_ip FROM web_sessions ORDER BY created_at DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .expect("query last_seen_ip")
+}
+
+#[tokio::test]
+async fn spoofed_proxy_headers_cannot_bypass_ip_rate_limit_when_trusted_proxies_empty() {
+    let server = spawn_auth_server(2, TrustedProxies::default()).await;
+    let client = reqwest::Client::new();
+
+    // Use distinct usernames so only the peer IP rate-limit bucket is shared across attempts.
+    for (idx, spoofed_ip) in ["198.51.100.1", "198.51.100.2"].iter().enumerate() {
+        let res = client
+            .post(format!("{}/api/auth/login", server.base_url))
+            .header("x-forwarded-for", *spoofed_ip)
+            .header("forwarded", format!("for={spoofed_ip}"))
+            .header("cf-connecting-ip", *spoofed_ip)
+            .header("x-real-ip", *spoofed_ip)
+            .json(&json!({ "username": format!("probe-{idx}"), "password": "wrong" }))
+            .send()
+            .await
+            .expect("send login");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let blocked = client
+        .post(format!("{}/api/auth/login", server.base_url))
+        .header("x-forwarded-for", "198.51.100.3")
+        .header("cf-connecting-ip", "198.51.100.3")
+        .json(&json!({ "username": "admin", "password": "secret" }))
+        .send()
+        .await
+        .expect("send blocked login");
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // A fresh server also verifies that session last_seen_ip records the peer IP, not spoofed headers.
+    let session_server = spawn_auth_server(5, TrustedProxies::default()).await;
+    let ok_res = client
+        .post(format!("{}/api/auth/login", session_server.base_url))
+        .header("x-forwarded-for", "203.0.113.77")
+        .header("x-real-ip", "203.0.113.88")
+        .json(&json!({ "username": "admin", "password": "secret" }))
+        .send()
+        .await
+        .expect("send valid login");
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    assert_eq!(
+        latest_session_last_seen_ip(&session_server.db).as_deref(),
+        Some("127.0.0.1")
+    );
+}
+
+#[tokio::test]
+async fn spoofed_proxy_headers_cannot_bypass_ip_rate_limit_when_peer_is_untrusted() {
+    // Only 10.0.0.0/8 is trusted; our loopback peer 127.0.0.1 is untrusted.
+    let server = spawn_auth_server(2, TrustedProxies::parse(Some("10.0.0.0/8"))).await;
+    let client = reqwest::Client::new();
+
+    for (idx, spoofed_ip) in ["198.51.100.11", "198.51.100.12"].iter().enumerate() {
+        let res = client
+            .post(format!("{}/api/auth/login", server.base_url))
+            .header("x-forwarded-for", *spoofed_ip)
+            .header("x-real-ip", *spoofed_ip)
+            .json(&json!({ "username": format!("probe-{idx}"), "password": "wrong" }))
+            .send()
+            .await
+            .expect("send login");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let blocked = client
+        .post(format!("{}/api/auth/login", server.base_url))
+        .header("x-forwarded-for", "198.51.100.13")
+        .json(&json!({ "username": "admin", "password": "secret" }))
+        .send()
+        .await
+        .expect("send blocked login");
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn trusted_proxy_peer_uses_forwarded_client_ip_for_rate_limiting_and_session_metadata() {
+    let server = spawn_auth_server(2, TrustedProxies::parse(Some("127.0.0.1/8"))).await;
+    let client = reqwest::Client::new();
+
+    // Client A fails twice through the trusted proxy -> Client A's IP bucket locks.
+    for idx in 0..2 {
+        let res = client
+            .post(format!("{}/api/auth/login", server.base_url))
+            .header("x-forwarded-for", "198.51.100.10")
+            .json(&json!({ "username": format!("probe-{idx}"), "password": "wrong" }))
+            .send()
+            .await
+            .expect("send login");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let blocked_a = client
+        .post(format!("{}/api/auth/login", server.base_url))
+        .header("x-forwarded-for", "198.51.100.10")
+        .json(&json!({ "username": "probe-2", "password": "wrong" }))
+        .send()
+        .await
+        .expect("send blocked login");
+    assert_eq!(blocked_a.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Distinct client B behind the same trusted proxy is not locked and records its own IP.
+    let ok_b = client
+        .post(format!("{}/api/auth/login", server.base_url))
+        .header("x-forwarded-for", "198.51.100.20")
+        .json(&json!({ "username": "admin", "password": "secret" }))
+        .send()
+        .await
+        .expect("send client B login");
+    assert_eq!(ok_b.status(), StatusCode::OK);
+    assert_eq!(
+        latest_session_last_seen_ip(&server.db).as_deref(),
+        Some("198.51.100.20")
+    );
 }

@@ -13,16 +13,17 @@ use axum::Json;
 use axum::extract::{Path, Request, State};
 use axum::http::HeaderMap;
 
-use super::{read_json_payload, require_session, run_db};
+use super::{PeerIp, read_json_payload, require_session, run_db};
 use crate::AppState;
 use crate::error::ApiError;
 use crate::paths::{PathValidationFailure, validate_workspace_path};
 
 pub(super) async fn list(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Result<Json<ProjectsResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let db = state.auth.db().clone();
     let user_id = session.user.id;
 
@@ -42,10 +43,11 @@ pub(super) async fn list(
 
 pub(super) async fn create(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Request,
 ) -> Result<Json<CreateProjectResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<CreateProjectRequest>(body, &state).await?;
 
     let candidate = request.path.trim().to_string();
@@ -116,10 +118,11 @@ pub(super) async fn create(
 
 pub(super) async fn reorder(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Request,
 ) -> Result<Json<SuccessResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<ReorderProjectsRequest>(body, &state).await?;
     if request.ids.iter().any(|id| id.trim().is_empty()) {
         return Err(ApiError::bad_request("Invalid payload"));
@@ -137,10 +140,11 @@ pub(super) async fn reorder(
 
 pub(super) async fn set_active(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Request,
 ) -> Result<Json<SuccessResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<SetActiveProjectRequest>(body, &state).await?;
     let Some(project_id) = request.project_id else {
         return Err(ApiError::bad_request("Invalid payload"));
@@ -171,11 +175,12 @@ pub(super) async fn set_active(
 
 pub(super) async fn update(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(project_id): Path<String>,
     body: Request,
 ) -> Result<Json<UpdateProjectResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let project_id = project_id.trim().to_string();
     if project_id.is_empty() {
         return Err(ApiError::bad_request("projectId is required"));
@@ -215,10 +220,11 @@ pub(super) async fn update(
 
 pub(super) async fn delete(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> Result<Json<DeleteProjectResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let project_id = project_id.trim().to_string();
     if project_id.is_empty() {
         return Err(ApiError::bad_request("projectId is required"));

@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{read_json_payload, require_session};
+use super::{PeerIp, read_json_payload, require_session};
 use crate::AppState;
 use crate::error::ApiError;
 use crate::web_push::{is_allowed_web_push_endpoint, validate_subscription_keys};
@@ -35,9 +35,10 @@ pub(crate) struct UnsubscribePayload {
 
 pub(crate) async fn config(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let _session = require_session(&state, &headers).await?;
+    let _session = require_session(&state, &headers, peer_ip).await?;
     Ok(Json(json!({
         "enabled": state.web_push.is_configured(),
         "publicKey": state.web_push.public_key(),
@@ -46,10 +47,11 @@ pub(crate) async fn config(
 
 pub(crate) async fn subscribe(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     if !state.web_push.is_configured() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -84,10 +86,11 @@ pub(crate) async fn subscribe(
 
 pub(crate) async fn unsubscribe(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let raw = read_json_payload::<Value>(body, &state)
         .await
         .map_err(|_| ApiError::bad_request("Invalid subscription endpoint"))?;
