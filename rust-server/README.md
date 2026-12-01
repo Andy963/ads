@@ -2,60 +2,19 @@
 
 本 workspace 是 ADS 唯一的活跃后端实现（原 TypeScript 后端已废弃并归档至分支 `archive/ts-server-deprecated`）。
 
-## 当前切片
+## 架构概览
 
-- 从 TypeScript 迁移提取 state 与 workspace SQLite 合同。
-- 校验现有数据库的 schema 版本，并支持 state 0→42、workspace 0→29 的事务内
-  原地迁移；负数或未来版本仍显式拒绝。
-- 兼容 Node 的 scrypt 密码校验、session token 哈希、cookie 和会话存储。
-- HTTP：鉴权、project、model config/service、role profile、model provider、
-  模型发现与同步、静态资源 fallback、multipart 图片附件与 raw 图片读取。
-- WebSocket：`/ws` 鉴权/Origin、bootstrap、history、durable replay、
-  lane/shared reset、兄弟连接 rebind、`switch_chat_session`、Actions/Acopilot
-  多 lane 复用、真实 `prompt_queue_snapshot`，以及 prompt 入队 ACK、
-  `cancel_prompt`、`prompt_reconcile` 和 `prompt_queue` durable sync event。
-- State/workspace 存储：role profile、upstream credential、sync event、
-  prompt queue（幂等/取消/所有权租约/identity reconciliation）、schedule、
-  attachment、native transcript。
-- `ads-runtime`：prompt queue owner lease、lane 串行调度、恢复与中断
-  reconciliation，以及 scheduler 的五字段 cron 解析、时区计算和
-  `ScheduleSpec` 归一化。
-- Scheduler：`NativeScheduleCompiler` 通过已保存模型执行
-  `$scheduler-compile`、校验 fenced JSON 与 `ScheduleSpec`；HTTP 已接入
-  schedule 列表、创建、更新、启用、停用和 run 列表。执行循环已移植 due
-  schedule 触发、SQLite lease、liteque 兼容队列、retry、run 状态、下一次
-  `nextRunAt` 计算，并通过当前选择的 Native Runtime 或 ACP 运行时（Codex / Antigravity）执行真实
-  prompt。
-- Native Runtime：Chat Completions 与 Responses 的 SSE/非流式执行、上下文
-  投影、图片、scoped Responses replay、history 与 native transcript 持久化；
-  同一 turn 内的多轮 shell/file 工具调用，包括 `read_file`、`search`、
-  `apply_patch`、`exec_command`、`wait_command` 与 `cancel_command`；
-  已关闭 tool batch 的 execution compaction（保留最近两批与 system/user
-  anchors）、terminal continuation（恢复完成/失败/取消/中断轮并闭合未知工具
-  调用）、turn-aware context projection（协议校验、最近中断轮保留、最新工具轮
-  截断与 diagnostics），以及 429 `Retry-After`/指数退避的瞬时上游重试；跨轮
-  请求会恢复上一轮持久化的 execution summary，并有回归测试覆盖。
-- Skill 命令：`$CODEX_HOME/skills` 与内置 skill 发现、frontmatter v1/legacy
-  解析、`metadata.yaml` overlay/whitelist、legacy 状态目录非破坏迁移，以及
-  `ads.skill.init`/`list`/`load`/`validate` 和 prompt 注入用渲染函数。
-- TypeScript/Rust 双向交叉测试覆盖 state、workspace、加密凭证和
-  native transcript redaction；skill 命令通过独立 conformance 脚本对比两套
-  command line 的输出与落盘文件。
-- 统一 ACP 运行时内核（`ads-acp`）：同时支撑 Antigravity（`AgyDriver`）与 Codex（`CodexDriver`，通过 `codex-acp` stdio ACP 接入），提供进程监督、能力与模型探测、流式事件与通用 Subagent 桥接、权限控制与多账号/持久化凭据复用；遗留 `ads-codex-app-server`、`ads-actions` 与 `ads-reviewer` 已彻底移除（详见 ADR 0072–0080）。
-
-WebSocket 的 command 入站分发、reset barrier、inFlight 与活跃
-`delta_snapshot`/`command_snapshot` runtime snapshot 已实现；`delta_snapshot`
-支持跨进程 hydrate 与后台 750ms flush，`command_snapshot` 也支持跨进程
-hydrate；prompt 已能持久化入队、返回兼容 ACK、广播/replay `prompt_queue` 与
-`subagent` 事件并执行 reconciliation；Native Runtime 已能执行带 shell/file
-与通用 `invoke_subagent` 工具调用的 Chat Completions / Responses turn，并将
-工具结果与 `command` / `file_change` 证据写入 transcript。provider capability
-协商、middleware hooks 与 `<tool.memory.update>` / `<tool.session_search>`
-directive 均已接入。CfMem middleware 已支持 scope、recall/ingest 与环境变量
-装配。
-HTTP 基础层已实现 Origin 防护、1 MB JSON 请求体限制、与 Node 一致的 JSON
-读取语义、静态资源 fallback 与图片附件；`init-admin` / `reset-admin` 已可用。
-迁移状态见仓库根目录的 `docs/rust-backend-migration.md`。
+- **SQLite 存储与迁移（`ads-state`）**：校验现有数据库 schema 版本，支持 `state.db` `0→53` 与工作区 `ads.db` `0→29` 的事务内原地迁移；负数或未来版本显式拒绝。历史退役表（`role_profiles`、`action_jobs`、`agent_messages`、`global_rules`）仅作结构兼容保留。
+- **鉴权与安全（`ads-auth`）**：scrypt 密码校验（带应用层并发上限 `ADS_WEB_LOGIN_MAX_CONCURRENCY`）、IP/用户名登录限流、基于 `ADS_WEB_SESSION_PEPPER` 的 session token 哈希、HttpOnly Cookie 与上游凭据 AES-256-GCM 加密存储。
+- **HTTP 与 WebSocket（`ads-http`）**：
+  - HTTP：鉴权、workspace/project 管理、GitHub PR 视图、model provider/service 管理与目录同步、Antigravity 多账号及 `/usage` 配额查询、语音转写与纠错、Web Push（VAPID）、静态资源 fallback 与 multipart 图片附件读取。
+  - WebSocket：`/ws` 鉴权与 Origin 校验、`bootstrap`、`history`、durable replay、会话/全局 reset、兄弟连接 rebind、`switch_chat_session`、单车道 `Acopilot` `prompt_queue_snapshot`、入队 ACK、`cancel_prompt`、`prompt_reconcile`，以及 `delta_snapshot` / `command_snapshot` / `subagent` 实时帧流式同步。
+- **调度与队列（`ads-runtime`）**：prompt queue owner lease、lane 串行调度、恢复与中断 reconciliation，以及五字段 cron 解析、时区计算与 `ScheduleSpec` 归一化。
+- **定时任务编译与执行（`ads-native` + `ads-runtime`）**：`NativeScheduleCompiler` 执行 `$scheduler-compile` 校验 fenced JSON 与 `ScheduleSpec`；执行循环处理 due schedule 触发、SQLite lease、retry、run 状态、下一次 `nextRunAt` 计算，并通过当前选择的 Native 或 ACP 运行时（Codex / Antigravity）执行定时 prompt。
+- **Native Runtime（`ads-native`）**：Chat Completions 与 Responses 的 SSE/非流式执行、上下文投影与 token 校准、图片、scoped Responses replay、history 与 native transcript 持久化；多轮工具调用包括 `read_file`、`search`、`apply_patch`、`exec_command`、`wait_command`、`cancel_command` 与通用 `invoke_subagent`；支持 execution compaction、terminal continuation、瞬时上游重试、middleware hooks、`<tool.memory.update>` / `<tool.session_search>` 指令与可选 CFMem 长期记忆中间件。
+- **统一 ACP 运行时内核（`ads-acp`）**：同时支撑 Antigravity（`AgyDriver`）与 Codex（`CodexDriver`，通过 `codex-acp` stdio ACP 接入），提供进程监督、活动感知看门狗、空闲进程 TTL 回收、能力与模型探测、流式事件与通用 Subagent 桥接、权限控制与多账号/持久化凭据复用；遗留 `ads-codex-app-server`、`ads-actions`、`ads-reviewer` 与 `ads-telegram` 已彻底移除（详见 [ADR 0072–0080](../docs/adr/README.md)）。
+- **Skill 命令（`ads-http`）**：`$CODEX_HOME/skills` 与内置 skill 发现、frontmatter v1/legacy 解析、`metadata.yaml` overlay/whitelist，以及 legacy 状态目录非破坏迁移。
+- **服务入口（`ads-server`）**：启动 HTTP/WebSocket 服务与后台 Scheduler，并提供 `init-admin` / `reset-admin` 管理子命令。
 
 ## 命令
 
@@ -63,10 +22,10 @@ HTTP 基础层已实现 Origin 防护、1 MB JSON 请求体限制、与 Node 一
 cd rust-server
 cargo fmt --all
 cargo test --workspace
-cargo run -p ads-server
+ADS_WEB_SESSION_PEPPER="dev-session-pepper" cargo run -p ads-server
 ```
 
-当前迁移机器是 4 线程且内存有限，编译时应降低并行度：
+在 4 线程或内存受限环境编译测试时建议降低并行度：
 
 ```bash
 CARGO_BUILD_JOBS=2 cargo test --workspace -- --test-threads=2
