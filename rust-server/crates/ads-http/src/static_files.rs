@@ -1,10 +1,11 @@
 use std::fs;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use flate2::Compression;
@@ -47,7 +48,12 @@ pub async fn handle_fallback(State(state): State<AppState>, request: Request) ->
             insert_no_store(&mut response);
             return response;
         }
-        if let Err(error) = crate::routes::require_session(&state, request.headers()).await {
+        let peer_ip = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|connect_info| connect_info.0.ip());
+        if let Err(error) = crate::routes::require_session(&state, request.headers(), peer_ip).await
+        {
             return error.into_response();
         }
         let mut response = ApiError::not_found("Not Found").into_response();

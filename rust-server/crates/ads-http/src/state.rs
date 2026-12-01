@@ -7,15 +7,16 @@ use ads_runtime::PromptQueueService;
 use ads_runtime::scheduler::{ScheduleCompiler, SchedulerRuntime};
 use ads_state::WorkspaceDb;
 
-use crate::CookieSecureMode;
 use crate::web_push::WebPushService;
 use crate::ws::WebSocketHub;
+use crate::{CookieSecureMode, TrustedProxies};
 
 #[derive(Clone)]
 pub struct AppState {
     pub auth: Arc<AuthService>,
     pub login_semaphore: Arc<tokio::sync::Semaphore>,
     pub cookie_secure: CookieSecureMode,
+    pub trusted_proxies: Arc<TrustedProxies>,
     pub allowed_dirs: Arc<Vec<PathBuf>>,
     pub allowed_origins: Arc<HashSet<String>>,
     pub client_dir: Option<Arc<PathBuf>>,

@@ -19,7 +19,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{JsonDecodeError, read_json, read_json_payload, require_session};
+use super::{JsonDecodeError, PeerIp, read_json, read_json_payload, require_session};
 use crate::AppState;
 use crate::error::ApiError;
 
@@ -105,9 +105,10 @@ impl ModelConfigPatch {
 
 pub(super) async fn list(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ModelConfig>>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let db = state.auth.db().clone();
     let _user_id = session.user.id;
 
@@ -121,10 +122,11 @@ pub(super) async fn list(
 
 pub(super) async fn create(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Request,
 ) -> Result<Json<ModelConfig>, ApiError> {
-    let _session = require_session(&state, &headers).await?;
+    let _session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<CreateModelConfigRequest>(body, &state).await?;
 
     let patch = ModelConfigPatch::from_create(request);
@@ -164,11 +166,12 @@ pub(super) async fn create(
 
 pub(super) async fn update(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(model_id): Path<String>,
     body: Request,
 ) -> Result<Json<ModelConfig>, ApiError> {
-    let _session = require_session(&state, &headers).await?;
+    let _session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<UpdateModelConfigRequest>(body, &state).await?;
 
     let model_id = model_id.trim().to_string();
@@ -222,11 +225,12 @@ pub(super) async fn update(
 
 pub(super) async fn delete(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(model_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<SuccessResponse>, ApiError> {
-    let _session = require_session(&state, &headers).await?;
+    let _session = require_session(&state, &headers, peer_ip).await?;
     let model_id = model_id.trim().to_string();
     let remove_references = query
         .get("removeReferences")
@@ -257,9 +261,10 @@ pub(super) async fn delete(
 
 pub(super) async fn list_services(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ModelServiceSelection>>, ApiError> {
-    let _session = require_session(&state, &headers).await?;
+    let _session = require_session(&state, &headers, peer_ip).await?;
     let db = state.auth.db().clone();
     let services = model_db(db, move |connection| {
         initialize_model_services(&connection)?;
@@ -271,11 +276,12 @@ pub(super) async fn list_services(
 
 pub(super) async fn save_service(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(service): Path<String>,
     body: Request,
 ) -> Result<Json<ModelServiceSelection>, ApiError> {
-    let _session = require_session(&state, &headers).await?;
+    let _session = require_session(&state, &headers, peer_ip).await?;
     let service = service.trim().to_string();
     if !MODEL_SERVICES.contains(&service.as_str()) {
         return Err(ApiError::not_found("Not Found"));
@@ -315,9 +321,10 @@ pub(super) async fn save_service(
 
 pub(super) async fn list_conversation_models(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ModelConfig>>, ApiError> {
-    let _session = require_session(&state, &headers).await?;
+    let _session = require_session(&state, &headers, peer_ip).await?;
     let db = state.auth.db().clone();
     let mut models = model_db(db, move |connection| {
         initialize_model_services(&connection)?;
@@ -375,9 +382,15 @@ fn scope_provider_model_to_native(model: &mut ModelConfig) {
     let is_native = scoped_agents
         .iter()
         .any(|agent| agent.eq_ignore_ascii_case(crate::NATIVE_AGENT_ID));
-    obj.insert("allowedAgents".to_string(), serde_json::json!(scoped_agents));
+    obj.insert(
+        "allowedAgents".to_string(),
+        serde_json::json!(scoped_agents),
+    );
     if is_native {
-        obj.insert("runtime".to_string(), serde_json::json!(crate::NATIVE_AGENT_ID));
+        obj.insert(
+            "runtime".to_string(),
+            serde_json::json!(crate::NATIVE_AGENT_ID),
+        );
     }
     model.config_json = Some(Value::Object(obj));
 }

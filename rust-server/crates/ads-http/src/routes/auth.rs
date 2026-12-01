@@ -7,7 +7,7 @@ use axum::extract::rejection::BytesRejection;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use super::{decode_json_payload, request_metadata, run_auth};
+use super::{PeerIp, decode_json_payload, request_metadata, run_auth};
 use crate::AppState;
 use crate::cookies::{
     build_clear_session_cookie, build_session_cookie, read_session_cookie, resolve_cookie_secure,
@@ -24,6 +24,7 @@ pub(super) async fn status(
 
 pub(super) async fn login(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -36,7 +37,7 @@ pub(super) async fn login(
     }
 
     let auth = state.auth.clone();
-    let metadata = request_metadata(&headers);
+    let metadata = request_metadata(&state, &headers, peer_ip);
     if let Some(retry_after) = auth.check_login_locked(&request, &metadata) {
         return locked_response(retry_after);
     }
@@ -88,13 +89,17 @@ pub(super) async fn logout(State(state): State<AppState>, headers: HeaderMap) ->
     )
 }
 
-pub(super) async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub(super) async fn me(
+    State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
+    headers: HeaderMap,
+) -> Response {
     let Some(token) = read_session_cookie(&headers) else {
         return ApiError::unauthorized().into_response();
     };
 
     let auth = state.auth.clone();
-    let metadata = request_metadata(&headers);
+    let metadata = request_metadata(&state, &headers, peer_ip);
     let token_for_auth = token.clone();
     let result = run_auth(move || auth.authenticate(&token_for_auth, &metadata)).await;
     match result {

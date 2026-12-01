@@ -3,6 +3,10 @@ use std::net::IpAddr;
 use ads_contract::SESSION_COOKIE_NAME;
 use axum::http::{HeaderMap, header};
 
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    ip.to_canonical()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IpMatcher {
     V4 { network: u32, mask: u32 },
@@ -58,6 +62,7 @@ impl IpMatcher {
     }
 
     fn matches(&self, ip: IpAddr) -> bool {
+        let ip = normalize_ip(ip);
         match (self, ip) {
             (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == *network,
             (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == *network,
@@ -163,14 +168,38 @@ pub fn build_clear_session_cookie(secure: bool) -> String {
     cookie
 }
 
-pub fn client_ip(headers: &HeaderMap) -> Option<String> {
-    client_ip_with_trusted_proxies(headers, &TrustedProxies::from_env())
+pub fn client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> Option<String> {
+    client_ip_with_trusted_proxies(headers, peer_ip, &TrustedProxies::from_env())
 }
 
+fn resolve_forwarded_hop(entries: &[&str], peer: IpAddr, trusted: &TrustedProxies) -> String {
+    for candidate in entries.iter().rev() {
+        match parse_ip_token(candidate) {
+            Some(ip) if trusted.contains(ip) => continue,
+            Some(ip) => return ip.to_string(),
+            None => return peer.to_string(),
+        }
+    }
+    parse_ip_token(entries[0])
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| peer.to_string())
+}
+
+/// Resolves the authoritative client IP for rate limiting and session metadata.
+///
+/// Forwarded headers (`X-Forwarded-For`, `Forwarded`, `CF-Connecting-IP`, `X-Real-IP`)
+/// are consulted only when `trusted` is non-empty and the immediate TCP peer IP falls
+/// within `trusted`. Otherwise the normalized peer socket IP is returned directly.
 pub fn client_ip_with_trusted_proxies(
     headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
     trusted: &TrustedProxies,
 ) -> Option<String> {
+    let peer = peer_ip.map(normalize_ip)?;
+    if trusted.is_empty() || !trusted.contains(peer) {
+        return Some(peer.to_string());
+    }
+
     let xff_entries: Vec<&str> = headers
         .get_all("x-forwarded-for")
         .iter()
@@ -180,17 +209,7 @@ pub fn client_ip_with_trusted_proxies(
         .filter(|value| !value.is_empty())
         .collect();
     if !xff_entries.is_empty() {
-        if trusted.is_empty() {
-            return Some(xff_entries[0].to_string());
-        }
-        for candidate in xff_entries.iter().rev() {
-            match parse_ip_token(candidate) {
-                Some(ip) if trusted.contains(ip) => continue,
-                Some(ip) => return Some(ip.to_string()),
-                None => return Some((*candidate).to_string()),
-            }
-        }
-        return Some(xff_entries[0].to_string());
+        return Some(resolve_forwarded_hop(&xff_entries, peer, trusted));
     }
 
     let mut forwarded_entries = Vec::new();
@@ -212,31 +231,21 @@ pub fn client_ip_with_trusted_proxies(
         }
     }
     if !forwarded_entries.is_empty() {
-        if trusted.is_empty() {
-            return Some(forwarded_entries[0].clone());
-        }
-        for candidate in forwarded_entries.iter().rev() {
-            match parse_ip_token(candidate) {
-                Some(ip) if trusted.contains(ip) => continue,
-                Some(ip) => return Some(ip.to_string()),
-                None => return Some(candidate.clone()),
-            }
-        }
-        return Some(forwarded_entries[0].clone());
+        let refs: Vec<&str> = forwarded_entries.iter().map(String::as_str).collect();
+        return Some(resolve_forwarded_hop(&refs, peer, trusted));
     }
 
     for header_name in ["cf-connecting-ip", "x-real-ip"] {
-        if let Some(value) = headers
+        if let Some(ip) = headers
             .get(header_name)
             .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .and_then(parse_ip_token)
         {
-            return Some(value.to_string());
+            return Some(ip.to_string());
         }
     }
 
-    None
+    Some(peer.to_string())
 }
 
 fn clean_forwarded_for(raw: &str) -> String {
@@ -260,7 +269,7 @@ fn clean_forwarded_for(raw: &str) -> String {
 
 fn parse_ip_token(raw: &str) -> Option<IpAddr> {
     let cleaned = clean_forwarded_for(raw);
-    cleaned.parse::<IpAddr>().ok()
+    cleaned.parse::<IpAddr>().ok().map(normalize_ip)
 }
 
 pub fn user_agent(headers: &HeaderMap) -> Option<String> {
@@ -361,19 +370,38 @@ mod tests {
     fn extracts_client_ip_with_trusted_proxy_hops_and_fallbacks() {
         let trusted =
             TrustedProxies::parse(Some("127.0.0.1/8, 10.0.0.0/8, 172.16.0.0/12, ::1/128"));
+        let trusted_peer: Option<IpAddr> = Some("127.0.0.1".parse().unwrap());
+        let untrusted_peer: Option<IpAddr> = Some("203.0.113.99".parse().unwrap());
+        let mapped_trusted_peer: Option<IpAddr> = Some("::ffff:127.0.0.1".parse().unwrap());
+
         let mut chained = HeaderMap::new();
         chained.insert(
             "x-forwarded-for",
             HeaderValue::from_static("198.51.100.77, 203.0.113.42, 172.16.0.5, 10.0.0.2"),
         );
         assert_eq!(
-            client_ip_with_trusted_proxies(&chained, &trusted).as_deref(),
+            client_ip_with_trusted_proxies(&chained, trusted_peer, &trusted).as_deref(),
             Some("203.0.113.42")
         );
-        // Without trusted proxy configuration, leftmost hop is preserved for compatibility.
         assert_eq!(
-            client_ip_with_trusted_proxies(&chained, &TrustedProxies::default()).as_deref(),
-            Some("198.51.100.77")
+            client_ip_with_trusted_proxies(&chained, mapped_trusted_peer, &trusted).as_deref(),
+            Some("203.0.113.42")
+        );
+        // Without trusted proxies configured, proxy headers must be ignored in favor of peer IP.
+        assert_eq!(
+            client_ip_with_trusted_proxies(&chained, trusted_peer, &TrustedProxies::default())
+                .as_deref(),
+            Some("127.0.0.1")
+        );
+        // Untrusted immediate peers must never have proxy headers honored.
+        assert_eq!(
+            client_ip_with_trusted_proxies(&chained, untrusted_peer, &trusted).as_deref(),
+            Some("203.0.113.99")
+        );
+        // Without a verified peer socket IP, proxy headers are never trusted.
+        assert_eq!(
+            client_ip_with_trusted_proxies(&chained, None, &trusted),
+            None
         );
 
         let mut rfc = HeaderMap::new();
@@ -382,15 +410,35 @@ mod tests {
             HeaderValue::from_static("for=\"[2001:db8::9]:54321\", for=\"10.0.0.9\""),
         );
         assert_eq!(
-            client_ip_with_trusted_proxies(&rfc, &trusted).as_deref(),
+            client_ip_with_trusted_proxies(&rfc, trusted_peer, &trusted).as_deref(),
             Some("2001:db8::9")
+        );
+        assert_eq!(
+            client_ip_with_trusted_proxies(&rfc, untrusted_peer, &trusted).as_deref(),
+            Some("203.0.113.99")
         );
 
         let mut cf = HeaderMap::new();
         cf.insert("cf-connecting-ip", HeaderValue::from_static("198.51.100.8"));
         assert_eq!(
-            client_ip_with_trusted_proxies(&cf, &trusted).as_deref(),
+            client_ip_with_trusted_proxies(&cf, trusted_peer, &trusted).as_deref(),
             Some("198.51.100.8")
+        );
+        assert_eq!(
+            client_ip_with_trusted_proxies(&cf, trusted_peer, &TrustedProxies::default())
+                .as_deref(),
+            Some("127.0.0.1")
+        );
+
+        let mut x_real = HeaderMap::new();
+        x_real.insert("x-real-ip", HeaderValue::from_static("198.51.100.9"));
+        assert_eq!(
+            client_ip_with_trusted_proxies(&x_real, trusted_peer, &trusted).as_deref(),
+            Some("198.51.100.9")
+        );
+        assert_eq!(
+            client_ip_with_trusted_proxies(&x_real, untrusted_peer, &trusted).as_deref(),
+            Some("203.0.113.99")
         );
 
         // RFC 9110: separate X-Forwarded-For header lines appended by proxies must all be inspected
@@ -402,8 +450,20 @@ mod tests {
             HeaderValue::from_static("203.0.113.55, 10.0.0.4"),
         );
         assert_eq!(
-            client_ip_with_trusted_proxies(&multi_xff, &trusted).as_deref(),
+            client_ip_with_trusted_proxies(&multi_xff, trusted_peer, &trusted).as_deref(),
             Some("203.0.113.55")
+        );
+
+        // No proxy headers or unparseable untrusted token falls back to the peer IP.
+        assert_eq!(
+            client_ip_with_trusted_proxies(&HeaderMap::new(), trusted_peer, &trusted).as_deref(),
+            Some("127.0.0.1")
+        );
+        let mut invalid_xff = HeaderMap::new();
+        invalid_xff.insert("x-forwarded-for", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(
+            client_ip_with_trusted_proxies(&invalid_xff, trusted_peer, &trusted).as_deref(),
+            Some("127.0.0.1")
         );
     }
 }

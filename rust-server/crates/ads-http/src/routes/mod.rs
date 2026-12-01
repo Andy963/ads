@@ -11,6 +11,8 @@ mod schedules;
 mod web_push;
 
 use std::collections::HashSet;
+use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +24,8 @@ use ads_state::{StateDb, StateError, WorkspaceDb, get_lane_generation};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -33,11 +36,11 @@ use serde_json::Value;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::AppState;
-use crate::CookieSecureMode;
-use crate::cookies::{client_ip, read_session_cookie, user_agent};
+use crate::cookies::{client_ip_with_trusted_proxies, read_session_cookie, user_agent};
 use crate::error::ApiError;
 use crate::web_push::{WebPushConfig, WebPushService};
 use crate::ws::{WebSocketConfig, WebSocketHub};
+use crate::{CookieSecureMode, TrustedProxies};
 
 const JSON_BODY_LIMIT: usize = 1_000_000;
 const ATTACHMENT_BODY_LIMIT: usize = 25 * 1024 * 1024 + 512 * 1024;
@@ -45,6 +48,7 @@ const AUDIO_BODY_LIMIT: usize = 25 * 1024 * 1024;
 
 pub struct RouterConfig {
     pub cookie_secure: CookieSecureMode,
+    pub trusted_proxies: TrustedProxies,
     pub allowed_dirs: Vec<PathBuf>,
     pub allowed_origins: HashSet<String>,
     pub client_dir: Option<PathBuf>,
@@ -70,6 +74,7 @@ impl RouterConfig {
     ) -> Self {
         Self {
             cookie_secure,
+            trusted_proxies: TrustedProxies::from_env(),
             allowed_dirs,
             allowed_origins,
             client_dir: None,
@@ -84,6 +89,11 @@ impl RouterConfig {
             web_push_service: None,
             runtime_registry: None,
         }
+    }
+
+    pub fn with_trusted_proxies(mut self, trusted_proxies: TrustedProxies) -> Self {
+        self.trusted_proxies = trusted_proxies;
+        self
     }
 
     pub fn with_client_dir(mut self, client_dir: Option<PathBuf>) -> Self {
@@ -157,6 +167,7 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         auth,
         login_semaphore,
         cookie_secure: config.cookie_secure,
+        trusted_proxies: Arc::new(config.trusted_proxies),
         allowed_dirs: Arc::new(config.allowed_dirs),
         allowed_origins: Arc::new(config.allowed_origins),
         client_dir: config.client_dir.map(Arc::new),
@@ -498,9 +509,31 @@ where
         .map_err(json_decode_api_error)
 }
 
-pub(crate) fn request_metadata(headers: &HeaderMap) -> RequestMetadata {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeerIp(pub(crate) Option<IpAddr>);
+
+impl<S> FromRequestParts<S> for PeerIp
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|connect_info| connect_info.0.ip());
+        Ok(Self(ip))
+    }
+}
+
+pub(crate) fn request_metadata(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> RequestMetadata {
     RequestMetadata {
-        ip: client_ip(headers),
+        ip: client_ip_with_trusted_proxies(headers, peer_ip, &state.trusted_proxies),
         user_agent: user_agent(headers),
     }
 }
@@ -575,10 +608,11 @@ fn map_state_error(error: StateError) -> ApiError {
 pub(crate) async fn require_session(
     state: &AppState,
     headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
 ) -> Result<ads_auth::AuthenticatedSession, ApiError> {
     let token = read_session_cookie(headers).ok_or_else(ApiError::unauthorized)?;
     let auth = state.auth.clone();
-    let metadata = request_metadata(headers);
+    let metadata = request_metadata(state, headers, peer_ip);
     match run_auth(move || auth.authenticate(&token, &metadata)).await? {
         Some(session) => Ok(session),
         None => Err(ApiError::unauthorized()),

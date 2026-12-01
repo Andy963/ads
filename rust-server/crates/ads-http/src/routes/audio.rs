@@ -25,7 +25,7 @@ use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
-use super::{JsonDecodeError, read_json, read_request_bytes, require_session};
+use super::{JsonDecodeError, PeerIp, read_json, read_request_bytes, require_session};
 use crate::AppState;
 use crate::error::ApiError;
 
@@ -1809,9 +1809,10 @@ fn map_voice_store_error(error: VoiceStoreError) -> ApiError {
 
 pub(super) async fn get_settings(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let db = state.auth.db().clone();
     let owner = session.user.id;
     let response = run_voice_db(db, move |connection, cred_store| {
@@ -1824,10 +1825,11 @@ pub(super) async fn get_settings(
 
 pub(super) async fn save_settings(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let body = read_json::<SaveVoiceSettingsRequest>(request, &state)
         .await
         .map_err(|error| match error {
@@ -1847,10 +1849,11 @@ pub(super) async fn save_settings(
 
 pub(super) async fn save_correction(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let body = read_json::<SaveCorrectionSettingsRequest>(request, &state)
         .await
         .map_err(|error| match error {
@@ -1870,10 +1873,11 @@ pub(super) async fn save_correction(
 
 pub(super) async fn transcribe(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use super::{require_session, run_db};
+use super::{PeerIp, require_session, run_db};
 use crate::AppState;
 use crate::error::ApiError;
 
@@ -879,10 +879,11 @@ async fn resolve_workspace_root(
 
 pub(super) async fn list(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Result<Json<PullRequestListResponse>, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let raw_query_str = raw_query.unwrap_or_default();
 
     let mut project_id = String::new();
@@ -980,11 +981,12 @@ pub(super) async fn list(
 
 pub(super) async fn detail(
     State(state): State<AppState>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     AxumPath(number): AxumPath<String>,
     RawQuery(raw_query): RawQuery,
 ) -> Result<Response, ApiError> {
-    let session = require_session(&state, &headers).await?;
+    let session = require_session(&state, &headers, peer_ip).await?;
     let number = number
         .parse::<u64>()
         .ok()
