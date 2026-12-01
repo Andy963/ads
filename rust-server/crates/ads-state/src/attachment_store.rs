@@ -2,7 +2,7 @@ use ads_contract::attachments::{Attachment, AttachmentKind};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use uuid::Uuid;
 
-use crate::{StateError, StateResult};
+use crate::{StateError, StateResult, write_transaction};
 
 #[derive(Debug, Clone)]
 pub struct CreateImageAttachment {
@@ -72,7 +72,7 @@ impl<'a> AttachmentStore<'a> {
             .unwrap_or_else(ads_contract::time::now_unix_millis);
         let filename = normalize_filename(input.filename.take().as_deref());
 
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(self.connection)?;
         if let Some(existing) = self.get_attachment_by_sha256(&sha256)? {
             if let Some(filename) = filename.filter(|_| {
                 existing
@@ -164,7 +164,7 @@ impl<'a> AttachmentStore<'a> {
             return Ok(());
         }
 
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(self.connection)?;
         for id in ids {
             let existing = self
                 .get_attachment(id)?

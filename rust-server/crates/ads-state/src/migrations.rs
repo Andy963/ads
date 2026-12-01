@@ -9,6 +9,7 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::{
     AgentMessageStore, NewAgentMessage, StateError, StateResult, column_exists, table_exists,
+    write_transaction,
 };
 
 const REVIEW_HANDOFF_CUTOVER_NAMESPACE: &str = "agent_messages";
@@ -83,7 +84,7 @@ pub(crate) fn migrate_state(connection: &Connection, from: i64, to: i64) -> Stat
             expected: to,
         });
     }
-    let transaction = connection.unchecked_transaction()?;
+    let transaction = write_transaction(connection)?;
     if from < 1 {
         migrate_state_1(&transaction)?;
     }
@@ -2650,7 +2651,7 @@ pub(crate) fn migrate_workspace(connection: &Connection, from: i64, to: i64) -> 
             expected: to,
         });
     }
-    let transaction = connection.unchecked_transaction()?;
+    let transaction = write_transaction(connection)?;
     if from < 2 {
         migrate_workspace_2(&transaction)?;
     }

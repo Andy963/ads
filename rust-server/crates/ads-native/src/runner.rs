@@ -42,6 +42,7 @@ const DEFAULT_MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 const DEFAULT_TURN_TIMEOUT_MS: u64 = 0;
 const DEFAULT_REASONING_EFFORT: &str = "high";
+const SQLITE_BUSY_RETRY_DELAYS_MS: [u64; 3] = [25, 75, 200];
 
 pub type NativePromptRunOutcome = PromptQueueRunOutcome;
 
@@ -181,27 +182,44 @@ impl NativePromptRunner {
             }),
         );
         let history = self.history(&entry.lane_namespace);
-        let connection = self.options.db.connect()?;
-        if !has_persisted_prompt(
-            &history.get(&connection, &entry.history_key)?,
-            &entry.client_message_id,
-        ) {
-            let entry_ts = entry.created_at.max(1);
-            let outcome = history.add(
-                &connection,
-                &entry.history_key,
-                HistoryEntry {
-                    role: "user".to_string(),
-                    text: history_text.clone(),
-                    ts: entry_ts,
-                    kind: Some(history_kind.clone()),
-                },
-            )?;
-            if outcome == HistoryAddOutcome::Invalid {
-                return Err(NativeError::Configuration(
-                    "Queued prompt history could not be persisted".to_string(),
-                ));
+        let persisted_user_ts = retry_sqlite_busy_cancellable(&cancellation, None, || {
+            let connection = self.options.db.connect()?;
+            if !has_persisted_prompt(
+                &history.get(&connection, &entry.history_key)?,
+                &entry.client_message_id,
+            ) {
+                let entry_ts = entry.created_at.max(1);
+                let outcome = history.add(
+                    &connection,
+                    &entry.history_key,
+                    HistoryEntry {
+                        role: "user".to_string(),
+                        text: history_text.clone(),
+                        ts: entry_ts,
+                        kind: Some(history_kind.clone()),
+                    },
+                )?;
+                if outcome == HistoryAddOutcome::Invalid {
+                    return Err(NativeError::Configuration(
+                        "Queued prompt history could not be persisted".to_string(),
+                    ));
+                }
+                Ok(Some(entry_ts))
+            } else {
+                history.update_prompt_execution_metadata(
+                    &connection,
+                    &entry.history_key,
+                    &entry.client_message_id,
+                    &PromptExecutionMetadata {
+                        turn_started_at: Some(turn_started_at),
+                        ..PromptExecutionMetadata::default()
+                    },
+                )?;
+                Ok(None)
             }
+        })
+        .await?;
+        if let Some(entry_ts) = persisted_user_ts {
             context.emit(json!({
                 "type": "user",
                 "clientMessageId": entry.client_message_id,
@@ -210,18 +228,7 @@ impl NativePromptRunner {
                 "eventId": format!("user:{}", entry.client_message_id),
                 "kind": history_kind,
             }));
-        } else {
-            history.update_prompt_execution_metadata(
-                &connection,
-                &entry.history_key,
-                &entry.client_message_id,
-                &PromptExecutionMetadata {
-                    turn_started_at: Some(turn_started_at),
-                    ..PromptExecutionMetadata::default()
-                },
-            )?;
         }
-        drop(connection);
 
         context.emit(json!({
             "type": "in_flight",
@@ -230,36 +237,55 @@ impl NativePromptRunner {
             "startedAt": turn_started_at,
         }));
 
-        let model = match self.options.resolver.resolve(&ResolveOptions {
+        let resolve_options = ResolveOptions {
             owner: entry.auth_user_id.clone(),
             model: saved_model.map(str::to_string),
             require_owner_credentials: false,
-        }) {
+        };
+        let model = match retry_sqlite_busy_cancellable(&cancellation, None, || {
+            self.options.resolver.resolve(&resolve_options)
+        })
+        .await
+        {
             Ok(model) => model,
             Err(error) => {
-                let message = error.to_string();
+                let is_cancelled = matches!(error, NativeError::Cancelled);
+                let message = if is_cancelled {
+                    "已中断，输出可能不完整".to_string()
+                } else {
+                    error.to_string()
+                };
                 if let (Some(pipeline), Some(context)) = (
                     self.options.middleware.as_ref(),
                     middleware_context.as_ref(),
                 ) {
                     pipeline.execute_turn_error(context, &message).await;
                 }
-                let (completed_at, elapsed_ms) =
-                    self.record_terminal_timing(&entry, turn_started_at, "failed")?;
-                self.add_error_history(&entry, &message)?;
+                let outcome = if is_cancelled { "stopped" } else { "failed" };
+                let (completed_at, elapsed_ms) = self
+                    .record_terminal_timing(&entry, turn_started_at, outcome)
+                    .await?;
+                self.add_error_history(&entry, &message).await?;
+                let code = if is_cancelled {
+                    "turn_cancelled"
+                } else if matches!(error, NativeError::Storage(_)) {
+                    "native_runtime_error"
+                } else {
+                    "native_runtime_configuration_error"
+                };
                 context.emit(json!({
                     "type": "error",
                     "clientMessageId": entry.client_message_id,
                     "message": message,
-                    "aborted": false,
-                    "outcome": "failed",
+                    "aborted": is_cancelled,
+                    "outcome": outcome,
                     "startedAt": turn_started_at,
                     "completedAt": completed_at,
                     "elapsedMs": elapsed_ms,
                     "ts": completed_at,
                     "errorInfo": {
-                        "code": "native_runtime_configuration_error",
-                        "retryable": false,
+                        "code": code,
+                        "retryable": error.is_transient(),
                         "needsReset": false,
                     }
                 }));
@@ -302,8 +328,11 @@ impl NativePromptRunner {
         let transcript_id = build_transcript_id(&entry);
         let writer_id = format!("native-rust-{}", uuid::Uuid::new_v4());
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
-        self.claim_transcript(&transcript_id, &writer_id)?;
-        let continuation = self.load_continuation(&transcript_id, &writer_id)?;
+        self.claim_transcript(&transcript_id, &writer_id, &cancellation)
+            .await?;
+        let continuation = self
+            .load_continuation(&transcript_id, &writer_id, &cancellation)
+            .await?;
         let required_recent_turns = continuation.pending_turns.saturating_add(1);
         let system_prompt = self.system_prompt(&entry)?;
         let user_message = NativeChatMessage::user(if images.is_empty() {
@@ -351,7 +380,9 @@ impl NativePromptRunner {
             &model.provider,
             &model.model,
             request_options.reasoning_effort.as_deref(),
-        )?;
+            &cancellation,
+        )
+        .await?;
 
         let history_db = self.options.db.clone();
         let history_transcript_id = transcript_id.clone();
@@ -407,10 +438,12 @@ impl NativePromptRunner {
                     &Value::Array(turn_entries.clone()),
                     NativeTranscriptTurnStatus::Failed,
                     &message,
-                );
-                let (completed_at, elapsed_ms) =
-                    self.record_terminal_timing(&entry, turn_started_at, "failed")?;
-                self.add_error_history(&entry, &message)?;
+                )
+                .await;
+                let (completed_at, elapsed_ms) = self
+                    .record_terminal_timing(&entry, turn_started_at, "failed")
+                    .await?;
+                self.add_error_history(&entry, &message).await?;
                 context.emit(json!({
                     "type": "error",
                     "clientMessageId": entry.client_message_id,
@@ -585,7 +618,10 @@ impl NativePromptRunner {
                     &[assistant_message],
                     &[assistant_entry],
                     usage.as_ref(),
-                )?;
+                    &cancellation,
+                    turn_deadline,
+                )
+                .await?;
 
                 let mut loop_pause: Option<String> = None;
                 let mut loop_warnings = Vec::new();
@@ -681,7 +717,10 @@ impl NativePromptRunner {
                         &[tool_message],
                         &new_entries,
                         usage.as_ref(),
-                    )?;
+                        &cancellation,
+                        turn_deadline,
+                    )
+                    .await?;
                     if let Some(command) = result.command.as_ref() {
                         emit_command_event(&context, command);
                     }
@@ -705,7 +744,10 @@ impl NativePromptRunner {
                         &[warning],
                         &[warning_entry],
                         usage.as_ref(),
-                    )?;
+                        &cancellation,
+                        turn_deadline,
+                    )
+                    .await?;
                     context.emit(json!({
                         "type": "context",
                         "id": format!("{turn_id}-loop-{round}"),
@@ -774,15 +816,17 @@ impl NativePromptRunner {
                     }
                 }
                 if let Some(compacted) = compacted {
-                    let connection = self.options.db.connect()?;
                     let projected = serde_json::to_value(&compacted)
                         .map_err(|error| NativeError::malformed(error.to_string()))?;
-                    NativeTranscriptStore::new(&connection, &[]).save_projection(
+                    self.save_projection(
                         &transcript_id,
                         &turn_id,
                         &writer_id,
                         &projected,
-                    )?;
+                        &cancellation,
+                        turn_deadline,
+                    )
+                    .await?;
                     let preceding_len = current_messages
                         .len()
                         .saturating_sub(turn_messages.len())
@@ -799,7 +843,10 @@ impl NativePromptRunner {
                         &[],
                         &[],
                         usage.as_ref(),
-                    )?;
+                        &cancellation,
+                        turn_deadline,
+                    )
+                    .await?;
                     context.emit(json!({
                         "type": "context",
                         "id": format!("{turn_id}-compact-{round}"),
@@ -828,7 +875,8 @@ impl NativePromptRunner {
                 &Value::Array(turn_entries),
                 status,
                 &error.to_string(),
-            );
+            )
+            .await;
             let message = if status == NativeTranscriptTurnStatus::Cancelled {
                 "已中断，输出可能不完整".to_string()
             } else {
@@ -844,9 +892,10 @@ impl NativePromptRunner {
             }
             let is_cancelled = status == NativeTranscriptTurnStatus::Cancelled;
             let outcome = if is_cancelled { "stopped" } else { "failed" };
-            let (completed_at, elapsed_ms) =
-                self.record_terminal_timing(&entry, turn_started_at, outcome)?;
-            self.add_error_history(&entry, &message)?;
+            let (completed_at, elapsed_ms) = self
+                .record_terminal_timing(&entry, turn_started_at, outcome)
+                .await?;
+            self.add_error_history(&entry, &message).await?;
             context.emit(json!({
                 "type": "error",
                 "clientMessageId": entry.client_message_id,
@@ -910,35 +959,40 @@ impl NativePromptRunner {
             &Value::Array(turn_entries),
             usage.as_ref(),
             None,
-        )?;
+        )
+        .await?;
         let effective_effort = request_effort(&model, saved_effort);
         let turn_completed_at = now_ms().max(turn_started_at);
         let elapsed_ms = turn_completed_at.saturating_sub(turn_started_at);
-        let connection = self.options.db.connect()?;
-        history.update_prompt_execution_metadata(
-            &connection,
-            &entry.history_key,
-            &entry.client_message_id,
-            &PromptExecutionMetadata {
-                effective_agent_id: Some(self.options.agent_id.clone()),
-                effective_model: Some(model.model.clone()),
-                effective_model_reasoning_effort: effective_effort.map(str::to_string),
-                turn_started_at: Some(turn_started_at),
-                turn_completed_at: Some(turn_completed_at),
-                turn_outcome: Some("completed".to_string()),
-                ..PromptExecutionMetadata::default()
-            },
-        )?;
-        history.add(
-            &connection,
-            &entry.history_key,
-            HistoryEntry {
-                role: "ai".to_string(),
-                text: output.clone(),
-                ts: turn_completed_at,
-                kind: None,
-            },
-        )?;
+        retry_sqlite_busy(|| {
+            let connection = self.options.db.connect()?;
+            history.update_prompt_execution_metadata(
+                &connection,
+                &entry.history_key,
+                &entry.client_message_id,
+                &PromptExecutionMetadata {
+                    effective_agent_id: Some(self.options.agent_id.clone()),
+                    effective_model: Some(model.model.clone()),
+                    effective_model_reasoning_effort: effective_effort.map(str::to_string),
+                    turn_started_at: Some(turn_started_at),
+                    turn_completed_at: Some(turn_completed_at),
+                    turn_outcome: Some("completed".to_string()),
+                    ..PromptExecutionMetadata::default()
+                },
+            )?;
+            history.add(
+                &connection,
+                &entry.history_key,
+                HistoryEntry {
+                    role: "ai".to_string(),
+                    text: output.clone(),
+                    ts: turn_completed_at,
+                    kind: None,
+                },
+            )?;
+            Ok(())
+        })
+        .await?;
         context.emit(json!({
             "type": "assistant_item",
             "clientMessageId": entry.client_message_id,
@@ -965,7 +1019,7 @@ impl NativePromptRunner {
         Ok(PromptQueueRunOutcome::success())
     }
 
-    fn record_terminal_timing(
+    async fn record_terminal_timing(
         &self,
         entry: &LaneTurn,
         turn_started_at: i64,
@@ -973,9 +1027,10 @@ impl NativePromptRunner {
     ) -> NativeResult<(i64, i64)> {
         let completed_at = now_ms().max(turn_started_at);
         let elapsed_ms = completed_at.saturating_sub(turn_started_at);
-        let connection = self.options.db.connect()?;
-        self.history(&entry.lane_namespace)
-            .update_prompt_execution_metadata(
+        let history = self.history(&entry.lane_namespace);
+        retry_sqlite_busy(|| {
+            let connection = self.options.db.connect()?;
+            history.update_prompt_execution_metadata(
                 &connection,
                 &entry.history_key,
                 &entry.client_message_id,
@@ -986,6 +1041,9 @@ impl NativePromptRunner {
                     ..PromptExecutionMetadata::default()
                 },
             )?;
+            Ok(())
+        })
+        .await?;
         Ok((completed_at, elapsed_ms))
     }
 
@@ -1004,9 +1062,10 @@ impl NativePromptRunner {
                 .execute_turn_error(middleware_context, &message)
                 .await;
         }
-        let (completed_at, elapsed_ms) =
-            self.record_terminal_timing(entry, turn_started_at, "failed")?;
-        self.add_error_history(entry, &message)?;
+        let (completed_at, elapsed_ms) = self
+            .record_terminal_timing(entry, turn_started_at, "failed")
+            .await?;
+        self.add_error_history(entry, &message).await?;
         context.emit(json!({
             "type": "error",
             "clientMessageId": entry.client_message_id,
@@ -1132,21 +1191,33 @@ impl NativePromptRunner {
         Ok(None)
     }
 
-    fn claim_transcript(&self, transcript_id: &str, writer_id: &str) -> NativeResult<()> {
-        let connection = self.options.db.connect()?;
-        let store = NativeTranscriptStore::new(&connection, &[]);
-        store.claim_transcript(transcript_id, writer_id)?;
-        Ok(())
-    }
-
-    fn load_continuation(
+    async fn claim_transcript(
         &self,
         transcript_id: &str,
         writer_id: &str,
+        cancellation: &Cancellation,
+    ) -> NativeResult<()> {
+        retry_sqlite_busy_cancellable(cancellation, None, || {
+            let connection = self.options.db.connect()?;
+            let store = NativeTranscriptStore::new(&connection, &[]);
+            store.claim_transcript(transcript_id, writer_id)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn load_continuation(
+        &self,
+        transcript_id: &str,
+        writer_id: &str,
+        cancellation: &Cancellation,
     ) -> NativeResult<NativeContinuationContext> {
-        let connection = self.options.db.connect()?;
-        let store = NativeTranscriptStore::new(&connection, &[]);
-        let turns = store.list_turns(transcript_id, Some(writer_id), true)?;
+        let turns = retry_sqlite_busy_cancellable(cancellation, None, || {
+            let connection = self.options.db.connect()?;
+            let store = NativeTranscriptStore::new(&connection, &[]);
+            Ok(store.list_turns(transcript_id, Some(writer_id), true)?)
+        })
+        .await?;
         let turns = turns
             .into_iter()
             .map(|turn| {
@@ -1162,7 +1233,7 @@ impl NativePromptRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn begin_turn(
+    async fn begin_turn(
         &self,
         transcript_id: &str,
         turn_id: &str,
@@ -1172,29 +1243,34 @@ impl NativePromptRunner {
         provider: &str,
         model: &str,
         reasoning_effort: Option<&str>,
+        cancellation: &Cancellation,
     ) -> NativeResult<()> {
-        let connection = self.options.db.connect()?;
-        let store = NativeTranscriptStore::new(&connection, &[]);
-        store.claim_transcript(transcript_id, writer_id)?;
-        store.begin_turn(BeginNativeTurn {
-            transcript_id: transcript_id.to_string(),
-            turn_id: turn_id.to_string(),
-            messages: serde_json::to_value(messages)
-                .map_err(|error| NativeError::malformed(error.to_string()))?,
-            entries: entries.clone(),
-            provider: json!({
-                "provider": provider,
-                "model": model,
-                "reasoningEffort": reasoning_effort,
-            }),
-            writer_id: Some(writer_id.to_string()),
-            incremental: true,
-        })?;
-        Ok(())
+        let serialized_messages = serde_json::to_value(messages)
+            .map_err(|error| NativeError::malformed(error.to_string()))?;
+        let provider_value = json!({
+            "provider": provider,
+            "model": model,
+            "reasoningEffort": reasoning_effort,
+        });
+        retry_sqlite_busy_cancellable(cancellation, None, || {
+            let connection = self.options.db.connect()?;
+            let store = NativeTranscriptStore::new(&connection, &[]);
+            store.begin_turn(BeginNativeTurn {
+                transcript_id: transcript_id.to_string(),
+                turn_id: turn_id.to_string(),
+                messages: serialized_messages.clone(),
+                entries: entries.clone(),
+                provider: provider_value.clone(),
+                writer_id: Some(writer_id.to_string()),
+                incremental: true,
+            })?;
+            Ok(())
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn checkpoint_turn(
+    async fn checkpoint_turn(
         &self,
         transcript_id: &str,
         turn_id: &str,
@@ -1202,29 +1278,59 @@ impl NativePromptRunner {
         messages: &[NativeChatMessage],
         entries: &[Value],
         usage: Option<&NativeUsage>,
+        cancellation: &Cancellation,
+        turn_deadline: Option<tokio::time::Instant>,
     ) -> NativeResult<()> {
-        let connection = self.options.db.connect()?;
-        let store = NativeTranscriptStore::new(&connection, &[]);
-        store.append_turn(AppendNativeTurn {
-            transcript_id: transcript_id.to_string(),
-            turn_id: turn_id.to_string(),
-            writer_id: writer_id.to_string(),
-            status: NativeTranscriptTurnStatus::Running,
-            messages: serde_json::to_value(messages)
-                .map_err(|error| NativeError::malformed(error.to_string()))?,
-            entries: Value::Array(entries.to_vec()),
-            usage: usage
-                .map(serde_json::to_value)
-                .transpose()
-                .map_err(|error| NativeError::malformed(error.to_string()))?,
-            error_message: None,
-            loop_guard: None,
-        })?;
-        Ok(())
+        let serialized_messages = serde_json::to_value(messages)
+            .map_err(|error| NativeError::malformed(error.to_string()))?;
+        let serialized_entries = Value::Array(entries.to_vec());
+        let serialized_usage = usage
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|error| NativeError::malformed(error.to_string()))?;
+        retry_sqlite_busy_cancellable(cancellation, turn_deadline, || {
+            let connection = self.options.db.connect()?;
+            let store = NativeTranscriptStore::new(&connection, &[]);
+            store.append_turn(AppendNativeTurn {
+                transcript_id: transcript_id.to_string(),
+                turn_id: turn_id.to_string(),
+                writer_id: writer_id.to_string(),
+                status: NativeTranscriptTurnStatus::Running,
+                messages: serialized_messages.clone(),
+                entries: serialized_entries.clone(),
+                usage: serialized_usage.clone(),
+                error_message: None,
+                loop_guard: None,
+            })?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn save_projection(
+        &self,
+        transcript_id: &str,
+        turn_id: &str,
+        writer_id: &str,
+        projected: &Value,
+        cancellation: &Cancellation,
+        turn_deadline: Option<tokio::time::Instant>,
+    ) -> NativeResult<()> {
+        retry_sqlite_busy_cancellable(cancellation, turn_deadline, || {
+            let connection = self.options.db.connect()?;
+            NativeTranscriptStore::new(&connection, &[]).save_projection(
+                transcript_id,
+                turn_id,
+                writer_id,
+                projected,
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_turn(
+    async fn finish_turn(
         &self,
         transcript_id: &str,
         turn_id: &str,
@@ -1235,24 +1341,28 @@ impl NativePromptRunner {
         usage: Option<&Value>,
         error_message: Option<&str>,
     ) -> NativeResult<()> {
-        let connection = self.options.db.connect()?;
-        let store = NativeTranscriptStore::new(&connection, &[]);
-        store.update_turn(UpdateNativeTurn {
-            transcript_id: transcript_id.to_string(),
-            turn_id: turn_id.to_string(),
-            status,
-            messages: serde_json::to_value(messages)
-                .map_err(|error| NativeError::malformed(error.to_string()))?,
-            entries: entries.clone(),
-            usage: usage.cloned(),
-            error_message: error_message.map(str::to_string),
-            writer_id: Some(writer_id.to_string()),
-        })?;
-        Ok(())
+        let serialized_messages = serde_json::to_value(messages)
+            .map_err(|error| NativeError::malformed(error.to_string()))?;
+        retry_sqlite_busy(|| {
+            let connection = self.options.db.connect()?;
+            let store = NativeTranscriptStore::new(&connection, &[]);
+            store.update_turn(UpdateNativeTurn {
+                transcript_id: transcript_id.to_string(),
+                turn_id: turn_id.to_string(),
+                status,
+                messages: serialized_messages.clone(),
+                entries: entries.clone(),
+                usage: usage.cloned(),
+                error_message: error_message.map(str::to_string),
+                writer_id: Some(writer_id.to_string()),
+            })?;
+            Ok(())
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fail_turn(
+    async fn fail_turn(
         &self,
         transcript_id: &str,
         turn_id: &str,
@@ -1262,22 +1372,24 @@ impl NativePromptRunner {
         status: NativeTranscriptTurnStatus,
         error: &str,
     ) {
-        if let Err(error) = self.finish_turn(
-            transcript_id,
-            turn_id,
-            writer_id,
-            status,
-            messages,
-            entries,
-            None,
-            Some(error),
-        ) {
+        if let Err(error) = self
+            .finish_turn(
+                transcript_id,
+                turn_id,
+                writer_id,
+                status,
+                messages,
+                entries,
+                None,
+                Some(error),
+            )
+            .await
+        {
             eprintln!("[ads-native] failed to persist terminal transcript: {error}");
         }
     }
 
-    fn add_error_history(&self, entry: &LaneTurn, message: &str) -> NativeResult<()> {
-        let connection = self.options.db.connect()?;
+    async fn add_error_history(&self, entry: &LaneTurn, message: &str) -> NativeResult<()> {
         let history = self.history(&entry.lane_namespace);
         let kind = if entry.kind == LaneTurnKind::AgentHandoff
             || entry.payload.get("origin").and_then(Value::as_str) == Some("agent")
@@ -1286,17 +1398,22 @@ impl NativePromptRunner {
         } else {
             "error".to_string()
         };
-        history.add(
-            &connection,
-            &entry.history_key,
-            HistoryEntry {
-                role: "status".to_string(),
-                text: message.to_string(),
-                ts: now_ms(),
-                kind: Some(kind),
-            },
-        )?;
-        Ok(())
+        let ts = now_ms();
+        retry_sqlite_busy(|| {
+            let connection = self.options.db.connect()?;
+            history.add(
+                &connection,
+                &entry.history_key,
+                HistoryEntry {
+                    role: "status".to_string(),
+                    text: message.to_string(),
+                    ts,
+                    kind: Some(kind.clone()),
+                },
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn run_schedule_prompt(
@@ -1411,9 +1528,16 @@ impl PromptQueueRunner for NativePromptRunner {
         entry: &'a LaneTurn,
     ) -> PromptQueueFuture<'a, StateResult<Option<NativePromptRunOutcome>>> {
         Box::pin(async move {
-            let connection = self.options.db.connect()?;
             let history = self.history(&entry.lane_namespace);
-            let entries = history.get(&connection, &entry.history_key)?;
+            let entries = retry_sqlite_busy(|| {
+                let connection = self.options.db.connect()?;
+                Ok(history.get(&connection, &entry.history_key)?)
+            })
+            .await
+            .map_err(|error| match error {
+                NativeError::Storage(state_error) => state_error,
+                other => ads_state::StateError::InvalidInput(other.to_string()),
+            })?;
             let outcome = prompt_history_outcome(&entries, &entry.client_message_id);
             Ok(match outcome {
                 PromptHistoryOutcome::Completed => Some(NativePromptRunOutcome::success()),
@@ -1817,6 +1941,85 @@ fn truncate_utf16(text: &str, max_units: usize) -> String {
     result
 }
 
+async fn retry_sqlite_busy<T, F>(mut op: F) -> NativeResult<T>
+where
+    F: FnMut() -> NativeResult<T>,
+{
+    retry_sqlite_busy_inner(None, None, &mut op).await
+}
+
+async fn retry_sqlite_busy_cancellable<T, F>(
+    cancellation: &Cancellation,
+    turn_deadline: Option<tokio::time::Instant>,
+    mut op: F,
+) -> NativeResult<T>
+where
+    F: FnMut() -> NativeResult<T>,
+{
+    retry_sqlite_busy_inner(Some(cancellation), turn_deadline, &mut op).await
+}
+
+async fn retry_sqlite_busy_inner<T, F>(
+    cancellation: Option<&Cancellation>,
+    turn_deadline: Option<tokio::time::Instant>,
+    op: &mut F,
+) -> NativeResult<T>
+where
+    F: FnMut() -> NativeResult<T>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(NativeError::Storage(error))
+                if error.is_busy() && attempt < SQLITE_BUSY_RETRY_DELAYS_MS.len() =>
+            {
+                if let Some(cancel) = cancellation {
+                    cancel.check()?;
+                }
+                if turn_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                    if let Some(cancel) = cancellation {
+                        cancel.cancel();
+                    }
+                    return Err(NativeError::TimedOut);
+                }
+                let delay = Duration::from_millis(SQLITE_BUSY_RETRY_DELAYS_MS[attempt]);
+                match (cancellation, turn_deadline) {
+                    (Some(cancel), Some(deadline)) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = tokio::time::sleep_until(deadline) => {
+                                cancel.cancel();
+                                return Err(NativeError::TimedOut);
+                            }
+                            _ = cancel.cancelled() => return Err(NativeError::Cancelled),
+                        }
+                    }
+                    (Some(cancel), None) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = cancel.cancelled() => return Err(NativeError::Cancelled),
+                        }
+                    }
+                    (None, Some(deadline)) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = tokio::time::sleep_until(deadline) => {
+                                return Err(NativeError::TimedOut);
+                            }
+                        }
+                    }
+                    (None, None) => {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1840,4 +2043,79 @@ fn hash_task_id(task_id: &str) -> i64 {
         hash = hash.wrapping_mul(16_777_619);
     }
     i64::from(hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sqlite_busy_error() -> NativeError {
+        NativeError::Storage(ads_state::StateError::Sqlite(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+                Some("database is locked".to_string()),
+            ),
+        ))
+    }
+
+    #[tokio::test]
+    async fn retry_sqlite_busy_recovers_from_transient_lock_errors() {
+        let mut attempts = 0usize;
+        let value = retry_sqlite_busy(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(sqlite_busy_error())
+            } else {
+                Ok("persisted")
+            }
+        })
+        .await
+        .expect("should recover after transient SQLITE_BUSY");
+        assert_eq!(value, "persisted");
+        assert_eq!(attempts, 3);
+    }
+
+    #[tokio::test]
+    async fn retry_sqlite_busy_does_not_retry_non_busy_storage_errors() {
+        let mut attempts = 0usize;
+        let error = retry_sqlite_busy::<(), _>(|| {
+            attempts += 1;
+            Err(NativeError::Storage(
+                ads_state::StateError::NativeTranscriptWriterSuperseded,
+            ))
+        })
+        .await
+        .expect_err("non-busy error should fail immediately");
+        assert_eq!(attempts, 1);
+        assert!(!error.is_transient());
+        assert!(sqlite_busy_error().is_transient());
+    }
+
+    #[tokio::test]
+    async fn retry_sqlite_busy_exhausts_bounded_attempts_and_returns_busy_error() {
+        let mut attempts = 0usize;
+        let error = retry_sqlite_busy::<(), _>(|| {
+            attempts += 1;
+            Err(sqlite_busy_error())
+        })
+        .await
+        .expect_err("persistent SQLITE_BUSY should fail after bounded retries");
+        assert_eq!(attempts, SQLITE_BUSY_RETRY_DELAYS_MS.len() + 1);
+        assert!(error.is_transient());
+    }
+
+    #[tokio::test]
+    async fn retry_sqlite_busy_cancellable_stops_immediately_on_cancellation() {
+        let cancellation = Cancellation::new();
+        let mut attempts = 0usize;
+        let error = retry_sqlite_busy_cancellable(&cancellation, None, || {
+            attempts += 1;
+            cancellation.cancel();
+            Err::<(), _>(sqlite_busy_error())
+        })
+        .await
+        .expect_err("cancelled retry must abort immediately");
+        assert!(matches!(error, NativeError::Cancelled));
+        assert_eq!(attempts, 1);
+    }
 }

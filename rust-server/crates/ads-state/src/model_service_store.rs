@@ -1,9 +1,9 @@
 use ads_contract::models::{ModelConfig, ModelServiceSelection};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::model_config_store::{get_model_config, list_model_configs};
 use crate::model_provider_store::get_model_provider;
-use crate::{StateError, StateResult, table_exists};
+use crate::{StateError, StateResult, table_exists, write_transaction};
 
 pub const MODEL_SERVICES: [&str; 3] = ["conversation", "transcription", "correction"];
 pub const CONVERSATION_SERVICE: &str = "conversation";
@@ -39,7 +39,18 @@ pub fn initialize_model_services(connection: &Connection) -> StateResult<()> {
         return Ok(());
     }
 
-    let transaction = connection.unchecked_transaction()?;
+    let transaction = write_transaction(connection)?;
+    let already_initialized: Option<i64> = transaction
+        .query_row(
+            "SELECT 1 FROM model_services_initialized WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if already_initialized.is_some() {
+        transaction.commit()?;
+        return Ok(());
+    }
     let enabled: Vec<ModelConfig> = list_model_configs(&transaction)?
         .into_iter()
         .filter(|model| model.is_enabled)

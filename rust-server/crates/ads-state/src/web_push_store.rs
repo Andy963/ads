@@ -1,6 +1,6 @@
 use rusqlite::{Connection, params};
 
-use crate::StateResult;
+use crate::{StateResult, write_transaction};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredWebPushSubscription {
@@ -31,7 +31,7 @@ pub fn save_web_push_subscription(
     subscription: &StoredWebPushSubscription,
     now_secs: i64,
 ) -> StateResult<()> {
-    let transaction = connection.transaction()?;
+    let transaction = write_transaction(connection)?;
     transaction.execute(
         "DELETE FROM web_push_subscriptions WHERE user_id = ?1 AND endpoint != ?2",
         params![user_id, subscription.endpoint],
