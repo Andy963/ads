@@ -468,6 +468,9 @@ impl NativePromptRunner {
         let mut usage: Option<NativeUsage> = None;
         let mut loop_guard = ToolLoopGuard::new();
         let mut item_id = format!("{turn_id}-message-0");
+        let mut assistant_phases: Vec<(String, String)> = Vec::new();
+        let mut emitted_assistant_items: HashMap<String, String> = HashMap::new();
+        let active_stream_text = Arc::new(Mutex::new(String::new()));
         let mut token_calibration: Option<TokenCalibration> = None;
         let mut command_frames = HashMap::new();
         let loop_result: NativeResult<()> = async {
@@ -489,6 +492,7 @@ impl NativePromptRunner {
                     }));
                 }
                 item_id = format!("{turn_id}-message-{round}");
+                active_stream_text.lock().expect("active stream text").clear();
                 let streamed_final = Arc::new(AtomicBool::new(false));
                 let make_delta = {
                     let delta_context = context.clone();
@@ -496,12 +500,14 @@ impl NativePromptRunner {
                     let delta_item_id = item_id.clone();
                     let delta_executor = Arc::clone(&tool_executor);
                     let streamed_final = Arc::clone(&streamed_final);
+                    let active_stream_text = Arc::clone(&active_stream_text);
                     move |emitted: Arc<AtomicBool>| -> NativeTextDelta {
                         let delta_context = delta_context.clone();
                         let delta_client_message_id = delta_client_message_id.clone();
                         let delta_item_id = delta_item_id.clone();
                         let delta_executor = Arc::clone(&delta_executor);
                         let streamed_final = Arc::clone(&streamed_final);
+                        let active_stream_text = Arc::clone(&active_stream_text);
                         let previous = Arc::new(Mutex::new(String::new()));
                         Arc::new(move |snapshot: &str| {
                             if !delta_executor.pending_command_ids().is_empty() {
@@ -516,6 +522,10 @@ impl NativePromptRunner {
                             if !delta.is_empty() {
                                 emitted.store(true, Ordering::SeqCst);
                                 streamed_final.store(true, Ordering::SeqCst);
+                                active_stream_text
+                                    .lock()
+                                    .expect("active stream text")
+                                    .push_str(&delta);
                                 delta_context.emit(json!({
                                     "type": "delta",
                                     "clientMessageId": delta_client_message_id,
@@ -584,14 +594,20 @@ impl NativePromptRunner {
                         json!({ "session_id": pending }).to_string(),
                     )];
                 }
+                let visible_tool_round_text = streamed_final.load(Ordering::SeqCst);
                 let mut assistant_message = NativeChatMessage::assistant(
-                    String::new(),
+                    if completion.tool_calls.is_empty() || visible_tool_round_text {
+                        completion.text.clone()
+                    } else {
+                        String::new()
+                    },
                     completion.tool_calls.clone(),
                 );
                 assistant_message.native_responses = completion.native_responses.clone();
                 if completion.tool_calls.is_empty() {
+                    active_stream_text.lock().expect("active stream text").clear();
                     response_text = completion.text.clone();
-                    if !completion.text.is_empty() && !streamed_final.load(Ordering::SeqCst) {
+                    if !completion.text.is_empty() && !visible_tool_round_text {
                         context.emit(json!({
                             "type": "delta",
                             "clientMessageId": entry.client_message_id,
@@ -606,6 +622,49 @@ impl NativePromptRunner {
                     turn_messages.push(assistant_message.clone());
                     turn_entries.push(json!({ "kind": "message", "message": assistant_message }));
                     break;
+                }
+                // Preserve intermediate prose only when it was actually streamed as visible
+                // assistant text (e.g. Responses API visible messages before a tool/subagent
+                // call). Chat API tool-call rounds intentionally withhold unstreamed content
+                // so internal chain-of-thought reasoning is never leaked into chat history.
+                let intermediate_text = if visible_tool_round_text {
+                    completion.text.trim().to_string()
+                } else {
+                    String::new()
+                };
+                active_stream_text.lock().expect("active stream text").clear();
+                if !intermediate_text.is_empty() {
+                    let phase_ts = now_ms();
+                    retry_sqlite_busy(|| {
+                        let connection = self.options.db.connect()?;
+                        history.upsert_assistant_phase(
+                            &connection,
+                            &entry.history_key,
+                            &entry.client_message_id,
+                            &item_id,
+                            &intermediate_text,
+                            phase_ts,
+                            false,
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                    emitted_assistant_items.insert(item_id.clone(), intermediate_text.clone());
+                    context.emit(json!({
+                        "type": "assistant_item",
+                        "clientMessageId": entry.client_message_id,
+                        "assistantItemId": item_id,
+                        "assistantItemText": intermediate_text,
+                        "persistHistory": true,
+                        "terminal": false,
+                        "ts": phase_ts,
+                    }));
+                    context.emit(json!({
+                        "type": "phase_complete",
+                        "phase": "assistant",
+                        "ts": phase_ts,
+                    }));
+                    assistant_phases.push((item_id.clone(), intermediate_text));
                 }
                 current_messages.push(assistant_message.clone());
                 turn_messages.push(assistant_message.clone());
@@ -895,6 +954,43 @@ impl NativePromptRunner {
             let (completed_at, elapsed_ms) = self
                 .record_terminal_timing(&entry, turn_started_at, outcome)
                 .await?;
+            let partial_stream = active_stream_text
+                .lock()
+                .expect("active stream text")
+                .trim()
+                .to_string();
+            if !partial_stream.is_empty()
+                && !assistant_phases.iter().any(|(id, _)| id == &item_id)
+            {
+                let _ = retry_sqlite_busy(|| {
+                    let connection = self.options.db.connect()?;
+                    history.upsert_assistant_phase(
+                        &connection,
+                        &entry.history_key,
+                        &entry.client_message_id,
+                        &item_id,
+                        &partial_stream,
+                        completed_at,
+                        false,
+                    )?;
+                    Ok(())
+                })
+                .await;
+                context.emit(json!({
+                    "type": "assistant_item",
+                    "clientMessageId": entry.client_message_id,
+                    "assistantItemId": item_id,
+                    "assistantItemText": partial_stream,
+                    "persistHistory": true,
+                    "terminal": false,
+                    "ts": completed_at,
+                }));
+                context.emit(json!({
+                    "type": "phase_complete",
+                    "phase": "assistant",
+                    "ts": completed_at,
+                }));
+            }
             self.add_error_history(&entry, &message).await?;
             context.emit(json!({
                 "type": "error",
@@ -925,27 +1021,73 @@ impl NativePromptRunner {
             .path()
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
-        let directive_results = crate::directives::execute_tool_directives_in(
-            state_dir,
-            &entry.workspace_root,
-            &raw_output,
-        );
-        let cleaned_output = crate::strip_tool_directives(&raw_output);
+        let mut all_directive_results: Vec<String> = Vec::new();
+        let mut cleaned_phases: Vec<(String, String)> = Vec::new();
+        for (phase_id, phase_text) in assistant_phases {
+            all_directive_results.extend(crate::directives::execute_tool_directives_in(
+                state_dir,
+                &entry.workspace_root,
+                &phase_text,
+            ));
+            let cleaned = crate::strip_tool_directives(&phase_text);
+            if !cleaned.is_empty() {
+                cleaned_phases.push((phase_id, cleaned));
+            }
+        }
+        if !raw_output.is_empty() {
+            all_directive_results.extend(crate::directives::execute_tool_directives_in(
+                state_dir,
+                &entry.workspace_root,
+                &raw_output,
+            ));
+            let cleaned_final = crate::strip_tool_directives(&raw_output);
+            if !cleaned_final.is_empty() {
+                cleaned_phases.push((item_id.clone(), cleaned_final));
+            }
+        }
+        let combined_prose = cleaned_phases
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         if let (Some(pipeline), Some(middleware_context)) = (
             self.options.middleware.as_ref(),
             middleware_context.as_ref(),
         ) {
             pipeline
-                .execute_after_output(middleware_context, &cleaned_output)
+                .execute_after_output(middleware_context, &combined_prose)
                 .await;
         }
-        let output = if directive_results.is_empty() {
-            cleaned_output
+        if !all_directive_results.is_empty() {
+            let summary = all_directive_results.join("\n");
+            if let Some((_, last_text)) = cleaned_phases.last_mut() {
+                if last_text.trim().is_empty() {
+                    *last_text = summary;
+                } else {
+                    *last_text = format!("{last_text}\n\n{summary}").trim().to_string();
+                }
+            } else {
+                cleaned_phases.push((item_id.clone(), summary));
+            }
+        }
+        let output = if all_directive_results.is_empty() {
+            combined_prose
+        } else if combined_prose.is_empty() {
+            all_directive_results.join("\n")
         } else {
-            [cleaned_output.as_str(), "", &directive_results.join("\n")]
-                .join("\n")
-                .trim()
-                .to_string()
+            [
+                combined_prose.as_str(),
+                "",
+                &all_directive_results.join("\n"),
+            ]
+            .join("\n")
+            .trim()
+            .to_string()
+        };
+        let emitted_phases = if cleaned_phases.is_empty() {
+            vec![(item_id.clone(), output.clone())]
+        } else {
+            cleaned_phases
         };
         let usage = usage
             .as_ref()
@@ -980,26 +1122,55 @@ impl NativePromptRunner {
                     ..PromptExecutionMetadata::default()
                 },
             )?;
-            history.add(
-                &connection,
-                &entry.history_key,
-                HistoryEntry {
-                    role: "ai".to_string(),
-                    text: output.clone(),
-                    ts: turn_completed_at,
-                    kind: None,
-                },
-            )?;
+            let non_empty: Vec<&(String, String)> = emitted_phases
+                .iter()
+                .filter(|(_, text)| !text.trim().is_empty())
+                .collect();
+            if !non_empty.is_empty() {
+                let last_idx = non_empty.len() - 1;
+                for (idx, (phase_id, phase_text)) in non_empty.iter().enumerate() {
+                    history.upsert_assistant_phase(
+                        &connection,
+                        &entry.history_key,
+                        &entry.client_message_id,
+                        phase_id,
+                        phase_text,
+                        turn_completed_at,
+                        idx == last_idx,
+                    )?;
+                }
+            } else if !output.is_empty() {
+                history.add(
+                    &connection,
+                    &entry.history_key,
+                    HistoryEntry {
+                        role: "ai".to_string(),
+                        text: output.clone(),
+                        ts: turn_completed_at,
+                        kind: None,
+                    },
+                )?;
+            }
             Ok(())
         })
         .await?;
-        context.emit(json!({
-            "type": "assistant_item",
-            "clientMessageId": entry.client_message_id,
-            "assistantItemId": item_id,
-            "assistantItemText": output,
-            "ts": turn_completed_at,
-        }));
+        let last_emitted_idx = emitted_phases.len().saturating_sub(1);
+        for (idx, (phase_id, phase_text)) in emitted_phases.iter().enumerate() {
+            if emitted_assistant_items
+                .get(phase_id)
+                .is_some_and(|emitted| emitted == phase_text)
+            {
+                continue;
+            }
+            context.emit(json!({
+                "type": "assistant_item",
+                "clientMessageId": entry.client_message_id,
+                "assistantItemId": phase_id,
+                "assistantItemText": phase_text,
+                "terminal": idx == last_emitted_idx,
+                "ts": turn_completed_at,
+            }));
+        }
         context.emit(json!({
             "type": "phase_complete",
             "phase": "assistant",
@@ -1008,7 +1179,7 @@ impl NativePromptRunner {
         context.emit(result_event(
             &entry.client_message_id,
             &output,
-            &item_id,
+            &emitted_phases,
             &self.options.agent_id,
             &model.model,
             effective_effort,
@@ -1879,7 +2050,7 @@ fn build_transcript_id(entry: &LaneTurn) -> String {
 fn result_event(
     client_message_id: &str,
     output: &str,
-    item_id: &str,
+    assistant_phases: &[(String, String)],
     active_agent_id: &str,
     effective_model: &str,
     effort: Option<&str>,
@@ -1887,12 +2058,16 @@ fn result_event(
     completed_at: i64,
     elapsed_ms: i64,
 ) -> Value {
+    let assistant_items: Vec<Value> = assistant_phases
+        .iter()
+        .map(|(id, text)| json!({ "id": id, "text": text }))
+        .collect();
     json!({
         "type": "result",
         "ok": true,
         "clientMessageId": client_message_id,
         "output": output,
-        "assistantItems": [{ "id": item_id, "text": output }],
+        "assistantItems": assistant_items,
         "threadId": null,
         "effectiveModel": effective_model,
         "effectiveModelReasoningEffort": effort,

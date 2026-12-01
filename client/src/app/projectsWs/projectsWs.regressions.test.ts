@@ -97,6 +97,27 @@ describe("sync event sequencer", () => {
 
     expect(applied).toEqual([]);
   });
+
+  it("drops strictly stale barriers on replaceWithSnapshot while preserving same-boundary live frames", () => {
+    const writeCursor = vi.fn();
+    const applied: string[] = [];
+    const sequencer = createSyncEventSequencer({ initialCursor: 0, writeCursor });
+
+    sequencer.beginCatchUp();
+    sequencer.observe({ type: "delta", afterSeq: 14 }, () => applied.push("stale-14"));
+    sequencer.observe({ type: "delta", afterSeq: 15 }, () => applied.push("live-15"));
+    sequencer.observe({ type: "delta", afterSeq: 16 }, () => applied.push("future-16"));
+
+    sequencer.replaceWithSnapshot(15, () => applied.push("snapshot-15"));
+
+    expect(applied).toEqual(["snapshot-15", "live-15"]);
+    expect(sequencer.getLastAppliedSeq()).toBe(15);
+
+    sequencer.observe({ type: "command", seq: 16 }, () => applied.push("seq-16"));
+    sequencer.completeCatchUp();
+
+    expect(applied).toEqual(["snapshot-15", "live-15", "seq-16", "future-16"]);
+  });
 });
 
 describe("webSocketActions model preference restore", () => {

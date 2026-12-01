@@ -348,6 +348,38 @@ function isLegacyReviewInspectionStep(role: string, kind: string, text: string):
     && text.startsWith("Reviewer step:");
 }
 
+function isIntermediateAssistantHistoryKind(kind: string): boolean {
+  return kind.trim().startsWith("assistant_phase:");
+}
+
+function parseAssistantHistoryIdentity(kind: string): { turnId: string; itemId: string } | null {
+  const trimmed = kind.trim();
+  const prefix = trimmed.startsWith("assistant_phase:")
+    ? "assistant_phase:"
+    : trimmed.startsWith("assistant_item:")
+      ? "assistant_item:"
+      : "";
+  if (!prefix) return null;
+  const raw = trimmed.slice(prefix.length).trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string"
+    ) {
+      const turnId = parsed[0].trim();
+      const itemId = parsed[1].trim();
+      if (turnId && itemId) return { turnId, itemId };
+    }
+  } catch {
+    // ignore malformed assistant history kind
+  }
+  return null;
+}
+
 function hasTerminalHistoryTail(items: unknown[]): boolean {
   for (let idx = items.length - 1; idx >= 0; idx--) {
     const entry = items[idx];
@@ -359,6 +391,9 @@ function hasTerminalHistoryTail(items: unknown[]): boolean {
     if (!text) continue;
     if (role === "status" && kind === "status" && !replayedLaneStatus(kind, text)) {
       continue;
+    }
+    if ((role === "ai" || role === "assistant") && isIntermediateAssistantHistoryKind(kind)) {
+      return false;
     }
     return role === "ai" || role === "assistant" || (role === "status" && (isExecuteHistoryKind(kind) || kind === "error" || kind === "pr_delivery" || kind.startsWith("pr_delivery:") || Boolean(replayedLaneStatus(kind, text))));
   }
@@ -378,7 +413,9 @@ function collectCompletedClientMessageIdsFromHistoryItems(items: unknown[]): Set
       continue;
     }
     if (!currentClientMessageId) continue;
-    if (role === "ai" || role === "assistant" || (role === "status" && (kind === "error" || isExecuteHistoryKind(kind)))) {
+    const isTerminalAssistant =
+      (role === "ai" || role === "assistant") && !isIntermediateAssistantHistoryKind(kind);
+    if (isTerminalAssistant || (role === "status" && (kind === "error" || isExecuteHistoryKind(kind)))) {
       completed.add(currentClientMessageId);
       currentClientMessageId = "";
     }
@@ -762,9 +799,12 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     return !rt.busy.value && !rt.turnInFlight;
   };
 
+  const streamFirstStartOffsets = new Map<string, number>();
+
   const clearStreamTracking = (): void => {
     rt.streamEndOffsets?.clear();
     rt.streamSnapshotRevisions?.clear();
+    streamFirstStartOffsets.clear();
     legacyCommandTracks.clear();
     explicitCommandIdentities.clear();
     seenCommandFrameIds.clear();
@@ -830,10 +870,14 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     let chunk = delta;
     if (streamId && startOffset !== null && endOffset !== null) {
       rt.streamEndOffsets ??= new Map<string, number>();
+      const hadStream = rt.streamEndOffsets.has(streamId);
       const currentEnd = rt.streamEndOffsets.get(streamId) ?? 0;
       if (endOffset <= currentEnd) return;
       if (startOffset < currentEnd) {
-        chunk = delta.slice(Math.min(delta.length, currentEnd - startOffset));
+        chunk = Array.from(delta).slice(Math.min(Array.from(delta).length, currentEnd - startOffset)).join("");
+      }
+      if (!hadStream) {
+        streamFirstStartOffsets.set(streamId, startOffset);
       }
       rt.streamEndOffsets.set(streamId, endOffset);
       if (!chunk) return;
@@ -864,31 +908,64 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     const revision = Number.isFinite(revisionRaw) && revisionRaw > 0 ? Math.floor(revisionRaw) : 0;
     const startOffset = finiteOffset(payload.startOffset ?? payload.start_offset);
     const endOffset = finiteOffset(payload.endOffset ?? payload.end_offset);
+    const turnId = String(payload.clientMessageId ?? "").trim();
+    const itemId = typeof payload.assistantItemId === "string" ? payload.assistantItemId : "";
+
+    const existingTarget = turnId && itemId
+      ? rt.messages.value.find((message) => message.id === assistantMessageId(turnId, itemId))
+      : [...rt.messages.value]
+          .reverse()
+          .find((message) => message.role === "assistant" && message.kind === "text" && message.streaming);
+    const existingText = stripStreamingDisconnectNotice(String(existingTarget?.content ?? ""));
+    let resolvedText = text;
+    const snapStart = startOffset ?? 0;
 
     if (streamId) {
       rt.streamSnapshotRevisions ??= new Map<string, number>();
       rt.streamEndOffsets ??= new Map<string, number>();
+      const hadStream = rt.streamEndOffsets.has(streamId);
       const previousRevision = rt.streamSnapshotRevisions.get(streamId) ?? 0;
       const previousEnd = rt.streamEndOffsets.get(streamId) ?? 0;
-      if (revision > 0 && revision < previousRevision) return;
+      const appliedStart = hadStream ? (streamFirstStartOffsets.get(streamId) ?? 0) : null;
+      const alreadyHasSnapshotPrefix = existingText.startsWith(text);
+      const missingPrefix =
+        !existingTarget ||
+        (appliedStart !== null && appliedStart > snapStart && !alreadyHasSnapshotPrefix);
+      if (revision > 0 && revision < previousRevision && !missingPrefix) return;
       if (endOffset !== null && endOffset <= previousEnd) {
         if (revision > 0) rt.streamSnapshotRevisions.set(streamId, Math.max(previousRevision, revision));
-        return;
+        if (!missingPrefix) return;
+        if (appliedStart !== null && appliedStart > snapStart && existingText && !alreadyHasSnapshotPrefix) {
+          // Live suffix deltas starting at `appliedStart` landed before this
+          // bootstrap delta_snapshot covering `[snapStart, endOffset)`.
+          // Prepend only the exact non-overlapping prefix so chars 0..appliedStart
+          // are restored without duplicating any overlap.
+          const chars = Array.from(text);
+          const needed = Math.max(0, appliedStart - snapStart);
+          const prefix = chars.slice(0, Math.min(chars.length, needed)).join("");
+          resolvedText = `${prefix}${existingText}`;
+          streamFirstStartOffsets.set(streamId, Math.min(appliedStart, snapStart));
+        } else {
+          streamFirstStartOffsets.set(streamId, snapStart);
+        }
+      } else {
+        streamFirstStartOffsets.set(streamId, snapStart);
       }
       if (revision > 0) rt.streamSnapshotRevisions.set(streamId, Math.max(previousRevision, revision));
       if (endOffset !== null) rt.streamEndOffsets.set(streamId, Math.max(previousEnd, endOffset));
     }
 
-    rt.busy.value = true;
-    rt.turnInFlight = true;
+    if (payload.active !== false) {
+      rt.busy.value = true;
+      rt.turnInFlight = true;
+    }
     clearRecoveredBackendStatus();
     const eventTs = finiteTimestamp(payload.ts);
-    const turnId = String(payload.clientMessageId ?? "").trim();
-    const itemId = typeof payload.assistantItemId === "string" ? payload.assistantItemId : "";
     const identified = turnId && itemId
-      ? applyAssistantItem(rt.messages.value, turnId, { id: itemId, text }, payload.active !== false, eventTs) : null;
+      ? applyAssistantItem(rt.messages.value, turnId, { id: itemId, text: resolvedText }, payload.active !== false, eventTs, payload.active === false)
+      : null;
     if (identified) rt.messages.value = identified;
-    else replaceStreamingText(text, rt, eventTs);
+    else replaceStreamingText(resolvedText, rt, eventTs);
     // `startOffset` is consumed by the ordering/dedup checks above. Keeping
     // the read here makes malformed snapshots explicit without changing the
     // backwards-compatible wire shape.
@@ -1796,6 +1873,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       if (isStaleRuntimePayload(msg as Record<string, unknown>)) return;
       const revisionRaw = Number((msg as { revision?: unknown }).revision);
       const revision = Number.isFinite(revisionRaw) ? Math.floor(revisionRaw) : undefined;
+      const metadataOnly = (msg as { metadataOnly?: unknown }).metadataOnly === true;
       const subagent = parseSubagentCardData((msg as { subagent?: unknown }).subagent, revision);
       if (!subagent) return;
       const itemId = subagentCardItemId(subagent);
@@ -1817,11 +1895,20 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         if (revision !== undefined && currentRevision > 0 && revision < currentRevision) {
           return;
         }
-        const next = existing.slice();
-        next[existingIndex] = { ...existing[existingIndex]!, ...card };
-        rt.messages.value = next;
+        if (!metadataOnly) {
+          sealActiveStreamingAssistant?.(rt);
+        }
+        const refreshed = rt.messages.value;
+        const refreshedIndex = refreshed.findIndex((m) => m.id === itemId);
+        if (refreshedIndex >= 0) {
+          const next = refreshed.slice();
+          next[refreshedIndex] = { ...refreshed[refreshedIndex]!, ...card };
+          rt.messages.value = next;
+        }
       } else {
-        sealActiveStreamingAssistant?.(rt);
+        if (!metadataOnly) {
+          sealActiveStreamingAssistant?.(rt);
+        }
         pushMessageBeforeLive(card, rt);
       }
       return;
@@ -2586,7 +2673,20 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           });
         } else if (role === "ai" || role === "assistant") {
           restoredHistoryStatus = null;
-          next.push({ id: `h-a-${idx}`, role: "assistant", kind: "text", assistantAggregate: true, content: historyText, ts: ts ?? undefined });
+          const identity = parseAssistantHistoryIdentity(kind);
+          if (identity) {
+            next.push({
+              id: assistantMessageId(identity.turnId, identity.itemId),
+              role: "assistant",
+              kind: "text",
+              content: historyText,
+              ts: ts ?? undefined,
+              assistantTurnId: identity.turnId,
+              assistantCompleted: true,
+            });
+          } else {
+            next.push({ id: `h-a-${idx}`, role: "assistant", kind: "text", assistantAggregate: true, content: historyText, ts: ts ?? undefined });
+          }
         }
       }
       const isAuthoritative = Boolean((msg as Record<string, unknown>).authoritative);

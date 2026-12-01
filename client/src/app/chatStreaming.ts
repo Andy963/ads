@@ -11,11 +11,11 @@ import type { ChatItem, ProjectRuntime } from "./controller";
 
 const LIVE_ACTIVITY_TTL_MS = 3000;
 
-// Tool execution blocks and patches demarcate turn phases: assistant text
-// before them belongs to intermediate execution narration, and the streaming
-// text block after them is the turn's final answer (see
-// findActiveStreamingAssistantIndex, which applies the same boundary rule).
-const ANSWER_PHASE_BOUNDARY_KINDS = new Set(["execute", "command", "patch"]);
+// Tool execution blocks, patches, and subagent cards demarcate turn phases:
+// assistant text before them belongs to intermediate execution narration, and
+// the streaming text block after them is the turn's subsequent phase/final answer
+// (see findActiveStreamingAssistantIndex, which applies the same boundary rule).
+const ANSWER_PHASE_BOUNDARY_KINDS = new Set(["execute", "command", "patch", "subagent"]);
 
 type AnswerDetectionMessage = {
   id: string;
@@ -234,9 +234,10 @@ export function createStreamingActions(params: {
     for (let i = items.length - 1; i >= 0; i--) {
       const msg = items[i]!;
       if (isLiveMessageId(msg.id)) continue;
-      // Tool execution blocks and patches demarcate phase boundaries. Assistant text
-      // before a tool call belongs to a prior conversational phase and must not be concatenated into.
-      if (msg.kind === "execute" || msg.kind === "command" || msg.kind === "patch") {
+      // Tool execution blocks, patches, and subagent cards demarcate phase boundaries.
+      // Assistant text before a tool or subagent call belongs to a prior conversational
+      // phase and must not be concatenated into.
+      if (msg.kind === "execute" || msg.kind === "command" || msg.kind === "patch" || msg.kind === "subagent") {
         return -1;
       }
       if (msg.role === "assistant" && msg.kind === "text" && msg.streaming) {

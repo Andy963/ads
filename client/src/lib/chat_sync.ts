@@ -94,6 +94,11 @@ function stableTranscriptIdentity(item: ChatItem): string {
       if (jobId) return `pr-delivery:${jobId}`;
     }
   }
+  if (item.role === "assistant" && item.kind === "text") {
+    const id = String(item.id ?? "").trim();
+    if (id.startsWith("assistant-item:")) return id;
+    return "";
+  }
   if (item.role !== "user") return "";
   const id = String(item.id ?? "").trim();
   if (!id || /^h-u-\d+$/.test(id) || !id.includes("-")) return "";
@@ -201,6 +206,26 @@ function hydrateOverlappingMessageMetadata(local: ChatItem[], localIdx: number, 
       return next;
     }
     return local;
+  }
+  if (localItem.role === "assistant" && localItem.kind === "text" && serverItem.role === "assistant" && serverItem.kind === "text") {
+    const localRaw = String(localItem.content ?? "");
+    const serverRaw = String(serverItem.content ?? "");
+    const hasDisconnectNotice =
+      localRaw.includes(STREAM_DISCONNECT_NOTICE) || localRaw.includes(LEGACY_STREAM_DISCONNECT_NOTICE);
+    const shouldHydrateContent =
+      Boolean(serverRaw.trim()) &&
+      (hasDisconnectNotice || (serverItem.assistantCompleted === true && serverRaw !== localRaw));
+    if (shouldHydrateContent) {
+      const next = local.slice();
+      next[localIdx] = {
+        ...localItem,
+        content: serverRaw,
+        streaming: false,
+        ts: serverItem.ts ?? localItem.ts,
+        assistantCompleted: serverItem.assistantCompleted ?? localItem.assistantCompleted,
+      };
+      return next;
+    }
   }
   if (shouldHydrateExecuteMetadata(localItem, serverItem)) {
     const next = local.slice();

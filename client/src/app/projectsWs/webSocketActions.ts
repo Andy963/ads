@@ -986,9 +986,10 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
         const item = items[index];
         if (!item || typeof item !== "object" || Array.isArray(item)) continue;
         const role = String((item as Record<string, unknown>).role ?? "").trim();
+        const kind = String((item as Record<string, unknown>).kind ?? "").trim();
         const text = String((item as Record<string, unknown>).text ?? "").trim();
         if (!role || !text) continue;
-        if (role === "ai" || role === "assistant") return true;
+        if ((role === "ai" || role === "assistant") && !kind.startsWith("assistant_phase:")) return true;
         if (role === "user") return false;
       }
       return false;
@@ -1188,9 +1189,10 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
           triggerBottomAlignmentPass();
         }
         // Bootstrap snapshots are current-state rows rather than another
-        // history stream. Apply them only after the baseline and all cursor
-        // events have committed, so a stale snapshot cannot overwrite a newer
-        // live update.
+        // history stream. Apply them after completeCatchUp() so any buffered
+        // live terminal frame advances observedTerminalSeq first; prefix
+        // reconciliation in consumeAssistantSnapshot safely restores 0..N
+        // ahead of any buffered live delta(N..M).
         applyDeferredRuntimeSnapshots(
           Math.max(
             terminalFenceSeq,
@@ -1266,6 +1268,12 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       finishBootstrapHistoryWait();
       clearStepLive(rt);
       applyStreamingDisconnectCleanup(rt);
+      // Reset per-stream delta tracking on disconnect: alignAndBackfillHistory
+      // may remove the disconnect-marked streaming tail on reconnect, and stale
+      // pre-disconnect streamEndOffsets must not reject the bootstrap delta_snapshot
+      // that restores chars 0..N.
+      rt.streamEndOffsets?.clear();
+      rt.streamSnapshotRevisions?.clear();
       // Keep command previews across a transport disconnect. They are runtime
       // state and the coalesced command snapshot will reconcile them after the
       // next connection; clearing them here loses the old block before that

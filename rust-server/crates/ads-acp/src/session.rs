@@ -439,6 +439,7 @@ impl Drop for ActiveTurnGuard<'_> {
             && let Some(bridge) = active_bridge
             && let Ok(mut guard) = bridge.lock()
         {
+            guard.seal_active_assistant_phase(now_unix_millis());
             guard.finalize_unfinished_subagents(
                 "cancelled",
                 "Subagent cancelled because parent turn was interrupted.",
@@ -1272,6 +1273,7 @@ impl AcpSession {
                     ("failed", format!("Parent ACP turn ended before subagent completed: {error}"))
                 };
                 if let Ok(mut guard) = bridge.lock() {
+                    guard.seal_active_assistant_phase(now_unix_millis());
                     guard.finalize_unfinished_subagents(status, &reason);
                 }
                 return Err(error);
@@ -1281,6 +1283,7 @@ impl AcpSession {
             Ok(response) => response,
             Err(error) => {
                 if let Ok(mut guard) = bridge.lock() {
+                    guard.seal_active_assistant_phase(now_unix_millis());
                     guard.finalize_unfinished_subagents(
                         "failed",
                         &format!("Parent ACP turn returned invalid response: {error}"),
@@ -1299,6 +1302,7 @@ impl AcpSession {
                 response.stop_reason,
                 crate::protocol::StopReason::Cancelled
             ) {
+                guard.seal_active_assistant_phase(now_unix_millis());
                 ("cancelled", "Subagent cancelled.")
             } else {
                 (
