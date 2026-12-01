@@ -32,9 +32,26 @@ export type SubagentSocketFactory = (options: {
   resume?: { afterSeq: number; laneGeneration: number };
 }) => SubagentSocketLike;
 
+export interface SubagentStreamCursor {
+  endOffsets: Map<string, number>;
+  snapshotRevisions: Map<string, number>;
+}
+
+export function createSubagentStreamCursor(): SubagentStreamCursor {
+  return {
+    endOffsets: new Map<string, number>(),
+    snapshotRevisions: new Map<string, number>(),
+  };
+}
+
 function finiteTs(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
   return undefined;
+}
+
+function finiteOffset(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.floor(value);
+  return null;
 }
 
 function normalizeStatus(raw: unknown): SubagentCardData["status"] {
@@ -54,7 +71,7 @@ function normalizeTranscriptMode(raw: unknown): SubagentTranscriptMode | undefin
 function normalizeCommandStatus(raw: unknown): ChatCommandMeta["status"] {
   const s = String(raw ?? "").trim().toLowerCase();
   if (s === "running" || s === "in_progress") return "running";
-  if (s === "failed" || s === "error") return "failed";
+  if (s === "failed" || s === "error" || s === "cancelled" || s === "canceled") return "failed";
   return "completed";
 }
 
@@ -272,6 +289,7 @@ function sealStreamingItems(items: ChatItem[], kinds: ReadonlyArray<ChatItem["ki
 export function applySubagentChildFrame(
   current: readonly ChatItem[],
   frame: Record<string, unknown>,
+  cursor?: SubagentStreamCursor,
 ): ChatItem[] {
   const type = String(frame.type ?? "").trim();
   if (!type) return current.slice();
@@ -382,8 +400,21 @@ export function applySubagentChildFrame(
 
   if (type === "delta") {
     sealStreamingItems(next, ["thought"]);
-    const delta = typeof frame.delta === "string" ? frame.delta : "";
-    if (!delta) return next;
+    const rawDelta = typeof frame.delta === "string" ? frame.delta : "";
+    if (!rawDelta) return next;
+    let delta = rawDelta;
+    const streamId = String(frame.streamId ?? frame.stream_id ?? "").trim();
+    const startOffset = finiteOffset(frame.startOffset ?? frame.start_offset);
+    const endOffset = finiteOffset(frame.endOffset ?? frame.end_offset);
+    if (cursor && streamId && startOffset !== null && endOffset !== null) {
+      const currentEnd = cursor.endOffsets.get(streamId) ?? 0;
+      if (endOffset <= currentEnd) return next;
+      if (startOffset < currentEnd) {
+        delta = rawDelta.slice(Math.min(rawDelta.length, currentEnd - startOffset));
+      }
+      cursor.endOffsets.set(streamId, endOffset);
+      if (!delta) return next;
+    }
     const assistantItemId = String(frame.assistantItemId ?? "").trim();
     const targetId = assistantItemId ? `sub-ai-${assistantItemId}` : "";
     if (targetId) {
@@ -427,6 +458,21 @@ export function applySubagentChildFrame(
         ? frame.delta
         : "";
     if (!text) return next;
+    const streamId = String(frame.streamId ?? frame.stream_id ?? "").trim();
+    const revisionRaw = Number(frame.revision);
+    const revision = Number.isFinite(revisionRaw) && revisionRaw > 0 ? Math.floor(revisionRaw) : 0;
+    const endOffset = finiteOffset(frame.endOffset ?? frame.end_offset);
+    if (cursor && streamId) {
+      const previousRevision = cursor.snapshotRevisions.get(streamId) ?? 0;
+      const previousEnd = cursor.endOffsets.get(streamId) ?? 0;
+      if (revision > 0 && revision < previousRevision) return next;
+      if (endOffset !== null && endOffset <= previousEnd) {
+        if (revision > 0) cursor.snapshotRevisions.set(streamId, Math.max(previousRevision, revision));
+        return next;
+      }
+      if (revision > 0) cursor.snapshotRevisions.set(streamId, Math.max(previousRevision, revision));
+      if (endOffset !== null) cursor.endOffsets.set(streamId, Math.max(previousEnd, endOffset));
+    }
     const assistantItemId = String(frame.assistantItemId ?? "").trim();
     const targetId = assistantItemId ? `sub-ai-${assistantItemId}` : "";
     const existingIdx = targetId
@@ -527,7 +573,10 @@ export function applySubagentChildFrame(
   return next;
 }
 
-export function hydrateSubagentMessages(detail: SubagentDetailResponse): ChatItem[] {
+export function hydrateSubagentMessages(
+  detail: SubagentDetailResponse,
+  cursor?: SubagentStreamCursor,
+): ChatItem[] {
   let messages: ChatItem[] = [];
 
   if (detail.history.length > 0) {
@@ -538,29 +587,61 @@ export function hydrateSubagentMessages(detail: SubagentDetailResponse): ChatIte
           .filter((item) => item.kind === "command" && item.commandMeta?.id)
           .map((item) => item.commandMeta!.id!),
       );
+      let pendingThoughts: Record<string, unknown>[] = [];
       for (const event of detail.events) {
         const type = String(event.type ?? "").trim();
         if (type === "command") {
+          pendingThoughts = [];
           const cmd = (event.command ?? event) as Record<string, unknown>;
           const cmdId = String(cmd.id ?? cmd.identity ?? "").trim();
           const cmdStatus = normalizeCommandStatus(cmd.status);
           if (cmdId && !knownCommandIds.has(cmdId) && cmdStatus === "running") {
-            messages = applySubagentChildFrame(messages, event);
+            messages = applySubagentChildFrame(messages, event, cursor);
+          }
+        } else if (type === "thought") {
+          if (event.done) {
+            pendingThoughts = [];
+          } else {
+            pendingThoughts.push(event);
+          }
+        } else if (
+          type === "assistant_item" ||
+          type === "phase_complete" ||
+          type === "result" ||
+          type === "error"
+        ) {
+          pendingThoughts = [];
+        }
+      }
+      if (pendingThoughts.length > 0) {
+        let preview = applySubagentChildFrame([], pendingThoughts[0]!, cursor);
+        for (let idx = 1; idx < pendingThoughts.length; idx += 1) {
+          preview = applySubagentChildFrame(preview, pendingThoughts[idx]!, cursor);
+        }
+        const pendingText = preview[0]?.content.trim() ?? "";
+        const lastPersistedThought = [...messages].reverse().find((item) => item.kind === "thought");
+        if (pendingText && lastPersistedThought?.content.trim() !== pendingText) {
+          for (const thoughtEvent of pendingThoughts) {
+            messages = applySubagentChildFrame(messages, thoughtEvent, cursor);
           }
         }
       }
     }
   } else if (detail.events.length > 0) {
     for (const event of detail.events) {
-      messages = applySubagentChildFrame(messages, event);
+      messages = applySubagentChildFrame(messages, event, cursor);
     }
   }
 
   if (detail.inFlight && detail.deltaSnapshot) {
-    messages = applySubagentChildFrame(messages, {
-      type: "delta_snapshot",
-      ...detail.deltaSnapshot,
-    });
+    messages = applySubagentChildFrame(
+      messages,
+      {
+        ...detail.deltaSnapshot,
+        type: "delta_snapshot",
+      },
+      cursor,
+    );
   }
 
   if (messages.length === 0) {
@@ -651,8 +732,24 @@ export function useSubagentThread(options?: {
   let activeSocket: SubagentSocketLike | null = null;
   let fetchAbort: AbortController | null = null;
   let openGeneration = 0;
+  let streamCursor = createSubagentStreamCursor();
+  let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempts = 0;
+
+  function clearTimers(): void {
+    if (reconcileTimer !== null) {
+      clearTimeout(reconcileTimer);
+      reconcileTimer = null;
+    }
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
 
   function teardownSocket(): void {
+    clearTimers();
     if (activeSocket) {
       try {
         activeSocket.onOpen = undefined;
@@ -675,6 +772,8 @@ export function useSubagentThread(options?: {
       fetchAbort = null;
     }
     teardownSocket();
+    streamCursor = createSubagentStreamCursor();
+    reconnectAttempts = 0;
     activeSubagent.value = null;
     activeSessionId.value = "";
     messages.value = [];
@@ -682,6 +781,51 @@ export function useSubagentThread(options?: {
     loadError.value = null;
     busy.value = false;
     latestSeq.value = 0;
+  }
+
+  function scheduleIdleReconciliation(sessionId: string, childSessionId: string, generation: number): void {
+    if (reconcileTimer !== null) {
+      clearTimeout(reconcileTimer);
+    }
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = null;
+      if (generation !== openGeneration) return;
+      const current = activeSubagent.value;
+      if (!current || current.status !== "running") return;
+      const controller = new AbortController();
+      fetchAbort = controller;
+      void loadDetail(sessionId, childSessionId, { signal: controller.signal })
+        .then((detail) => {
+          if (generation !== openGeneration) return;
+          const nextCard = mergeSessionIntoCard(activeSubagent.value ?? current, detail.session);
+          latestSeq.value = Math.max(latestSeq.value, detail.latestSeq);
+          const serverRunning = detail.inFlight || normalizeStatus(detail.session.status) === "running";
+          if (!detail.inFlight && normalizeStatus(detail.session.status) === "running") {
+            // Stale running row with no live backend worker: settle cleanly and stop holding WS.
+            const completedAt = detail.session.updatedAt || Date.now();
+            const startedAt = nextCard.startedAt;
+            activeSubagent.value = {
+              ...nextCard,
+              status: "failed",
+              completedAt,
+              ...(startedAt && completedAt >= startedAt ? { elapsedMs: completedAt - startedAt } : {}),
+            };
+            busy.value = false;
+            teardownSocket();
+            return;
+          }
+          activeSubagent.value = nextCard;
+          if (!serverRunning) {
+            streamCursor = createSubagentStreamCursor();
+            messages.value = hydrateSubagentMessages(detail, streamCursor);
+            busy.value = false;
+            teardownSocket();
+          }
+        })
+        .catch(() => {
+          // Keep current state if reconciliation fetch is aborted or fails transiently.
+        });
+    }, 50);
   }
 
   function connectChildSocket(sessionId: string, childSessionId: string, resumeAfterSeq: number, generation: number): void {
@@ -695,11 +839,30 @@ export function useSubagentThread(options?: {
 
     socket.onOpen = () => {
       if (generation !== openGeneration) return;
+      reconnectAttempts = 0;
       connected.value = true;
     };
-    socket.onClose = () => {
+    socket.onClose = (ev?: CloseEvent) => {
       if (generation !== openGeneration) return;
       connected.value = false;
+      activeSocket = null;
+      const code = Number(ev?.code ?? 0);
+      if (code === 4404 || code === 4410) {
+        busy.value = false;
+        clearTimers();
+        return;
+      }
+      const stillRunning = busy.value || activeSubagent.value?.status === "running";
+      if (stillRunning && reconnectAttempts < 5) {
+        const delayMs = Math.min(8000, 1000 * 2 ** reconnectAttempts);
+        reconnectAttempts += 1;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (generation !== openGeneration) return;
+          if (!(busy.value || activeSubagent.value?.status === "running")) return;
+          connectChildSocket(sessionId, childSessionId, latestSeq.value, generation);
+        }, delayMs);
+      }
     };
     socket.onError = () => {
       if (generation !== openGeneration) return;
@@ -723,7 +886,11 @@ export function useSubagentThread(options?: {
         if (Number.isSafeInteger(welcomeSeq) && welcomeSeq > latestSeq.value) {
           latestSeq.value = welcomeSeq;
         }
-        busy.value = Boolean(msg.inFlight);
+        const welcomeInFlight = Boolean(msg.inFlight);
+        busy.value = welcomeInFlight;
+        if (!welcomeInFlight && activeSubagent.value?.status === "running") {
+          scheduleIdleReconciliation(sessionId, childSessionId, generation);
+        }
         return;
       }
 
@@ -735,7 +902,7 @@ export function useSubagentThread(options?: {
         return;
       }
 
-      messages.value = applySubagentChildFrame(messages.value, msg);
+      messages.value = applySubagentChildFrame(messages.value, msg, streamCursor);
 
       if (type === "result") {
         busy.value = false;
@@ -756,13 +923,19 @@ export function useSubagentThread(options?: {
       if (type === "error") {
         const errorInfo = msg.errorInfo as Record<string, unknown> | undefined;
         const retryable = Boolean(errorInfo?.retryable);
-        if (!retryable) {
+        const aborted = Boolean(msg.aborted);
+        const outcome = String(msg.outcome ?? "").trim().toLowerCase();
+        const isTerminal = !retryable || aborted || outcome === "failed" || outcome === "stopped";
+        if (isTerminal) {
           busy.value = false;
           if (activeSubagent.value && activeSubagent.value.status === "running") {
+            const completedAt = finiteTs(msg.ts) ?? Date.now();
+            const startedAt = activeSubagent.value.startedAt;
             activeSubagent.value = {
               ...activeSubagent.value,
-              status: "failed",
-              completedAt: finiteTs(msg.ts) ?? Date.now(),
+              status: aborted || outcome === "stopped" ? "cancelled" : "failed",
+              completedAt,
+              ...(startedAt && completedAt >= startedAt ? { elapsedMs: completedAt - startedAt } : {}),
             };
           }
           teardownSocket();
@@ -785,6 +958,8 @@ export function useSubagentThread(options?: {
       fetchAbort = null;
     }
     teardownSocket();
+    streamCursor = createSubagentStreamCursor();
+    reconnectAttempts = 0;
 
     activeSessionId.value = trimmedSessionId;
     activeSubagent.value = { ...card };
@@ -807,7 +982,7 @@ export function useSubagentThread(options?: {
       latestSeq.value = detail.latestSeq;
       const isRunning = detail.inFlight || normalizeStatus(detail.session.status) === "running";
       busy.value = isRunning;
-      messages.value = hydrateSubagentMessages(detail);
+      messages.value = hydrateSubagentMessages(detail, streamCursor);
       loading.value = false;
 
       if (isRunning) {
@@ -835,20 +1010,48 @@ export function useSubagentThread(options?: {
       (item) => item.kind === "subagent" && item.subagent?.childSessionId === childSessionId,
     )?.subagent;
     if (!match) return;
-    const nextRevision = match.revision ?? 0;
+
     const currentRevision = current.revision ?? 0;
-    if (nextRevision < currentRevision) return;
+    const hasMatchRevision = typeof match.revision === "number" && Number.isFinite(match.revision);
+    const nextRevision = hasMatchRevision ? match.revision! : 0;
     const wasRunning = current.status === "running";
-    activeSubagent.value = {
+    const matchTerminal = match.status !== "running";
+
+    // History-bootstrapped parent cards omit `revision`; allow terminal history cards to supersede
+    // a running state, but ignore stale numbered revisions or terminal -> running regressions.
+    if (hasMatchRevision && nextRevision < currentRevision) return;
+    if (!hasMatchRevision && (!wasRunning || !matchTerminal)) return;
+    if (!wasRunning && !matchTerminal && nextRevision <= currentRevision) return;
+
+    const merged: SubagentCardData = {
       ...current,
       ...match,
       transcriptMode: match.transcriptMode ?? current.transcriptMode,
       readOnly: match.readOnly ?? current.readOnly,
+      revision: Math.max(currentRevision, nextRevision) || undefined,
     };
-    if (wasRunning && match.status !== "running") {
+
+    const changed =
+      merged.status !== current.status ||
+      merged.title !== current.title ||
+      merged.role !== current.role ||
+      merged.summary !== current.summary ||
+      merged.output !== current.output ||
+      merged.transcriptMode !== current.transcriptMode ||
+      merged.readOnly !== current.readOnly ||
+      merged.completedAt !== current.completedAt ||
+      merged.elapsedMs !== current.elapsedMs ||
+      merged.revision !== current.revision ||
+      (merged.steps?.length ?? 0) !== (current.steps?.length ?? 0);
+    if (!changed) return;
+
+    activeSubagent.value = merged;
+    if (wasRunning && matchTerminal) {
       busy.value = false;
+      const wasConnected = connected.value;
+      teardownSocket();
       // Refresh once when transitioning to terminal if socket wasn't connected (e.g. upstream_snapshot).
-      if (!connected.value && activeSessionId.value) {
+      if (!wasConnected && activeSessionId.value) {
         void openSubagent(activeSessionId.value, activeSubagent.value);
       }
     }

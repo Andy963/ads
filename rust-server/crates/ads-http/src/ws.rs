@@ -14,8 +14,9 @@ use ads_state::{
     PromptQueueEntry, PromptQueueLane, PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS,
     ReconcilePromptIdentitiesInput, SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, StateDb, StateError,
     SyncEventStore, UpdateWebProject, UpsertSubagentSession, WEB_SUBAGENT_NAMESPACE,
-    bump_lane_generation, delete_subagent_sessions_for_parent, get_lane_generation,
-    get_subagent_session, get_web_project, history_client_message_id, initialize_model_services,
+    bump_lane_generation, delete_subagent_sessions_for_parent,
+    finalize_running_subagent_sessions_for_parent_turn, get_lane_generation, get_subagent_session,
+    get_web_project, history_client_message_id, initialize_model_services,
     is_subagent_chat_session_id, lane_history_keys, logical_history_key,
     resolve_conversation_model, subagent_chat_session_id, update_web_project,
     upsert_subagent_session,
@@ -223,6 +224,15 @@ impl ClearHistoryScope {
     }
 }
 
+pub(crate) fn subagent_history_store() -> HistoryStore {
+    let config = HistoryConfig::from_env();
+    HistoryStore::new(
+        SUBAGENT_NAMESPACE,
+        config.max_entries_per_session,
+        config.max_text_length,
+    )
+}
+
 #[derive(Debug, Clone)]
 enum ControlEvent {
     Reset(ResetEvent),
@@ -235,6 +245,10 @@ enum ControlEvent {
         chat_session_id: String,
         generation: i64,
         frame: Value,
+    },
+    Close {
+        code: u16,
+        reason: String,
     },
 }
 
@@ -543,22 +557,103 @@ impl WebSocketHub {
             .contains(child_history_key.trim())
     }
 
+    pub(crate) fn release_subagent_coalescers(&self, child_history_key: &str) {
+        let key = child_history_key.trim();
+        if key.is_empty() {
+            return;
+        }
+        let coalescer_key = format!("{SUBAGENT_NAMESPACE}::{key}");
+        self.delta_coalescers
+            .lock()
+            .expect("delta coalescer registry lock")
+            .remove(&coalescer_key);
+        self.command_coalescers
+            .lock()
+            .expect("command coalescer registry lock")
+            .remove(&coalescer_key);
+    }
+
+    pub(crate) fn retire_subagent_lanes(&self, child_history_keys: &[String]) {
+        if child_history_keys.is_empty() {
+            return;
+        }
+        let key_set: HashSet<&str> = child_history_keys
+            .iter()
+            .map(|key| key.trim())
+            .filter(|key| !key.is_empty())
+            .collect();
+        if key_set.is_empty() {
+            return;
+        }
+        {
+            let mut active = self
+                .active_subagents
+                .lock()
+                .expect("active subagent registry lock");
+            for key in &key_set {
+                active.remove(*key);
+            }
+        }
+        {
+            let mut deltas = self
+                .delta_coalescers
+                .lock()
+                .expect("delta coalescer registry lock");
+            let mut commands = self
+                .command_coalescers
+                .lock()
+                .expect("command coalescer registry lock");
+            for key in &key_set {
+                let coalescer_key = format!("{SUBAGENT_NAMESPACE}::{key}");
+                deltas.remove(&coalescer_key);
+                commands.remove(&coalescer_key);
+            }
+        }
+        let targets = {
+            let connections = self
+                .connections
+                .lock()
+                .expect("websocket connection registry lock");
+            connections
+                .values()
+                .filter(|connection| {
+                    is_subagent_chat_session_id(&connection.chat_session_id)
+                        && key_set.contains(connection.logical_history_key.as_str())
+                })
+                .map(|connection| {
+                    (
+                        OutboundTarget {
+                            lane_index: connection.lane_index,
+                            sender: connection.sender.clone(),
+                            overflow_notify: connection.overflow_notify.clone(),
+                        },
+                        ControlEvent::Close {
+                            code: 4410,
+                            reason: "subagent session cleared".to_string(),
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        if !targets.is_empty() {
+            self.dispatch_targets(targets);
+        }
+    }
+
     pub(crate) fn delta_snapshot_for(
         &self,
         db: &StateDb,
         namespace: &str,
         lane_key: &str,
     ) -> Option<Value> {
-        self.delta_coalescer(namespace, lane_key).snapshot(db)
-    }
-
-    pub(crate) fn command_snapshot_for(
-        &self,
-        db: &StateDb,
-        namespace: &str,
-        lane_key: &str,
-    ) -> Option<Value> {
-        self.command_coalescer(namespace, lane_key).snapshot(db)
+        let key = format!("{namespace}::{lane_key}");
+        let existing = self
+            .delta_coalescers
+            .lock()
+            .expect("delta coalescer registry lock")
+            .get(&key)
+            .cloned();
+        existing.and_then(|coalescer| coalescer.snapshot(db))
     }
 
     fn try_acquire(&self) -> Option<WebSocketClientGuard<'_>> {
@@ -1190,6 +1285,15 @@ async fn serve(
     };
 
     let protocols = parse_protocols(&headers);
+    let parsed_chat_sessions = parse_ws_chat_sessions(&protocols);
+    if parsed_chat_sessions.len() > 1
+        && parsed_chat_sessions
+            .iter()
+            .any(|chat_session_id| is_subagent_chat_session_id(chat_session_id))
+    {
+        close_raw_socket(&mut socket, 4400, "subagent sessions cannot be multiplexed").await;
+        return;
+    }
     let session_id = resolve_session_id(&protocols, &state.default_workspace_root);
     let multiplexed_sessions = multiplexed_chat_sessions(&protocols);
     let multiplexed = multiplexed_sessions.is_some();
@@ -1227,9 +1331,7 @@ async fn serve(
                 && get_subagent_session(&connection, &auth_for_db, &lane_for_db, &chat_for_db)?
                     .is_none()
             {
-                return Err(StateError::InvalidInput(
-                    "Subagent child session not found".to_string(),
-                ));
+                return Ok(None);
             }
             let generation = if namespace == SUBAGENT_NAMESPACE {
                 1
@@ -1284,16 +1386,20 @@ async fn serve(
             {
                 eprintln!("[ads-ws] failed to persist initial cwd: {error}");
             }
-            Ok::<(LaneBinding, PathBuf, Option<String>), StateError>((
+            Ok::<Option<(LaneBinding, PathBuf, Option<String>)>, StateError>(Some((
                 lane,
                 current_cwd,
                 project_workspace_root,
-            ))
+            )))
         })
         .await;
 
         let (lane, current_cwd, workspace_root) = match initial {
-            Ok(Ok(initial)) => initial,
+            Ok(Ok(Some(initial))) => initial,
+            Ok(Ok(None)) => {
+                close_raw_socket(&mut socket, 4404, "subagent session not found").await;
+                return;
+            }
             Ok(Err(error)) => {
                 eprintln!("[ads-ws] bootstrap binding failed: {error}");
                 close_raw_socket(&mut socket, 1011, "bootstrap failed").await;
@@ -1561,6 +1667,10 @@ async fn serve(
                             break;
                         }
                     }
+                    ControlEvent::Close { code, reason } => {
+                        close_raw_socket(&mut socket, code, &reason).await;
+                        break;
+                    }
                 }
             }
             Incoming::Control(None) => break,
@@ -1612,13 +1722,18 @@ fn load_bootstrap_for_lane(
     workspace_root: &Path,
     resume: Option<(i64, i64)>,
 ) -> Result<Bootstrap, StateError> {
-    initialize_model_services(connection)?;
-    let (effective_model, effective_model_reasoning_effort) = effective_model_for_lane(
-        connection,
-        registry,
-        &lane.namespace,
-        &lane.logical_history_key,
-    );
+    let is_subagent_lane = lane.namespace == SUBAGENT_NAMESPACE;
+    let (effective_model, effective_model_reasoning_effort) = if is_subagent_lane {
+        (None, None)
+    } else {
+        initialize_model_services(connection)?;
+        effective_model_for_lane(
+            connection,
+            registry,
+            &lane.namespace,
+            &lane.logical_history_key,
+        )
+    };
     let authoritative = false;
     let store = SyncEventStore::default();
     let history_store = HistoryStore::new(
@@ -1698,7 +1813,11 @@ fn load_bootstrap_for_lane(
         effective_model,
         effective_model_reasoning_effort,
         authoritative,
-        workspace: workspace_state(workspace_root),
+        workspace: if is_subagent_lane {
+            json!({ "cwd": workspace_root.to_string_lossy() })
+        } else {
+            workspace_state(workspace_root)
+        },
     })
 }
 
@@ -1762,10 +1881,25 @@ async fn send_bootstrap_frames(
     }
     if in_flight {
         if let Some(lane) = prompt_queue_lane {
-            let snapshot = state
-                .ws
-                .delta_coalescer(&lane.namespace, &lane.history_key)
-                .snapshot(state.auth.db());
+            let db = state.auth.db().clone();
+            let ws = Arc::clone(&state.ws);
+            let ns = lane.namespace.clone();
+            let hk = lane.history_key.clone();
+            let (snapshot, command_snapshot) = tokio::task::spawn_blocking(move || {
+                let delta = if is_subagent_lane {
+                    ws.delta_snapshot_for(&db, &ns, &hk)
+                } else {
+                    ws.delta_coalescer(&ns, &hk).snapshot(&db)
+                };
+                let command = if is_subagent_lane {
+                    None
+                } else {
+                    ws.command_coalescer(&ns, &hk).snapshot(&db)
+                };
+                (delta, command)
+            })
+            .await
+            .unwrap_or((None, None));
             if let Some(mut snapshot) = snapshot {
                 if let Some(record) = snapshot.as_object_mut() {
                     record.insert("bootstrap".to_string(), json!(true));
@@ -1774,10 +1908,6 @@ async fn send_bootstrap_frames(
                     return false;
                 }
             }
-            let command_snapshot = state
-                .ws
-                .command_coalescer(&lane.namespace, &lane.history_key)
-                .snapshot(state.auth.db());
             if let Some(mut snapshot) = command_snapshot {
                 if let Some(record) = snapshot.as_object_mut() {
                     record.insert("bootstrap".to_string(), json!(true));
@@ -2110,13 +2240,24 @@ pub(crate) fn emit_lane_turn_event_with(
         attach_delta_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
     } else if event_type == "command" || event_type == "phase_complete" || event_type == "subagent"
     {
-        ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
-            .finish_phase(db);
+        if !is_subagent_lane || ws.delta_snapshot_for(db, &turn.lane_namespace, &turn.history_key).is_some() {
+            ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
+                .finish_phase(db);
+        }
     } else if event_type == "result" || event_type == "error" {
-        ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
-            .finish(db);
-        ws.command_coalescer(&turn.lane_namespace, &turn.history_key)
-            .finish(db);
+        if is_subagent_lane {
+            if ws.delta_snapshot_for(db, &turn.lane_namespace, &turn.history_key).is_some() {
+                ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
+                    .finish(db);
+            }
+            ws.release_subagent_coalescers(&turn.history_key);
+        } else {
+            ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
+                .finish(db);
+            ws.command_coalescer(&turn.lane_namespace, &turn.history_key)
+                .finish(db);
+            finalize_parent_turn_running_subagents(db, ws, turn, &event_type, &framed);
+        }
     }
     if event_type == "command" && !is_subagent_lane {
         attach_command_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
@@ -2160,7 +2301,9 @@ pub(crate) fn emit_lane_turn_event_with(
                         run_id: None,
                     },
                 )
-            } else if event_type == "subagent" && explicit_event_id.is_some() {
+            } else if explicit_event_id.is_some()
+                && (event_type == "subagent" || (is_subagent_lane && event_type == "command"))
+            {
                 store.append_coalesced(
                     &mut connection,
                     AppendSyncEvent {
@@ -2213,6 +2356,143 @@ pub(crate) fn emit_lane_turn_event_with(
     );
 }
 
+fn resolve_turn_child_session_id(
+    turn: &LaneTurn,
+    raw_child_session_id: Option<&str>,
+    subagent_id: &str,
+) -> Option<String> {
+    let raw_valid = raw_child_session_id
+        .map(str::trim)
+        .filter(|value| is_subagent_chat_session_id(value));
+    let trimmed_subagent_id = subagent_id.trim();
+    if raw_valid.is_none() && trimmed_subagent_id.is_empty() {
+        return None;
+    }
+    let is_retry = turn.payload.get("replay_incomplete") == Some(&Value::Bool(true))
+        || turn.payload.get("retry_original") == Some(&Value::Bool(true));
+    if is_retry {
+        let attempt_tag = match &turn.key {
+            ads_runtime::LaneTurnKey::PromptQueue(id) => format!("q:{id}"),
+            ads_runtime::LaneTurnKey::AgentHandoff(id) => format!("h:{id}"),
+            ads_runtime::LaneTurnKey::Scheduler(id) => format!("s:{id}"),
+        };
+        let seed = if !trimmed_subagent_id.is_empty() {
+            trimmed_subagent_id
+        } else {
+            raw_valid.unwrap_or_default()
+        };
+        return Some(subagent_chat_session_id(
+            &format!("{}#retry:{attempt_tag}", turn.client_message_id.trim()),
+            seed,
+        ));
+    }
+    if let Some(valid) = raw_valid {
+        Some(valid.to_string())
+    } else {
+        Some(subagent_chat_session_id(
+            &turn.client_message_id,
+            trimmed_subagent_id,
+        ))
+    }
+}
+
+fn is_terminal_child_error(event: &Value) -> bool {
+    let aborted = event
+        .get("aborted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if aborted {
+        return true;
+    }
+    if let Some(outcome) = event.get("outcome").and_then(Value::as_str)
+        && matches!(outcome.trim(), "failed" | "stopped")
+    {
+        return true;
+    }
+    let retryable = event
+        .get("errorInfo")
+        .and_then(|info| info.get("retryable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    !retryable
+}
+
+fn finalize_parent_turn_running_subagents(
+    db: &ads_state::StateDb,
+    ws: &WebSocketHub,
+    parent_turn: &LaneTurn,
+    parent_event_type: &str,
+    parent_frame: &Value,
+) {
+    if parent_event_type == "error" && !is_terminal_child_error(parent_frame) {
+        return;
+    }
+    let is_cancelled = parent_frame
+        .get("aborted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || parent_frame
+            .get("outcome")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim() == "stopped");
+    let terminal_status = if is_cancelled { "cancelled" } else { "failed" };
+    let reason = if is_cancelled {
+        "Subagent cancelled because parent turn stopped."
+    } else if parent_event_type == "error" {
+        "Subagent stopped because parent turn failed."
+    } else {
+        "Subagent ended before reporting a terminal status."
+    };
+    let now = ads_contract::time::now_unix_millis();
+    let Ok(connection) = db.connect() else {
+        return;
+    };
+    let finalized = match finalize_running_subagent_sessions_for_parent_turn(
+        &connection,
+        &parent_turn.auth_user_id,
+        &parent_turn.session_id,
+        &parent_turn.logical_history_key,
+        &parent_turn.client_message_id,
+        terminal_status,
+        reason,
+        now,
+    ) {
+        Ok(records) => records,
+        Err(error) => {
+            eprintln!("[ads-ws] failed to finalize orphaned running subagents: {error}");
+            return;
+        }
+    };
+    for record in finalized {
+        ws.set_subagent_active(&record.child_history_key, false);
+        ws.release_subagent_coalescers(&record.child_history_key);
+        let child_error = json!({
+            "type": "error",
+            "clientMessageId": format!("subagent:{}", record.subagent_id),
+            "message": reason,
+            "aborted": is_cancelled,
+            "outcome": if is_cancelled { "stopped" } else { "failed" },
+            "startedAt": record.started_at,
+            "completedAt": record.completed_at.unwrap_or(now),
+            "elapsedMs": record.elapsed_ms.unwrap_or(0),
+            "ts": now,
+            "errorInfo": {
+                "code": if is_cancelled { "turn_cancelled" } else { "subagent_interrupted" },
+                "retryable": false,
+                "needsReset": false,
+            }
+        });
+        ws.broadcast_lane_frame(
+            &record.auth_user_id,
+            &record.session_id,
+            &record.child_session_id,
+            &record.child_history_key,
+            1,
+            &child_error,
+        );
+    }
+}
+
 fn emit_subagent_child_event(
     db: &ads_state::StateDb,
     ws: &WebSocketHub,
@@ -2229,16 +2509,13 @@ fn emit_subagent_child_event(
         .filter(|value| !value.is_empty())
         .unwrap_or("")
         .to_string();
-    let child_session_id = record
-        .get("childSessionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| subagent_chat_session_id(&parent_turn.client_message_id, &subagent_id));
-    if child_session_id.is_empty() {
+    let Some(child_session_id) = resolve_turn_child_session_id(
+        parent_turn,
+        record.get("childSessionId").and_then(Value::as_str),
+        &subagent_id,
+    ) else {
         return;
-    }
+    };
     let child_history_key = logical_history_key(
         &parent_turn.auth_user_id,
         &parent_turn.session_id,
@@ -2272,27 +2549,30 @@ fn emit_subagent_child_event(
             .filter(|value| !value.is_empty())
             .map(str::to_string);
         if !role.is_empty() && !text.trim().is_empty() {
-            if let Ok(connection) = db.connect() {
-                let store = HistoryStore::new(
-                    SUBAGENT_NAMESPACE,
-                    DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
-                    DEFAULT_HISTORY_MAX_TEXT_LENGTH,
-                );
-                let _ = store.add(
-                    &connection,
-                    &child_history_key,
-                    HistoryEntry {
-                        role,
-                        text,
-                        ts,
-                        kind,
-                    },
-                );
+            match db.connect() {
+                Ok(connection) => {
+                    let store = subagent_history_store();
+                    if let Err(error) = store.add(
+                        &connection,
+                        &child_history_key,
+                        HistoryEntry {
+                            role,
+                            text,
+                            ts,
+                            kind,
+                        },
+                    ) {
+                        eprintln!("[ads-ws] failed to persist subagent child history: {error}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[ads-ws] failed to open db for subagent child history: {error}");
+                }
             }
         }
     }
 
-    let Some(inner_event) = record.remove("event") else {
+    let Some(mut inner_event) = record.remove("event") else {
         return;
     };
     let inner_type = inner_event
@@ -2300,9 +2580,15 @@ fn emit_subagent_child_event(
         .and_then(|event| event.get("type"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     if inner_type.is_empty() || inner_type == "subagent_child_event" {
         return;
+    }
+    if inner_type == "result"
+        && let Some(obj) = inner_event.as_object_mut()
+    {
+        obj.insert("threadId".to_string(), json!(child_session_id));
     }
 
     if inner_type == "in_flight" {
@@ -2311,17 +2597,10 @@ fn emit_subagent_child_event(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         ws.set_subagent_active(&child_history_key, active);
-    } else if inner_type == "result" {
+    } else if inner_type == "result"
+        || (inner_type == "error" && is_terminal_child_error(&inner_event))
+    {
         ws.set_subagent_active(&child_history_key, false);
-    } else if inner_type == "error" {
-        let retryable = inner_event
-            .get("errorInfo")
-            .and_then(|info| info.get("retryable"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !retryable {
-            ws.set_subagent_active(&child_history_key, false);
-        }
     }
 
     let mut child_turn = parent_turn.clone();
@@ -2362,13 +2641,13 @@ fn enrich_and_persist_subagent_session(
     else {
         return;
     };
-    let child_session_id = subagent
-        .get("childSessionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| subagent_chat_session_id(&turn.client_message_id, &subagent_id));
+    let Some(child_session_id) = resolve_turn_child_session_id(
+        turn,
+        subagent.get("childSessionId").and_then(Value::as_str),
+        &subagent_id,
+    ) else {
+        return;
+    };
     subagent.insert("childSessionId".to_string(), json!(child_session_id));
 
     let transcript_mode = subagent
@@ -2438,7 +2717,6 @@ fn enrich_and_persist_subagent_session(
 
     let child_history_key =
         logical_history_key(&turn.auth_user_id, &turn.session_id, &child_session_id);
-    ws.set_subagent_active(&child_history_key, status == "running");
 
     if let Ok(connection) = db.connect() {
         match upsert_subagent_session(
@@ -2472,8 +2750,14 @@ fn enrich_and_persist_subagent_session(
             },
         ) {
             Ok(saved) => {
+                let is_running = saved.status == "running";
+                ws.set_subagent_active(&child_history_key, is_running);
+                if !is_running {
+                    ws.release_subagent_coalescers(&child_history_key);
+                }
                 subagent.insert("transcriptMode".to_string(), json!(saved.transcript_mode));
                 subagent.insert("readOnly".to_string(), json!(saved.read_only));
+                subagent.insert("status".to_string(), json!(saved.status));
             }
             Err(error) => {
                 eprintln!("[ads-ws] failed to persist subagent session metadata: {error}");
@@ -2929,6 +3213,12 @@ fn is_acopilot_chat_session(chat_session_id: &str) -> bool {
 
 fn multiplexed_chat_sessions(protocols: &[String]) -> Option<Vec<String>> {
     let sessions = parse_ws_chat_sessions(protocols);
+    if sessions
+        .iter()
+        .any(|chat_session_id| is_subagent_chat_session_id(chat_session_id))
+    {
+        return None;
+    }
     let acopilot = sessions
         .iter()
         .filter(|chat_session_id| is_acopilot_chat_session(chat_session_id))
@@ -3056,17 +3346,7 @@ async fn handle_text_frame(
     }
 
     if connection.lane.namespace == SUBAGENT_NAMESPACE
-        && matches!(
-            frame_type,
-            "prompt"
-                | "command"
-                | "interrupt"
-                | "clear_history"
-                | "switch_chat_session"
-                | "cancel_prompt"
-                | "prompt_reconcile"
-                | "retry_agent_message"
-        )
+        && !matches!(frame_type, "ping" | "pong")
     {
         return send_json(
             socket,
@@ -4115,11 +4395,24 @@ async fn clear_command_history(connection: &ConnectionContext<'_>) {
             config.max_entries_per_session,
             config.max_text_length,
         );
-        store.clear(&database, &lane.history_key)
+        store.clear(&database, &lane.history_key)?;
+        delete_subagent_sessions_for_parent(
+            &database,
+            &lane.auth_user_id,
+            &lane.session_id,
+            &lane.logical_history_key,
+        )
     })
     .await;
     match result {
-        Ok(Ok(_)) => {}
+        Ok(Ok(deleted_subagent_keys)) => {
+            if !deleted_subagent_keys.is_empty() {
+                connection
+                    .state
+                    .ws
+                    .retire_subagent_lanes(&deleted_subagent_keys);
+            }
+        }
         Ok(Err(error)) => eprintln!("[ads-ws] failed to clear command history: {error}"),
         Err(error) => eprintln!("[ads-ws] command history worker failed: {error}"),
     }
@@ -4464,6 +4757,21 @@ async fn switch_chat_and_reply(
     connection: &mut ConnectionContext<'_>,
     target_chat_session_id: &str,
 ) -> bool {
+    if is_subagent_chat_session_id(target_chat_session_id) {
+        return send_json(
+            socket,
+            json!({
+                "type": "error",
+                "message": "Cannot switch a primary conversation lane to a subagent child session",
+                "errorInfo": {
+                    "code": "invalid_chat_session",
+                    "retryable": false,
+                    "needsReset": false,
+                }
+            }),
+        )
+        .await;
+    }
     let state = connection.state;
     let shared_gate = state.ws.lane_reset_lock(&reset_gate_key(
         &connection.lane.auth_user_id,
@@ -4790,7 +5098,12 @@ async fn reset_shared_and_reply(
     })
     .await;
 
-    let (next_lane, lane_generations, bootstrap) = match reset {
+    let SharedResetResult {
+        next_lane,
+        lane_generations,
+        bootstrap,
+        deleted_subagent_keys,
+    } = match reset {
         Ok(Ok(reset)) => reset,
         Ok(Err(error)) => {
             eprintln!("[ads-ws] shared clear_history failed: {error}");
@@ -4809,6 +5122,9 @@ async fn reset_shared_and_reply(
             .await;
         }
     };
+    if !deleted_subagent_keys.is_empty() {
+        state.ws.retire_subagent_lanes(&deleted_subagent_keys);
+    }
 
     connection.lane = next_lane;
     state
@@ -4895,7 +5211,7 @@ async fn reset_lane_and_reply(
     })
     .await;
 
-    let (next_lane, bootstrap) = match reset {
+    let (next_lane, bootstrap, deleted_subagent_keys) = match reset {
         Ok(Ok(reset)) => reset,
         Ok(Err(error)) => {
             eprintln!("[ads-ws] clear_history failed: {error}");
@@ -4914,6 +5230,9 @@ async fn reset_lane_and_reply(
             .await;
         }
     };
+    if !deleted_subagent_keys.is_empty() {
+        state.ws.retire_subagent_lanes(&deleted_subagent_keys);
+    }
 
     connection.lane = next_lane;
     state
@@ -5028,6 +5347,13 @@ async fn apply_lane_reset(
     .await
 }
 
+struct SharedResetResult {
+    next_lane: LaneBinding,
+    lane_generations: HashMap<String, i64>,
+    bootstrap: Bootstrap,
+    deleted_subagent_keys: Vec<String>,
+}
+
 fn reset_shared_state(
     db: &StateDb,
     registry: Option<&crate::runtimes::RuntimeRegistry>,
@@ -5035,10 +5361,11 @@ fn reset_shared_state(
     chat_session_ids: &[String],
     history_config: HistoryConfig,
     workspace_root: &Path,
-) -> Result<(LaneBinding, HashMap<String, i64>, Bootstrap), StateError> {
+) -> Result<SharedResetResult, StateError> {
     let mut connection = db.connect()?;
     let now = ads_contract::time::now_unix_millis();
     let mut lane_generations = HashMap::new();
+    let mut deleted_subagent_keys = Vec::new();
     for chat_session_id in chat_session_ids {
         let logical_history_key = format!(
             "{}::{}::{}",
@@ -5057,12 +5384,13 @@ fn reset_shared_state(
         history_store.clear_logical_lane(&connection, &logical_history_key)?;
         let sync_keys = lane_history_keys(&logical_history_key, current_generation);
         SyncEventStore::default().clear_lanes(&mut connection, namespace, &sync_keys)?;
-        let _ = delete_subagent_sessions_for_parent(
+        let deleted = delete_subagent_sessions_for_parent(
             &connection,
             &source_lane.auth_user_id,
             &source_lane.session_id,
             &logical_history_key,
-        );
+        )?;
+        deleted_subagent_keys.extend(deleted);
         lane_generations.insert(chat_session_id.clone(), next_generation);
     }
 
@@ -5081,7 +5409,12 @@ fn reset_shared_state(
         workspace_root,
         None,
     )?;
-    Ok((next_lane, lane_generations, bootstrap))
+    Ok(SharedResetResult {
+        next_lane,
+        lane_generations,
+        bootstrap,
+        deleted_subagent_keys,
+    })
 }
 
 fn reset_lane_state(
@@ -5090,7 +5423,7 @@ fn reset_lane_state(
     lane: &LaneBinding,
     history_config: HistoryConfig,
     workspace_root: &Path,
-) -> Result<(LaneBinding, Bootstrap), StateError> {
+) -> Result<(LaneBinding, Bootstrap, Vec<String>), StateError> {
     let mut connection = db.connect()?;
     let now = ads_contract::time::now_unix_millis();
     let current_generation = get_lane_generation(
@@ -5114,12 +5447,12 @@ fn reset_lane_state(
     history_store.clear_logical_lane(&connection, &lane.logical_history_key)?;
     let sync_keys = lane_history_keys(&lane.logical_history_key, current_generation);
     SyncEventStore::default().clear_lanes(&mut connection, &lane.namespace, &sync_keys)?;
-    let _ = delete_subagent_sessions_for_parent(
+    let deleted_subagent_keys = delete_subagent_sessions_for_parent(
         &connection,
         &lane.auth_user_id,
         &lane.session_id,
         &lane.logical_history_key,
-    );
+    )?;
 
     let next_lane = LaneBinding::new(
         lane.auth_user_id.clone(),
@@ -5136,7 +5469,7 @@ fn reset_lane_state(
         workspace_root,
         None,
     )?;
-    Ok((next_lane, bootstrap))
+    Ok((next_lane, bootstrap, deleted_subagent_keys))
 }
 
 async fn wait_for_overflow(overflow_rx: &mut tokio::sync::watch::Receiver<bool>) {

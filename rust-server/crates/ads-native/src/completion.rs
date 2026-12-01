@@ -301,10 +301,7 @@ fn parse_chat_response(payload: &Value) -> NativeResult<NativeCompletion> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let reasoning = message
-        .get("reasoning_content")
-        .or_else(|| message.get("reasoning"))
-        .and_then(Value::as_str)
+    let reasoning = extract_reasoning_str(message)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
@@ -432,12 +429,7 @@ async fn parse_chat_stream(
                         "legacy function_call deltas are unsupported",
                     ));
                 }
-                if let Some(reasoning_delta) = delta
-                    .get("reasoning_content")
-                    .or_else(|| delta.get("reasoning"))
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                {
+                if let Some(reasoning_delta) = extract_reasoning_str(delta) {
                     reasoning_text.push_str(reasoning_delta);
                     if let Some(callback) = on_thought.as_ref() {
                         callback(&reasoning_text);
@@ -609,6 +601,17 @@ fn complete_tool_calls(
     Ok(result)
 }
 
+fn extract_reasoning_str(map: &serde_json::Map<String, Value>) -> Option<&str> {
+    map.get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            map.get("reasoning")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+        })
+}
+
 fn parse_tool_calls(value: Option<&Value>) -> NativeResult<Vec<NativeToolCall>> {
     let values = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -721,5 +724,35 @@ mod tests {
         assert_eq!(usage.input_tokens, Some(3));
         assert_eq!(usage.output_tokens, Some(4));
         assert_eq!(usage.total_tokens, Some(7));
+    }
+
+    #[test]
+    fn extract_reasoning_str_falls_back_when_reasoning_content_is_null_or_empty() {
+        let null_case = json!({
+            "reasoning_content": null,
+            "reasoning": "Thinking step 1"
+        });
+        assert_eq!(
+            extract_reasoning_str(null_case.as_object().unwrap()),
+            Some("Thinking step 1")
+        );
+
+        let empty_case = json!({
+            "reasoning_content": "",
+            "reasoning": "Thinking step 2"
+        });
+        assert_eq!(
+            extract_reasoning_str(empty_case.as_object().unwrap()),
+            Some("Thinking step 2")
+        );
+
+        let preferred_case = json!({
+            "reasoning_content": "Primary thought",
+            "reasoning": "Fallback thought"
+        });
+        assert_eq!(
+            extract_reasoning_str(preferred_case.as_object().unwrap()),
+            Some("Primary thought")
+        );
     }
 }

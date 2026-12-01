@@ -979,7 +979,8 @@ impl StreamItem {
 struct ResponseStream {
     items: BTreeMap<usize, StreamItem>,
     text: String,
-    reasoning: String,
+    reasoning_summary: String,
+    reasoning_raw: String,
     response_id: Option<String>,
     scope: String,
     on_delta: Option<NativeTextDelta>,
@@ -995,7 +996,8 @@ impl ResponseStream {
         Self {
             items: BTreeMap::new(),
             text: String::new(),
-            reasoning: String::new(),
+            reasoning_summary: String::new(),
+            reasoning_raw: String::new(),
             response_id: None,
             scope: scope.to_string(),
             on_delta,
@@ -1081,8 +1083,12 @@ impl ResponseStream {
                 }
                 let response_value = Value::Object(response.clone());
                 let mut completion = parse_terminal(&response_value, &self.scope)?;
-                if completion.reasoning.is_none() && !self.reasoning.trim().is_empty() {
-                    completion.reasoning = Some(self.reasoning.clone());
+                if completion.reasoning.is_none() {
+                    if !self.reasoning_summary.trim().is_empty() {
+                        completion.reasoning = Some(self.reasoning_summary.clone());
+                    } else if !self.reasoning_raw.trim().is_empty() {
+                        completion.reasoning = Some(self.reasoning_raw.clone());
+                    }
                 }
                 let output = parse_output(
                     response.get("output").unwrap_or(&Value::Null),
@@ -1185,17 +1191,32 @@ impl ResponseStream {
                     return self.consume_content(event, other, delta);
                 }
                 if is_reasoning_event(other) {
-                    if matches!(
-                        other,
-                        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta"
-                    ) && let Some(delta) = event
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
+                    if other == "response.reasoning_summary_part.added"
+                        && !self.reasoning_summary.is_empty()
+                        && !self.reasoning_summary.ends_with("\n\n")
                     {
-                        self.reasoning.push_str(delta);
+                        self.reasoning_summary.push_str("\n\n");
+                    } else if other == "response.reasoning_summary_text.delta"
+                        && let Some(delta) = event
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                    {
+                        self.reasoning_summary.push_str(delta);
                         if let Some(callback) = self.on_thought.as_ref() {
-                            callback(&self.reasoning);
+                            callback(&self.reasoning_summary);
+                        }
+                    } else if other == "response.reasoning_text.delta"
+                        && let Some(delta) = event
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                    {
+                        self.reasoning_raw.push_str(delta);
+                        if self.reasoning_summary.is_empty()
+                            && let Some(callback) = self.on_thought.as_ref()
+                        {
+                            callback(&self.reasoning_raw);
                         }
                     }
                     return Ok(None);
@@ -1807,5 +1828,35 @@ mod tests {
         }));
         assert!(rate_err.is_transient());
         assert!(crate::is_retryable_model_error(&rate_err));
+    }
+
+    #[test]
+    fn response_stream_separates_reasoning_summary_parts_and_prefers_summary_over_raw() {
+        let snapshots = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&snapshots);
+        let on_thought: NativeTextDelta = Arc::new(move |text: &str| {
+            recorded.lock().unwrap().push(text.to_string());
+        });
+        let mut stream = ResponseStream::new("scope", None, Some(on_thought));
+        stream
+            .consume(&json!({ "type": "response.reasoning_summary_part.added" }))
+            .unwrap();
+        stream
+            .consume(&json!({ "type": "response.reasoning_summary_text.delta", "delta": "Part A" }))
+            .unwrap();
+        stream
+            .consume(&json!({ "type": "response.reasoning_text.delta", "delta": "Raw CoT noise" }))
+            .unwrap();
+        stream
+            .consume(&json!({ "type": "response.reasoning_summary_part.added" }))
+            .unwrap();
+        stream
+            .consume(&json!({ "type": "response.reasoning_summary_text.delta", "delta": "Part B" }))
+            .unwrap();
+
+        let recorded = snapshots.lock().unwrap();
+        assert_eq!(recorded.as_slice(), &["Part A", "Part A\n\nPart B"]);
+        assert_eq!(stream.reasoning_summary, "Part A\n\nPart B");
+        assert_eq!(stream.reasoning_raw, "Raw CoT noise");
     }
 }

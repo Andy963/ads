@@ -323,25 +323,45 @@ pub fn delete_web_project(
     user_id: &str,
     project_id: &str,
 ) -> StateResult<bool> {
+    let (deleted, _) = delete_web_project_with_subagents(connection, user_id, project_id)?;
+    Ok(deleted)
+}
+
+pub fn delete_web_project_with_subagents(
+    connection: &Connection,
+    user_id: &str,
+    project_id: &str,
+) -> StateResult<(bool, Vec<String>)> {
     let user_id = user_id.trim();
     let project_id = project_id.trim();
     if user_id.is_empty() || project_id.is_empty() {
-        return Ok(false);
+        return Ok((false, Vec::new()));
     }
 
-    let _ = connection.execute(
-        "DELETE FROM action_jobs WHERE project_id = ?1",
-        params![project_id],
-    );
-    let _ = connection.execute(
-        "DELETE FROM review_queue_leases WHERE project_id = ?1",
-        params![project_id],
-    );
-    let changed = connection.execute(
+    let transaction = crate::write_transaction(connection)?;
+    let changed = transaction.execute(
         "DELETE FROM web_projects WHERE user_id = ?1 AND project_id = ?2",
         params![user_id, project_id],
     )?;
-    Ok(changed == 1)
+    let deleted_subagent_keys = if changed == 1 {
+        let _ = transaction.execute(
+            "DELETE FROM action_jobs WHERE project_id = ?1",
+            params![project_id],
+        );
+        let _ = transaction.execute(
+            "DELETE FROM review_queue_leases WHERE project_id = ?1",
+            params![project_id],
+        );
+        crate::subagent_session_store::delete_subagent_sessions_for_project_in_tx(
+            &transaction,
+            user_id,
+            project_id,
+        )?
+    } else {
+        Vec::new()
+    };
+    transaction.commit()?;
+    Ok((changed == 1, deleted_subagent_keys))
 }
 
 pub fn reorder_web_projects(

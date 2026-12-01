@@ -68,6 +68,13 @@ function toComparable(items: ChatItem[]): ComparableChat[] {
 }
 
 function stableTranscriptIdentity(item: ChatItem): string {
+  if (item.kind === "subagent") {
+    const childId = String(item.subagent?.childSessionId ?? "").trim();
+    const subagentId = String(item.subagent?.id ?? "").trim();
+    const rawId = String(item.id ?? "").trim();
+    const key = childId || subagentId || rawId;
+    if (key) return `subagent:${key}`;
+  }
   if (item.role === "system" && item.kind === "text") {
     const id = String(item.id ?? "").trim();
     const actionStepMarker = ":action-step:";
@@ -100,7 +107,9 @@ function comparableKey(chat: ComparableChat): string {
 function comparableMatches(left: ComparableChat, right: ComparableChat): boolean {
   if (left.role !== right.role || left.kind !== right.kind) return false;
   const isStrictIdentity = (identity: string): boolean =>
-    identity.startsWith("action-step:") || identity.startsWith("pr-delivery:");
+    identity.startsWith("action-step:") ||
+    identity.startsWith("pr-delivery:") ||
+    identity.startsWith("subagent:");
   if (isStrictIdentity(left.identity) || isStrictIdentity(right.identity)) {
     return Boolean(left.identity && right.identity && left.identity === right.identity);
   }
@@ -162,6 +171,37 @@ function mergeTurnTimingFromServer(
 function hydrateOverlappingMessageMetadata(local: ChatItem[], localIdx: number, serverItem: ChatItem): ChatItem[] {
   const localItem = local[localIdx];
   if (!localItem) return local;
+  if (localItem.kind === "subagent" && serverItem.kind === "subagent" && serverItem.subagent) {
+    const localSub = localItem.subagent;
+    const serverSub = serverItem.subagent;
+    const localRunning = !localSub || localSub.status === "running";
+    const serverTerminal = serverSub.status !== "running";
+    const serverRev = serverSub.revision ?? 0;
+    const localRev = localSub?.revision ?? 0;
+    const shouldTakeServer =
+      (localRunning && serverTerminal) ||
+      (serverTerminal && serverRev >= localRev) ||
+      (!localRunning && !serverTerminal ? false : serverRev > localRev);
+    if (shouldTakeServer) {
+      const next = local.slice();
+      next[localIdx] = {
+        ...localItem,
+        content: serverItem.content || localItem.content,
+        streaming: false,
+        ts: serverItem.ts ?? localItem.ts,
+        subagent: {
+          ...(localSub ?? serverSub),
+          ...serverSub,
+          childSessionId: serverSub.childSessionId ?? localSub?.childSessionId,
+          transcriptMode: serverSub.transcriptMode ?? localSub?.transcriptMode,
+          readOnly: serverSub.readOnly ?? localSub?.readOnly,
+          revision: Math.max(localRev, serverRev) || undefined,
+        },
+      };
+      return next;
+    }
+    return local;
+  }
   if (shouldHydrateExecuteMetadata(localItem, serverItem)) {
     const next = local.slice();
     next[localIdx] = {

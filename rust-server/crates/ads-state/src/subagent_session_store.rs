@@ -9,14 +9,14 @@ pub const SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT: &str = "upstream_snapshot";
 
 const SUBAGENT_SESSIONS_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS subagent_sessions (
-  child_session_id TEXT PRIMARY KEY,
+  child_session_id TEXT NOT NULL,
   subagent_id TEXT NOT NULL,
   auth_user_id TEXT NOT NULL,
   session_id TEXT NOT NULL,
   parent_namespace TEXT NOT NULL,
   parent_chat_session_id TEXT NOT NULL,
   parent_logical_history_key TEXT NOT NULL,
-  parent_lane_generation INTEGER NOT NULL DEFAULT 1,
+  parent_lane_generation INTEGER NOT NULL DEFAULT 1 CHECK(parent_lane_generation >= 1),
   parent_client_message_id TEXT NOT NULL DEFAULT '',
   child_history_key TEXT NOT NULL,
   role TEXT NOT NULL,
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS subagent_sessions (
   prompt TEXT NOT NULL DEFAULT '',
   runtime_id TEXT,
   model_id TEXT,
-  read_only INTEGER NOT NULL DEFAULT 0,
+  read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0, 1)),
   transcript_mode TEXT NOT NULL DEFAULT 'full_stream'
     CHECK(transcript_mode IN ('full_stream', 'acp_bridged', 'upstream_snapshot')),
   status TEXT NOT NULL DEFAULT 'running',
@@ -33,15 +33,16 @@ CREATE TABLE IF NOT EXISTS subagent_sessions (
   started_at INTEGER NOT NULL,
   completed_at INTEGER,
   elapsed_ms INTEGER,
-  revision INTEGER NOT NULL DEFAULT 1,
-  updated_at INTEGER NOT NULL
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (auth_user_id, session_id, child_session_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_subagent_sessions_parent
   ON subagent_sessions(auth_user_id, session_id, parent_logical_history_key, started_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_subagent_sessions_user_child
-  ON subagent_sessions(auth_user_id, session_id, child_session_id);
+CREATE INDEX IF NOT EXISTS idx_subagent_sessions_status
+  ON subagent_sessions(status, updated_at);
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +132,10 @@ fn transcript_mode_rank(mode: &str) -> u8 {
     }
 }
 
+fn is_terminal_subagent_status(status: &str) -> bool {
+    !status.trim().eq_ignore_ascii_case("running")
+}
+
 pub fn upsert_subagent_session(
     connection: &Connection,
     input: &UpsertSubagentSession<'_>,
@@ -139,22 +144,22 @@ pub fn upsert_subagent_session(
     let subagent_id = input.subagent_id.trim();
     let auth_user_id = input.auth_user_id.trim();
     let session_id = input.session_id.trim();
+    let parent_logical_history_key = input.parent_logical_history_key.trim();
     let child_history_key = input.child_history_key.trim();
     if child_session_id.is_empty()
         || subagent_id.is_empty()
         || auth_user_id.is_empty()
         || session_id.is_empty()
+        || parent_logical_history_key.is_empty()
         || child_history_key.is_empty()
     {
         return Err(StateError::InvalidInput(
-            "Subagent session requires non-empty childSessionId, subagentId, authUserId, sessionId, and childHistoryKey"
+            "Subagent session requires non-empty childSessionId, subagentId, authUserId, sessionId, parentLogicalHistoryKey, and childHistoryKey"
                 .to_string(),
         ));
     }
 
-    let role = normalize_or_default(input.role, "subagent");
-    let title = normalize_or_default(input.title, "Subagent task");
-    let status = normalize_or_default(input.status, "running");
+    let incoming_status = normalize_or_default(input.status, "running");
     let incoming_mode = normalize_transcript_mode(input.transcript_mode);
     let revision = input.revision.max(1);
     let started_at = input.started_at.max(1);
@@ -162,11 +167,11 @@ pub fn upsert_subagent_session(
     let parent_lane_generation = input.parent_lane_generation.max(1);
 
     let transaction = write_transaction(connection)?;
-    let existing = get_subagent_session_by_child_id_on(&transaction, child_session_id)?;
+    let existing = get_subagent_session(&transaction, auth_user_id, session_id, child_session_id)?;
     if let Some(current) = existing.as_ref() {
-        if current.auth_user_id != auth_user_id || current.session_id != session_id {
+        if current.parent_logical_history_key != parent_logical_history_key {
             return Err(StateError::InvalidInput(
-                "Subagent childSessionId belongs to a different user or project scope".to_string(),
+                "Subagent childSessionId belongs to a different parent conversation".to_string(),
             ));
         }
         if revision < current.revision {
@@ -174,6 +179,31 @@ pub fn upsert_subagent_session(
             return Ok(current.clone());
         }
     }
+
+    let role = opt_trimmed(Some(input.role))
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|current| opt_trimmed(Some(&current.role)))
+        })
+        .unwrap_or_else(|| "subagent".to_string());
+    let title = opt_trimmed(Some(input.title))
+        .or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|current| opt_trimmed(Some(&current.title)))
+        })
+        .unwrap_or_else(|| "Subagent task".to_string());
+    let status = match existing.as_ref() {
+        Some(current)
+            if revision == current.revision
+                && is_terminal_subagent_status(&current.status)
+                && !is_terminal_subagent_status(&incoming_status) =>
+        {
+            current.status.clone()
+        }
+        _ => incoming_status,
+    };
 
     let merged_mode = existing
         .as_ref()
@@ -227,7 +257,7 @@ pub fn upsert_subagent_session(
            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
          )
-         ON CONFLICT(child_session_id) DO UPDATE SET
+         ON CONFLICT(auth_user_id, session_id, child_session_id) DO UPDATE SET
            role = excluded.role,
            title = excluded.title,
            prompt = excluded.prompt,
@@ -250,7 +280,7 @@ pub fn upsert_subagent_session(
             session_id,
             input.parent_namespace.trim(),
             input.parent_chat_session_id.trim(),
-            input.parent_logical_history_key.trim(),
+            parent_logical_history_key,
             parent_lane_generation,
             input.parent_client_message_id.trim(),
             child_history_key,
@@ -272,7 +302,7 @@ pub fn upsert_subagent_session(
         ],
     )?;
 
-    let saved = get_subagent_session_by_child_id_on(&transaction, child_session_id)?
+    let saved = get_subagent_session(&transaction, auth_user_id, session_id, child_session_id)?
         .ok_or_else(|| StateError::InvalidInput("Failed to read saved subagent session".into()))?;
     transaction.commit()?;
     Ok(saved)
@@ -389,7 +419,8 @@ pub fn delete_subagent_sessions_for_parent(
             )?
             .collect::<Result<Vec<_>, _>>()?
     };
-    let child_history_keys = delete_child_rows_in_tx(&transaction, &rows)?;
+    let child_history_keys =
+        delete_child_rows_in_tx(&transaction, auth_user_id, session_id, &rows)?;
     transaction.commit()?;
     Ok(child_history_keys)
 }
@@ -406,6 +437,22 @@ pub fn delete_subagent_sessions_for_project(
     }
 
     let transaction = write_transaction(connection)?;
+    let child_history_keys =
+        delete_subagent_sessions_for_project_in_tx(&transaction, auth_user_id, session_id)?;
+    transaction.commit()?;
+    Ok(child_history_keys)
+}
+
+pub(crate) fn delete_subagent_sessions_for_project_in_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    auth_user_id: &str,
+    session_id: &str,
+) -> StateResult<Vec<String>> {
+    let auth_user_id = auth_user_id.trim();
+    let session_id = session_id.trim();
+    if auth_user_id.is_empty() || session_id.is_empty() {
+        return Ok(Vec::new());
+    }
     let rows = {
         let mut statement = transaction.prepare(
             "SELECT child_session_id, child_history_key
@@ -418,13 +465,185 @@ pub fn delete_subagent_sessions_for_project(
             })?
             .collect::<Result<Vec<_>, _>>()?
     };
-    let child_history_keys = delete_child_rows_in_tx(&transaction, &rows)?;
+    delete_child_rows_in_tx(transaction, auth_user_id, session_id, &rows)
+}
+
+pub fn fail_interrupted_subagent_sessions(connection: &Connection, now: i64) -> StateResult<usize> {
+    let now = now.max(1);
+    let reason = "Subagent interrupted by server restart.";
+    let transaction = write_transaction(connection)?;
+    let running_rows = {
+        let mut statement = transaction.prepare(
+            "SELECT auth_user_id, session_id, child_session_id, child_history_key, started_at
+             FROM subagent_sessions
+             WHERE status = 'running'",
+        )?;
+        statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut updated = 0usize;
+    for (auth_user_id, session_id, child_session_id, child_history_key, started_at) in running_rows
+    {
+        let completed_at = now.max(started_at);
+        let elapsed_ms = completed_at.saturating_sub(started_at);
+        let changed = transaction.execute(
+            "UPDATE subagent_sessions
+             SET status = 'failed',
+                 completed_at = COALESCE(completed_at, ?1),
+                 elapsed_ms = COALESCE(elapsed_ms, ?2),
+                 summary = COALESCE(summary, ?3),
+                 output = COALESCE(output, ?3),
+                 revision = revision + 1,
+                 updated_at = ?1
+             WHERE auth_user_id = ?4 AND session_id = ?5 AND child_session_id = ?6
+               AND status = 'running'",
+            params![
+                completed_at,
+                elapsed_ms,
+                reason,
+                auth_user_id,
+                session_id,
+                child_session_id
+            ],
+        )?;
+        if changed > 0 {
+            let _ = transaction.execute(
+                "INSERT OR IGNORE INTO history_entries
+                   (namespace, session_id, role, text, ts, kind)
+                 VALUES (?1, ?2, 'status', ?3, ?4, 'error')",
+                params![WEB_SUBAGENT_NAMESPACE, child_history_key, reason, completed_at],
+            )?;
+            updated += 1;
+        }
+    }
     transaction.commit()?;
-    Ok(child_history_keys)
+    Ok(updated)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_running_subagent_sessions_for_parent_turn(
+    connection: &Connection,
+    auth_user_id: &str,
+    session_id: &str,
+    parent_logical_history_key: &str,
+    parent_client_message_id: &str,
+    terminal_status: &str,
+    reason: &str,
+    now: i64,
+) -> StateResult<Vec<SubagentSessionRecord>> {
+    let auth_user_id = auth_user_id.trim();
+    let session_id = session_id.trim();
+    let parent_logical_history_key = parent_logical_history_key.trim();
+    let parent_client_message_id = parent_client_message_id.trim();
+    if auth_user_id.is_empty()
+        || session_id.is_empty()
+        || parent_logical_history_key.is_empty()
+        || parent_client_message_id.is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let status = match terminal_status.trim() {
+        "cancelled" | "canceled" => "cancelled",
+        "completed" => "completed",
+        _ => "failed",
+    };
+    let reason = if reason.trim().is_empty() {
+        if status == "cancelled" {
+            "Subagent cancelled."
+        } else {
+            "Subagent interrupted before completion."
+        }
+    } else {
+        reason.trim()
+    };
+    let now = now.max(1);
+    let transaction = write_transaction(connection)?;
+    let running_rows = {
+        let mut statement = transaction.prepare(
+            "SELECT child_session_id, child_history_key, started_at
+             FROM subagent_sessions
+             WHERE auth_user_id = ?1
+               AND session_id = ?2
+               AND parent_logical_history_key = ?3
+               AND parent_client_message_id = ?4
+               AND status = 'running'",
+        )?;
+        statement
+            .query_map(
+                params![
+                    auth_user_id,
+                    session_id,
+                    parent_logical_history_key,
+                    parent_client_message_id
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut finalized = Vec::with_capacity(running_rows.len());
+    for (child_session_id, child_history_key, started_at) in running_rows {
+        let completed_at = now.max(started_at);
+        let elapsed_ms = completed_at.saturating_sub(started_at);
+        let changed = transaction.execute(
+            "UPDATE subagent_sessions
+             SET status = ?1,
+                 completed_at = COALESCE(completed_at, ?2),
+                 elapsed_ms = COALESCE(elapsed_ms, ?3),
+                 summary = COALESCE(summary, ?4),
+                 output = COALESCE(output, ?4),
+                 revision = revision + 1,
+                 updated_at = ?2
+             WHERE auth_user_id = ?5 AND session_id = ?6 AND child_session_id = ?7
+               AND status = 'running'",
+            params![
+                status,
+                completed_at,
+                elapsed_ms,
+                reason,
+                auth_user_id,
+                session_id,
+                child_session_id
+            ],
+        )?;
+        if changed > 0 {
+            if status != "completed" {
+                let _ = transaction.execute(
+                    "INSERT OR IGNORE INTO history_entries
+                       (namespace, session_id, role, text, ts, kind)
+                     VALUES (?1, ?2, 'status', ?3, ?4, 'error')",
+                    params![WEB_SUBAGENT_NAMESPACE, child_history_key, reason, completed_at],
+                )?;
+            }
+            if let Some(record) =
+                get_subagent_session(&transaction, auth_user_id, session_id, &child_session_id)?
+            {
+                finalized.push(record);
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok(finalized)
 }
 
 fn delete_child_rows_in_tx(
     transaction: &rusqlite::Transaction<'_>,
+    auth_user_id: &str,
+    session_id: &str,
     rows: &[(String, String)],
 ) -> StateResult<Vec<String>> {
     let mut deleted_history_keys = Vec::with_capacity(rows.len());
@@ -446,33 +665,13 @@ fn delete_child_rows_in_tx(
             params![WEB_SUBAGENT_NAMESPACE, child_history_key],
         )?;
         transaction.execute(
-            "DELETE FROM subagent_sessions WHERE child_session_id = ?1",
-            params![child_session_id],
+            "DELETE FROM subagent_sessions
+             WHERE auth_user_id = ?1 AND session_id = ?2 AND child_session_id = ?3",
+            params![auth_user_id, session_id, child_session_id],
         )?;
         deleted_history_keys.push(child_history_key.clone());
     }
     Ok(deleted_history_keys)
-}
-
-fn get_subagent_session_by_child_id_on(
-    connection: &Connection,
-    child_session_id: &str,
-) -> StateResult<Option<SubagentSessionRecord>> {
-    connection
-        .query_row(
-            "SELECT child_session_id, subagent_id, auth_user_id, session_id,
-                    parent_namespace, parent_chat_session_id, parent_logical_history_key,
-                    parent_lane_generation, parent_client_message_id, child_history_key,
-                    role, title, prompt, runtime_id, model_id, read_only, transcript_mode,
-                    status, summary, output, started_at, completed_at, elapsed_ms,
-                    revision, updated_at
-             FROM subagent_sessions
-             WHERE child_session_id = ?1",
-            params![child_session_id],
-            map_subagent_session,
-        )
-        .optional()
-        .map_err(Into::into)
 }
 
 fn map_subagent_session(row: &Row<'_>) -> rusqlite::Result<SubagentSessionRecord> {
@@ -684,17 +883,54 @@ mod tests {
         assert_eq!(completed.status, "completed");
         assert_eq!(completed.output.as_deref(), Some("All checks passed"));
 
-        // Different user/project scope cannot overwrite or read.
-        let wrong_scope = upsert_subagent_session(
+        // Equal-revision running update never regresses terminal status or blanks role/title.
+        let equal_rev_running = upsert_subagent_session(
             &conn,
             &UpsertSubagentSession {
                 child_session_id: &child_id,
                 subagent_id: "sub-1",
-                auth_user_id: "user-2",
+                auth_user_id: "user-1",
                 session_id: "proj-1",
                 parent_namespace: "web-acopilot",
                 parent_chat_session_id: "main",
                 parent_logical_history_key: &parent_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: "cm-1",
+                child_history_key: &child_key,
+                role: "",
+                title: "",
+                prompt: "",
+                runtime_id: None,
+                model_id: None,
+                read_only: false,
+                transcript_mode: SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: 1_000,
+                completed_at: None,
+                elapsed_ms: None,
+                revision: 4,
+                updated_at: 2_100,
+            },
+        )
+        .expect("equal revision upsert");
+        assert_eq!(equal_rev_running.status, "completed");
+        assert_eq!(equal_rev_running.role, "reviewer");
+        assert_eq!(equal_rev_running.title, "Review PR");
+
+        // Different parent conversation within the same user/project scope cannot hijack child_id.
+        let other_parent_key = logical_history_key("user-1", "proj-1", "acopilot");
+        let wrong_parent = upsert_subagent_session(
+            &conn,
+            &UpsertSubagentSession {
+                child_session_id: &child_id,
+                subagent_id: "sub-1",
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                parent_namespace: "web-acopilot",
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: &other_parent_key,
                 parent_lane_generation: 1,
                 parent_client_message_id: "cm-1",
                 child_history_key: &child_key,
@@ -715,16 +951,154 @@ mod tests {
                 updated_at: 3_000,
             },
         );
-        assert!(wrong_scope.is_err());
-        assert!(
-            get_subagent_session(&conn, "user-2", "proj-1", &child_id)
-                .expect("query")
-                .is_none()
-        );
+        assert!(wrong_parent.is_err());
+
+        // Different user/project scopes are fully isolated (neither cross-tenant DoS nor data leak).
+        let user2_parent_key = logical_history_key("user-2", "proj-1", "main");
+        let user2_child_key = logical_history_key("user-2", "proj-1", &child_id);
+        let user2_row = upsert_subagent_session(
+            &conn,
+            &UpsertSubagentSession {
+                child_session_id: &child_id,
+                subagent_id: "sub-1",
+                auth_user_id: "user-2",
+                session_id: "proj-1",
+                parent_namespace: "web-acopilot",
+                parent_chat_session_id: "main",
+                parent_logical_history_key: &user2_parent_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: "cm-1",
+                child_history_key: &user2_child_key,
+                role: "research",
+                title: "User 2 task",
+                prompt: "Isolated prompt",
+                runtime_id: None,
+                model_id: None,
+                read_only: false,
+                transcript_mode: SUBAGENT_TRANSCRIPT_FULL_STREAM,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: 1_500,
+                completed_at: None,
+                elapsed_ms: None,
+                revision: 1,
+                updated_at: 1_500,
+            },
+        )
+        .expect("user-2 isolated row succeeds without cross-tenant collision");
+        assert_eq!(user2_row.auth_user_id, "user-2");
+        assert_eq!(user2_row.title, "User 2 task");
+
+        let user1_reloaded = get_subagent_session(&conn, "user-1", "proj-1", &child_id)
+            .expect("query user-1")
+            .expect("user-1 row intact");
+        assert_eq!(user1_reloaded.title, "Review PR");
+        assert_eq!(user1_reloaded.status, "completed");
+
         assert!(
             get_subagent_session(&conn, "user-1", "proj-2", &child_id)
                 .expect("query")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn fail_interrupted_and_finalize_parent_turn_reconcile_running_sessions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let conn = db.connect().expect("conn");
+
+        let parent_key = logical_history_key("user-1", "proj-1", "acopilot");
+        let child_a = subagent_chat_session_id("cm-a", "sub-a");
+        let child_b = subagent_chat_session_id("cm-b", "sub-b");
+        let child_a_key = logical_history_key("user-1", "proj-1", &child_a);
+        let child_b_key = logical_history_key("user-1", "proj-1", &child_b);
+
+        for (child_id, sub_id, cmid, child_key) in [
+            (&child_a, "sub-a", "cm-a", &child_a_key),
+            (&child_b, "sub-b", "cm-b", &child_b_key),
+        ] {
+            upsert_subagent_session(
+                &conn,
+                &UpsertSubagentSession {
+                    child_session_id: child_id,
+                    subagent_id: sub_id,
+                    auth_user_id: "user-1",
+                    session_id: "proj-1",
+                    parent_namespace: "web-acopilot",
+                    parent_chat_session_id: "acopilot",
+                    parent_logical_history_key: &parent_key,
+                    parent_lane_generation: 1,
+                    parent_client_message_id: cmid,
+                    child_history_key: child_key,
+                    role: "research",
+                    title: "Running task",
+                    prompt: "Inspect repo",
+                    runtime_id: Some("acp"),
+                    model_id: None,
+                    read_only: true,
+                    transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                    status: "running",
+                    summary: None,
+                    output: None,
+                    started_at: 1_000,
+                    completed_at: None,
+                    elapsed_ms: None,
+                    revision: 1,
+                    updated_at: 1_000,
+                },
+            )
+            .expect("insert running");
+        }
+
+        // Finalize only turn cm-a as cancelled.
+        let finalized = finalize_running_subagent_sessions_for_parent_turn(
+            &conn,
+            "user-1",
+            "proj-1",
+            &parent_key,
+            "cm-a",
+            "cancelled",
+            "Parent turn cancelled.",
+            2_500,
+        )
+        .expect("finalize parent turn");
+        assert_eq!(finalized.len(), 1);
+        assert_eq!(finalized[0].child_session_id, child_a);
+        assert_eq!(finalized[0].status, "cancelled");
+        assert_eq!(finalized[0].elapsed_ms, Some(1_500));
+
+        // Server restart recovery marks remaining running session cm-b as failed.
+        let recovered = fail_interrupted_subagent_sessions(&conn, 4_000).expect("recover");
+        assert_eq!(recovered, 1);
+        let child_b_row = get_subagent_session(&conn, "user-1", "proj-1", &child_b)
+            .expect("query b")
+            .expect("row b");
+        assert_eq!(child_b_row.status, "failed");
+        assert_eq!(child_b_row.completed_at, Some(4_000));
+        assert_eq!(child_b_row.elapsed_ms, Some(3_000));
+
+        let history = HistoryStore::new(
+            WEB_SUBAGENT_NAMESPACE,
+            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        let b_entries = history.get(&conn, &child_b_key).expect("child b history");
+        assert_eq!(b_entries.len(), 1);
+        assert_eq!(b_entries[0].kind.as_deref(), Some("error"));
+
+        // Project-level list & delete work cleanly.
+        let all_for_project =
+            list_subagent_sessions_for_parent(&conn, "user-1", "proj-1", None, 20).expect("list");
+        assert_eq!(all_for_project.len(), 2);
+        let deleted = delete_subagent_sessions_for_project(&conn, "user-1", "proj-1")
+            .expect("delete project");
+        assert_eq!(deleted.len(), 2);
+        assert!(
+            list_subagent_sessions_for_parent(&conn, "user-1", "proj-1", None, 20)
+                .expect("list empty")
+                .is_empty()
         );
     }
 

@@ -1,8 +1,8 @@
 use ads_contract::ws::HistoryEntry;
 use ads_state::{
-    DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryStore,
-    SubagentSessionRecord, SyncEventStore, WEB_SUBAGENT_NAMESPACE, get_subagent_session,
-    list_subagent_sessions_for_parent, logical_history_key,
+    DEFAULT_PROJECT_ID, SubagentSessionRecord, SyncEventStore, WEB_SUBAGENT_NAMESPACE,
+    derive_project_session_id, get_subagent_session, list_subagent_sessions_for_parent,
+    logical_history_key,
 };
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -14,7 +14,16 @@ use serde_json::Value;
 use super::{PeerIp, require_session, run_db};
 use crate::AppState;
 use crate::error::ApiError;
-use crate::ws::frame_sync_event_for_namespace;
+use crate::ws::{frame_sync_event_for_namespace, subagent_history_store};
+
+fn resolve_subagent_session_id(state: &AppState, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == DEFAULT_PROJECT_ID {
+        derive_project_session_id(&state.default_workspace_root.to_string_lossy())
+    } else {
+        trimmed.to_string()
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub(super) struct SubagentListQuery {
@@ -63,13 +72,13 @@ pub(super) async fn list(
     Query(query): Query<SubagentListQuery>,
 ) -> Result<Json<SubagentListResponse>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
-    let session_id = query
+    let raw_session_id = query
         .session_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::bad_request("sessionId is required"))?
-        .to_string();
+        .ok_or_else(|| ApiError::bad_request("sessionId is required"))?;
+    let session_id = resolve_subagent_session_id(&state, raw_session_id);
     let user_id = session.user.id;
     let parent_logical_key = query
         .parent_chat_session_id
@@ -105,18 +114,20 @@ pub(super) async fn detail(
     if child_session_id.is_empty() {
         return Err(ApiError::bad_request("childSessionId is required"));
     }
-    let session_id = query
+    let raw_session_id = query
         .session_id
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::bad_request("sessionId is required"))?
-        .to_string();
+        .ok_or_else(|| ApiError::bad_request("sessionId is required"))?;
+    let session_id = resolve_subagent_session_id(&state, raw_session_id);
     let user_id = session.user.id;
     let after_seq = query.after_seq.map(|value| value.max(0));
     let limit = query.limit.map(|value| value.clamp(1, 1000)).or(Some(1000));
+    let db = state.auth.db().clone();
+    let ws = state.ws.clone();
 
-    let loaded = run_db(state.auth.db().clone(), move |mut connection| {
+    let loaded = run_db(db.clone(), move |mut connection| {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let Some(record) =
             get_subagent_session(&tx, &user_id, &session_id, &child_session_id)?
@@ -124,11 +135,7 @@ pub(super) async fn detail(
             tx.commit()?;
             return Ok(None);
         };
-        let history_store = HistoryStore::new(
-            WEB_SUBAGENT_NAMESPACE,
-            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
-            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
-        );
+        let history_store = subagent_history_store();
         let history = history_store.get(&tx, &record.child_history_key)?;
         let sync_store = SyncEventStore::default();
         let read_result = sync_store.read_after(
@@ -144,37 +151,30 @@ pub(super) async fn detail(
             .map(|event| frame_sync_event_for_namespace(WEB_SUBAGENT_NAMESPACE, event))
             .collect::<Vec<_>>();
         tx.commit()?;
+
+        let in_flight = ws.is_subagent_active(&record.child_history_key);
+        let delta_snapshot = if in_flight {
+            ws.delta_snapshot_for(&db, WEB_SUBAGENT_NAMESPACE, &record.child_history_key)
+        } else {
+            None
+        };
         Ok(Some((
             record,
+            in_flight,
             read_result.latest_seq,
             history,
             events,
             read_result.has_more,
             read_result.truncated,
+            delta_snapshot,
         )))
     })
     .await?;
 
-    let Some((record, latest_seq, history, events, has_more, truncated)) = loaded else {
+    let Some((record, in_flight, latest_seq, history, events, has_more, truncated, delta_snapshot)) =
+        loaded
+    else {
         return Err(ApiError::not_found("Subagent session not found"));
-    };
-
-    let in_flight = state.ws.is_subagent_active(&record.child_history_key);
-    let delta_snapshot = if in_flight {
-        state
-            .ws
-            .delta_snapshot_for(state.auth.db(), WEB_SUBAGENT_NAMESPACE, &record.child_history_key)
-    } else {
-        None
-    };
-    let command_snapshot = if in_flight {
-        state.ws.command_snapshot_for(
-            state.auth.db(),
-            WEB_SUBAGENT_NAMESPACE,
-            &record.child_history_key,
-        )
-    } else {
-        None
     };
 
     Ok(Json(SubagentDetailResponse {
@@ -186,6 +186,6 @@ pub(super) async fn detail(
         has_more,
         truncated,
         delta_snapshot,
-        command_snapshot,
+        command_snapshot: None,
     }))
 }

@@ -88,7 +88,16 @@ const durationLabel = computed(() => {
   ) {
     return formatWorkDuration(props.subagent.elapsedMs);
   }
-  if (typeof props.subagent.startedAt === "number" && props.subagent.startedAt > 0) {
+  if (
+    !isRunning.value &&
+    typeof props.subagent.startedAt === "number" &&
+    props.subagent.startedAt > 0 &&
+    typeof props.subagent.completedAt === "number" &&
+    props.subagent.completedAt >= props.subagent.startedAt
+  ) {
+    return formatWorkDuration(props.subagent.completedAt - props.subagent.startedAt);
+  }
+  if (isRunning.value && typeof props.subagent.startedAt === "number" && props.subagent.startedAt > 0) {
     const adjustedNow = nowMs.value + (props.serverClockOffsetMs ?? 0);
     const elapsed = Math.max(0, adjustedNow - props.subagent.startedAt);
     return formatWorkDuration(elapsed);
@@ -142,7 +151,12 @@ const transcriptModeLabel = computed(() => {
 
       <div class="subagentHeaderBadges">
         <span v-if="modelBadge" class="subagentHeaderModel" :title="modelBadge">{{ modelBadge }}</span>
-        <span v-if="subagent.readOnly" class="subagentHeaderPill" data-testid="subagent-thread-readonly">只读</span>
+        <span
+          v-if="subagent.readOnly"
+          class="subagentHeaderPill"
+          title="子代理以只读工具沙箱模式运行"
+          data-testid="subagent-thread-readonly"
+        >只读沙箱</span>
         <span
           v-if="transcriptModeLabel"
           class="subagentHeaderPill"

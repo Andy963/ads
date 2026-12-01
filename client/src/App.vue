@@ -204,15 +204,15 @@ const {
   activeLaneBusy,
   activeLaneHasResume,
   activeLaneNewSessionBlocked,
-  handleLaneNewSession,
-  handleLaneClearChat,
+  handleLaneNewSession: rawHandleLaneNewSession,
+  handleLaneClearChat: rawHandleLaneClearChat,
   handleLaneResumeThread,
   sessionPickerOpen,
-  openSessionPicker,
+  openSessionPicker: rawOpenSessionPicker,
   closeSessionPicker,
   refreshResumableSessions,
   loadMoreResumableSessions,
-  resumeSelectedSession,
+  resumeSelectedSession: rawResumeSelectedSession,
 } = useLaneRuntimeBridge({
   activeProjectId,
   activeProject,
@@ -288,6 +288,28 @@ async function closeSubagentThread(): Promise<void> {
   subagentThread.closeSubagent();
   await nextTick();
   await acopilotChatRef.value?.refreshAfterVisibility?.();
+}
+
+function handleLaneNewSession(): void {
+  subagentThread.closeSubagent();
+  rawHandleLaneNewSession();
+}
+
+function handleLaneClearChat(): void {
+  subagentThread.closeSubagent();
+  rawHandleLaneClearChat();
+}
+
+function openSessionPicker(): void {
+  subagentThread.closeSubagent();
+  rawOpenSessionPicker();
+}
+
+function resumeSelectedSession(
+  ...args: Parameters<typeof rawResumeSelectedSession>
+): ReturnType<typeof rawResumeSelectedSession> {
+  subagentThread.closeSubagent();
+  return rawResumeSelectedSession(...args);
 }
 
 const activeLaneAgents = computed(() =>
@@ -1159,8 +1181,9 @@ watch(isMobile, (mobile) => {
 }, { immediate: true });
 
 watch(activeProjectId, (projectId, previousProjectId) => {
-  if (!projectId.trim() || projectId === previousProjectId) return;
+  if (projectId === previousProjectId) return;
   subagentThread.closeSubagent();
+  if (!projectId.trim()) return;
   restoreWorkspaceTab();
 });
 
@@ -1171,6 +1194,13 @@ watch(acopilotMessages, (items) => {
 
 watch(
   () => activeAcopilotRuntime.value.transcriptResetSeq?.value,
+  () => {
+    subagentThread.closeSubagent();
+  },
+);
+
+watch(
+  () => activeAcopilotRuntime.value.transcriptScopeKey?.value,
   () => {
     subagentThread.closeSubagent();
   },
@@ -1203,7 +1233,11 @@ watch(accountGeneration, () => {
 watch(
   loggedIn,
   (isLoggedIn) => {
-    if (!isLoggedIn || !hasPendingAgyLoginView()) return;
+    if (!isLoggedIn) {
+      subagentThread.closeSubagent();
+      return;
+    }
+    if (!hasPendingAgyLoginView()) return;
     if (isMobile.value) {
       mobileSettingsTab.value = "models";
       mobileDrawerSection.value = "settings";
@@ -1527,6 +1561,7 @@ function closeNotes(): void {
 
 async function handlePromoteNote(note: { projectId: string; content: string }): Promise<void> {
   notesOpen.value = false;
+  subagentThread.closeSubagent();
   const targetProjectId = String(note.projectId ?? "").trim();
   if (
     targetProjectId &&

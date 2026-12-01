@@ -87,9 +87,9 @@ pub use note_store::{
 };
 pub use project_store::{
     DEFAULT_PROJECT_CHAT_SESSION_ID, DEFAULT_PROJECT_ID, UpdateWebProject, UpsertWebProject,
-    delete_web_project, ensure_web_project_tables, get_active_project_id, get_web_project,
-    list_web_projects, reorder_web_projects, set_active_project_id, update_web_project,
-    upsert_web_project,
+    delete_web_project, delete_web_project_with_subagents, ensure_web_project_tables,
+    get_active_project_id, get_web_project, list_web_projects, reorder_web_projects,
+    set_active_project_id, update_web_project, upsert_web_project,
 };
 pub use prompt_queue_store::{
     CancelPromptInput, CancelPromptResult, EnqueuePromptInput, EnqueuePromptResult,
@@ -115,8 +115,9 @@ pub use subagent_session_store::{
     SUBAGENT_TRANSCRIPT_ACP_BRIDGED, SUBAGENT_TRANSCRIPT_FULL_STREAM,
     SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, SubagentSessionRecord, UpsertSubagentSession,
     delete_subagent_sessions_for_parent, delete_subagent_sessions_for_project,
-    ensure_subagent_session_tables, get_subagent_session, list_subagent_sessions_for_parent,
-    normalize_transcript_mode, upsert_subagent_session,
+    ensure_subagent_session_tables, fail_interrupted_subagent_sessions,
+    finalize_running_subagent_sessions_for_parent_turn, get_subagent_session,
+    list_subagent_sessions_for_parent, normalize_transcript_mode, upsert_subagent_session,
 };
 pub use sync_event_store::{
     AppendSyncEvent, DELTA_SNAPSHOT_EVENT_TYPE, EPHEMERAL_SYNC_EVENT_TYPES, SyncEventStore,
@@ -142,13 +143,18 @@ pub fn subagent_chat_session_id(parent_client_message_id: &str, subagent_id: &st
     hasher.update([0u8]);
     hasher.update(subagent_id.trim().as_bytes());
     let digest = hex::encode(hasher.finalize());
-    format!("{SUBAGENT_CHAT_SESSION_PREFIX}{}", &digest[..20])
+    format!("{SUBAGENT_CHAT_SESSION_PREFIX}{}", &digest[..32])
 }
 
 pub fn is_subagent_chat_session_id(chat_session_id: &str) -> bool {
     let trimmed = chat_session_id.trim();
-    trimmed.starts_with(SUBAGENT_CHAT_SESSION_PREFIX)
-        && trimmed.len() > SUBAGENT_CHAT_SESSION_PREFIX.len()
+    let Some(suffix) = trimmed.strip_prefix(SUBAGENT_CHAT_SESSION_PREFIX) else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 pub fn logical_history_key(auth_user_id: &str, session_id: &str, chat_session_id: &str) -> String {

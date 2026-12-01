@@ -412,25 +412,37 @@ struct ActiveTurnGuard<'a> {
 impl Drop for ActiveTurnGuard<'_> {
     fn drop(&mut self) {
         let _ = self.perm_cancel_tx.send(true);
-        let mut guard = self.state.lock().expect("session state lock");
-        guard.active_bridge = None;
-        if let Some(liveness) = guard.active_liveness.take() {
-            liveness.mark_prompt_ended();
-        }
-        guard.active_permission_cancel = None;
-        if self.completed_cleanly {
-            if !self.transport.is_closed() && guard.lifecycle != AcpSessionLifecycle::Closed {
-                guard.lifecycle = AcpSessionLifecycle::Ready;
+        let active_bridge = {
+            let mut guard = self.state.lock().expect("session state lock");
+            let active_bridge = guard.active_bridge.take();
+            if let Some(liveness) = guard.active_liveness.take() {
+                liveness.mark_prompt_ended();
             }
-        } else {
-            // Dropped mid-turn (e.g., outer future cancellation): mark closed and tear down
-            // transport asynchronously so a desynchronized subprocess is never reused.
-            guard.lifecycle = AcpSessionLifecycle::Closed;
-            let _ = guard.close_cancel_tx.send(true);
-            let transport = self.transport.clone();
-            tokio::spawn(async move {
-                transport.close().await;
-            });
+            guard.active_permission_cancel = None;
+            if self.completed_cleanly {
+                if !self.transport.is_closed() && guard.lifecycle != AcpSessionLifecycle::Closed {
+                    guard.lifecycle = AcpSessionLifecycle::Ready;
+                }
+            } else {
+                // Dropped mid-turn (e.g., outer future cancellation): mark closed and tear down
+                // transport asynchronously so a desynchronized subprocess is never reused.
+                guard.lifecycle = AcpSessionLifecycle::Closed;
+                let _ = guard.close_cancel_tx.send(true);
+                let transport = self.transport.clone();
+                tokio::spawn(async move {
+                    transport.close().await;
+                });
+            }
+            active_bridge
+        };
+        if !self.completed_cleanly
+            && let Some(bridge) = active_bridge
+            && let Ok(mut guard) = bridge.lock()
+        {
+            guard.finalize_unfinished_subagents(
+                "cancelled",
+                "Subagent cancelled because parent turn was interrupted.",
+            );
         }
     }
 }
@@ -1191,6 +1203,7 @@ impl AcpSession {
 
         let mut event_bridge =
             AcpEventBridge::new(request.client_message_id.clone(), request.context.clone())
+                .with_parent_session_id(session_id.clone())
                 .with_phase_index_offset(request.phase_index_offset);
         if let Some(retry_fence) = request.retry_fence.clone() {
             event_bridge = event_bridge.with_retry_fence(retry_fence);
@@ -1250,15 +1263,50 @@ impl AcpSession {
             )
         };
 
-        let response_value = prompt_result?;
-        let response: SessionPromptResponse =
-            serde_json::from_value(response_value).map_err(|error| AcpError::InvalidResponse {
-                method: "session/prompt".to_string(),
-                message: error.to_string(),
-            })?;
+        let response_value = match prompt_result {
+            Ok(value) => value,
+            Err(error) => {
+                let (status, reason) = if matches!(error, AcpError::Cancelled) {
+                    ("cancelled", "Subagent cancelled because parent turn was cancelled.".to_string())
+                } else {
+                    ("failed", format!("Parent ACP turn ended before subagent completed: {error}"))
+                };
+                if let Ok(mut guard) = bridge.lock() {
+                    guard.finalize_unfinished_subagents(status, &reason);
+                }
+                return Err(error);
+            }
+        };
+        let response: SessionPromptResponse = match serde_json::from_value(response_value) {
+            Ok(response) => response,
+            Err(error) => {
+                if let Ok(mut guard) = bridge.lock() {
+                    guard.finalize_unfinished_subagents(
+                        "failed",
+                        &format!("Parent ACP turn returned invalid response: {error}"),
+                    );
+                }
+                return Err(AcpError::InvalidResponse {
+                    method: "session/prompt".to_string(),
+                    message: error.to_string(),
+                });
+            }
+        };
 
         let (response_text, thought_text, usage, events) = {
             let mut guard = bridge.lock().expect("turn bridge lock");
+            let (fallback_status, fallback_reason) = if matches!(
+                response.stop_reason,
+                crate::protocol::StopReason::Cancelled
+            ) {
+                ("cancelled", "Subagent cancelled.")
+            } else {
+                (
+                    "failed",
+                    "Subagent did not report a terminal status before parent turn ended.",
+                )
+            };
+            guard.finalize_unfinished_subagents(fallback_status, fallback_reason);
             let dummy = AcpEventBridge::new("", None);
             std::mem::replace(&mut *guard, dummy).into_parts()
         };
@@ -1475,13 +1523,10 @@ fn handle_session_update(
     };
     if is_child_session {
         if let Some(bridge) = bridge {
-            let bridged = bridge
+            let _ = bridge
                 .lock()
                 .expect("acp bridge lock")
                 .handle_child_session_update(&notification.session_id, notification.update.clone());
-            if bridged && let Some(liveness) = liveness {
-                liveness.observe_update(&notification.update);
-            }
         }
         return;
     }

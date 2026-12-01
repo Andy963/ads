@@ -135,6 +135,7 @@ const emit = defineEmits<{
 const openCommandTrees = ref<Set<string>>(new Set());
 const expandedPatchKeys = ref<Set<string>>(new Set());
 const collapsedThoughtIds = ref<Set<string>>(new Set());
+const collapsedFailedToolIds = ref<Set<string>>(new Set());
 const expandedSubagentToolIds = ref<Set<string>>(new Set());
 const messageImageViewerOpen = ref(false);
 const messageImageViewerPreviews = ref<Array<{ key: string; src: string; href: string }>>([]);
@@ -735,23 +736,23 @@ function subagentToolHasBody(m: RenderMessage): boolean {
 
 function isSubagentToolExpanded(m: RenderMessage): boolean {
   if (expandedSubagentToolIds.value.has(m.id)) return true;
-  return m.commandMeta?.status === "failed" && !collapsedThoughtIds.value.has(`tool-collapse:${m.id}`);
+  return m.commandMeta?.status === "failed" && !collapsedFailedToolIds.value.has(m.id);
 }
 
 function toggleSubagentToolExpanded(m: RenderMessage): void {
   if (!subagentToolHasBody(m)) return;
   const currentlyOpen = isSubagentToolExpanded(m);
   const nextExpanded = new Set(expandedSubagentToolIds.value);
-  const nextCollapsed = new Set(collapsedThoughtIds.value);
+  const nextCollapsed = new Set(collapsedFailedToolIds.value);
   if (currentlyOpen) {
     nextExpanded.delete(m.id);
-    if (m.commandMeta?.status === "failed") nextCollapsed.add(`tool-collapse:${m.id}`);
+    if (m.commandMeta?.status === "failed") nextCollapsed.add(m.id);
   } else {
     nextExpanded.add(m.id);
-    nextCollapsed.delete(`tool-collapse:${m.id}`);
+    nextCollapsed.delete(m.id);
   }
   expandedSubagentToolIds.value = nextExpanded;
-  collapsedThoughtIds.value = nextCollapsed;
+  collapsedFailedToolIds.value = nextCollapsed;
 }
 
 function subagentToolKindLabel(kind: string | undefined): string {

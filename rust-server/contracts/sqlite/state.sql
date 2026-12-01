@@ -280,14 +280,14 @@ CREATE TABLE schema_version (
     );
 
 CREATE TABLE subagent_sessions (
-  child_session_id TEXT PRIMARY KEY,
+  child_session_id TEXT NOT NULL,
   subagent_id TEXT NOT NULL,
   auth_user_id TEXT NOT NULL,
   session_id TEXT NOT NULL,
   parent_namespace TEXT NOT NULL,
   parent_chat_session_id TEXT NOT NULL,
   parent_logical_history_key TEXT NOT NULL,
-  parent_lane_generation INTEGER NOT NULL DEFAULT 1,
+  parent_lane_generation INTEGER NOT NULL DEFAULT 1 CHECK(parent_lane_generation >= 1),
   parent_client_message_id TEXT NOT NULL DEFAULT '',
   child_history_key TEXT NOT NULL,
   role TEXT NOT NULL,
@@ -295,7 +295,7 @@ CREATE TABLE subagent_sessions (
   prompt TEXT NOT NULL DEFAULT '',
   runtime_id TEXT,
   model_id TEXT,
-  read_only INTEGER NOT NULL DEFAULT 0,
+  read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0, 1)),
   transcript_mode TEXT NOT NULL DEFAULT 'full_stream'
     CHECK(transcript_mode IN ('full_stream', 'acp_bridged', 'upstream_snapshot')),
   status TEXT NOT NULL DEFAULT 'running',
@@ -304,8 +304,9 @@ CREATE TABLE subagent_sessions (
   started_at INTEGER NOT NULL,
   completed_at INTEGER,
   elapsed_ms INTEGER,
-  revision INTEGER NOT NULL DEFAULT 1,
-  updated_at INTEGER NOT NULL
+  revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (auth_user_id, session_id, child_session_id)
 );
 
 CREATE TABLE sync_events (
@@ -493,8 +494,8 @@ CREATE INDEX idx_role_profiles_role ON role_profiles(role, is_enabled);
 CREATE INDEX idx_subagent_sessions_parent
   ON subagent_sessions(auth_user_id, session_id, parent_logical_history_key, started_at DESC);
 
-CREATE INDEX idx_subagent_sessions_user_child
-  ON subagent_sessions(auth_user_id, session_id, child_session_id);
+CREATE INDEX idx_subagent_sessions_status
+  ON subagent_sessions(status, updated_at);
 
 CREATE UNIQUE INDEX idx_sync_events_dedup
           ON sync_events(namespace, lane_key, event_type, event_id, revision)

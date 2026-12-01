@@ -326,4 +326,201 @@ describe("useSubagentThread and SubagentThreadView", () => {
     expect(wrapper.emitted("back")).toHaveLength(1);
     wrapper.unmount();
   });
+
+  it("hydrates in-flight thoughts and deduplicates overlapping delta_snapshot + WS delta offsets", async () => {
+    let capturedSocket: SubagentSocketLike | null = null;
+    const detail: SubagentDetailResponse = {
+      session: {
+        childSessionId: "subagent-11223344556677889900",
+        subagentId: "sub-review-1",
+        authUserId: "user-1",
+        sessionId: "proj-1",
+        parentNamespace: "web-acopilot",
+        parentChatSessionId: "acopilot",
+        parentLogicalHistoryKey: "user-1::proj-1::acopilot",
+        parentLaneGeneration: 1,
+        parentClientMessageId: "cm-1",
+        childHistoryKey: "user-1::proj-1::subagent-11223344556677889900",
+        role: "reviewer",
+        title: "Audit auth changes",
+        prompt: "Review diff for auth regressions.",
+        runtimeId: "native",
+        modelId: "gpt-5",
+        readOnly: true,
+        transcriptMode: "full_stream",
+        status: "running",
+        startedAt: 1_700_000_000_000,
+        revision: 2,
+        updatedAt: 1_700_000_001_000,
+      },
+      inFlight: true,
+      latestSeq: 6,
+      history: [
+        { role: "user", text: "Review diff for auth regressions.", ts: 1_700_000_000_000 },
+      ],
+      events: [
+        { type: "thought", delta: "Checking ", ts: 1_700_000_000_400 },
+        { type: "thought", delta: "routes.", ts: 1_700_000_000_500 },
+      ],
+      hasMore: false,
+      truncated: false,
+      deltaSnapshot: {
+        streamId: "stream-1",
+        assistantItemId: "item-1",
+        text: "Hello world",
+        startOffset: 0,
+        endOffset: 11,
+        revision: 1,
+        ts: 1_700_000_000_900,
+      },
+    };
+    const controller = useSubagentThread({
+      fetchDetail: vi.fn(async () => detail),
+      createSocket: () => {
+        capturedSocket = { connect: vi.fn(), close: vi.fn() };
+        return capturedSocket;
+      },
+    });
+
+    await controller.openSubagent("proj-1", makeCard());
+
+    const thought = controller.messages.value.find((m) => m.kind === "thought");
+    expect(thought?.content).toBe("Checking routes.");
+    const assistant = controller.messages.value.find((m) => m.role === "assistant" && m.kind === "text");
+    expect(assistant?.content).toBe("Hello world");
+
+    // Overlapping delta (offset 6..15 -> "world! OK") must only append "! OK" without duplicating "world".
+    capturedSocket!.onMessage?.({
+      type: "delta",
+      seq: 7,
+      streamId: "stream-1",
+      assistantItemId: "item-1",
+      delta: "world! OK",
+      startOffset: 6,
+      endOffset: 15,
+      ts: 1_700_000_001_200,
+    });
+    const afterOverlap = controller.messages.value.find((m) => m.role === "assistant" && m.kind === "text");
+    expect(afterOverlap?.content).toBe("Hello world! OK");
+  });
+
+  it("handles terminal transient errors, cancelled errors, welcome(inFlight=false) reconciliation, and parent sync guards", async () => {
+    vi.useFakeTimers();
+    try {
+      const socketClose = vi.fn();
+      let capturedSocket: SubagentSocketLike | null = null;
+      const fetchDetail = vi.fn(async (): Promise<SubagentDetailResponse> => ({
+        session: {
+          childSessionId: "subagent-11223344556677889900",
+          subagentId: "sub-review-1",
+          authUserId: "user-1",
+          sessionId: "proj-1",
+          parentNamespace: "web-acopilot",
+          parentChatSessionId: "acopilot",
+          parentLogicalHistoryKey: "user-1::proj-1::acopilot",
+          parentLaneGeneration: 1,
+          parentClientMessageId: "cm-1",
+          childHistoryKey: "user-1::proj-1::subagent-11223344556677889900",
+          role: "reviewer",
+          title: "Audit auth changes",
+          prompt: "Review diff",
+          readOnly: true,
+          transcriptMode: "full_stream",
+          status: "running",
+          startedAt: 1_700_000_000_000,
+          revision: 2,
+          updatedAt: 1_700_000_001_000,
+        },
+        inFlight: true,
+        latestSeq: 2,
+        history: [{ role: "user", text: "Review diff", ts: 1_700_000_000_000 }],
+        events: [],
+        hasMore: false,
+        truncated: false,
+      }));
+      const controller = useSubagentThread({
+        fetchDetail,
+        createSocket: () => {
+          capturedSocket = { connect: vi.fn(), close: socketClose };
+          return capturedSocket;
+        },
+      });
+
+      await controller.openSubagent("proj-1", makeCard({ revision: 2 }));
+
+      // Terminal error with outcome="failed" even if retryable=true must settle status and close WS.
+      capturedSocket!.onMessage?.({
+        type: "error",
+        seq: 3,
+        message: "Upstream 503 exhausted",
+        outcome: "failed",
+        errorInfo: { retryable: true },
+        ts: 1_700_000_002_000,
+      });
+      expect(controller.busy.value).toBe(false);
+      expect(controller.activeSubagent.value?.status).toBe("failed");
+      expect(socketClose).toHaveBeenCalledTimes(1);
+
+      // Equal-revision running parent card MUST NOT regress terminal status back to running.
+      controller.syncFromParentMessages([
+        {
+          id: "subagent:subagent-11223344556677889900",
+          role: "system",
+          kind: "subagent",
+          content: "Running...",
+          subagent: makeCard({ status: "running", revision: 2 }),
+        },
+      ]);
+      expect(controller.activeSubagent.value?.status).toBe("failed");
+
+      // Cancelled error sets status="cancelled".
+      await controller.openSubagent("proj-1", makeCard({ revision: 2 }));
+      capturedSocket!.onMessage?.({
+        type: "error",
+        seq: 4,
+        message: "Cancelled",
+        aborted: true,
+        outcome: "stopped",
+        errorInfo: { retryable: false },
+        ts: 1_700_000_003_000,
+      });
+      expect(controller.activeSubagent.value?.status).toBe("cancelled");
+
+      // Stale running row + welcome({ inFlight: false }) settles cleanly instead of leaking WS.
+      const baseDetail = await fetchDetail("proj-1", "subagent-11223344556677889900");
+      fetchDetail.mockResolvedValueOnce({
+        ...baseDetail,
+        inFlight: false,
+      });
+      fetchDetail.mockResolvedValueOnce({
+        ...baseDetail,
+        inFlight: false,
+      });
+      await controller.openSubagent("proj-1", makeCard({ status: "running", revision: 2 }));
+      capturedSocket!.onMessage?.({
+        type: "welcome",
+        inFlight: false,
+        latestSeq: 2,
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(controller.busy.value).toBe(false);
+      expect(controller.activeSubagent.value?.status).toBe("failed");
+
+      // Revisionless terminal history card from parent sync supersedes a running state.
+      await controller.openSubagent("proj-1", makeCard({ status: "running", revision: 3 }));
+      controller.syncFromParentMessages([
+        {
+          id: "subagent:subagent-11223344556677889900",
+          role: "system",
+          kind: "subagent",
+          content: "Done",
+          subagent: makeCard({ status: "completed", revision: undefined }),
+        },
+      ]);
+      expect(controller.activeSubagent.value?.status).toBe("completed");
+      expect(controller.busy.value).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

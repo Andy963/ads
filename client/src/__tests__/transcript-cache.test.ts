@@ -3,6 +3,7 @@ import { nextTick } from "vue";
 
 import { createProjectRuntime } from "../app/projectRuntime";
 import { createTranscriptCache, readCachedTranscript, transcriptCacheKey, TRANSCRIPT_OWNER_KEY } from "../app/transcriptCache";
+import { mergeHistoryFromServer } from "../lib/chat_sync";
 
 const scope = { projectId: "p-1", sessionId: "s-1", chatSessionId: "main", workspace: "/tmp/project" };
 const message = { id: "answer-1", role: "assistant" as const, kind: "text" as const, content: "Cached answer" };
@@ -74,6 +75,59 @@ describe("atomic transcript cache", () => {
     stored.messages[1].subagent.transcriptMode = "bogus_mode";
     localStorage.setItem(key, JSON.stringify(stored));
     expect(readCachedTranscript(key)).toBeNull();
+  });
+
+  it("deduplicates a cached running subagent card when non-authoritative server history returns the completed card", () => {
+    const { cache, rt, key } = seed();
+    const childSessionId = "subagent-0123456789abcdef0123456789abcdef";
+    const cardId = `subagent:${childSessionId}`;
+    const runningCard = {
+      id: cardId,
+      role: "system" as const,
+      kind: "subagent" as const,
+      content: "Running subagent task...",
+      subagent: {
+        id: "sub-1",
+        childSessionId,
+        role: "reviewer",
+        title: "Audit diff",
+        status: "running" as const,
+        readOnly: true,
+        transcriptMode: "full_stream" as const,
+        revision: 1,
+        steps: [],
+      },
+    };
+    const completedCard = {
+      id: cardId,
+      role: "system" as const,
+      kind: "subagent" as const,
+      content: "Validated cookie auth flow.",
+      subagent: {
+        id: "sub-1",
+        childSessionId,
+        role: "reviewer",
+        title: "Audit diff",
+        status: "completed" as const,
+        summary: "Validated cookie auth flow.",
+        output: "Validated cookie auth flow.",
+        readOnly: true,
+        transcriptMode: "full_stream" as const,
+        steps: [],
+      },
+    };
+
+    const merged = mergeHistoryFromServer([message, runningCard], [message, completedCard], {
+      liveStepId: "live-step",
+    });
+    expect(merged).toHaveLength(2);
+    expect(merged[1]?.id).toBe(cardId);
+    expect(merged[1]?.subagent?.status).toBe("completed");
+    expect(merged[1]?.content).toBe("Validated cookie auth flow.");
+
+    rt.messages.value = merged;
+    cache.flush();
+    expect(readCachedTranscript(key)?.messages).toHaveLength(2);
   });
 
   it.each([

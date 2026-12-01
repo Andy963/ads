@@ -402,9 +402,11 @@ pub(crate) async fn run_subagent(
 
     match outcome {
         Ok((output, final_item_id)) => {
-            let trimmed = output.trim().to_string();
+            let trimmed = redact_secret(output.trim(), &ctx.model.api_key);
             let summary = first_line_summary(&trimmed);
-            if !trimmed.is_empty() {
+            let assistant_items = if trimmed.is_empty() {
+                json!([])
+            } else {
                 emitter.emit_child_event(
                     json!({
                         "type": "assistant_item",
@@ -419,7 +421,8 @@ pub(crate) async fn run_subagent(
                         "ts": completed_at,
                     })),
                 );
-            }
+                json!([{ "id": final_item_id, "text": trimmed }])
+            };
             emitter.emit_child_event(
                 json!({
                     "type": "phase_complete",
@@ -434,7 +437,7 @@ pub(crate) async fn run_subagent(
                     "ok": true,
                     "clientMessageId": emitter.child_client_message_id,
                     "output": trimmed,
-                    "assistantItems": [{ "id": final_item_id, "text": trimmed }],
+                    "assistantItems": assistant_items,
                     "threadId": emitter.child_session_id,
                     "effectiveModel": ctx.model.model,
                     "effectiveModelReasoningEffort": ctx.request_options.reasoning_effort,
@@ -510,7 +513,7 @@ pub(crate) async fn run_subagent(
                     "ts": completed_at,
                     "errorInfo": {
                         "code": "native_runtime_error",
-                        "retryable": error.is_transient(),
+                        "retryable": false,
                         "needsReset": false,
                     }
                 }),
@@ -549,6 +552,7 @@ async fn execute_subagent_loop(
     if let Some((pipeline, turn_context)) = ctx.middleware.clone() {
         executor = executor.with_middleware(pipeline, turn_context);
     }
+    let executor = Arc::new(executor);
 
     let tools = subagent_child_tool_definitions(read_only);
     let budget = ContextBudget::new(ctx.model.context_window, ctx.request_options.max_tokens);
@@ -598,6 +602,8 @@ async fn execute_subagent_loop(
                 let child_session_id = emitter.child_session_id.clone();
                 let child_client_message_id = emitter.child_client_message_id.clone();
                 let item_id = item_id.clone();
+                let api_key = ctx.model.api_key.clone();
+                let delta_executor = Arc::clone(&executor);
                 let streamed_text = Arc::clone(&streamed_text);
                 move |emitted: Arc<AtomicBool>| -> NativeTextDelta {
                     let prompt_context = prompt_context.clone();
@@ -605,15 +611,21 @@ async fn execute_subagent_loop(
                     let child_session_id = child_session_id.clone();
                     let child_client_message_id = child_client_message_id.clone();
                     let item_id = item_id.clone();
+                    let api_key = api_key.clone();
+                    let delta_executor = Arc::clone(&delta_executor);
                     let streamed_text = Arc::clone(&streamed_text);
                     let previous = Arc::new(Mutex::new(String::new()));
                     Arc::new(move |snapshot: &str| {
-                        let mut previous = previous.lock().expect("subagent delta lock");
-                        if !snapshot.starts_with(previous.as_str()) {
+                        if !delta_executor.pending_command_ids().is_empty() {
                             return;
                         }
-                        let delta = snapshot[previous.len()..].to_string();
-                        *previous = snapshot.to_string();
+                        let safe_snapshot = redact_streaming_snapshot(snapshot, &api_key);
+                        let mut previous = previous.lock().expect("subagent delta lock");
+                        if !safe_snapshot.starts_with(previous.as_str()) {
+                            return;
+                        }
+                        let delta = safe_snapshot[previous.len()..].to_string();
+                        *previous = safe_snapshot;
                         if !delta.is_empty() {
                             emitted.store(true, Ordering::SeqCst);
                             streamed_text.store(true, Ordering::SeqCst);
@@ -650,12 +662,13 @@ async fn execute_subagent_loop(
                     let streamed_thought = Arc::clone(&streamed_thought);
                     let previous = Arc::new(Mutex::new(String::new()));
                     Arc::new(move |snapshot: &str| {
+                        let safe_snapshot = redact_streaming_snapshot(snapshot, &api_key);
                         let mut previous = previous.lock().expect("subagent thought lock");
-                        if !snapshot.starts_with(previous.as_str()) {
+                        if !safe_snapshot.starts_with(previous.as_str()) {
                             return;
                         }
-                        let delta = redact_secret(&snapshot[previous.len()..], &api_key);
-                        *previous = snapshot.to_string();
+                        let delta = safe_snapshot[previous.len()..].to_string();
+                        *previous = safe_snapshot;
                         if !delta.is_empty() {
                             emitted.store(true, Ordering::SeqCst);
                             streamed_thought.store(true, Ordering::SeqCst);
@@ -739,22 +752,23 @@ async fn execute_subagent_loop(
                 NativeChatMessage::assistant(String::new(), completion.tool_calls.clone());
             assistant_message.native_responses = completion.native_responses.clone();
             if completion.tool_calls.is_empty() {
-                if !completion.text.is_empty() && !streamed_text.load(Ordering::SeqCst) {
+                let redacted_text = redact_secret(&completion.text, &ctx.model.api_key);
+                if !redacted_text.is_empty() && !streamed_text.load(Ordering::SeqCst) {
                     emitter.emit_child_event(
                         json!({
                             "type": "delta",
                             "clientMessageId": emitter.child_client_message_id,
-                            "delta": completion.text,
+                            "delta": redacted_text,
                             "assistantItemId": item_id,
                             "ts": now_ms(),
                         }),
                         None,
                     );
                 }
-                return Ok((completion.text, item_id));
+                return Ok((redacted_text, item_id));
             }
 
-            let intermediate_text = completion.text.trim();
+            let intermediate_text = redact_secret(completion.text.trim(), &ctx.model.api_key);
             if !intermediate_text.is_empty() {
                 let ts = now_ms();
                 emitter.emit_child_event(
@@ -786,7 +800,10 @@ async fn execute_subagent_loop(
             for (index, call) in completion.tool_calls.into_iter().enumerate() {
                 ctx.cancellation.check()?;
                 let step_id = format!("step-{round}-{index}");
-                let (step_kind, step_title, step_detail) = describe_tool_call(&call);
+                let (step_kind, raw_step_title, raw_step_detail) = describe_tool_call(&call);
+                let step_title = redact_secret(&raw_step_title, &ctx.model.api_key);
+                let step_detail =
+                    raw_step_detail.map(|detail| redact_secret(&detail, &ctx.model.api_key));
                 let step_started_at = now_ms();
                 emitter.steps.push(SubagentStepRecord {
                     id: step_id.clone(),
@@ -1120,9 +1137,39 @@ fn redact_secret(text: &str, secret: &str) -> String {
     }
 }
 
+fn redact_streaming_snapshot(snapshot: &str, secret: &str) -> String {
+    let redacted = redact_secret(snapshot, secret);
+    if secret.trim().is_empty() || redacted.is_empty() {
+        return redacted;
+    }
+    let max_prefix = secret.len().saturating_sub(1).min(redacted.len());
+    for len in (1..=max_prefix).rev() {
+        if secret.is_char_boundary(len) && redacted.ends_with(&secret[..len]) {
+            return redacted[..redacted.len() - len].to_string();
+        }
+    }
+    redacted
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_streaming_snapshot_holds_partial_secret_prefix_across_chunks() {
+        let secret = "sk-secret-999";
+        let chunk1 = redact_streaming_snapshot("token=sk-sec", secret);
+        assert_eq!(chunk1, "token=");
+        let chunk2 = redact_streaming_snapshot("token=sk-secret-999 ok", secret);
+        assert_eq!(chunk2, "token=[REDACTED] ok");
+        assert!(chunk2.starts_with(&chunk1));
+        assert_eq!(&chunk2[chunk1.len()..], "[REDACTED] ok");
+    }
 }
