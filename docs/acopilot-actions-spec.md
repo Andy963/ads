@@ -1,5 +1,9 @@
 # Acopilot 与 Actions 协同规格
 
+> **状态：已退役（Superseded by [ADR 0080](adr/0080-single-lane-workspace-with-inline-reviewer-subagent.md)）**
+>
+> PR `#795` 已移除独立 `Actions` 泳道、`Reviewer` 角色与 `ads-actions` / `ads-reviewer` 队列体系，工作区统一为单车道 `Acopilot` + `PRs` 与通用 Subagent。本文仅保留作历史设计归档。
+
 ## 1. 角色与泳道
 
 - 泳道只有 `acopilot` 与 `actions`；角色只有 `acopilot` 与 `reviewer`。

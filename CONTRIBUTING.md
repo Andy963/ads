@@ -37,11 +37,11 @@ By participating in this project, you agree to maintain a respectful and inclusi
    ```bash
    npm ci --prefix client
    ```
-4. Create a `.env` file based on `.env.example` (shared by Telegram/Web)
+4. Create a `.env` file based on `.env.example` (if you need custom server or runtime overrides)
 5. Build the project:
    ```bash
    npm --prefix client run build
-   cargo build --manifest-path rust-server/Cargo.toml -p ads-server -p ads-telegram
+   cargo build --manifest-path rust-server/Cargo.toml -p ads-server
    ```
 
 ## Development Workflow
@@ -66,7 +66,7 @@ npm --prefix client test
 
 ```bash
 npm --prefix client run build
-cargo build --manifest-path rust-server/Cargo.toml --release -p ads-server -p ads-telegram
+cargo build --manifest-path rust-server/Cargo.toml --release -p ads-server
 ```
 
 ## Pull Request Process
@@ -171,16 +171,16 @@ describe('Feature Name', () => {
 ### Documentation Files
 
 - `README.md` - Main project documentation
-- `docs/USAGE_GUIDE.md` - Detailed usage instructions
-- `docs/telegram/` - Telegram bot documentation
-- `docs/CODEX.md` - Codex integration guide
+- `docs/web.md` - Web Console usage and workflow guide
+- `docs/architecture.md` - System architecture and storage overview
+- `docs/configuration.md` - Environment variables and runtime settings reference
 
 ## Project Structure
 
 ```
 ads/
 ├── client/        # Shared frontend (Vue 3, Vite)
-├── rust-server/   # Active Rust backend and connector crates
+├── rust-server/   # Active Rust backend workspace crates
 └── docs/          # Documentation
 ```
 
