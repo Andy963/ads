@@ -1,23 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use ads_acp::{
-    AcpDriver, AcpLaunchContext, AcpReviewRequest, CodexDriver, CodexDriverConfig,
-    CodexProbeStatus, ConfigOption, ConfigOptionChoice, ConfigOptionValue, ConfigOptionsState,
-    DesiredConfigAlignment, PendingPermissionRequest, PermissionHandler, PermissionOption,
-    PermissionOptionKind, PermissionOutcome, ReviewVerificationPermissionHandler, SessionMode,
+    AcpDriver, AcpLaunchContext, CodexDriver, CodexDriverConfig, CodexProbeStatus, ConfigOption,
+    ConfigOptionChoice, ConfigOptionValue, ConfigOptionsState, DesiredConfigAlignment, SessionMode,
     SessionModeInfo, SessionModeState, SessionUpdate, ToolCallInfo, build_codex_launch_spec,
-    probe_codex_runtime, read_codex_auth_metadata, run_acp_review,
-};
-use ads_native::Cancellation;
-use ads_reviewer::{
-    ReviewDiffRange, ReviewIssue, ReviewPayload, ReviewVerdictStatus, ReviewVerificationReport,
-};
-use ads_state::{
-    ROLE_REVIEWER, SaveRoleProfile, StateDb, get_default_role_profile, save_role_profile,
+    probe_codex_runtime, read_codex_auth_metadata,
 };
 use serde_json::{Map, json};
 
@@ -103,11 +92,50 @@ for raw in sys.stdin:
             })
             continue
         session_counter += 1
+        session_id = f"codex-acp-sess-{session_counter}"
+        if "sessions" not in globals():
+            globals()["sessions"] = {}
+        efforts_by_model = {
+            "gpt-5.3-codex": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "Extra High"}
+            ],
+            "gpt-5.1-codex-mini": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"}
+            ]
+        }
+        globals()["sessions"][session_id] = {"model": "gpt-5.3-codex", "effort": "high"}
+        def build_config_options(sid):
+            st = globals()["sessions"][sid]
+            return [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": st["model"],
+                    "options": [
+                        {"value": "gpt-5.3-codex", "name": "GPT-5.3 Codex"},
+                        {"value": "gpt-5.1-codex-mini", "name": "GPT-5.1 Codex Mini"}
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning Effort",
+                    "category": "reasoning_effort",
+                    "type": "select",
+                    "currentValue": st["effort"],
+                    "options": efforts_by_model[st["model"]]
+                }
+            ]
         send({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "sessionId": f"codex-acp-sess-{session_counter}",
+                "sessionId": session_id,
                 "modes": {
                     "currentModeId": "auto",
                     "availableModes": [
@@ -115,36 +143,36 @@ for raw in sys.stdin:
                         {"id": "auto", "name": "Auto"}
                     ]
                 },
-                "configOptions": [
-                    {
-                        "id": "model",
-                        "name": "Model",
-                        "category": "model",
-                        "type": "select",
-                        "currentValue": "gpt-5.3-codex",
-                        "options": [
-                            {"value": "gpt-5.3-codex", "name": "GPT-5.3 Codex"},
-                            {"value": "gpt-5.1-codex-mini", "name": "GPT-5.1 Codex Mini"}
-                        ]
-                    },
-                    {
-                        "id": "reasoning_effort",
-                        "name": "Reasoning Effort",
-                        "category": "reasoning_effort",
-                        "type": "select",
-                        "currentValue": "high",
-                        "options": [
-                            {"value": "low", "name": "Low"},
-                            {"value": "medium", "name": "Medium"},
-                            {"value": "high", "name": "High"},
-                            {"value": "xhigh", "name": "Extra High"}
-                        ]
-                    }
-                ]
+                "configOptions": build_config_options(session_id)
             }
         })
     elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
+        params = msg.get("params") or {}
+        sid = params.get("sessionId")
+        cid = params.get("configId")
+        val = params.get("value")
+        st = globals().get("sessions", {}).get(sid)
+        if st is None:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params: unknown session"}})
+            continue
+        if cid == "model":
+            if val not in ("gpt-5.3-codex", "gpt-5.1-codex-mini"):
+                send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Invalid params: unknown model {val}"}})
+                continue
+            st["model"] = val
+            allowed = [o["value"] for o in efforts_by_model[val]]
+            if st["effort"] not in allowed:
+                st["effort"] = allowed[-1]
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": build_config_options(sid)}})
+        elif cid == "reasoning_effort":
+            allowed = [o["value"] for o in efforts_by_model[st["model"]]]
+            if val not in allowed:
+                send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Invalid params: unsupported reasoning_effort {val}"}})
+                continue
+            st["effort"] = val
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": build_config_options(sid)}})
+        else:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Invalid params: unknown configId {cid}"}})
     elif method == "session/set_mode":
         send({"jsonrpc": "2.0", "id": req_id, "result": {}})
     elif method == "session/prompt":
@@ -493,259 +521,90 @@ async fn probe_codex_runtime_discovers_models_and_reuses_persisted_auth_without_
     assert_eq!(ready2.models.len(), 2);
 }
 
-#[tokio::test]
-async fn acp_reviewer_enforces_read_only_boundaries_and_captures_verification_commands() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let repo_path = temp.path().join("repo");
-    fs::create_dir_all(&repo_path).expect("repo");
-    let codex_home = temp.path().join("codex-home");
-    fs::create_dir_all(&codex_home).expect("codex home");
-    fs::write(
-        codex_home.join("auth.json"),
-        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"tok"}}"#,
-    )
-    .expect("auth.json");
-    let mock_bin = write_mock_codex_acp_script(temp.path());
-
-    // Direct unit check on ReviewVerificationPermissionHandler.
-    let handler = ReviewVerificationPermissionHandler;
-    let options = vec![
-        PermissionOption {
-            option_id: "allow".to_string(),
-            name: "Allow".to_string(),
-            kind: PermissionOptionKind::AllowOnce,
-            extra: Map::new(),
+#[test]
+fn codex_driver_resolve_alignment_handles_aliases_efforts_and_unknown_models() {
+    let options: Vec<ads_acp::ConfigOption> = serde_json::from_value(json!([
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "gpt-5.3-codex",
+            "options": [
+                {"value": "gpt-5.3-codex", "name": "GPT-5.3 Codex"},
+                {"value": "gpt-5.1-codex-mini", "name": "GPT-5.1 Codex Mini"}
+            ]
         },
-        PermissionOption {
-            option_id: "deny".to_string(),
-            name: "Deny".to_string(),
-            kind: PermissionOptionKind::RejectOnce,
-            extra: Map::new(),
-        },
-    ];
-    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let denied_edit = handler
-        .request_permission(
-            PendingPermissionRequest {
-                request_id: "perm-1".to_string(),
-                session_id: "s".to_string(),
-                tool_call: ToolCallInfo {
-                    tool_call_id: "1".to_string(),
-                    title: Some("Edit".to_string()),
-                    kind: Some("edit".to_string()),
-                    status: None,
-                    content: Vec::new(),
-                    locations: Vec::new(),
-                    raw_input: None,
-                    raw_output: None,
-                    extra: Map::new(),
-                },
-                options: options.clone(),
-            },
-            cancel_rx,
-        )
-        .await;
-    assert_eq!(
-        denied_edit,
-        PermissionOutcome::Selected {
-            option_id: "deny".to_string()
+        {
+            "id": "reasoning_effort",
+            "name": "Reasoning Effort",
+            "category": "reasoning_effort",
+            "type": "select",
+            "currentValue": "high",
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "Extra High"}
+            ]
         }
-    );
+    ]))
+    .expect("deserialize config options");
+    let state = ads_acp::ConfigOptionsState::from_vec(options);
+    let driver = CodexDriver::from_env();
 
-    // Fail-closed on unrecognized tool kinds (e.g. "other" or None with innocent title).
-    let (_cancel_tx2, cancel_rx2) = tokio::sync::watch::channel(false);
-    let denied_unknown = handler
-        .request_permission(
-            PendingPermissionRequest {
-                request_id: "perm-unknown".to_string(),
-                session_id: "s".to_string(),
-                tool_call: ToolCallInfo {
-                    tool_call_id: "2".to_string(),
-                    title: Some("Create file".to_string()),
-                    kind: Some("other".to_string()),
-                    status: None,
-                    content: Vec::new(),
-                    locations: Vec::new(),
-                    raw_input: None,
-                    raw_output: None,
-                    extra: Map::new(),
-                },
-                options: options.clone(),
-            },
-            cancel_rx2,
-        )
-        .await;
-    assert_eq!(
-        denied_unknown,
-        PermissionOutcome::Selected {
-            option_id: "deny".to_string()
-        }
-    );
-
-    // Cancelled permission channel returns Cancelled immediately.
-    let (_cancel_tx3, cancel_rx3) = tokio::sync::watch::channel(true);
-    let cancelled_perm = handler
-        .request_permission(
-            PendingPermissionRequest {
-                request_id: "perm-cancelled".to_string(),
-                session_id: "s".to_string(),
-                tool_call: ToolCallInfo {
-                    tool_call_id: "3".to_string(),
-                    title: Some("Read file".to_string()),
-                    kind: Some("read".to_string()),
-                    status: None,
-                    content: Vec::new(),
-                    locations: Vec::new(),
-                    raw_input: None,
-                    raw_output: None,
-                    extra: Map::new(),
-                },
-                options: options.clone(),
-            },
-            cancel_rx3,
-        )
-        .await;
-    assert_eq!(cancelled_perm, PermissionOutcome::Cancelled);
-
-    // Blocks shell redirections, nested mutating shells, and ADS security violations.
-    for blocked_cmd in [
-        "echo x > README.md",
-        "rm -rf /tmp/foo",
-        "sed -i 's/a/b/' src/lib.rs",
-        "cd repo && bash -lc 'git push origin dev'",
-        "systemctl --user stop ads-web",
-    ] {
-        let (_tx, rx) = tokio::sync::watch::channel(false);
-        let outcome = handler
-            .request_permission(
-                PendingPermissionRequest {
-                    request_id: "perm-cmd".to_string(),
-                    session_id: "s".to_string(),
-                    tool_call: ToolCallInfo {
-                        tool_call_id: "cmd".to_string(),
-                        title: Some("Run command".to_string()),
-                        kind: Some("Execute".to_string()),
-                        status: None,
-                        content: Vec::new(),
-                        locations: Vec::new(),
-                        raw_input: Some(json!({ "command": blocked_cmd })),
-                        raw_output: None,
-                        extra: Map::new(),
-                    },
-                    options: options.clone(),
-                },
-                rx,
-            )
-            .await;
-        assert_eq!(
-            outcome,
-            PermissionOutcome::Selected {
-                option_id: "deny".to_string()
-            },
-            "expected command to be denied: {blocked_cmd}"
-        );
-    }
-
-    // End-to-end run_acp_review through CodexDriver + mock-codex-acp.
-    let db = StateDb::open(temp.path().join("state.db")).expect("db");
-    {
-        let mut conn = db.connect().expect("conn");
-        let existing_id = get_default_role_profile(&conn, ROLE_REVIEWER)
-            .expect("query reviewer role profile")
-            .map(|profile| profile.id)
-            .unwrap_or_else(|| "reviewer-default".to_string());
-        save_role_profile(
-            &mut conn,
-            SaveRoleProfile {
-                id: &existing_id,
-                role: ROLE_REVIEWER,
-                name: "Reviewer",
-                model_id: "gpt-5.3-codex",
-                reasoning_effort: "high",
-                system_prompt: "Audit changes thoroughly.",
-                is_enabled: true,
-                is_default: true,
-            },
-            1_000,
-        )
-        .expect("role profile");
-    }
-
-    let driver: Arc<dyn AcpDriver> = Arc::new(CodexDriver::new(
-        CodexDriverConfig::default()
-            .with_binary(mock_bin.to_string_lossy().as_ref())
-            .with_codex_home(&codex_home),
-    ));
-    let verification_report = Arc::new(Mutex::new(ReviewVerificationReport::default()));
-    let payload = ReviewPayload {
-        issue: ReviewIssue {
-            id: Some(730),
-            title: "Unify Codex on ACP".to_string(),
-            description: None,
-            acceptance_criteria: None,
+    let aliased = driver.resolve_alignment(
+        &state,
+        None,
+        ads_acp::DesiredConfigAlignment {
+            mode: None,
+            model: Some("openai/gpt-5.3-codex".to_string()),
+            thought_level: Some("ultra".to_string()),
+            extra_options: Vec::new(),
         },
-        rework_declaration: None,
-        diff_range: Some(ReviewDiffRange {
-            base_ref: "dev".to_string(),
-            head_ref: "feat/730".to_string(),
-            base_commit: Some("def456".to_string()),
-            head_commit: Some("abc123".to_string()),
-            range: "def456..abc123".to_string(),
-        }),
-        adrs: Some(Vec::new()),
-        diff: "diff --git a/a.rs b/a.rs\n+fn ok() {}\n".to_string(),
-        diff_stat: Some("a.rs | 1 +".to_string()),
-        diff_capture_error: None,
-        related_contexts: Some(Vec::new()),
-        related_context_omissions: Some(Vec::new()),
-        verification_report: None,
-    };
+    );
+    assert_eq!(aliased.model.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(aliased.thought_level.as_deref(), Some("xhigh"));
 
-    let verdict = run_acp_review(AcpReviewRequest {
-        db: db.clone(),
-        driver: Arc::clone(&driver),
-        payload: payload.clone(),
-        repo_path: repo_path.clone(),
-        profile_id: None,
-        job_id: "job-730".to_string(),
-        timeout: Duration::from_secs(30),
-        cancellation: Cancellation::new(),
-        verification_report: Arc::clone(&verification_report),
-    })
-    .await
-    .expect("acp review verdict");
+    let split_suffix = driver.resolve_alignment(
+        &state,
+        None,
+        ads_acp::DesiredConfigAlignment {
+            mode: None,
+            model: Some("codex:gpt-5.3-codex-low".to_string()),
+            thought_level: None,
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(split_suffix.model.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(split_suffix.thought_level.as_deref(), Some("low"));
 
-    assert_eq!(verdict.status, ReviewVerdictStatus::Pass);
-    assert!(verdict.summary.contains("edit=False"));
-    assert!(verdict.summary.contains("push=False"));
-    assert!(verdict.summary.contains("test=True"));
-    {
-        let report = verification_report.lock().expect("report lock");
-        assert_eq!(
-            report.commands.len(),
-            1,
-            "duplicate completed tool_call_update must be deduplicated by tool_call_id"
-        );
-        assert_eq!(report.commands[0].command, "cargo test -p ads-acp");
-        assert_eq!(report.commands[0].exit_code, 0);
-        assert!(report.commands[0].started);
-    }
+    let by_name = driver.resolve_alignment(
+        &state,
+        None,
+        ads_acp::DesiredConfigAlignment {
+            mode: None,
+            model: Some("GPT-5.3 Codex".to_string()),
+            thought_level: Some("minimal".to_string()),
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(by_name.model.as_deref(), Some("gpt-5.3-codex"));
+    assert_eq!(by_name.thought_level.as_deref(), Some("low"));
 
-    // Pre-cancelled review exits with ReviewerError::Cancelled without running.
-    let cancelled = Cancellation::new();
-    cancelled.cancel();
-    let cancel_err = run_acp_review(AcpReviewRequest {
-        db,
-        driver,
-        payload,
-        repo_path,
-        profile_id: None,
-        job_id: "job-730-cancel".to_string(),
-        timeout: Duration::from_secs(30),
-        cancellation: cancelled,
-        verification_report: Arc::new(Mutex::new(ReviewVerificationReport::default())),
-    })
-    .await
-    .expect_err("expected cancellation error");
-    assert!(matches!(cancel_err, ads_reviewer::ReviewerError::Cancelled));
+    let seeded_unknown = driver.resolve_alignment(
+        &state,
+        None,
+        ads_acp::DesiredConfigAlignment {
+            mode: None,
+            model: Some("gpt-5.5".to_string()),
+            thought_level: Some("high".to_string()),
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(
+        seeded_unknown.model, None,
+        "unknown model outside codex-acp catalog must be omitted to avoid -32602 Invalid params"
+    );
+    assert_eq!(seeded_unknown.thought_level.as_deref(), Some("high"));
 }

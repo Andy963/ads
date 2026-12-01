@@ -1,13 +1,10 @@
 [workspace]
 members = [
   "crates/ads-acp",
-  "crates/ads-actions",
   "crates/ads-contract",
   "crates/ads-native",
-  "crates/ads-reviewer",
   "crates/ads-state",
   "crates/ads-runtime",
-  "crates/ads-telegram",
   "crates/ads-auth",
   "crates/ads-http",
   "crates/ads-server",
@@ -22,15 +19,12 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 ads-acp = { path = "crates/ads-acp" }
-ads-actions = { path = "crates/ads-actions" }
 ads-auth = { path = "crates/ads-auth" }
 ads-contract = { path = "crates/ads-contract" }
 ads-http = { path = "crates/ads-http" }
 ads-native = { path = "crates/ads-native" }
-ads-reviewer = { path = "crates/ads-reviewer" }
 ads-state = { path = "crates/ads-state" }
 ads-runtime = { path = "crates/ads-runtime" }
-ads-telegram = { path = "crates/ads-telegram" }
 aes-gcm = "0.10"
 async-trait = "0.1"
 axum = { version = "0.8.9", features = ["ws"] }

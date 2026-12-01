@@ -28,6 +28,7 @@ let lastWs: {
   clearHistory: () => void;
   sendPrompt: ReturnType<typeof vi.fn>;
 } | null = null;
+let lastAcopilotWs: typeof lastWs = null;
 
 vi.mock("../api/client", () => {
   class ApiClient {
@@ -65,7 +66,10 @@ vi.mock("../api/ws", () => {
 
     constructor(options: { sessionId: string; chatSessionId?: string }) {
       const chatSessionId = String(options.chatSessionId ?? "main").trim() || "main";
-      if (chatSessionId === "acopilot") return;
+      if (chatSessionId === "acopilot") {
+        lastAcopilotWs = this as unknown as typeof lastWs;
+        return;
+      }
       lastWs = this as unknown as typeof lastWs;
     }
 
@@ -112,6 +116,7 @@ vi.mock("../components/LoginGate.vue", () => {
 
 beforeEach(() => {
   lastWs = null;
+  lastAcopilotWs = null;
   localStorage.clear();
   sessionStorage.clear();
   getImpl = async (url: string) => {
@@ -124,6 +129,7 @@ beforeEach(() => {
 afterEach(() => {
   getImpl = null;
   lastWs = null;
+  lastAcopilotWs = null;
   vi.clearAllMocks();
 });
 
@@ -572,9 +578,7 @@ describe("issue-478: turn failure retry", () => {
 
   it.each([
     ["acopilot", true],
-    ["actions", true],
     ["acopilot", false],
-    ["actions", false],
   ] as const)("retries through the actual %s message button with connected=%s and visible feedback", async (lane, connected) => {
     const wrapper = await mountApp({ MainChatView: false, MainChatMessageList: false, MainChatComposerPanel: false });
     try {
@@ -969,18 +973,30 @@ describe("issue-478: turn failure retry", () => {
     }));
 
     const wrapper = await mountApp();
-    wrapper.vm.sendMainPrompt("please retry me");
+    expect(lastAcopilotWs).toBeTruthy();
+    lastAcopilotWs!.onOpen?.();
+    lastAcopilotWs!.onMessage?.({
+      type: "welcome",
+      historyMode: "snapshot",
+      inFlight: false,
+      latestSeq: 0,
+      laneGeneration: 1,
+    });
+    lastAcopilotWs!.onMessage?.({ type: "history", items: [] });
     await settleUi(wrapper);
-    lastWs!.onMessage?.({ type: "error", message: "boom" });
+
+    wrapper.vm.sendAcopilotPrompt("please retry me");
     await settleUi(wrapper);
-    const card = (wrapper.vm.messages as Array<any>).find((m) => m.role === "system" && m.kind === "error");
+    lastAcopilotWs!.onMessage?.({ type: "error", message: "boom" });
+    await settleUi(wrapper);
+    const card = (wrapper.vm.acopilotMessages as Array<any>).find((m) => m.role === "system" && m.kind === "error");
     expect(card).toBeTruthy();
 
-    const sendCallsBefore = lastWs!.sendPrompt.mock.calls.length;
-    wrapper.vm.retryActionsMessage(card);
+    const sendCallsBefore = lastAcopilotWs!.sendPrompt.mock.calls.length;
+    wrapper.vm.retryAcopilotMessage(card);
     await settleUi(wrapper);
 
-    expect(lastWs!.sendPrompt.mock.calls.length).toBeGreaterThan(sendCallsBefore);
+    expect(lastAcopilotWs!.sendPrompt.mock.calls.length).toBeGreaterThan(sendCallsBefore);
     expect(actionJobsReads).toBe(0);
     expect(String(wrapper.vm.apiNotice ?? "")).not.toContain("任务正在执行中");
 

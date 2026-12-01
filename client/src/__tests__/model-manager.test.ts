@@ -3,7 +3,6 @@ import { nextTick } from "vue";
 import { config, flushPromises, mount } from "@vue/test-utils";
 import ModelManager from "../components/ModelManager.vue";
 import ModelServicePicker from "../components/ModelServicePicker.vue";
-import RoleSettings from "../components/RoleSettings.vue";
 import {
   DEFAULT_MODEL_CONTEXT_WINDOW,
   DEFAULT_MODEL_OUTPUT_TOKENS,
@@ -567,107 +566,22 @@ describe("service selection", () => {
   });
 });
 
-describe("single-copy role settings", () => {
-  it("loads only role profiles and enabled conversation models, with no history controls", async () => {
+describe("settings tabs without role instructions or reviewer settings", () => {
+  it("exposes only Models and Notifications tabs and removes Role instructions and Reviewer sections", async () => {
     const { api } = fixture();
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any }, global: { stubs: { teleport: true } } });
     await flushPromises();
-    expect(api.get.mock.calls.map(([url]) => url).sort()).toEqual(["/api/models", "/api/role-profiles"]);
-    expect(wrapper.find('[data-testid="lane-prompt-version-select"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    expect(wrapper.get('[data-testid="role-model-m1"]').text()).toContain("Provider One");
-    expect(wrapper.get('[data-testid="role-model-m2"]').text()).toContain("Provider Two");
-    wrapper.unmount();
-  });
-
-  it("preserves instruction drafts across roles and model or effort saves", async () => {
-    const { api } = fixture();
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
-    await flushPromises();
-    await wrapper.get('[data-testid="lane-prompt-editor"]').setValue("Edited prompt");
-    await wrapper.get('[data-testid="lane-prompt-lane-reviewer"]').trigger("click");
-    await wrapper.get('[data-testid="lane-prompt-lane-acopilot"]').trigger("click");
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("Edited prompt");
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { model_id: "m2" });
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("Edited prompt");
-    await wrapper.get('[data-testid="role-effort-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-effort-medium"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { reasoning_effort: "medium" });
-    await wrapper.get('[data-testid="lane-prompt-save"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenLastCalledWith("/api/role-profiles/acopilot", { system_prompt: "Edited prompt" });
-    expect(api.put).toHaveBeenCalledTimes(3);
-    expect(api.post).not.toHaveBeenCalled();
-    wrapper.unmount();
-  });
-
-  it("persists a legacy name as a catalog ID even when reselecting the displayed model", async () => {
-    const { api, profiles, models } = fixture();
-    models[0].modelId = "legacy-upstream";
-    profiles[0].model_id = "legacy-upstream";
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
-    await flushPromises();
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    expect(wrapper.get('[data-testid="role-model-m1"]').attributes("aria-pressed")).toBe("true");
-    await wrapper.get('[data-testid="role-model-m1"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenCalledExactlyOnceWith("/api/role-profiles/acopilot", { model_id: "m1" });
-    expect(profiles[0].model_id).toBe("m1");
-    expect(wrapper.find('[data-testid="role-selection-sheet"]').exists()).toBe(false);
-    wrapper.unmount();
-  });
-
-  it("saves model selections independently of an empty instruction draft", async () => {
-    const { api, profiles } = fixture();
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
-    await flushPromises();
-    await wrapper.get('[data-testid="lane-prompt-editor"]').setValue("");
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenCalledExactlyOnceWith("/api/role-profiles/acopilot", { model_id: "m2" });
-    expect(profiles[0].system_prompt).toBe("acopilot prompt");
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("");
-    await wrapper.get('[data-testid="lane-prompt-reset"]').trigger("click");
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("acopilot prompt");
-    expect(wrapper.get('[data-testid="role-model-select"]').text()).toContain("Provider Two");
-    wrapper.unmount();
-  });
-
-  it("retains the previous model and draft on failure and retries without duplication", async () => {
-    const { api } = fixture();
-    api.put.mockRejectedValueOnce(new Error("Model unavailable"));
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
-    await flushPromises();
-    await wrapper.get('[data-testid="lane-prompt-editor"]').setValue("Draft");
-    await wrapper.get('[data-testid="role-model-select"]').trigger("click");
-    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.get('[data-testid="role-selection-sheet"]').text()).toContain("Model unavailable");
-    expect(wrapper.get('[data-testid="role-model-m1"]').attributes("aria-pressed")).toBe("true");
-    expect((wrapper.get('[data-testid="lane-prompt-editor"]').element as HTMLTextAreaElement).value).toBe("Draft");
-    await wrapper.get('[data-testid="role-model-m2"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenCalledTimes(2);
-    expect(wrapper.find('[data-testid="role-selection-sheet"]').exists()).toBe(false);
-    wrapper.unmount();
-  });
-
-  it("saves instructions with an unavailable model and keeps model controls below the editor", async () => {
-    const { api, profiles } = fixture();
-    profiles[0].model_id = "removed";
-    const wrapper = mount(RoleSettings, { props: { api: api as any } });
-    await flushPromises();
-    const editor = wrapper.get('[data-testid="lane-prompt-editor"]');
-    expect(editor.element.compareDocumentPosition(wrapper.get('[data-testid="role-model-select"]').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    await editor.setValue("New instructions");
-    await wrapper.get('[data-testid="lane-prompt-save"]').trigger("click");
-    await flushPromises();
-    expect(api.put).toHaveBeenCalledExactlyOnceWith("/api/role-profiles/acopilot", { system_prompt: "New instructions" });
+    expect(wrapper.find('[data-testid="settings-tab-roles"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="reviewer-settings-tab"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="settings-tab-models"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="settings-tab-notifications"]').exists()).toBe(true);
+    expect(wrapper.findAll(".settingsDestinations button").map((button) => button.text().trim())).toEqual([
+      "Providers",
+      "Runtimes",
+      "Chat",
+      "Speech",
+      "Correction",
+    ]);
     wrapper.unmount();
   });
 });

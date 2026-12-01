@@ -9,6 +9,7 @@ export function createProjectRuntime(options: { maxLiveActivitySteps: number }):
     chatSessionId: "main",
     connected: ref(false),
     connectionError: ref<string | null>(null),
+    serverClockOffsetMs: ref(0),
     connectionPhaseRevision: ref(0),
     needsChatSync: false,
     syncInProgress: false,

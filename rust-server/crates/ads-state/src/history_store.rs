@@ -306,10 +306,29 @@ pub struct PromptExecutionMetadata {
     pub effective_model: Option<String>,
     pub effective_model_reasoning_effort: Option<String>,
     pub origin: Option<String>,
+    pub turn_started_at: Option<i64>,
+    pub turn_completed_at: Option<i64>,
+    pub turn_outcome: Option<String>,
 }
 
 impl PromptExecutionMetadata {
     pub fn merge(&self, other: &Self) -> Self {
+        let next_started_at = other.turn_started_at.filter(|value| *value > 0);
+        let next_completed_at = other.turn_completed_at.filter(|value| *value > 0);
+        let next_outcome = normalize_turn_outcome(other.turn_outcome.as_deref());
+        // A start-only update (new execution attempt / retry with `turn_started_at`
+        // set and no completion fields) clears stale terminal timing from prior attempts.
+        let restarting_attempt =
+            next_started_at.is_some() && next_completed_at.is_none() && next_outcome.is_none();
+        let turn_started_at = next_started_at.or_else(|| self.turn_started_at.filter(|v| *v > 0));
+        let (turn_completed_at, turn_outcome) = if restarting_attempt {
+            (None, None)
+        } else {
+            (
+                next_completed_at.or_else(|| self.turn_completed_at.filter(|v| *v > 0)),
+                next_outcome.or_else(|| normalize_turn_outcome(self.turn_outcome.as_deref())),
+            )
+        };
         Self {
             agent_id: prefer(&other.agent_id, &self.agent_id),
             model: prefer(&other.model, &self.model),
@@ -324,7 +343,24 @@ impl PromptExecutionMetadata {
                 &self.effective_model_reasoning_effort,
             ),
             origin: prefer(&other.origin, &self.origin),
+            turn_started_at,
+            turn_completed_at,
+            turn_outcome,
         }
+    }
+}
+
+fn normalize_turn_outcome(value: Option<&str>) -> Option<String> {
+    match value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "completed" => Some("completed".to_string()),
+        "stopped" => Some("stopped".to_string()),
+        "failed" => Some("failed".to_string()),
+        _ => None,
     }
 }
 
@@ -379,6 +415,15 @@ pub fn build_client_message_history_kind(
         true,
     );
     push_meta(&mut parts, "origin", metadata.origin.as_deref(), false);
+    if let Some(started_at) = metadata.turn_started_at.filter(|value| *value > 0) {
+        parts.push(format!("started_at={started_at}"));
+    }
+    if let Some(completed_at) = metadata.turn_completed_at.filter(|value| *value > 0) {
+        parts.push(format!("completed_at={completed_at}"));
+    }
+    if let Some(outcome) = normalize_turn_outcome(metadata.turn_outcome.as_deref()) {
+        parts.push(format!("outcome={outcome}"));
+    }
     if parts.is_empty() {
         base
     } else {
@@ -419,6 +464,15 @@ pub fn parse_prompt_execution_metadata(kind: Option<&str>) -> PromptExecutionMet
             "eff_model" => metadata.effective_model = Some(value),
             "eff_effort" => metadata.effective_model_reasoning_effort = Some(value),
             "origin" => metadata.origin = Some(value),
+            "started_at" => {
+                metadata.turn_started_at = value.parse::<i64>().ok().filter(|ts| *ts > 0);
+            }
+            "completed_at" => {
+                metadata.turn_completed_at = value.parse::<i64>().ok().filter(|ts| *ts > 0);
+            }
+            "outcome" => {
+                metadata.turn_outcome = normalize_turn_outcome(Some(&value));
+            }
             _ => {}
         }
     }
@@ -576,6 +630,7 @@ mod tests {
             effective_model: Some("fake/model".to_string()),
             effective_model_reasoning_effort: Some("Medium".to_string()),
             origin: Some("system".to_string()),
+            ..PromptExecutionMetadata::default()
         }
     }
 
@@ -689,5 +744,77 @@ mod tests {
             kind.contains("model=requested") && kind.contains("eff_model=effective")
         }));
         assert_eq!(entries[1].kind.as_deref(), Some("client_message_id:cm-4"));
+    }
+
+    #[test]
+    fn round_trips_and_merges_turn_timing_metadata() {
+        let initial = build_client_message_history_kind(
+            "cm-timing",
+            Some(&PromptExecutionMetadata {
+                agent_id: Some("codex".to_string()),
+                turn_started_at: Some(1_700_000_000_000),
+                ..PromptExecutionMetadata::default()
+            }),
+        );
+        assert_eq!(
+            initial,
+            "client_message_id:cm-timing;prompt_meta:agent=codex,started_at=1700000000000"
+        );
+        let parsed = parse_prompt_execution_metadata(Some(&initial));
+        assert_eq!(parsed.turn_started_at, Some(1_700_000_000_000));
+        assert_eq!(parsed.turn_completed_at, None);
+        assert_eq!(parsed.turn_outcome, None);
+
+        let completed = merge_prompt_execution_metadata_into_kind(
+            &initial,
+            &PromptExecutionMetadata {
+                effective_model: Some("gpt-5".to_string()),
+                turn_completed_at: Some(1_700_000_012_345),
+                turn_outcome: Some("COMPLETED".to_string()),
+                ..PromptExecutionMetadata::default()
+            },
+        );
+        assert_eq!(
+            completed,
+            "client_message_id:cm-timing;prompt_meta:agent=codex,eff_model=gpt-5,started_at=1700000000000,completed_at=1700000012345,outcome=completed"
+        );
+        let parsed_completed = parse_prompt_execution_metadata(Some(&completed));
+        assert_eq!(parsed_completed.turn_started_at, Some(1_700_000_000_000));
+        assert_eq!(parsed_completed.turn_completed_at, Some(1_700_000_012_345));
+        assert_eq!(parsed_completed.turn_outcome.as_deref(), Some("completed"));
+
+        // Updating unrelated effective fields preserves existing turn timing.
+        let preserved = merge_prompt_execution_metadata_into_kind(
+            &completed,
+            &PromptExecutionMetadata {
+                effective_agent_id: Some("codex".to_string()),
+                ..PromptExecutionMetadata::default()
+            },
+        );
+        let parsed_preserved = parse_prompt_execution_metadata(Some(&preserved));
+        assert_eq!(parsed_preserved.turn_started_at, Some(1_700_000_000_000));
+        assert_eq!(parsed_preserved.turn_completed_at, Some(1_700_000_012_345));
+        assert_eq!(parsed_preserved.turn_outcome.as_deref(), Some("completed"));
+
+        // Starting a retry with a new turn_started_at clears stale completion fields.
+        let restarted = merge_prompt_execution_metadata_into_kind(
+            &completed,
+            &PromptExecutionMetadata {
+                turn_started_at: Some(1_700_000_050_000),
+                ..PromptExecutionMetadata::default()
+            },
+        );
+        let parsed_restarted = parse_prompt_execution_metadata(Some(&restarted));
+        assert_eq!(parsed_restarted.turn_started_at, Some(1_700_000_050_000));
+        assert_eq!(parsed_restarted.turn_completed_at, None);
+        assert_eq!(parsed_restarted.turn_outcome, None);
+
+        // Legacy entries without timing fields parse cleanly as None.
+        let legacy = parse_prompt_execution_metadata(Some(
+            "client_message_id:legacy;prompt_meta:agent=codex,model=gpt-5,started_at=0,completed_at=-5,outcome=bogus",
+        ));
+        assert_eq!(legacy.turn_started_at, None);
+        assert_eq!(legacy.turn_completed_at, None);
+        assert_eq!(legacy.turn_outcome, None);
     }
 }

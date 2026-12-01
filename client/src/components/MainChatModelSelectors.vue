@@ -4,6 +4,7 @@ import { computed, ref, watch } from "vue";
 import type { ModelConfig } from "../api/types";
 import { normalizeReasoningEffort } from "../lib/chatPreferences";
 import { supportsAgentModel } from "../lib/model_agent";
+import HostDefaultIcon from "./HostDefaultIcon.vue";
 import SettingsSheet from "./SettingsSheet.vue";
 import ReasoningEffortSlider from "./ReasoningEffortSlider.vue";
 
@@ -127,9 +128,63 @@ function formatModelLabel(model: ModelConfig): string {
   return String(model.displayName ?? "").trim() || String(model.modelId ?? "").trim() || "Model";
 }
 
+function isAgyAgentId(agentId: string): boolean {
+  return agentId === "agy" || agentId.startsWith("agy:");
+}
+
+function runtimeBadgeLabel(agent: AgentOption | null): string {
+  if (!agent) return "";
+  return isAgyAgentId(agent.id) ? "Antigravity" : agent.name;
+}
+
+function agyAccountTitle(agent: AgentOption): string {
+  const email = typeof agent.accountEmail === "string" ? agent.accountEmail.trim() : "";
+  if (email) return email;
+  if (agent.id === "agy") return "Antigravity";
+  return String(agent.name ?? "").trim() || "Antigravity account";
+}
+
+function formatSingleAgyRuntimeDetail(agent: AgentOption): string {
+  const email = typeof agent.accountEmail === "string" ? agent.accountEmail.trim() : "";
+  if (email) return email;
+  const name = String(agent.name ?? "").trim();
+  return name && name !== "Antigravity" ? name : "";
+}
+
 function formatReadyAgentDetail(agent: AgentOption): string {
   const email = typeof agent.accountEmail === "string" ? agent.accountEmail.trim() : "";
   return email ? `${email} · ${agent.id}` : agent.id;
+}
+
+const agyAgents = computed(() => agentOptions.value.filter((agent) => isAgyAgentId(agent.id)));
+const nonAgyAgents = computed(() => agentOptions.value.filter((agent) => !isAgyAgentId(agent.id)));
+const hasMultipleAgyAccounts = computed(() => agyAgents.value.length > 1);
+const readyAgyAgents = computed(() => agyAgents.value.filter((agent) => Boolean(agent.ready)));
+const isAgySelected = computed(() => isAgyAgentId(selectedAgentId.value));
+const preferredReadyAgy = computed(() => {
+  const active = agyAgents.value.find((agent) => agent.id === selectedAgentId.value && agent.ready);
+  return active ?? readyAgyAgents.value[0] ?? null;
+});
+const agyRuntimeDetail = computed(() => {
+  if (!readyAgyAgents.value.length) {
+    return agyAgents.value.find((agent) => agent.error)?.error || "Unavailable";
+  }
+  const active = activeAgent.value;
+  if (isAgySelected.value && active && active.ready) {
+    const label =
+      (typeof active.accountEmail === "string" ? active.accountEmail.trim() : "") ||
+      String(active.name ?? "").trim();
+    return label
+      ? `${label} · ${readyAgyAgents.value.length}/${agyAgents.value.length} ready`
+      : `${readyAgyAgents.value.length} of ${agyAgents.value.length} accounts ready`;
+  }
+  return `${readyAgyAgents.value.length} of ${agyAgents.value.length} accounts ready`;
+});
+
+function selectAgyRuntime(): void {
+  if (!canChange.value || isAgySelected.value) return;
+  const target = preferredReadyAgy.value;
+  if (target) selectAgent(target.id);
 }
 
 function preferredModel(options: readonly ModelConfig[]): ModelConfig | null {
@@ -228,7 +283,7 @@ const canOpenPicker = computed(() =>
 );
 
 const capsuleLabel = computed(() => {
-  const agentPrefix = hasMultipleAgents.value && activeAgent.value ? `${activeAgent.value.name} · ` : "";
+  const agentPrefix = hasMultipleAgents.value && activeAgent.value ? `${runtimeBadgeLabel(activeAgent.value)} · ` : "";
   if (!compatibleModelOptions.value.length) return `${agentPrefix}No models`;
   const name = selectedModelLabel.value;
   if (!reasoningEffortOptions.value.length || (reasoningEffortOptions.value.length === 1 && (reasoningEffortOptions.value[0] === "none" || reasoningEffortOptions.value[0] === "off"))) {
@@ -300,7 +355,7 @@ defineExpose({
       :title="capsuleLabel"
       @click="togglePicker"
     >
-      <span v-if="hasMultipleAgents && activeAgent" class="modelCapsuleAgent" data-testid="chat-capsule-agent">{{ activeAgent.name }}</span>
+      <span v-if="hasMultipleAgents && activeAgent" class="modelCapsuleAgent" data-testid="chat-capsule-agent">{{ runtimeBadgeLabel(activeAgent) }}</span>
       <span class="modelCapsuleText" data-testid="chat-capsule-text">{{ compatibleModelOptions.length ? selectedModelLabel : "No models" }}</span>
       <span v-if="compatibleModelOptions.length" class="modelCapsuleEffort" data-testid="chat-capsule-effort">{{ REASONING_EFFORT_SHORT_LABELS[reasoningEffortValue] || reasoningEffortValue }}</span>
       <span class="modelCapsuleChevron" aria-hidden="true">▾</span>
@@ -373,7 +428,7 @@ defineExpose({
         <h2 class="settingsBlockTitle">Runtime</h2>
         <div class="settingsList">
           <button
-            v-for="agent in agentOptions"
+            v-for="agent in nonAgyAgents"
             :key="agent.id"
             type="button"
             class="settingsRow"
@@ -393,6 +448,83 @@ defineExpose({
               </span>
               <small v-if="!agent.ready" class="settingsDetail">{{ agent.error || 'Unavailable' }}</small>
               <small v-else class="settingsDetail" :data-testid="`agent-picker-detail-${agent.id}`">{{ formatReadyAgentDetail(agent) }}</small>
+            </span>
+            <span class="settingsCheckmark" aria-hidden="true">{{ agent.id === selectedAgentId ? '✓' : '' }}</span>
+          </button>
+          <button
+            v-if="agyAgents.length === 1"
+            type="button"
+            class="settingsRow"
+            :aria-pressed="agyAgents[0].id === selectedAgentId"
+            :disabled="!canChange || !agyAgents[0].ready"
+            :data-testid="`agent-picker-item-${agyAgents[0].id}`"
+            @click="selectAgent(agyAgents[0].id)"
+          >
+            <span class="settingsRowContent">
+              <span>
+                Antigravity
+                <small
+                  v-if="agyAgents[0].ready && agyAgents[0].tier"
+                  class="agentTierBadge"
+                  :data-testid="`agent-picker-tier-${agyAgents[0].id}`"
+                >{{ agyAgents[0].tier }}</small>
+              </span>
+              <small v-if="!agyAgents[0].ready" class="settingsDetail">{{ agyAgents[0].error || 'Unavailable' }}</small>
+              <small
+                v-else-if="formatSingleAgyRuntimeDetail(agyAgents[0])"
+                class="settingsDetail"
+                :data-testid="`agent-picker-detail-${agyAgents[0].id}`"
+              >{{ formatSingleAgyRuntimeDetail(agyAgents[0]) }}</small>
+            </span>
+            <span class="settingsCheckmark" aria-hidden="true">{{ agyAgents[0].id === selectedAgentId ? '✓' : '' }}</span>
+          </button>
+          <button
+            v-else-if="hasMultipleAgyAccounts"
+            type="button"
+            class="settingsRow"
+            :aria-pressed="isAgySelected"
+            :disabled="!canChange || !readyAgyAgents.length"
+            data-testid="agent-picker-runtime-agy"
+            @click="selectAgyRuntime"
+          >
+            <span class="settingsRowContent">
+              <span>
+                Antigravity
+                <small
+                  v-if="isAgySelected && activeAgent?.ready && activeAgent?.tier"
+                  class="agentTierBadge"
+                >{{ activeAgent.tier }}</small>
+              </span>
+              <small class="settingsDetail">{{ agyRuntimeDetail }}</small>
+            </span>
+            <span class="settingsCheckmark" aria-hidden="true">{{ isAgySelected ? '✓' : '' }}</span>
+          </button>
+        </div>
+      </div>
+      <div v-if="hasMultipleAgyAccounts" class="settingsBlock" data-testid="agy-account-picker-section">
+        <h2 class="settingsBlockTitle">Antigravity account</h2>
+        <div class="settingsList">
+          <button
+            v-for="agent in agyAgents"
+            :key="agent.id"
+            type="button"
+            class="settingsRow"
+            :aria-pressed="agent.id === selectedAgentId"
+            :disabled="!canChange || !agent.ready"
+            :data-testid="`agent-picker-item-${agent.id}`"
+            @click="selectAgent(agent.id)"
+          >
+            <span class="settingsRowContent">
+              <span class="agyAccountRowTitle">
+                <span>{{ agyAccountTitle(agent) }}</span>
+                <HostDefaultIcon v-if="agent.id === 'agy'" />
+                <small
+                  v-if="agent.ready && agent.tier"
+                  class="agentTierBadge"
+                  :data-testid="`agent-picker-tier-${agent.id}`"
+                >{{ agent.tier }}</small>
+              </span>
+              <small v-if="!agent.ready" class="settingsDetail">{{ agent.error || 'Unavailable' }}</small>
             </span>
             <span class="settingsCheckmark" aria-hidden="true">{{ agent.id === selectedAgentId ? '✓' : '' }}</span>
           </button>
@@ -470,6 +602,13 @@ defineExpose({
   color: var(--text);
 }
 
+.settingsRowContent > .agyAccountRowTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .agentTierBadge {
   margin-left: 6px;
   padding: 1px 6px;
@@ -478,6 +617,10 @@ defineExpose({
   font-weight: 600;
   background: rgba(0, 122, 255, 0.12);
   color: var(--settings-tint, #007aff);
+}
+
+.settingsRowContent > .agyAccountRowTitle .agentTierBadge {
+  margin-left: 0;
 }
 
 .modelCapsuleEffort { flex: 0 0 auto; font-size: 11px; opacity: .8; }

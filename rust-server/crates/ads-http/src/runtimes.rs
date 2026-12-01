@@ -1,26 +1,31 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ads_acp::{
     AcpDriver, AcpPromptRunner, AcpPromptRunnerConfig, AgyAuthConfig, AgyAuthMethod, AgyDriver,
     AgyDriverConfig, AgyIsolatedProfile, AgyLoginHandle, AgyProbeResult, AgyProbeStatus,
-    AgyProfileMode, CODEX_ACP_BINARY_ENV, CodexDriver, CodexDriverConfig, CodexProbeResult,
-    CodexProbeStatus, DEFAULT_CODEX_ACP_BINARY, logout_agy_profile, probe_agy_runtime,
-    probe_codex_runtime, resolve_agy_binary, resolve_agy_profile_dir, resolve_codex_acp_binary,
-    start_agy_login, validate_agy_login_response,
+    AgyProfileMode, AgyUsageQuotaError, AgyUsageQuotaSnapshot, CODEX_ACP_BINARY_ENV, CodexDriver,
+    CodexDriverConfig, CodexProbeResult, CodexProbeStatus, DEFAULT_CODEX_ACP_BINARY,
+    agy_usage_quota_unsupported_reason, logout_agy_profile, probe_agy_runtime, probe_codex_runtime,
+    query_agy_usage_quota, resolve_acp_probe_timeout, resolve_agy_binary, resolve_agy_profile_dir,
+    resolve_codex_acp_binary, start_agy_login, validate_agy_login_response,
 };
 use ads_contract::models::ModelConfig;
 use ads_contract::time::now_unix_millis;
 use ads_runtime::scheduler::{ScheduleExecuteFuture, ScheduleExecutor, SchedulerExecutionInput};
 use ads_runtime::{
-    LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueFuture, PromptQueueRunOutcome,
-    PromptQueueRunner, PromptRunContext,
+    LaneTurn, LaneTurnKey, PromptQueueFuture, PromptQueueRunOutcome, PromptQueueRunner,
+    PromptRunContext,
 };
-use ads_state::{StateDb, StateError, StateResult, UpstreamCredentialStore, UpstreamCredentials};
+use ads_state::{
+    CONVERSATION_SERVICE, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult,
+    UpstreamCredentialStore, UpstreamCredentials, list_service_models, resolve_conversation_model,
+};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,6 +38,7 @@ pub const CODEX_AGENT_ID: &str = "codex";
 pub const AGY_DEFAULT_AGENT_ID: &str = "agy";
 pub const AGY_DEFAULT_ACCOUNT_ID: &str = "default";
 pub const AGY_ACCOUNTS_NAMESPACE: &str = "web_agy_accounts";
+pub const AGY_USAGE_QUOTA_NAMESPACE: &str = "web_agy_usage_quota";
 pub const LANE_AGENT_NAMESPACE: &str = "web_lane_agent";
 
 const AGY_CREDENTIAL_OWNER: &str = "runtime:agy";
@@ -67,6 +73,7 @@ pub struct RuntimeAgentDescriptor {
 #[serde(rename_all = "camelCase")]
 pub struct AgyAccountRecord {
     pub id: String,
+    #[serde(default)]
     pub label: String,
     pub auth_method: AgyAuthMethod,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +85,7 @@ pub struct AgyAccountRecord {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgyAccountView {
     pub id: String,
@@ -105,6 +112,11 @@ pub struct AgyAccountView {
     pub login_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_url: Option<String>,
+    pub usage_quota_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_quota_unsupported_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_quota: Option<AgyUsageQuotaSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,7 +135,8 @@ pub struct AgyLoginStartView {
 pub struct UpsertAgyAccountInput {
     #[serde(default)]
     pub id: Option<String>,
-    pub label: String,
+    #[serde(default)]
+    pub label: Option<String>,
     #[serde(default)]
     pub auth_method: AgyAuthMethod,
     #[serde(default)]
@@ -179,6 +192,7 @@ struct ManagedAgyRuntime {
     driver_config: AgyDriverConfig,
     runner: Arc<AcpPromptRunner>,
     probe: AgyProbeResult,
+    usage_quota: Option<AgyUsageQuotaSnapshot>,
 }
 
 struct ActiveAgyLogin {
@@ -204,8 +218,7 @@ pub struct RuntimeRegistryConfig {
 
 impl RuntimeRegistryConfig {
     pub fn new(db: StateDb, state_dir: PathBuf, default_workspace_root: PathBuf) -> Self {
-        let preferred_default_agent_id =
-            resolve_initial_default_agent(std::env::var("ADS_AGENT_RUNTIME").ok().as_deref());
+        let preferred_default_agent_id = NATIVE_AGENT_ID.to_string();
         let codex_acp_binary = std::env::var(CODEX_ACP_BINARY_ENV)
             .ok()
             .map(|value| value.trim().to_string())
@@ -221,6 +234,7 @@ impl RuntimeRegistryConfig {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| ads_acp::DEFAULT_AGY_BINARY.to_string());
+        let probe_timeout = resolve_acp_probe_timeout();
         Self {
             db,
             state_dir,
@@ -230,23 +244,10 @@ impl RuntimeRegistryConfig {
             native_scheduler: None,
             codex_acp_binary,
             codex_home,
-            codex_probe_timeout: Duration::from_secs(20),
+            codex_probe_timeout: probe_timeout,
             agy_binary,
-            agy_probe_timeout: Duration::from_secs(20),
+            agy_probe_timeout: probe_timeout,
         }
-    }
-}
-
-/// Maps `ADS_AGENT_RUNTIME` (if configured) to an initial default agent ID for backwards
-/// compatibility, without hiding or disabling other probed runtimes.
-pub fn resolve_initial_default_agent(raw: Option<&str>) -> String {
-    let value = raw.unwrap_or_default().trim().to_ascii_lowercase();
-    match value.as_str() {
-        "" | "native" | "in-process" => NATIVE_AGENT_ID.to_string(),
-        "codex" | "codex-acp" | "codex-app-server" | "cli" => CODEX_AGENT_ID.to_string(),
-        "agy" | "antigravity" => AGY_DEFAULT_AGENT_ID.to_string(),
-        other if other.starts_with("agy:") => other.to_string(),
-        _ => CODEX_AGENT_ID.to_string(),
     }
 }
 
@@ -264,10 +265,12 @@ pub struct RuntimeRegistry {
     agy_binary: String,
     agy_probe_timeout: Duration,
     next_generation: AtomicU64,
+    initial_probe_done: AtomicBool,
     agy_entries: RwLock<BTreeMap<String, ManagedAgyRuntime>>,
     active_logins: Mutex<HashMap<String, ActiveAgyLogin>>,
     mutation_lock: Mutex<()>,
     probe_lock: Mutex<()>,
+    usage_query_lock: Mutex<()>,
     ws_hub: RwLock<Option<Arc<WebSocketHub>>>,
 }
 
@@ -284,12 +287,14 @@ impl RuntimeRegistry {
         let codex_initial = initial_codex_probe_state(&codex_cfg);
         let codex_runner = build_codex_runner(config.db.clone(), codex_cfg.clone());
         let mut agy_entries = BTreeMap::new();
+        let mut cached_quotas = load_agy_usage_quotas(&config.db).unwrap_or_default();
         let mut generation_seq: u64 = 1;
 
         // Register host-default `agy` runtime.
-        let default_cfg = AgyDriverConfig::default()
+        let mut default_cfg = AgyDriverConfig::default()
             .with_id(AGY_DEFAULT_AGENT_ID)
             .with_binary(&config.agy_binary);
+        default_cfg.probe_timeout = config.agy_probe_timeout;
         let default_probe = initial_agy_probe_state(&default_cfg, true);
         let default_runner = build_agy_runner(
             config.db.clone(),
@@ -314,6 +319,7 @@ impl RuntimeRegistry {
                 driver_config: default_cfg,
                 runner: default_runner,
                 probe: default_probe,
+                usage_quota: cached_quotas.remove(AGY_DEFAULT_ACCOUNT_ID),
             },
         );
 
@@ -338,6 +344,7 @@ impl RuntimeRegistry {
                 );
                 let entry_gen = generation_seq;
                 generation_seq += 1;
+                let usage_quota = cached_quotas.remove(&record.id);
                 agy_entries.insert(
                     agent_id.clone(),
                     ManagedAgyRuntime {
@@ -353,6 +360,7 @@ impl RuntimeRegistry {
                         driver_config: driver_cfg,
                         runner,
                         probe,
+                        usage_quota,
                     },
                 );
             }
@@ -372,10 +380,12 @@ impl RuntimeRegistry {
             agy_binary: config.agy_binary,
             agy_probe_timeout: config.agy_probe_timeout,
             next_generation: AtomicU64::new(generation_seq),
+            initial_probe_done: AtomicBool::new(false),
             agy_entries: RwLock::new(agy_entries),
             active_logins: Mutex::new(HashMap::new()),
             mutation_lock: Mutex::new(()),
             probe_lock: Mutex::new(()),
+            usage_query_lock: Mutex::new(()),
             ws_hub: RwLock::new(None),
         })
     }
@@ -418,6 +428,22 @@ impl RuntimeRegistry {
 
     pub async fn probe_all(&self) {
         let _guard = self.probe_lock.lock().await;
+        self.run_probe_pass().await;
+    }
+
+    /// Ensures initial runtime probing has completed before reading cached ACP model catalogs.
+    pub async fn ensure_probed(&self) {
+        if self.initial_probe_done.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.probe_lock.lock().await;
+        if self.initial_probe_done.load(Ordering::Acquire) {
+            return;
+        }
+        self.run_probe_pass().await;
+    }
+
+    async fn run_probe_pass(&self) {
         let codex_probe =
             probe_codex_runtime(&self.codex_driver_config, &self.default_workspace_root).await;
         *self.codex_probe.write().expect("codex probe lock") = codex_probe;
@@ -446,6 +472,7 @@ impl RuntimeRegistry {
             }
         }
 
+        self.initial_probe_done.store(true, Ordering::Release);
         self.broadcast_agents_snapshot();
     }
 
@@ -519,8 +546,160 @@ impl RuntimeRegistry {
         self.default_active_agent_id()
     }
 
+    pub fn resolve_active_agent_for_namespace(
+        &self,
+        _lane_namespace: &str,
+        logical_history_key: &str,
+    ) -> String {
+        self.resolve_active_agent_for_lane(logical_history_key)
+    }
+
+    pub fn resolve_default_model_for_lane(
+        &self,
+        connection: &rusqlite::Connection,
+        logical_history_key: &str,
+    ) -> (Option<String>, Option<String>) {
+        let agent = self.resolve_active_agent_for_lane(logical_history_key);
+        let model = self
+            .default_catalog_model_for_agent(connection, &agent)
+            .ok()
+            .flatten()
+            .map(|(id, _)| id);
+        let effort = model.as_ref().map(|_| "high".to_string());
+        (model, effort)
+    }
+
     pub fn save_lane_agent(&self, logical_history_key: &str, agent_id: &str) -> StateResult<()> {
         save_lane_agent(&self.db, logical_history_key, agent_id)
+    }
+
+    /// Resolves a model candidate strictly for `agent_id`, returning `(catalog_id, display_name)`
+    /// matching the identifiers exposed by `GET /api/models`.
+    pub fn resolve_catalog_model_for_agent(
+        &self,
+        connection: &rusqlite::Connection,
+        agent_id: &str,
+        candidate: &str,
+    ) -> StateResult<Option<(String, String)>> {
+        let target = agent_id.trim();
+        let trimmed = candidate.trim();
+        if target.is_empty() || trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(None);
+        }
+
+        if target == NATIVE_AGENT_ID {
+            let Ok(model) = resolve_conversation_model(connection, trimmed) else {
+                return Ok(None);
+            };
+            if !Self::is_native_compatible_model(&model) {
+                return Ok(None);
+            }
+            return Ok(Some((model.id.clone(), display_name_for_model(&model))));
+        }
+
+        let existing = list_service_models(connection, CONVERSATION_SERVICE)?;
+        let mut combined_existing = collect_model_collision_ids(&existing);
+
+        if target == CODEX_AGENT_ID {
+            if let Some(resolved_model_id) =
+                self.resolve_acp_model_for_agent(CODEX_AGENT_ID, trimmed)
+            {
+                let discovered = self.discovered_codex_models(&combined_existing);
+                if let Some(entry) = discovered
+                    .into_iter()
+                    .find(|model| model.model_id.eq_ignore_ascii_case(&resolved_model_id))
+                {
+                    let label = display_name_for_model(&entry);
+                    return Ok(Some((entry.id, label)));
+                }
+            }
+            if let Ok(model) = resolve_conversation_model(connection, trimmed)
+                && is_codex_db_model(&model)
+            {
+                let label = display_name_for_model(&model);
+                return Ok(Some((model.id, label)));
+            }
+            return Ok(None);
+        }
+
+        if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
+            let codex_models = self.discovered_codex_models(&combined_existing);
+            for model in &codex_models {
+                combined_existing.insert(model.id.clone());
+                combined_existing.insert(model.model_id.clone());
+            }
+            if let Some(resolved_model_id) = self.resolve_acp_model_for_agent(target, trimmed) {
+                let discovered = self.discovered_agy_models(&combined_existing);
+                if let Some(entry) = discovered
+                    .into_iter()
+                    .find(|model| model.model_id.eq_ignore_ascii_case(&resolved_model_id))
+                {
+                    let label = display_name_for_model(&entry);
+                    return Ok(Some((entry.id, label)));
+                }
+            }
+            return Ok(None);
+        }
+
+        Ok(None)
+    }
+
+    /// Selects the default compatible `(catalog_id, display_name)` for `agent_id`.
+    pub fn default_catalog_model_for_agent(
+        &self,
+        connection: &rusqlite::Connection,
+        agent_id: &str,
+    ) -> StateResult<Option<(String, String)>> {
+        let target = agent_id.trim();
+        if target == NATIVE_AGENT_ID {
+            let models = list_service_models(connection, CONVERSATION_SERVICE)?;
+            let compatible: Vec<&ModelConfig> = models
+                .iter()
+                .filter(|model| model.is_enabled && Self::is_native_compatible_model(model))
+                .collect();
+            let picked = compatible
+                .iter()
+                .copied()
+                .find(|model| model.is_default)
+                .or_else(|| compatible.first().copied());
+            return Ok(picked.map(|model| (model.id.clone(), display_name_for_model(model))));
+        }
+
+        if target == CODEX_AGENT_ID {
+            let existing = list_service_models(connection, CONVERSATION_SERVICE)?;
+            let existing_ids = collect_model_collision_ids(&existing);
+            let first = self
+                .discovered_codex_models(&existing_ids)
+                .into_iter()
+                .next();
+            return Ok(first.map(|model| {
+                let label = display_name_for_model(&model);
+                (model.id, label)
+            }));
+        }
+
+        if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
+            let first_value = {
+                let entries = self.agy_entries.read().expect("agy entries read lock");
+                entries
+                    .get(target)
+                    .filter(|entry| entry.probe.status == AgyProbeStatus::Ready)
+                    .and_then(|entry| {
+                        entry
+                            .probe
+                            .models
+                            .iter()
+                            .map(|opt| opt.value.trim())
+                            .find(|value| !value.is_empty())
+                            .map(str::to_string)
+                    })
+            };
+            if let Some(value) = first_value {
+                return self.resolve_catalog_model_for_agent(connection, target, &value);
+            }
+        }
+
+        Ok(None)
     }
 
     pub fn is_agent_ready(&self, agent_id: &str) -> Result<(), String> {
@@ -539,6 +718,146 @@ impl RuntimeRegistry {
                 .error
                 .unwrap_or_else(|| format!("Runtime '{target}' is not ready.")))
         }
+    }
+
+    pub fn is_acp_agent_id(agent_id: &str) -> bool {
+        let trimmed = agent_id.trim();
+        trimmed == CODEX_AGENT_ID || trimmed == AGY_DEFAULT_AGENT_ID || trimmed.starts_with("agy:")
+    }
+
+    /// Returns `true` if a persisted SQLite `ModelConfig` row is compatible with the Native
+    /// runtime (excluding ACP-only rows tagged via `config_json.runtime`, `config_json.allowedAgents`,
+    /// or ACP-only `provider` names). Provider-backed rows (`provider_id` present) are always Native.
+    pub(crate) fn is_native_compatible_model(model: &ModelConfig) -> bool {
+        if model
+            .provider_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return true;
+        }
+        if let Some(cfg) = model.config_json.as_ref().and_then(Value::as_object) {
+            if let Some(runtime) = cfg.get("runtime").and_then(Value::as_str) {
+                let rt = runtime.trim().to_ascii_lowercase();
+                if rt == CODEX_AGENT_ID || rt == AGY_DEFAULT_AGENT_ID || rt.starts_with("agy:") {
+                    return false;
+                }
+            }
+            if let Some(allowed) = cfg.get("allowedAgents").and_then(Value::as_array) {
+                let agents: Vec<String> = allowed
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+                    .collect();
+                if !agents.is_empty() && !agents.iter().any(|agent| agent == NATIVE_AGENT_ID) {
+                    return false;
+                }
+            }
+        }
+        !matches!(
+            model.provider.trim().to_ascii_lowercase().as_str(),
+            CODEX_AGENT_ID | "antigravity" | AGY_DEFAULT_AGENT_ID
+        )
+    }
+
+    /// Resolves a model reference (e.g. `gemini-4-hydrogen`, `agy:gemini-4-hydrogen`,
+    /// `codex:gpt-5.3-codex`, or display name) strictly against the specified ACP agent's
+    /// live-probed model catalog. Returns `None` for Native DB UUIDs or unknown models.
+    pub fn resolve_acp_model_for_agent(&self, agent_id: &str, candidate: &str) -> Option<String> {
+        let target = agent_id.trim();
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if target == CODEX_AGENT_ID {
+            let stripped = trimmed.strip_prefix("codex:").unwrap_or(trimmed).trim();
+            if stripped.is_empty() {
+                return None;
+            }
+            let probe = self.codex_probe.read().expect("codex probe lock");
+            if probe.status != CodexProbeStatus::Ready {
+                return None;
+            }
+            if let Some(option) = probe
+                .models
+                .iter()
+                .find(|option| codex_option_matches(&option.value, &option.name, stripped))
+            {
+                return Some(option.value.trim().to_string());
+            }
+            let normalized = stripped.strip_prefix("openai/").unwrap_or(stripped).trim();
+            let mut families: Vec<&str> = probe
+                .models
+                .iter()
+                .map(|option| option.value.trim())
+                .filter(|value| !value.is_empty())
+                .filter(|family| {
+                    normalized.len() > family.len() + 1
+                        && normalized
+                            .get(..family.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(family))
+                        && normalized.as_bytes().get(family.len()) == Some(&b'-')
+                })
+                .collect();
+            families.sort_by_key(|family| std::cmp::Reverse(family.len()));
+            if let Some(family) = families.into_iter().next() {
+                let suffix = normalized[family.len() + 1..].to_ascii_lowercase();
+                if EFFORT_ORDER.contains(&suffix.as_str())
+                    || matches!(suffix.as_str(), "none" | "off" | "ultra")
+                {
+                    return Some(family.to_string());
+                }
+            }
+            return None;
+        }
+        if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
+            let stripped = trimmed.strip_prefix("agy:").unwrap_or(trimmed).trim();
+            if stripped.is_empty() {
+                return None;
+            }
+            let entries = self.agy_entries.read().expect("agy entries read lock");
+            let entry = entries.get(target)?;
+            if entry.probe.status != AgyProbeStatus::Ready {
+                return None;
+            }
+            if let Some(option) = entry.probe.models.iter().find(|option| {
+                option.value.trim().eq_ignore_ascii_case(stripped)
+                    || option.name.trim().eq_ignore_ascii_case(stripped)
+            }) {
+                return Some(option.value.trim().to_string());
+            }
+            let mut families: Vec<&str> = entry
+                .probe
+                .models
+                .iter()
+                .map(|option| option.value.trim())
+                .filter(|value| !value.is_empty())
+                .filter(|family| {
+                    stripped.len() > family.len() + 1
+                        && stripped
+                            .get(..family.len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(family))
+                        && stripped.as_bytes().get(family.len()) == Some(&b'-')
+                })
+                .collect();
+            families.sort_by_key(|family| std::cmp::Reverse(family.len()));
+            if let Some(family) = families.into_iter().next() {
+                let suffix = stripped[family.len() + 1..].to_ascii_lowercase();
+                if EFFORT_ORDER.contains(&suffix.as_str())
+                    || matches!(suffix.as_str(), "none" | "off" | "ultra")
+                    || entry
+                        .probe
+                        .thought_levels
+                        .iter()
+                        .any(|opt| opt.value.trim().eq_ignore_ascii_case(&suffix))
+                {
+                    return Some(family.to_string());
+                }
+            }
+            return None;
+        }
+        None
     }
 
     pub fn is_codex_ready(&self) -> bool {
@@ -625,6 +944,7 @@ impl RuntimeRegistry {
         let mut models = self.discovered_codex_models(&combined_existing);
         for model in &models {
             combined_existing.insert(model.id.clone());
+            combined_existing.insert(model.model_id.clone());
         }
         models.extend(self.discovered_agy_models(&combined_existing));
         models
@@ -832,12 +1152,18 @@ impl RuntimeRegistry {
         &self,
         input: UpsertAgyAccountInput,
     ) -> Result<AgyAccountView, RuntimeApiError> {
-        let label = input.label.trim().to_string();
-        if label.is_empty() || label.chars().count() > 80 {
-            return Err(RuntimeApiError::BadRequest(
-                "Account label must be between 1 and 80 characters.".to_string(),
-            ));
-        }
+        let label_input = match input.label {
+            Some(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.chars().count() > 80 {
+                    return Err(RuntimeApiError::BadRequest(
+                        "Account label must be 80 characters or fewer.".to_string(),
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         let requested_id = match input.id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
             Some(raw) => Some(validate_account_id(raw)?),
             None => None,
@@ -875,16 +1201,23 @@ impl RuntimeRegistry {
             let db = self.db.clone();
             let credentials = self.credentials.clone();
             let state_dir = self.state_dir.clone();
-            let label_for_db = label.clone();
+            let label_for_db = label_input.clone();
             let gcp_project_for_db = gcp_project.clone();
             let gcp_location_for_db = gcp_location.clone();
             let submitted_for_db = submitted_api_key.clone();
 
-            let (account_id, record, effective_api_key) =
+            let (account_id, record, effective_api_key, auth_changed) =
                 tokio::task::spawn_blocking(move || -> Result<_, RuntimeApiError> {
                     let account_id = match requested_id {
                         Some(id) => id,
-                        None => derive_unique_account_id(&db, &label_for_db)?,
+                        None => {
+                            let id_seed = label_for_db
+                                .as_deref()
+                                .filter(|value| !value.is_empty())
+                                .or(gcp_project_for_db.as_deref())
+                                .unwrap_or("");
+                            derive_unique_account_id(&db, id_seed)?
+                        }
                     };
                     let existing_records = load_agy_account_records(&db)?;
                     let existing = existing_records
@@ -915,9 +1248,15 @@ impl RuntimeRegistry {
 
                     let now = now_unix_millis();
                     let profile_dir = resolve_agy_profile_dir(&state_dir, &account_id);
+                    let resolved_label = match label_for_db {
+                        Some(explicit) => explicit,
+                        None => existing
+                            .as_ref()
+                            .map_or_else(String::new, |r| r.label.clone()),
+                    };
                     let record = AgyAccountRecord {
                         id: account_id.clone(),
-                        label: label_for_db,
+                        label: resolved_label,
                         auth_method,
                         gcp_project: gcp_project_for_db,
                         gcp_location: gcp_location_for_db,
@@ -952,8 +1291,16 @@ impl RuntimeRegistry {
                             );
                         }
                     }
+                    let auth_changed = existing.as_ref().is_some_and(|prev| {
+                        prev.auth_method != auth_method
+                            || prev.gcp_project != record.gcp_project
+                            || prev.gcp_location != record.gcp_location
+                    }) || submitted_for_db.is_some();
                     save_agy_account_record(&db, &record)?;
-                    Ok((account_id, record, effective_api_key))
+                    if auth_changed {
+                        delete_agy_usage_quota(&db, &account_id)?;
+                    }
+                    Ok((account_id, record, effective_api_key, auth_changed))
                 })
                 .await
                 .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
@@ -985,6 +1332,13 @@ impl RuntimeRegistry {
             let generation = self.alloc_generation();
             let old_runner = {
                 let mut entries = self.agy_entries.write().expect("agy entries write lock");
+                let preserved_usage_quota = (!auth_changed)
+                    .then(|| {
+                        entries
+                            .get(&agent_id)
+                            .and_then(|old| old.usage_quota.clone())
+                    })
+                    .flatten();
                 entries
                     .insert(
                         agent_id.clone(),
@@ -1001,6 +1355,7 @@ impl RuntimeRegistry {
                             driver_config: driver_config.clone(),
                             runner,
                             probe: initial,
+                            usage_quota: preserved_usage_quota,
                         },
                     )
                     .map(|old| old.runner)
@@ -1059,6 +1414,7 @@ impl RuntimeRegistry {
         let deleted_record =
             tokio::task::spawn_blocking(move || -> Result<bool, RuntimeApiError> {
                 let deleted_record = delete_agy_account_record(&db, &id_for_db)?;
+                delete_agy_usage_quota(&db, &id_for_db)?;
                 let connection = db.connect()?;
                 let _ = credentials.delete(
                     &connection,
@@ -1192,6 +1548,8 @@ impl RuntimeRegistry {
             return Err(RuntimeApiError::BadRequest(error.to_string()));
         }
 
+        // Re-authenticating may bind a different identity; drop any prior cached quota snapshot.
+        self.clear_agy_usage_quota_cache(&account_id).await?;
         self.refresh_agy_account(&account_id).await
     }
 
@@ -1249,10 +1607,16 @@ impl RuntimeRegistry {
 
         runner.shutdown().await;
         if let Some(profile_dir) = isolated_dir {
-            tokio::task::spawn_blocking(move || logout_agy_profile(&profile_dir))
-                .await
-                .map_err(|error| RuntimeApiError::Internal(error.to_string()))?
-                .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+            let db = self.db.clone();
+            let id_for_db = account_id.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), RuntimeApiError> {
+                logout_agy_profile(&profile_dir)
+                    .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+                delete_agy_usage_quota(&db, &id_for_db)?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
         }
 
         {
@@ -1274,10 +1638,165 @@ impl RuntimeRegistry {
                     message: Some("Signed out. Sign in again to use this account.".to_string()),
                     probed_at_ms: now_unix_millis(),
                 };
+                entry.usage_quota = None;
             }
         }
 
         self.broadcast_agents_snapshot();
+        self.account_view_by_id(&account_id).await
+    }
+
+    async fn clear_agy_usage_quota_cache(&self, account_id: &str) -> Result<(), RuntimeApiError> {
+        let _mutation = self.mutation_lock.lock().await;
+        let db = self.db.clone();
+        let id_for_db = account_id.to_string();
+        tokio::task::spawn_blocking(move || delete_agy_usage_quota(&db, &id_for_db))
+            .await
+            .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
+        let agent_id = agy_agent_id(account_id);
+        let new_generation = self.alloc_generation();
+        let mut entries = self.agy_entries.write().expect("agy entries write lock");
+        if let Some(entry) = entries.get_mut(&agent_id) {
+            entry.generation = new_generation;
+            entry.usage_quota = None;
+        }
+        Ok(())
+    }
+
+    fn resolve_usage_target_account_id(
+        &self,
+        active_agent_id: Option<&str>,
+    ) -> Result<String, RuntimeApiError> {
+        let candidate = active_agent_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.default_active_agent_id());
+        if candidate.eq_ignore_ascii_case(AGY_DEFAULT_AGENT_ID) {
+            return Ok(AGY_DEFAULT_ACCOUNT_ID.to_string());
+        }
+        if let Some(rest) = candidate
+            .get(..4)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("agy:"))
+            .and_then(|_| candidate.get(4..))
+        {
+            return normalize_target_account_id(rest);
+        }
+        Ok(AGY_DEFAULT_ACCOUNT_ID.to_string())
+    }
+
+    pub async fn query_active_agy_usage(
+        &self,
+        active_agent_id: Option<&str>,
+    ) -> Result<AgyAccountView, RuntimeApiError> {
+        let account_id = self.resolve_usage_target_account_id(active_agent_id)?;
+        self.query_agy_account_usage(&account_id).await
+    }
+
+    pub async fn query_agy_account_usage(
+        &self,
+        account_id: &str,
+    ) -> Result<AgyAccountView, RuntimeApiError> {
+        let account_id = normalize_target_account_id(account_id)?;
+        let (agent_id, captured_generation, driver_config) = {
+            let entries = self.agy_entries.read().expect("agy entries read lock");
+            let entry = find_entry_by_account_id(&entries, &account_id).ok_or_else(|| {
+                RuntimeApiError::NotFound(format!("Unknown Antigravity account '{account_id}'."))
+            })?;
+            (
+                entry.agent_id.clone(),
+                entry.generation,
+                entry.driver_config.clone(),
+            )
+        };
+        if let Some(reason) = agy_usage_quota_unsupported_reason(&driver_config.profile) {
+            return Err(RuntimeApiError::BadRequest(reason.to_string()));
+        }
+
+        let _usage_guard = self.usage_query_lock.lock().await;
+        let still_valid = {
+            let entries = self.agy_entries.read().expect("agy entries read lock");
+            entries
+                .get(&agent_id)
+                .is_some_and(|entry| entry.generation == captured_generation)
+        };
+        if !still_valid {
+            return Err(RuntimeApiError::Conflict(
+                "Account changed or was removed while querying usage. Please try again."
+                    .to_string(),
+            ));
+        }
+
+        let snapshot =
+            match query_agy_usage_quota(&driver_config, &self.default_workspace_root).await {
+                Ok(snapshot) => snapshot,
+                Err(AgyUsageQuotaError::Unsupported(message)) => {
+                    return Err(RuntimeApiError::BadRequest(message));
+                }
+                Err(AgyUsageQuotaError::AuthenticationRequired(message)) => {
+                    let _mutation = self.mutation_lock.lock().await;
+                    let still_valid = {
+                        let entries = self.agy_entries.read().expect("agy entries read lock");
+                        entries
+                            .get(&agent_id)
+                            .is_some_and(|entry| entry.generation == captured_generation)
+                    };
+                    if still_valid {
+                        let db = self.db.clone();
+                        let id_for_db = account_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            delete_agy_usage_quota(&db, &id_for_db)
+                        })
+                        .await;
+                        let mut entries = self.agy_entries.write().expect("agy entries write lock");
+                        if let Some(entry) = entries.get_mut(&agent_id)
+                            && entry.generation == captured_generation
+                        {
+                            entry.usage_quota = None;
+                        }
+                    }
+                    return Err(RuntimeApiError::Unavailable(message));
+                }
+                Err(
+                    AgyUsageQuotaError::BinaryNotFound(message)
+                    | AgyUsageQuotaError::Timeout(message)
+                    | AgyUsageQuotaError::InvalidResponse(message)
+                    | AgyUsageQuotaError::Failed(message),
+                ) => {
+                    return Err(RuntimeApiError::Unavailable(message));
+                }
+            };
+
+        {
+            let _mutation = self.mutation_lock.lock().await;
+            let still_valid = {
+                let entries = self.agy_entries.read().expect("agy entries read lock");
+                entries
+                    .get(&agent_id)
+                    .is_some_and(|entry| entry.generation == captured_generation)
+            };
+            if !still_valid {
+                return Err(RuntimeApiError::Conflict(
+                    "Account changed or was removed while querying usage. Please try again."
+                        .to_string(),
+                ));
+            }
+            let db = self.db.clone();
+            let id_for_db = account_id.clone();
+            let snapshot_for_db = snapshot.clone();
+            tokio::task::spawn_blocking(move || {
+                save_agy_usage_quota(&db, &id_for_db, &snapshot_for_db)
+            })
+            .await
+            .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
+            let mut entries = self.agy_entries.write().expect("agy entries write lock");
+            if let Some(entry) = entries.get_mut(&agent_id)
+                && entry.generation == captured_generation
+            {
+                entry.usage_quota = Some(snapshot);
+            }
+        }
+
         self.account_view_by_id(&account_id).await
     }
 
@@ -1354,8 +1873,6 @@ impl RuntimeRegistry {
         let hub = self.ws_hub.read().expect("runtime ws hub lock").clone();
         if let Some(hub) = hub {
             let agents = self.list_agents();
-            // Leave `activeAgentId` empty so live clients update availability without
-            // overwriting a user's active runtime unless it became unavailable.
             let frame = json!({
                 "type": "agents",
                 "agents": agents,
@@ -1363,6 +1880,56 @@ impl RuntimeRegistry {
             hub.broadcast_agents(&frame);
         }
     }
+}
+
+fn display_name_for_model(model: &ModelConfig) -> String {
+    let display = model.display_name.trim();
+    if !display.is_empty() {
+        display.to_string()
+    } else if !model.model_id.trim().is_empty() {
+        model.model_id.trim().to_string()
+    } else {
+        model.id.clone()
+    }
+}
+
+fn codex_option_matches(value: &str, name: &str, candidate: &str) -> bool {
+    let stripped = candidate
+        .strip_prefix("openai/")
+        .unwrap_or(candidate)
+        .trim();
+    if stripped.is_empty() {
+        return false;
+    }
+    value.trim().eq_ignore_ascii_case(stripped) || name.trim().eq_ignore_ascii_case(stripped)
+}
+
+fn is_codex_db_model(saved: &ModelConfig) -> bool {
+    if saved
+        .provider_id
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return false;
+    }
+    if let Some(cfg) = saved.config_json.as_ref().and_then(Value::as_object) {
+        if let Some(runtime) = cfg.get("runtime").and_then(Value::as_str) {
+            return runtime.trim().eq_ignore_ascii_case(CODEX_AGENT_ID);
+        }
+        if let Some(allowed) = cfg.get("allowedAgents").and_then(Value::as_array) {
+            let agents: Vec<String> = allowed
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty())
+                .collect();
+            if !agents.is_empty() {
+                return !agents.iter().any(|agent| agent == NATIVE_AGENT_ID)
+                    && agents.iter().any(|agent| agent == CODEX_AGENT_ID);
+            }
+        }
+    }
+    saved.provider.trim().eq_ignore_ascii_case(CODEX_AGENT_ID)
 }
 
 struct ActiveTurnRouteGuard<'a> {
@@ -1398,14 +1965,6 @@ impl RoutingPromptRunner {
     }
 
     fn resolve_target_agent(&self, entry: &LaneTurn) -> String {
-        // Reviewer → Acopilot handoff wakes historically carry a legacy `"agentId": "codex"`
-        // field from `ReviewVerdictHandoff::to_payload_map()`; always route handoffs to the
-        // lane's active ready runtime (falling back to the default ready runtime).
-        if entry.kind == LaneTurnKind::AgentHandoff {
-            return self
-                .registry
-                .resolve_active_agent_for_lane(&entry.logical_history_key);
-        }
         if let Some(explicit) = entry
             .payload
             .get("agentId")
@@ -1416,7 +1975,7 @@ impl RoutingPromptRunner {
             return explicit.to_string();
         }
         self.registry
-            .resolve_active_agent_for_lane(&entry.logical_history_key)
+            .resolve_active_agent_for_namespace(&entry.lane_namespace, &entry.logical_history_key)
     }
 }
 
@@ -1446,17 +2005,46 @@ impl PromptQueueRunner for RoutingPromptRunner {
                 Err(message) => {
                     let is_auth = message.to_ascii_lowercase().contains("sign in")
                         || message.to_ascii_lowercase().contains("auth");
+                    let now = now_unix_millis();
+                    let started_at = entry.started_at.filter(|value| *value > 0).unwrap_or(now);
+                    let completed_at = now.max(started_at);
+                    let elapsed_ms = completed_at.saturating_sub(started_at);
+                    if entry.payload.get("skipHistoryPersist") != Some(&Value::Bool(true))
+                        && let Ok(connection) = self.registry.db.connect()
+                    {
+                        let _ = HistoryStore::new(
+                            &entry.lane_namespace,
+                            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+                            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+                        )
+                        .update_prompt_execution_metadata(
+                            &connection,
+                            &entry.history_key,
+                            &entry.client_message_id,
+                            &PromptExecutionMetadata {
+                                turn_started_at: Some(started_at),
+                                turn_completed_at: Some(completed_at),
+                                turn_outcome: Some("failed".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            },
+                        );
+                    }
                     context.emit(json!({
                         "type": "error",
                         "clientMessageId": entry.client_message_id,
                         "message": message,
                         "authRequired": is_auth,
+                        "aborted": false,
+                        "outcome": "failed",
+                        "startedAt": started_at,
+                        "completedAt": completed_at,
+                        "elapsedMs": elapsed_ms,
                         "errorInfo": {
                             "code": if is_auth { "acp_auth_required" } else { "runtime_unavailable" },
                             "retryable": false,
                             "needsReset": false,
                         },
-                        "ts": now_unix_millis(),
+                        "ts": completed_at,
                     }));
                     return Ok(PromptQueueRunOutcome::failure(message));
                 }
@@ -1504,6 +2092,21 @@ impl ScheduleExecutor for RoutingPromptRunner {
             executor.execute(input).await
         })
     }
+}
+
+pub fn collect_model_collision_ids(models: &[ModelConfig]) -> HashSet<String> {
+    let mut ids = HashSet::with_capacity(models.len() * 2);
+    for model in models {
+        let id = model.id.trim();
+        if !id.is_empty() {
+            ids.insert(id.to_string());
+        }
+        let model_id = model.model_id.trim();
+        if !model_id.is_empty() {
+            ids.insert(model_id.to_string());
+        }
+    }
+    ids
 }
 
 fn agy_agent_id(account_id: &str) -> String {
@@ -1642,12 +2245,17 @@ fn build_codex_runner(db: StateDb, driver_config: CodexDriverConfig) -> Arc<AcpP
 fn describe_codex_probe_error(probe: &CodexProbeResult) -> Option<String> {
     match probe.status {
         CodexProbeStatus::Ready => None,
-        CodexProbeStatus::BinaryNotFound => Some(probe.message.clone().unwrap_or_else(|| {
-            "Codex ACP adapter ('codex-acp') not installed.".to_string()
-        })),
-        CodexProbeStatus::AuthenticationRequired => Some(probe.message.clone().unwrap_or_else(|| {
-            "Sign in with `codex login` or set OPENAI_API_KEY / CODEX_API_KEY.".to_string()
-        })),
+        CodexProbeStatus::BinaryNotFound => Some(
+            probe
+                .message
+                .clone()
+                .unwrap_or_else(|| "Codex ACP adapter ('codex-acp') not installed.".to_string()),
+        ),
+        CodexProbeStatus::AuthenticationRequired => {
+            Some(probe.message.clone().unwrap_or_else(|| {
+                "Sign in with `codex login` or set OPENAI_API_KEY / CODEX_API_KEY.".to_string()
+            }))
+        }
         CodexProbeStatus::Error => Some(
             probe
                 .message
@@ -1753,11 +2361,51 @@ fn describe_agy_probe_error(probe: &AgyProbeResult) -> Option<String> {
     }
 }
 
+fn auth_method_display_label(method: AgyAuthMethod) -> &'static str {
+    match method {
+        AgyAuthMethod::OAuthPersonal => "Google OAuth (Personal)",
+        AgyAuthMethod::OAuthBusiness => "Gemini Enterprise (GCP)",
+        AgyAuthMethod::GeminiApiKey => "Gemini API Key",
+        AgyAuthMethod::AgentPlatform => "Agent Platform",
+    }
+}
+
+fn resolve_account_display_label(entry: &ManagedAgyRuntime) -> String {
+    if entry.probe.status == AgyProbeStatus::Ready
+        && let Some(email) = entry
+            .probe
+            .account_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    {
+        return email.to_string();
+    }
+    let explicit = entry.label.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if let Some(project) = entry
+        .gcp_project
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return project.to_string();
+    }
+    auth_method_display_label(entry.auth_method).to_string()
+}
+
 fn entry_to_descriptor(entry: &ManagedAgyRuntime) -> RuntimeAgentDescriptor {
     let ready = entry.probe.status == AgyProbeStatus::Ready;
+    let name = if entry.is_default {
+        "Antigravity".to_string()
+    } else {
+        resolve_account_display_label(entry)
+    };
     RuntimeAgentDescriptor {
         id: entry.agent_id.clone(),
-        name: entry.label.clone(),
+        name,
         kind: "agy".to_string(),
         ready,
         error: describe_agy_probe_error(&entry.probe),
@@ -1774,10 +2422,11 @@ fn entry_to_account_view(
     authorization_url: Option<String>,
 ) -> AgyAccountView {
     let ready = entry.probe.status == AgyProbeStatus::Ready;
+    let unsupported_reason = agy_usage_quota_unsupported_reason(&entry.driver_config.profile);
     AgyAccountView {
         id: entry.account_id.clone(),
         agent_id: entry.agent_id.clone(),
-        label: entry.label.clone(),
+        label: resolve_account_display_label(entry),
         is_default: entry.is_default,
         auth_method: entry.auth_method,
         gcp_project: entry.gcp_project.clone(),
@@ -1792,6 +2441,9 @@ fn entry_to_account_view(
         model_count: entry.probe.models.len(),
         login_pending: authorization_url.is_some(),
         authorization_url,
+        usage_quota_supported: unsupported_reason.is_none(),
+        usage_quota_unsupported_reason: unsupported_reason.map(ToString::to_string),
+        usage_quota: entry.usage_quota.clone(),
     }
 }
 
@@ -1853,6 +2505,55 @@ fn delete_agy_account_record(db: &StateDb, account_id: &str) -> StateResult<bool
     let deleted = connection.execute(
         "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
         params![AGY_ACCOUNTS_NAMESPACE, account_id],
+    )?;
+    Ok(deleted > 0)
+}
+
+fn load_agy_usage_quotas(db: &StateDb) -> StateResult<HashMap<String, AgyUsageQuotaSnapshot>> {
+    let connection = db.connect()?;
+    let mut statement = connection
+        .prepare("SELECT key, value FROM kv_state WHERE namespace = ?1 ORDER BY key ASC")?;
+    let rows = statement.query_map(params![AGY_USAGE_QUOTA_NAMESPACE], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut snapshots = HashMap::new();
+    for row in rows {
+        let (key, raw) = row?;
+        if let Ok(snapshot) = serde_json::from_str::<AgyUsageQuotaSnapshot>(&raw) {
+            snapshots.insert(key, snapshot);
+        }
+    }
+    Ok(snapshots)
+}
+
+fn save_agy_usage_quota(
+    db: &StateDb,
+    account_id: &str,
+    snapshot: &AgyUsageQuotaSnapshot,
+) -> StateResult<()> {
+    let connection = db.connect()?;
+    let encoded = serde_json::to_string(snapshot)?;
+    connection.execute(
+        "INSERT INTO kv_state (namespace, key, value, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(namespace, key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at",
+        params![
+            AGY_USAGE_QUOTA_NAMESPACE,
+            account_id,
+            encoded,
+            now_unix_millis()
+        ],
+    )?;
+    Ok(())
+}
+
+fn delete_agy_usage_quota(db: &StateDb, account_id: &str) -> StateResult<bool> {
+    let connection = db.connect()?;
+    let deleted = connection.execute(
+        "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+        params![AGY_USAGE_QUOTA_NAMESPACE, account_id],
     )?;
     Ok(deleted > 0)
 }

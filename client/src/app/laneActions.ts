@@ -287,7 +287,16 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      if (!rt.availableAgents.value.some((agent) => agent.id === next && agent.ready)) return;
      rt.activeAgentId.value = next;
      alignRuntimeModelForAgent(rt, next, "actions");
-     rt.ws?.send?.("set_agent", { agentId: next });
+     const payload: Record<string, string> = { agentId: next };
+     const nextModel = normalizeModelId(rt.modelId.value);
+     if (nextModel && nextModel !== "auto") {
+       payload.model = nextModel;
+     }
+     const nextEffort = normalizeReasoningEffort(rt.modelReasoningEffort.value);
+     if (nextEffort) {
+       payload.model_reasoning_effort = nextEffort;
+     }
+     rt.ws?.send?.("set_agent", payload);
    };
 
    const switchAcopilotAgent = (agentId: string): void => {
@@ -426,13 +435,13 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      },
    ): Promise<void> => {
      const pid = normalizeProjectId(projectId);
-     const rt = getRuntime(pid);
+     const rt = getAcopilotRuntime(pid);
      rt.resumableSessionsBusy.value = true;
      rt.resumableSessionsError.value = null;
 
      try {
        if (!rt.ws || !rt.connected.value) {
-         await deps.connectWs(pid);
+         await deps.connectAcopilotWs(pid);
        }
        const sent = rt.ws?.send("session_list", {
          search: options?.search,

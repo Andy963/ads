@@ -7,9 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 ads-acp.workspace = true
-ads-actions.workspace = true
 ads-auth.workspace = true
 ads-contract.workspace = true
+ads-native.workspace = true
 ads-runtime.workspace = true
 ads-state.workspace = true
 aes-gcm.workspace = true

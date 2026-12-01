@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -16,9 +16,8 @@ use ads_runtime::{
 };
 use ads_state::{
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
-    HistoryStore, PromptExecutionMetadata, ROLE_ACOPILOT, ROLE_REVIEWER, StateDb, StateError,
-    StateResult, WEB_ACOPILOT_NAMESPACE, WEB_ACTIONS_NAMESPACE, build_client_message_history_kind,
-    get_default_role_profile, history_client_message_id,
+    HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult,
+    build_client_message_history_kind, history_client_message_id,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -26,17 +25,20 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use crate::bridge::{AcpStreamEvent, AutoApprovePermissionHandler, AutoDenyPermissionHandler};
+use crate::bridge::{AcpStreamEvent, AutoApprovePermissionHandler};
 use crate::driver::AcpDriver;
 use crate::protocol::{ConfigOptionsState, ContentBlock, SessionMode, StopReason};
-use crate::session::{AcpPromptRequest, DesiredConfigAlignment};
+use crate::session::{
+    AcpPromptRequest, AcpTurnLiveness, DesiredConfigAlignment, spawn_inactivity_watchdog,
+};
 use crate::supervisor::{
     AcpSessionSupervisor, AcpSupervisorConfig, SessionAttachMode, SupervisedSessionRequest,
+    SupervisedTurnResult,
 };
 
 pub const ACP_THREAD_NAMESPACE: &str = "web_acp_thread";
 
-const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_INJECTED_HISTORY_ENTRIES: usize = 16;
@@ -51,6 +53,8 @@ pub struct AcpPromptRunnerConfig {
     pub default_model: Option<String>,
     pub default_thought_level: Option<String>,
     pub idle_timeout: Option<Duration>,
+    pub upstream_retry_count: usize,
+    pub retry_backoff_ms: Option<Vec<u64>>,
     pub max_history_entries_per_session: usize,
     pub max_history_text_length: usize,
 }
@@ -60,12 +64,14 @@ impl AcpPromptRunnerConfig {
         let agent_id = driver.id().to_string();
         Self {
             driver,
-            supervisor_config: AcpSupervisorConfig::default(),
+            supervisor_config: AcpSupervisorConfig::from_env(),
             agent_id,
             account_id: None,
             default_model: None,
             default_thought_level: None,
             idle_timeout: resolve_acp_idle_timeout(),
+            upstream_retry_count: ads_native::resolve_transient_model_retry_count(),
+            retry_backoff_ms: None,
             max_history_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
             max_history_text_length: DEFAULT_HISTORY_MAX_TEXT_LENGTH,
         }
@@ -99,6 +105,16 @@ impl AcpPromptRunnerConfig {
         self
     }
 
+    pub fn with_upstream_retry_count(mut self, count: usize) -> Self {
+        self.upstream_retry_count = count;
+        self
+    }
+
+    pub fn with_retry_backoff_ms(mut self, backoff_ms: Option<Vec<u64>>) -> Self {
+        self.retry_backoff_ms = backoff_ms;
+        self
+    }
+
     pub fn with_supervisor_config(mut self, config: AcpSupervisorConfig) -> Self {
         self.supervisor_config = config;
         self
@@ -122,7 +138,6 @@ pub struct AcpPromptRunner {
     db: StateDb,
     config: AcpPromptRunnerConfig,
     workspace_supervisor: Arc<AcpSessionSupervisor>,
-    readonly_supervisor: Arc<AcpSessionSupervisor>,
     active_turns: StdMutex<HashMap<LaneTurnKey, watch::Sender<bool>>>,
 }
 
@@ -133,16 +148,10 @@ impl AcpPromptRunner {
             Arc::new(AutoApprovePermissionHandler),
             config.supervisor_config.clone(),
         );
-        let readonly_supervisor = AcpSessionSupervisor::new(
-            Arc::clone(&config.driver),
-            Arc::new(AutoDenyPermissionHandler),
-            config.supervisor_config.clone(),
-        );
         Self {
             db,
             config,
             workspace_supervisor,
-            readonly_supervisor,
             active_turns: StdMutex::new(HashMap::new()),
         }
     }
@@ -157,7 +166,6 @@ impl AcpPromptRunner {
 
     pub async fn shutdown(&self) {
         self.workspace_supervisor.shutdown_all().await;
-        self.readonly_supervisor.shutdown_all().await;
     }
 
     fn history(&self, namespace: &str) -> HistoryStore {
@@ -166,16 +174,6 @@ impl AcpPromptRunner {
             self.config.max_history_entries_per_session,
             self.config.max_history_text_length,
         )
-    }
-
-    fn load_role_instructions(&self, role: Option<&str>) -> StateResult<Option<String>> {
-        let Some(role) = role.map(str::trim).filter(|value| !value.is_empty()) else {
-            return Ok(None);
-        };
-        let connection = self.db.connect()?;
-        Ok(get_default_role_profile(&connection, role)?
-            .map(|profile| profile.system_prompt.trim().to_string())
-            .filter(|value| !value.is_empty()))
     }
 
     fn add_error_history(&self, entry: &LaneTurn, message: &str) -> StateResult<()> {
@@ -204,14 +202,35 @@ impl AcpPromptRunner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fail_after_user_persisted(
         &self,
         entry: &LaneTurn,
         context: &PromptRunContext,
+        turn_started_at: i64,
         message: String,
         code: &str,
         auth_required: bool,
+        retryable: bool,
     ) -> StateResult<PromptQueueRunOutcome> {
+        let completed_at = now_unix_millis().max(turn_started_at);
+        let is_stopped = code == "turn_cancelled";
+        let outcome = if is_stopped { "stopped" } else { "failed" };
+        if entry.payload.get("skipHistoryPersist") != Some(&Value::Bool(true)) {
+            let connection = self.db.connect()?;
+            self.history(&entry.lane_namespace)
+                .update_prompt_execution_metadata(
+                    &connection,
+                    &entry.history_key,
+                    &entry.client_message_id,
+                    &PromptExecutionMetadata {
+                        turn_started_at: Some(turn_started_at),
+                        turn_completed_at: Some(completed_at),
+                        turn_outcome: Some(outcome.to_string()),
+                        ..PromptExecutionMetadata::default()
+                    },
+                )?;
+        }
         self.add_error_history(entry, &message)?;
         emit_error_event(
             context,
@@ -219,6 +238,11 @@ impl AcpPromptRunner {
             &message,
             code,
             auth_required,
+            retryable,
+            is_stopped,
+            outcome,
+            turn_started_at,
+            completed_at,
         );
         Ok(PromptQueueRunOutcome::failure(message))
     }
@@ -230,6 +254,10 @@ impl AcpPromptRunner {
         cancel_tx: watch::Sender<bool>,
         cancel_rx: watch::Receiver<bool>,
     ) -> StateResult<PromptQueueRunOutcome> {
+        let turn_started_at = entry
+            .started_at
+            .filter(|value| *value > 0)
+            .unwrap_or_else(now_unix_millis);
         let payload = entry.payload.clone();
         let text = prompt_text(&payload);
         let state_dir = self.db.path().parent().unwrap_or_else(|| Path::new("."));
@@ -243,6 +271,11 @@ impl AcpPromptRunner {
                         &message,
                         "acp_invalid_input",
                         false,
+                        false,
+                        false,
+                        "failed",
+                        turn_started_at,
+                        now_unix_millis(),
                     );
                     return Ok(PromptQueueRunOutcome::failure(message));
                 }
@@ -259,6 +292,11 @@ impl AcpPromptRunner {
                 &message,
                 "acp_invalid_input",
                 false,
+                false,
+                false,
+                "failed",
+                turn_started_at,
+                now_unix_millis(),
             );
             return Ok(PromptQueueRunOutcome::failure(message));
         }
@@ -297,8 +335,6 @@ impl AcpPromptRunner {
             .map(str::to_string)
             .or_else(|| self.config.default_thought_level.clone());
 
-        let (role, is_readonly) = role_and_readonly_for(&entry.lane_namespace);
-        let role_instructions = self.load_role_instructions(role)?;
         let skip_history_persist = payload.get("skipHistoryPersist") == Some(&Value::Bool(true));
 
         let history_kind = build_client_message_history_kind(
@@ -315,6 +351,7 @@ impl AcpPromptRunner {
                     .get("origin")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                turn_started_at: Some(turn_started_at),
                 ..PromptExecutionMetadata::default()
             }),
         );
@@ -323,69 +360,73 @@ impl AcpPromptRunner {
         let prior_entries = {
             let connection = self.db.connect()?;
             let existing = history.get(&connection, &entry.history_key)?;
-            if !skip_history_persist && !has_persisted_prompt(&existing, &entry.client_message_id) {
-                let entry_ts = entry.created_at.max(1);
-                let outcome = history.add(
-                    &connection,
-                    &entry.history_key,
-                    HistoryEntry {
-                        role: "user".to_string(),
-                        text: history_text.clone(),
-                        ts: entry_ts,
-                        kind: Some(history_kind.clone()),
-                    },
-                )?;
-                if outcome == HistoryAddOutcome::Invalid {
-                    let message = "Queued prompt history could not be persisted".to_string();
-                    emit_error_event(
-                        &context,
+            if !skip_history_persist {
+                if !has_persisted_prompt(&existing, &entry.client_message_id) {
+                    let entry_ts = entry.created_at.max(1);
+                    let outcome = history.add(
+                        &connection,
+                        &entry.history_key,
+                        HistoryEntry {
+                            role: "user".to_string(),
+                            text: history_text.clone(),
+                            ts: entry_ts,
+                            kind: Some(history_kind.clone()),
+                        },
+                    )?;
+                    if outcome == HistoryAddOutcome::Invalid {
+                        let message = "Queued prompt history could not be persisted".to_string();
+                        emit_error_event(
+                            &context,
+                            &entry.client_message_id,
+                            &message,
+                            "acp_history_error",
+                            false,
+                            false,
+                            false,
+                            "failed",
+                            turn_started_at,
+                            now_unix_millis(),
+                        );
+                        return Ok(PromptQueueRunOutcome::failure(message));
+                    }
+                    context.emit(json!({
+                        "type": "user",
+                        "clientMessageId": entry.client_message_id,
+                        "text": history_text,
+                        "ts": entry_ts,
+                        "eventId": format!("user:{}", entry.client_message_id),
+                        "kind": history_kind,
+                    }));
+                } else {
+                    history.update_prompt_execution_metadata(
+                        &connection,
+                        &entry.history_key,
                         &entry.client_message_id,
-                        &message,
-                        "acp_history_error",
-                        false,
-                    );
-                    return Ok(PromptQueueRunOutcome::failure(message));
+                        &PromptExecutionMetadata {
+                            turn_started_at: Some(turn_started_at),
+                            ..PromptExecutionMetadata::default()
+                        },
+                    )?;
                 }
-                context.emit(json!({
-                    "type": "user",
-                    "clientMessageId": entry.client_message_id,
-                    "text": history_text,
-                    "ts": entry_ts,
-                    "eventId": format!("user:{}", entry.client_message_id),
-                    "kind": history_kind,
-                }));
             }
             existing
         };
 
-        context.emit(json!({ "type": "in_flight", "inFlight": true }));
+        context.emit(json!({
+            "type": "in_flight",
+            "inFlight": true,
+            "clientMessageId": entry.client_message_id,
+            "startedAt": turn_started_at,
+        }));
 
+        let supervisor = &self.workspace_supervisor;
         let storage_key = session_storage_key(
             &entry,
             self.config.driver.id(),
             self.config.account_id.as_deref(),
-            role,
         );
         let saved_acp_session_id = load_acp_session_id(&self.db, &storage_key)?;
-
-        let prompt_text_for_acp = compose_acp_prompt_text(
-            &user_text,
-            saved_acp_session_id.is_none(),
-            role_instructions.as_deref(),
-            &prior_entries,
-            &entry.client_message_id,
-        );
-
-        let mut content_blocks = images;
-        if !prompt_text_for_acp.is_empty() || content_blocks.is_empty() {
-            content_blocks.push(ContentBlock::text(prompt_text_for_acp));
-        }
-
-        let desired_mode = if is_readonly {
-            SessionMode::Plan
-        } else {
-            SessionMode::AcceptEdits
-        };
+        let desired_mode = SessionMode::AcceptEdits;
 
         let mut session_req = SupervisedSessionRequest::new(
             storage_key.clone(),
@@ -395,203 +436,417 @@ impl AcpPromptRunner {
             session_req = session_req.with_preferred_session_id(saved_id);
         }
 
-        let last_activity_ms = Arc::new(AtomicI64::new(now_unix_millis()));
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let activity_context = wrap_context_with_activity(&context, Arc::clone(&last_activity_ms));
-        let turn_cancel_rx = cancel_rx.clone();
-
-        let prompt_req =
-            AcpPromptRequest::with_blocks(entry.client_message_id.clone(), content_blocks)
-                .with_alignment(DesiredConfigAlignment {
-                    mode: Some(desired_mode),
-                    model: requested_model.clone(),
-                    thought_level: requested_thought.clone(),
-                    extra_options: Vec::new(),
-                })
-                .with_context(activity_context)
-                .with_cancel(cancel_rx);
-
-        let (watchdog_stop_tx, watchdog_stop_rx) = watch::channel(false);
-        let watchdog_handle = self.config.idle_timeout.map(|timeout| {
-            spawn_idle_watchdog(
-                timeout,
-                Arc::clone(&last_activity_ms),
-                Arc::clone(&timed_out),
-                cancel_tx.clone(),
-                watchdog_stop_rx,
-            )
-        });
-
-        let supervisor = if is_readonly {
-            &self.readonly_supervisor
-        } else {
-            &self.workspace_supervisor
+        let saw_fresh_attach = AtomicBool::new(false);
+        let build_round_blocks = |attach_mode: SessionAttachMode| -> Vec<ContentBlock> {
+            if attach_mode.is_fresh_session() {
+                saw_fresh_attach.store(true, Ordering::Release);
+            }
+            let attached_fresh =
+                attach_mode.is_fresh_session() || saw_fresh_attach.load(Ordering::Acquire);
+            let include_bootstrap = saved_acp_session_id.is_none() || attached_fresh;
+            let prompt_text_for_acp = compose_acp_prompt_text(
+                &user_text,
+                include_bootstrap,
+                &prior_entries,
+                &entry.client_message_id,
+            );
+            let mut blocks = images.clone();
+            if !prompt_text_for_acp.is_empty() || blocks.is_empty() {
+                blocks.push(ContentBlock::text(prompt_text_for_acp));
+            }
+            blocks
         };
-        let turn_res = supervisor.run_turn(session_req, prompt_req).await;
-        let _ = watchdog_stop_tx.send(true);
-        if let Some(handle) = watchdog_handle {
-            handle.abort();
+
+        let supervised = match self
+            .execute_supervised_turn(
+                supervisor,
+                &storage_key,
+                &entry,
+                &context,
+                turn_started_at,
+                &session_req,
+                &build_round_blocks,
+                &desired_mode,
+                requested_model.as_deref(),
+                requested_thought.as_deref(),
+                0,
+                &cancel_tx,
+                &cancel_rx,
+            )
+            .await?
+        {
+            Ok(supervised) => supervised,
+            Err(outcome) => return Ok(outcome),
+        };
+
+        if !supervised.turn.session_id.trim().is_empty() {
+            save_acp_session_id(&self.db, &storage_key, &supervised.turn.session_id)?;
         }
 
-        let is_timed_out = timed_out.load(Ordering::Acquire);
-        let is_signal_cancelled = !is_timed_out && *turn_cancel_rx.borrow();
+        let mut accumulated_prose: Vec<String> = Vec::new();
+        let mut accumulated_extra_results: Vec<String> = Vec::new();
+        let mut accumulated_phases = collect_raw_assistant_phases(&supervised.turn.events);
 
-        match turn_res {
-            Ok(supervised) => {
-                if !supervised.turn.session_id.trim().is_empty() {
-                    save_acp_session_id(&self.db, &storage_key, &supervised.turn.session_id)?;
-                }
-
-                if is_timed_out {
-                    return self.fail_after_user_persisted(
-                        &entry,
-                        &context,
-                        "ACP turn timed out waiting for agent response".to_string(),
-                        "acp_timeout",
-                        false,
-                    );
-                }
-                if is_signal_cancelled || supervised.turn.stop_reason == StopReason::Cancelled {
-                    return self.fail_after_user_persisted(
-                        &entry,
-                        &context,
-                        "已中断，输出可能不完整".to_string(),
-                        "turn_cancelled",
-                        false,
-                    );
-                }
-
-                let raw_output = supervised.turn.response_text.trim().to_string();
-                let directive_results = ads_native::execute_tool_directives_in(
+        if accumulated_phases.is_empty() {
+            let raw_output = supervised.turn.response_text.trim().to_string();
+            accumulated_extra_results.extend(ads_native::execute_tool_directives_in(
+                state_dir,
+                &entry.workspace_root,
+                &raw_output,
+            ));
+            let cleaned = ads_native::strip_tool_directives(&raw_output);
+            if !cleaned.is_empty() {
+                accumulated_prose.push(cleaned);
+            }
+        } else {
+            for (_, phase_text) in &mut accumulated_phases {
+                accumulated_extra_results.extend(ads_native::execute_tool_directives_in(
                     state_dir,
                     &entry.workspace_root,
-                    &raw_output,
-                );
-                let cleaned_output = ads_native::strip_tool_directives(&raw_output);
-                let output = if directive_results.is_empty() {
-                    cleaned_output
-                } else {
-                    [cleaned_output.as_str(), "", &directive_results.join("\n")]
-                        .join("\n")
-                        .trim()
-                        .to_string()
-                };
-
-                let cfg_state =
-                    ConfigOptionsState::from_vec(supervised.turn.config_options.clone());
-                let effective_model = cfg_state
-                    .resolve_model()
-                    .map(|opt| opt.current_value.clone())
-                    .or(requested_model)
-                    .unwrap_or_default();
-                let effective_thought = cfg_state
-                    .resolve_thought_level()
-                    .map(|opt| opt.current_value.clone())
-                    .or(requested_thought);
-
-                if !skip_history_persist {
-                    let connection = self.db.connect()?;
-                    history.update_prompt_execution_metadata(
-                        &connection,
-                        &entry.history_key,
-                        &entry.client_message_id,
-                        &PromptExecutionMetadata {
-                            effective_agent_id: Some(self.config.agent_id.clone()),
-                            effective_model: (!effective_model.is_empty())
-                                .then(|| effective_model.clone()),
-                            effective_model_reasoning_effort: effective_thought.clone(),
-                            ..PromptExecutionMetadata::default()
-                        },
-                    )?;
-                    if !output.is_empty() {
-                        history.add(
-                            &connection,
-                            &entry.history_key,
-                            HistoryEntry {
-                                role: "ai".to_string(),
-                                text: output.clone(),
-                                ts: now_unix_millis(),
-                                kind: None,
-                            },
-                        )?;
-                    }
+                    phase_text,
+                ));
+                let cleaned = ads_native::strip_tool_directives(phase_text);
+                *phase_text = cleaned.clone();
+                if !cleaned.is_empty() {
+                    accumulated_prose.push(cleaned);
                 }
-
-                let assistant_phases = collect_assistant_phases(
-                    &supervised.turn.events,
-                    &entry.client_message_id,
-                    &output,
-                    !directive_results.is_empty(),
-                );
-                let ts = now_unix_millis();
-                for (item_id, item_text) in &assistant_phases {
-                    context.emit(json!({
-                        "type": "assistant_item",
-                        "clientMessageId": entry.client_message_id,
-                        "assistantItemId": item_id,
-                        "assistantItemText": item_text,
-                        "ts": ts,
-                    }));
-                }
-                context.emit(json!({
-                    "type": "phase_complete",
-                    "phase": "assistant",
-                    "ts": ts,
-                }));
-                let assistant_items: Vec<Value> = assistant_phases
-                    .into_iter()
-                    .map(|(id, text)| json!({ "id": id, "text": text }))
-                    .collect();
-                let context_mode = match supervised.attach_mode {
-                    SessionAttachMode::ReusedLive | SessionAttachMode::Resumed => "resumed",
-                    SessionAttachMode::Loaded => "loaded",
-                    SessionAttachMode::CreatedNew
-                    | SessionAttachMode::CreatedAfterResumeFallback => "fresh",
-                };
-                context.emit(json!({
-                    "type": "result",
-                    "ok": true,
-                    "clientMessageId": entry.client_message_id,
-                    "output": output,
-                    "assistantItems": assistant_items,
-                    "threadId": supervised.turn.session_id,
-                    "effectiveModel": effective_model,
-                    "effectiveModelReasoningEffort": effective_thought,
-                    "activeAgentId": self.config.agent_id,
-                    "contextMode": context_mode,
-                    "stopReason": supervised.turn.stop_reason.as_wire_str(),
-                }));
-                Ok(PromptQueueRunOutcome::success())
-            }
-            Err(error) => {
-                let is_cancelled = !is_timed_out && (error.is_cancelled() || is_signal_cancelled);
-                let message = if is_timed_out {
-                    "ACP turn timed out waiting for agent response".to_string()
-                } else if is_cancelled {
-                    "已中断，输出可能不完整".to_string()
-                } else {
-                    error.to_string()
-                };
-                let code = if is_timed_out {
-                    "acp_timeout"
-                } else if is_cancelled {
-                    "turn_cancelled"
-                } else if error.is_auth_required() {
-                    "acp_auth_required"
-                } else if error.is_timeout() {
-                    "acp_timeout"
-                } else {
-                    "acp_runtime_error"
-                };
-                self.fail_after_user_persisted(
-                    &entry,
-                    &context,
-                    message,
-                    code,
-                    error.is_auth_required(),
-                )
             }
         }
+
+        let combined_prose = accumulated_prose.join("\n\n");
+        let output = if accumulated_extra_results.is_empty() {
+            combined_prose
+        } else if combined_prose.is_empty() {
+            accumulated_extra_results.join("\n")
+        } else {
+            [
+                combined_prose.as_str(),
+                "",
+                &accumulated_extra_results.join("\n"),
+            ]
+            .join("\n")
+            .trim()
+            .to_string()
+        };
+
+        let cfg_state = ConfigOptionsState::from_vec(supervised.turn.config_options.clone());
+        let effective_model = cfg_state
+            .resolve_model()
+            .map(|opt| opt.current_value.clone())
+            .or(requested_model)
+            .unwrap_or_default();
+        let effective_thought = cfg_state
+            .resolve_thought_level()
+            .map(|opt| opt.current_value.clone())
+            .or(requested_thought);
+
+        let completed_at = now_unix_millis().max(turn_started_at);
+        let elapsed_ms = completed_at.saturating_sub(turn_started_at);
+        if !skip_history_persist {
+            let connection = self.db.connect()?;
+            history.update_prompt_execution_metadata(
+                &connection,
+                &entry.history_key,
+                &entry.client_message_id,
+                &PromptExecutionMetadata {
+                    effective_agent_id: Some(self.config.agent_id.clone()),
+                    effective_model: (!effective_model.is_empty()).then(|| effective_model.clone()),
+                    effective_model_reasoning_effort: effective_thought.clone(),
+                    turn_started_at: Some(turn_started_at),
+                    turn_completed_at: Some(completed_at),
+                    turn_outcome: Some("completed".to_string()),
+                    ..PromptExecutionMetadata::default()
+                },
+            )?;
+            if !output.is_empty() {
+                history.add(
+                    &connection,
+                    &entry.history_key,
+                    HistoryEntry {
+                        role: "ai".to_string(),
+                        text: output.clone(),
+                        ts: completed_at,
+                        kind: None,
+                    },
+                )?;
+            }
+        }
+
+        let assistant_phases = finalize_assistant_phases(
+            accumulated_phases,
+            &entry.client_message_id,
+            &output,
+            &accumulated_extra_results,
+        );
+        let ts = completed_at;
+        for (item_id, item_text) in &assistant_phases {
+            context.emit(json!({
+                "type": "assistant_item",
+                "clientMessageId": entry.client_message_id,
+                "assistantItemId": item_id,
+                "assistantItemText": item_text,
+                "ts": ts,
+            }));
+        }
+        context.emit(json!({
+            "type": "phase_complete",
+            "phase": "assistant",
+            "ts": ts,
+        }));
+        let assistant_items: Vec<Value> = assistant_phases
+            .into_iter()
+            .map(|(id, text)| json!({ "id": id, "text": text }))
+            .collect();
+        let context_mode = match supervised.attach_mode {
+            SessionAttachMode::ReusedLive | SessionAttachMode::Resumed => "resumed",
+            SessionAttachMode::Loaded => "loaded",
+            SessionAttachMode::CreatedNew | SessionAttachMode::CreatedAfterResumeFallback => {
+                "fresh"
+            }
+        };
+        context.emit(json!({
+            "type": "result",
+            "ok": true,
+            "clientMessageId": entry.client_message_id,
+            "output": output,
+            "assistantItems": assistant_items,
+            "threadId": supervised.turn.session_id,
+            "effectiveModel": effective_model,
+            "effectiveModelReasoningEffort": effective_thought,
+            "activeAgentId": self.config.agent_id,
+            "contextMode": context_mode,
+            "stopReason": supervised.turn.stop_reason.as_wire_str(),
+            "outcome": "completed",
+            "startedAt": turn_started_at,
+            "completedAt": completed_at,
+            "elapsedMs": elapsed_ms,
+            "ts": completed_at,
+        }));
+        Ok(PromptQueueRunOutcome::success())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_supervised_turn<F>(
+        &self,
+        supervisor: &AcpSessionSupervisor,
+        storage_key: &str,
+        entry: &LaneTurn,
+        context: &PromptRunContext,
+        turn_started_at: i64,
+        session_req: &SupervisedSessionRequest,
+        build_blocks: &F,
+        desired_mode: &SessionMode,
+        requested_model: Option<&str>,
+        requested_thought: Option<&str>,
+        phase_index_offset: usize,
+        cancel_tx: &watch::Sender<bool>,
+        cancel_rx: &watch::Receiver<bool>,
+    ) -> StateResult<Result<SupervisedTurnResult, PromptQueueRunOutcome>>
+    where
+        F: Fn(SessionAttachMode) -> Vec<ContentBlock>,
+    {
+        let attempts = ads_native::max_attempts(self.config.upstream_retry_count);
+        let turn_cancel_rx = cancel_rx.clone();
+        let timeout_message = || {
+            let idle_label = self
+                .config
+                .idle_timeout
+                .map(format_idle_duration)
+                .unwrap_or_else(|| "the configured inactivity window".to_string());
+            format!(
+                "ACP agent sent no activity for {idle_label}; stopped the turn and restarted the agent process."
+            )
+        };
+
+        let mut completed_turn = None;
+        for attempt in 1..=attempts {
+            if *turn_cancel_rx.borrow() {
+                return Ok(Err(self.fail_after_user_persisted(
+                    entry,
+                    context,
+                    turn_started_at,
+                    "已中断，输出可能不完整".to_string(),
+                    "turn_cancelled",
+                    false,
+                    false,
+                )?));
+            }
+
+            let liveness = AcpTurnLiveness::new();
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let unsafe_to_retry = Arc::new(AtomicBool::new(false));
+            let activity_context = wrap_context_with_activity(context, Arc::clone(&liveness));
+
+            let (watchdog_stop_tx, watchdog_stop_rx) = watch::channel(false);
+            let watchdog_handle = self
+                .config
+                .idle_timeout
+                .filter(|timeout| !timeout.is_zero())
+                .map(|timeout| {
+                    spawn_inactivity_watchdog(
+                        timeout,
+                        Arc::clone(&liveness),
+                        Arc::clone(&timed_out),
+                        cancel_tx.clone(),
+                        watchdog_stop_rx,
+                    )
+                });
+
+            let turn_res = supervisor
+                .run_turn_with_prompt(session_req.clone(), |attach_mode| {
+                    AcpPromptRequest::with_blocks(
+                        entry.client_message_id.clone(),
+                        build_blocks(attach_mode),
+                    )
+                    .with_alignment(DesiredConfigAlignment {
+                        mode: Some(desired_mode.clone()),
+                        model: requested_model.map(str::to_string),
+                        thought_level: requested_thought.map(str::to_string),
+                        extra_options: Vec::new(),
+                    })
+                    .with_context(activity_context)
+                    .with_cancel(cancel_rx.clone())
+                    .with_liveness(Arc::clone(&liveness))
+                    .with_retry_fence(Arc::clone(&unsafe_to_retry))
+                    .with_phase_index_offset(phase_index_offset)
+                })
+                .await;
+            let _ = watchdog_stop_tx.send(true);
+            if let Some(handle) = watchdog_handle {
+                handle.abort();
+            }
+
+            let is_timed_out = timed_out.load(Ordering::Acquire);
+            let is_signal_cancelled = !is_timed_out && *turn_cancel_rx.borrow();
+
+            if is_timed_out {
+                // Recycle the stalled subprocess and forget both in-memory and persisted session
+                // / protocol bootstrap state (matching T3 Code's inactivity recovery) so the next
+                // turn starts cleanly with full role + review handoff instructions.
+                supervisor.discard_session(storage_key).await;
+                let _ = clear_acp_session_state(&self.db, storage_key);
+            }
+
+            match turn_res {
+                Ok(supervised) => {
+                    completed_turn = Some((supervised, is_timed_out, is_signal_cancelled));
+                    break;
+                }
+                Err(error) => {
+                    let can_retry = attempt < attempts
+                        && !is_timed_out
+                        && !is_signal_cancelled
+                        && !unsafe_to_retry.load(Ordering::Acquire)
+                        && error.is_retryable();
+                    if can_retry {
+                        let message = error.to_string();
+                        let delay_ms = ads_native::resolve_transient_retry_delay_ms(
+                            &message,
+                            attempt,
+                            self.config.retry_backoff_ms.as_deref(),
+                            now_unix_millis(),
+                        );
+                        context.emit(json!({
+                            "type": "retry",
+                            "clientMessageId": entry.client_message_id,
+                            "message": message,
+                            "retryCount": attempt,
+                            "nextAttempt": attempt + 1,
+                            "maxAttempts": attempts,
+                            "delayMs": delay_ms,
+                            "ts": now_unix_millis(),
+                        }));
+                        if delay_ms > 0 {
+                            let mut wait_cancel_rx = turn_cancel_rx.clone();
+                            tokio::select! {
+                                biased;
+                                _ = wait_until_cancelled(&mut wait_cancel_rx) => {
+                                    return Ok(Err(self.fail_after_user_persisted(
+                                        entry,
+                                        context,
+                                        turn_started_at,
+                                        "已中断，输出可能不完整".to_string(),
+                                        "turn_cancelled",
+                                        false,
+                                        false,
+                                    )?));
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                            }
+                        }
+                        continue;
+                    }
+
+                    let is_cancelled =
+                        !is_timed_out && (error.is_cancelled() || is_signal_cancelled);
+                    let message = if is_timed_out {
+                        timeout_message()
+                    } else if is_cancelled {
+                        "已中断，输出可能不完整".to_string()
+                    } else {
+                        error.to_string()
+                    };
+                    let code = if is_timed_out {
+                        "acp_timeout"
+                    } else if is_cancelled {
+                        "turn_cancelled"
+                    } else if error.is_auth_required() {
+                        "acp_auth_required"
+                    } else if error.is_timeout() {
+                        "acp_timeout"
+                    } else {
+                        "acp_runtime_error"
+                    };
+                    let retryable = !is_timed_out && !is_cancelled && error.is_retryable();
+                    return Ok(Err(self.fail_after_user_persisted(
+                        entry,
+                        context,
+                        turn_started_at,
+                        message,
+                        code,
+                        error.is_auth_required(),
+                        retryable,
+                    )?));
+                }
+            }
+        }
+
+        let Some((supervised, is_timed_out, is_signal_cancelled)) = completed_turn else {
+            return Ok(Err(self.fail_after_user_persisted(
+                entry,
+                context,
+                turn_started_at,
+                "ACP retry loop exhausted".to_string(),
+                "acp_runtime_error",
+                false,
+                true,
+            )?));
+        };
+
+        if is_timed_out {
+            return Ok(Err(self.fail_after_user_persisted(
+                entry,
+                context,
+                turn_started_at,
+                timeout_message(),
+                "acp_timeout",
+                false,
+                false,
+            )?));
+        }
+        if is_signal_cancelled || supervised.turn.stop_reason == StopReason::Cancelled {
+            return Ok(Err(self.fail_after_user_persisted(
+                entry,
+                context,
+                turn_started_at,
+                "已中断，输出可能不完整".to_string(),
+                "turn_cancelled",
+                false,
+                false,
+            )?));
+        }
+
+        Ok(Ok(supervised))
     }
 
     pub async fn run_schedule_prompt(
@@ -628,6 +883,7 @@ impl AcpPromptRunner {
             }
         }
         let client_message_id = format!("scheduler:{}", uuid::Uuid::new_v4());
+        let now = now_unix_millis();
         let entry = LaneTurn {
             key: LaneTurnKey::Scheduler(client_message_id.clone()),
             kind: LaneTurnKind::Scheduler,
@@ -643,7 +899,8 @@ impl AcpPromptRunner {
             workspace_root,
             payload,
             history_display_text: None,
-            created_at: now_unix_millis(),
+            created_at: now,
+            started_at: Some(now),
         };
 
         let output = Arc::new(StdMutex::new(String::new()));
@@ -756,12 +1013,7 @@ impl ScheduleExecutor for AcpPromptRunner {
     }
 }
 
-fn collect_assistant_phases(
-    events: &[AcpStreamEvent],
-    client_message_id: &str,
-    final_output: &str,
-    has_directive_rewrites: bool,
-) -> Vec<(String, String)> {
+fn collect_raw_assistant_phases(events: &[AcpStreamEvent]) -> Vec<(String, String)> {
     let mut phases: Vec<(String, String)> = Vec::new();
     for event in events {
         if let AcpStreamEvent::MessageDelta {
@@ -779,101 +1031,127 @@ fn collect_assistant_phases(
             }
         }
     }
+    phases
+}
+
+fn finalize_assistant_phases(
+    mut phases: Vec<(String, String)>,
+    client_message_id: &str,
+    final_output: &str,
+    extra_results: &[String],
+) -> Vec<(String, String)> {
     if phases.is_empty() {
         return vec![(
             format!("{client_message_id}-assistant-1"),
             final_output.to_string(),
         )];
     }
-    if phases.len() == 1 && has_directive_rewrites {
+    if phases.len() == 1 {
         phases[0].1 = final_output.to_string();
+        return phases;
+    }
+    if !extra_results.is_empty() {
+        let summary = extra_results.join("\n");
+        if let Some((_, last_text)) = phases.last_mut() {
+            if last_text.trim().is_empty() {
+                *last_text = summary;
+            } else {
+                *last_text = format!("{last_text}\n\n{summary}").trim().to_string();
+            }
+        }
     }
     phases
 }
 
 fn wrap_context_with_activity(
     inner: &PromptRunContext,
-    last_activity_ms: Arc<AtomicI64>,
+    liveness: Arc<AcpTurnLiveness>,
 ) -> PromptRunContext {
     let inner = inner.clone();
     PromptRunContext::new(Arc::new(move |payload: Value| {
-        last_activity_ms.store(now_unix_millis(), Ordering::Release);
+        liveness.touch();
         inner.emit(payload);
     }))
 }
 
-fn spawn_idle_watchdog(
-    idle_timeout: Duration,
-    last_activity_ms: Arc<AtomicI64>,
-    timed_out: Arc<AtomicBool>,
-    cancel_tx: watch::Sender<bool>,
-    mut stop_rx: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    let poll_interval = (idle_timeout / 4).max(Duration::from_millis(25));
-    let timeout_ms = i64::try_from(idle_timeout.as_millis()).unwrap_or(i64::MAX);
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(poll_interval) => {
-                    let elapsed = now_unix_millis().saturating_sub(last_activity_ms.load(Ordering::Acquire));
-                    if elapsed >= timeout_ms {
-                        timed_out.store(true, Ordering::Release);
-                        let _ = cancel_tx.send(true);
-                        return;
-                    }
-                }
-                changed = stop_rx.changed() => {
-                    if changed.is_err() || *stop_rx.borrow() {
-                        return;
-                    }
-                }
-            }
+fn format_idle_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs >= 60 && secs % 60 == 0 {
+        let mins = secs / 60;
+        if mins == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{mins} minutes")
         }
-    })
+    } else if secs > 0 {
+        format!("{secs}s")
+    } else {
+        format!("{}ms", duration.as_millis())
+    }
 }
 
+async fn wait_until_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_error_event(
     context: &PromptRunContext,
     client_message_id: &str,
     message: &str,
     code: &str,
     auth_required: bool,
+    retryable: bool,
+    aborted: bool,
+    outcome: &str,
+    started_at: i64,
+    completed_at: i64,
 ) {
+    let completed_at = completed_at.max(started_at);
+    let elapsed_ms = completed_at.saturating_sub(started_at);
     context.emit(json!({
         "type": "error",
         "clientMessageId": client_message_id,
         "message": message,
         "authRequired": auth_required,
+        "aborted": aborted,
+        "outcome": outcome,
+        "startedAt": started_at,
+        "completedAt": completed_at,
+        "elapsedMs": elapsed_ms,
         "errorInfo": {
             "code": code,
-            "retryable": false,
+            "retryable": retryable,
             "needsReset": false,
         },
-        "ts": now_unix_millis(),
+        "ts": completed_at,
     }));
-}
-
-fn role_and_readonly_for(lane_namespace: &str) -> (Option<&'static str>, bool) {
-    match lane_namespace.trim() {
-        WEB_ACTIONS_NAMESPACE => (Some(ROLE_REVIEWER), true),
-        WEB_ACOPILOT_NAMESPACE => (Some(ROLE_ACOPILOT), false),
-        _ => (None, false),
-    }
 }
 
 fn session_storage_key(
     entry: &LaneTurn,
     driver_id: &str,
     account_id: Option<&str>,
-    role: Option<&str>,
 ) -> String {
+    let lane_suffix = if entry.lane_namespace.trim() == ads_state::WEB_ACOPILOT_NAMESPACE {
+        "acopilot"
+    } else {
+        "default"
+    };
     format!(
         "{}::{}::{}::{}::{}",
         entry.history_key,
         entry.workspace_root,
         driver_id,
         account_id.unwrap_or("default"),
-        role.unwrap_or("default")
+        lane_suffix,
     )
 }
 
@@ -902,6 +1180,15 @@ fn save_acp_session_id(db: &StateDb, key: &str, session_id: &str) -> StateResult
     Ok(())
 }
 
+fn clear_acp_session_state(db: &StateDb, key: &str) -> StateResult<()> {
+    let connection = db.connect()?;
+    connection.execute(
+        "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+        params![ACP_THREAD_NAMESPACE, key],
+    )?;
+    Ok(())
+}
+
 fn resolve_acp_idle_timeout() -> Option<Duration> {
     ["ADS_ACP_IDLE_TIMEOUT_MS", "ADS_AGENT_IDLE_TIMEOUT_MS"]
         .iter()
@@ -921,21 +1208,13 @@ fn resolve_acp_idle_timeout() -> Option<Duration> {
 fn compose_acp_prompt_text(
     user_text: &str,
     include_bootstrap: bool,
-    role_instructions: Option<&str>,
     prior_entries: &[HistoryEntry],
     current_client_message_id: &str,
 ) -> String {
-    if !include_bootstrap {
-        return user_text.to_string();
-    }
     let mut sections = Vec::new();
-    if let Some(instructions) = role_instructions
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    if include_bootstrap
+        && let Some(history_block) = format_prior_history(prior_entries, current_client_message_id)
     {
-        sections.push(format!("[Role Instructions]\n{instructions}"));
-    }
-    if let Some(history_block) = format_prior_history(prior_entries, current_client_message_id) {
         sections.push(format!("[Recent Conversation History]\n{history_block}"));
     }
     if sections.is_empty() {

@@ -64,7 +64,7 @@ pub use lane_generation_store::{bump_lane_generation, get_lane_generation};
 pub use model_config_store::{
     delete_model_config, ensure_model_config_tables, get_model_config,
     get_model_config_by_agent_model_id, list_model_configs, reconcile_provider_models,
-    sanitize_model_config_json, upsert_model_config,
+    sanitize_model_config_json, upsert_model_config, upsert_model_config_in_tx,
 };
 pub use model_provider_store::{
     delete_model_provider, delete_model_provider_with_references, ensure_model_provider_tables,
@@ -74,7 +74,7 @@ pub use model_service_store::{
     CONVERSATION_SERVICE, MODEL_SERVICES, ensure_model_service_tables, get_model_service,
     initialize_model_services, list_model_services, list_service_models,
     remove_model_service_references, remove_provider_service_references,
-    resolve_conversation_model, save_model_service,
+    resolve_conversation_model, save_model_service, save_model_service_in_tx,
 };
 pub use native_transcript_store::{
     AppendNativeTurn, BeginNativeTurn, NativeTranscriptStore, UpdateNativeTurn,
@@ -102,8 +102,9 @@ pub use review_queue_lease_store::{
     release_review_queue_lease, renew_review_queue_lease,
 };
 pub use role_profile_store::{
-    REASONING_EFFORTS, ROLE_ACOPILOT, ROLE_REVIEWER, SaveRoleProfile, get_default_role_profile,
-    get_role_profile_by_id, list_role_profiles, save_role_profile,
+    REASONING_EFFORTS, ROLE_ACOPILOT, ROLE_PROFILE_AGENT_NAMESPACE, ROLE_REVIEWER,
+    SaveRoleProfile, get_default_role_profile, get_role_profile_agent, get_role_profile_by_id,
+    list_role_profiles, save_role_profile, save_role_profile_agent, save_role_profile_with_agent,
 };
 pub use schedule_store::{
     CreateSchedule, InsertScheduleRun, ScheduleRunStatus, ScheduleStore, StoredSchedule,
@@ -164,7 +165,7 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 );
 "#;
 
-pub const STATE_SCHEMA_VERSION: i64 = 52;
+pub const STATE_SCHEMA_VERSION: i64 = 53;
 pub const WORKSPACE_SCHEMA_VERSION: i64 = 29;
 pub const SESSION_BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 

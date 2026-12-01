@@ -240,11 +240,11 @@ export function useLaneRuntimeBridge(params: {
     () => `${panelContextKey.value}:${projectContextGeneration.value}:actions`,
   );
   const actionsQueuedPrompts = computed(() => mapQueuedPrompts(params.queuedPrompts.value));
-  const resumableSessions = computed(() => actionsRuntime.value.resumableSessions.value);
-  const resumableSessionsBusy = computed(() => actionsRuntime.value.resumableSessionsBusy.value);
-  const resumableSessionsError = computed(() => actionsRuntime.value.resumableSessionsError.value);
-  const resumableSessionsHidden = computed(() => actionsRuntime.value.resumableSessionsHidden.value);
-  const resumableSessionsNextCursor = computed(() => actionsRuntime.value.resumableSessionsNextCursor.value);
+  const resumableSessions = computed(() => acopilotRuntime.value.resumableSessions.value);
+  const resumableSessionsBusy = computed(() => acopilotRuntime.value.resumableSessionsBusy.value);
+  const resumableSessionsError = computed(() => acopilotRuntime.value.resumableSessionsError.value);
+  const resumableSessionsHidden = computed(() => acopilotRuntime.value.resumableSessionsHidden.value);
+  const resumableSessionsNextCursor = computed(() => acopilotRuntime.value.resumableSessionsNextCursor.value);
 
   const resumeThreadBlocked = computed(() => false);
 

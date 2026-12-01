@@ -69,10 +69,10 @@ jobs:
         working-directory: rust-server
         run: cargo test --workspace -- --test-threads=2
 
-      - name: Build Rust release binaries
+      - name: Build Rust release binary
         if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         working-directory: rust-server
-        run: cargo build --release -p ads-server -p ads-telegram
+        run: cargo build --release -p ads-server
 
       - name: Resolve pre-release version and tag
         if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
@@ -106,12 +106,10 @@ jobs:
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/dist"
           cp -p rust-server/target/release/ads-server "$STAGE_DIR/bin/ads-server"
-          cp -p rust-server/target/release/ads-telegram "$STAGE_DIR/bin/ads-telegram"
           cp -a client/dist "$STAGE_DIR/dist/client"
           cp -p README.md LICENSE .env.example .env.advanced.example "$STAGE_DIR/"
           tar -czf "ads-${TAG}.tgz" -C "$STAGE_DIR" bin dist README.md LICENSE .env.example .env.advanced.example
           test -x "$STAGE_DIR/bin/ads-server"
-          test -x "$STAGE_DIR/bin/ads-telegram"
           test -f "$STAGE_DIR/dist/client/index.html"
 
       - name: Create GitHub pre-release

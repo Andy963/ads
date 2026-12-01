@@ -1,17 +1,11 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use ads_acp::{AcpDriver, AcpReviewRequest, CodexDriver, run_acp_review};
-use ads_actions::{
-    ReviewError, ReviewQueue, ReviewQueueOptions, ReviewerRunner, review_action_tools_factory,
-};
 use ads_auth::{AuthConfig, AuthService, InitAdminOutcome, ResetAdminOutcome};
 use ads_http::{
-    ActionsLaneMessage, CODEX_AGENT_ID, CookieSecureMode, NATIVE_AGENT_ID, ReviewVerdictMessage,
-    RouterConfig, RoutingPromptRunner, RuntimeRegistry, RuntimeRegistryConfig, WebSocketConfig,
-    WebSocketHub, WebSocketScheduleNotifier, build_router, detect_workspace_root,
-    enqueue_review_verdict_message, parse_allowed_origins, publish_actions_lane_message,
-    resolve_allowed_dirs, resolve_client_dir, resolve_initial_default_agent,
+    CookieSecureMode, NATIVE_AGENT_ID, RouterConfig, RoutingPromptRunner, RuntimeRegistry,
+    RuntimeRegistryConfig, WebSocketConfig, WebSocketHub, WebSocketScheduleNotifier, build_router,
+    detect_workspace_root, parse_allowed_origins, resolve_allowed_dirs, resolve_client_dir,
 };
 use ads_native::{
     ModelResolver, NativePromptRunner, NativePromptRunnerOptions, NativeScheduleCompiler,
@@ -32,6 +26,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
+    let auth_config = match AuthConfig::from_env_for_server() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("[ads-rust] configuration error: {error}");
+            std::process::exit(1);
+        }
+    };
+
     let host = std::env::var("ADS_WEB_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port = std::env::var("ADS_WEB_PORT")
         .ok()
@@ -44,22 +46,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspaces_db_path = resolve_workspaces_db_path();
     let workspace_db = Arc::new(WorkspaceDb::open(&workspaces_db_path)?);
     let websocket_hub = Arc::new(WebSocketHub::new(WebSocketConfig::from_env()));
-    let initial_default_agent =
-        resolve_initial_default_agent(std::env::var("ADS_AGENT_RUNTIME").ok().as_deref());
+    if let Ok(legacy_runtime) = std::env::var("ADS_AGENT_RUNTIME") {
+        let trimmed = legacy_runtime.trim();
+        if !trimmed.is_empty() {
+            eprintln!(
+                "[ads-rust] ignoring deprecated ADS_AGENT_RUNTIME={trimmed}; runtime selection defaults to '{NATIVE_AGENT_ID}' and is managed via client UI"
+            );
+        }
+    }
     let current_dir = std::env::current_dir()?;
     let fallback_allowed_dir = detect_workspace_root(&current_dir);
     let state_dir = resolve_ads_state_dir();
-    let review_queue = build_review_queue(
-        state_db.clone(),
-        Arc::clone(&websocket_hub),
-        initial_default_agent == CODEX_AGENT_ID,
-    );
     let model_resolver = ModelResolver::new(state_db.clone());
     let mut native_options =
         NativePromptRunnerOptions::new(state_db.clone(), model_resolver.clone());
     native_options.agent_id = NATIVE_AGENT_ID.to_string();
-    let native_action_tools = review_action_tools_factory(Arc::clone(&review_queue));
-    native_options.action_tools_factory = Some(native_action_tools);
     let native_runner = Arc::new(NativePromptRunner::new(native_options));
 
     let mut registry_config = RuntimeRegistryConfig::new(
@@ -78,7 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let schedule_executor: Arc<dyn ScheduleExecutor> = routing_runner;
 
     let schedule_compiler = Arc::new(NativeScheduleCompiler::new(model_resolver));
-    let auth = Arc::new(AuthService::new(state_db, AuthConfig::from_env()));
+    let auth = Arc::new(AuthService::new(state_db, auth_config));
     let allowed_dirs_raw = std::env::var("ALLOWED_DIRS").ok();
     let allowed_dirs = resolve_allowed_dirs(allowed_dirs_raw.as_deref(), &fallback_allowed_dir);
     let allowed_origins =
@@ -104,7 +105,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_schedule_compiler(schedule_compiler)
     .with_scheduler(Arc::clone(&scheduler))
     .with_websocket_hub(websocket_hub)
-    .with_review_queue(review_queue)
     .with_runtime_registry(Arc::clone(&runtime_registry));
     let app = build_router(auth, config);
 
@@ -123,101 +123,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     startup_probe.abort();
     runtime_registry.shutdown_all().await;
     Ok(())
-}
-
-fn build_review_queue(
-    db: StateDb,
-    hub: Arc<WebSocketHub>,
-    use_codex_reviewer: bool,
-) -> Arc<ReviewQueue> {
-    let messenger_db = db.clone();
-    let messenger_hub = Arc::clone(&hub);
-    let waker_db = db.clone();
-    let waker_hub = Arc::clone(&hub);
-    let messenger = Arc::new(move |message: ads_actions::LaneMessage| {
-        let result = publish_actions_lane_message(
-            &messenger_db,
-            &messenger_hub,
-            &ActionsLaneMessage {
-                auth_user_id: &message.auth_user_id,
-                project_id: &message.project_id,
-                chat_session_id: &message.chat_session_id,
-                lane_generation: message.lane_generation,
-                job_id: &message.job_id,
-                role: message.role.as_str(),
-                text: &message.text,
-                kind: &message.kind,
-            },
-        );
-        if let Err(error) = result {
-            eprintln!("[ads-actions] unable to publish lane message: {error}");
-        }
-    });
-    let waker = Arc::new(move |wake: ads_actions::AcopilotWake| {
-        let result = enqueue_review_verdict_message(
-            &waker_db,
-            &waker_hub,
-            ReviewVerdictMessage {
-                auth_user_id: &wake.auth_user_id,
-                project_id: &wake.project_id,
-                workspace_root: &wake.repo_path.to_string_lossy(),
-                issue_id: wake.issue_id,
-                issue_title: &wake.issue_title,
-                issue_url: wake.issue_url.as_deref(),
-                pr_number: wake.pr_number,
-                branch: wake.branch.as_deref(),
-                base_sha: wake.base_sha.as_deref(),
-                status: wake.status.as_str(),
-                job_id: &wake.job_id,
-                source_created_at: wake.source_created_at,
-                lane_generation: wake.lane_generation,
-                head_sha: wake.head_sha.as_deref(),
-            },
-        );
-        if let Err(error) = result {
-            eprintln!("[ads-actions] unable to enqueue Reviewer handoff: {error}");
-        }
-    });
-    let reviewer: Option<ReviewerRunner> = if use_codex_reviewer {
-        let reviewer_db = db.clone();
-        let codex_driver: Arc<dyn AcpDriver> = Arc::new(CodexDriver::from_env());
-        Some(Arc::new(move |request| {
-            let db = reviewer_db.clone();
-            let driver = Arc::clone(&codex_driver);
-            Box::pin(async move {
-                run_acp_review(AcpReviewRequest {
-                    db,
-                    driver,
-                    payload: request.payload,
-                    repo_path: request.repo_path,
-                    profile_id: request.profile_id,
-                    job_id: request.job_id,
-                    timeout: std::time::Duration::from_secs(30 * 60),
-                    cancellation: request.cancellation,
-                    verification_report: request.verification_report,
-                })
-                .await
-                .map_err(ReviewError::from)
-            })
-        }))
-    } else {
-        None
-    };
-    let options = ReviewQueueOptions {
-        messenger: Some(messenger),
-        waker: Some(waker),
-        reviewer,
-        ..ReviewQueueOptions::default()
-    };
-    Arc::new(ReviewQueue::new(
-        db,
-        format!(
-            "rust-actions-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ),
-        options,
-    ))
 }
 
 fn run_init_admin(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {

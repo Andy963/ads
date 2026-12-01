@@ -37,6 +37,7 @@ fn test_app() -> TestApp {
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = directory.path().join("workspace");
@@ -365,69 +366,22 @@ async fn model_config_validation_matches_the_typescript_contract() {
 }
 
 #[tokio::test]
-async fn role_profile_routes_match_the_typescript_contract() {
+async fn role_profile_routes_are_removed() {
     let app = test_app();
     let cookie = login(&app.router).await;
 
-    let (status, profiles) = send(&app.router, "GET", "/api/role-profiles", &cookie, None).await;
-    assert_eq!(status, StatusCode::OK);
-    let profiles = profiles.as_array().expect("profiles");
-    assert_eq!(profiles.len(), 2);
-    assert_eq!(profiles[0]["role"], json!("acopilot"));
-    assert_eq!(profiles[1]["role"], json!("reviewer"));
-    assert_eq!(profiles[0]["is_enabled"], json!(1));
-    assert_eq!(profiles[0]["is_default"], json!(1));
+    let (status, _) = send(&app.router, "GET", "/api/role-profiles", &cookie, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (status, body) = send(
+    let (status, _) = send(
         &app.router,
         "PUT",
         "/api/role-profiles/profile-default-acopilot",
-        &cookie,
-        Some(json!({
-            "name": "Updated Acopilot",
-            "model_id": "model-seed-codex-gpt-5-5",
-            "reasoning_effort": "low",
-            "system_prompt": "  Updated system prompt.  ",
-            "is_enabled": false,
-            "is_default": true
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["name"], json!("Updated Acopilot"));
-    assert_eq!(body["model_id"], json!("model-seed-codex-gpt-5-5"));
-    assert_eq!(body["reasoning_effort"], json!("low"));
-    assert_eq!(body["system_prompt"], json!("Updated system prompt."));
-    assert_eq!(body["is_enabled"], json!(0));
-    assert_eq!(body["version"], json!(2));
-
-    for body in [
-        json!({"reasoning_effort": "extreme"}),
-        json!({"system_prompt": "   "}),
-        json!({"is_enabled": null}),
-    ] {
-        let (status, response) = send(
-            &app.router,
-            "PUT",
-            "/api/role-profiles/profile-default-acopilot",
-            &cookie,
-            Some(body.clone()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(response, json!({"error": "Invalid payload"}), "{body}");
-    }
-
-    let (status, body) = send(
-        &app.router,
-        "PUT",
-        "/api/role-profiles/profile-missing",
         &cookie,
         Some(json!({"name": "Nope"})),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body, json!({"error": "Role profile not found"}));
 }
 
 #[tokio::test]
@@ -680,15 +634,6 @@ async fn provider_model_sync_prunes_missing_upstream_models_and_cleans_reference
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{svc_body}");
-    let (status, _) = send(
-        &app.router,
-        "PUT",
-        "/api/role-profiles/profile-default-acopilot",
-        &cookie,
-        Some(json!({ "model_id": obsolete_id })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
 
     // Upstream removes model-obsolete and adds model-added.
     *upstream_models.lock().expect("upstream models") =
@@ -735,16 +680,6 @@ async fn provider_model_sync_prunes_missing_upstream_models_and_cleans_reference
         .expect("conversation service");
     assert_eq!(conv["modelIds"], json!([keep_id]));
     assert_eq!(conv["defaultModelId"], json!(keep_id));
-
-    let (status, roles) = send(&app.router, "GET", "/api/role-profiles", &cookie, None).await;
-    assert_eq!(status, StatusCode::OK);
-    let acopilot = roles
-        .as_array()
-        .expect("roles")
-        .iter()
-        .find(|r| r["role"] == "acopilot")
-        .expect("acopilot role");
-    assert_eq!(acopilot["model_id"], json!(keep_id));
 
     server_handle.abort();
 }

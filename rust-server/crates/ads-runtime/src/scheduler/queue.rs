@@ -163,70 +163,86 @@ impl SchedulerQueue {
     ) -> StateResult<Option<DequeuedJob>> {
         let mut connection = self.connect()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let candidate = transaction
-            .query_row(
-                "SELECT id, payload, priority, allocationId, numRunsLeft, maxNumRuns
-                 FROM tasks
-                 WHERE queue = ?1
-                   AND (availableAt IS NULL OR availableAt <= ?2)
-                   AND (
-                     status = 'pending'
-                     OR status = 'pending_retry'
-                     OR (status = 'running' AND expireAt IS NOT NULL AND expireAt < ?2)
-                   )
-                 ORDER BY priority ASC, createdAt ASC
-                 LIMIT 1",
-                params![self.name, now_ms],
-                |row| {
-                    Ok(DequeuedJob {
-                        id: row.get(0)?,
-                        payload: row.get(1)?,
-                        priority: row.get(2)?,
-                        allocation_id: row.get(3)?,
-                        num_runs_left: row.get(4)?,
-                        max_num_runs: row.get(5)?,
-                    })
-                },
-            )
-            .optional()?;
+        let mut mutated = false;
+        loop {
+            let candidate = transaction
+                .query_row(
+                    "SELECT id, payload, priority, allocationId, numRunsLeft, maxNumRuns
+                     FROM tasks
+                     WHERE queue = ?1
+                       AND (availableAt IS NULL OR availableAt <= ?2)
+                       AND (
+                         status = 'pending'
+                         OR status = 'pending_retry'
+                         OR (status = 'running' AND expireAt IS NOT NULL AND expireAt < ?2)
+                       )
+                     ORDER BY priority ASC, createdAt ASC
+                     LIMIT 1",
+                    params![self.name, now_ms],
+                    |row| {
+                        Ok(DequeuedJob {
+                            id: row.get(0)?,
+                            payload: row.get(1)?,
+                            priority: row.get(2)?,
+                            allocation_id: row.get(3)?,
+                            num_runs_left: row.get(4)?,
+                            max_num_runs: row.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
 
-        let Some(job) = candidate else {
-            return Ok(None);
-        };
-        if job.num_runs_left <= 0 {
-            transaction.execute(
+            let Some(job) = candidate else {
+                if mutated {
+                    transaction.commit()?;
+                }
+                return Ok(None);
+            };
+            if job.num_runs_left <= 0 {
+                let changed = transaction.execute(
+                    "UPDATE tasks
+                     SET status = 'failed', expireAt = NULL, availableAt = ?1
+                     WHERE id = ?2 AND allocationId = ?3",
+                    params![now_ms, job.id, job.allocation_id],
+                )?;
+                if changed == 0 {
+                    if mutated {
+                        transaction.commit()?;
+                    }
+                    return Ok(None);
+                }
+                mutated = true;
+                continue;
+            }
+
+            let allocation_id = generate_allocation_id();
+            let expire_at = now_ms + timeout_secs.max(1) * 1_000;
+            let num_runs_left = job.num_runs_left - 1;
+            let changed = transaction.execute(
                 "UPDATE tasks
-                 SET status = 'failed', expireAt = NULL, availableAt = ?1
-                 WHERE id = ?2 AND allocationId = ?3",
-                params![now_ms, job.id, job.allocation_id],
+                 SET status = 'running', numRunsLeft = ?1, allocationId = ?2, expireAt = ?3
+                 WHERE id = ?4 AND allocationId = ?5",
+                params![
+                    num_runs_left,
+                    allocation_id,
+                    expire_at,
+                    job.id,
+                    job.allocation_id
+                ],
             )?;
-            return Ok(None);
-        }
-
-        let allocation_id = generate_allocation_id();
-        let expire_at = now_ms + timeout_secs.max(1) * 1_000;
-        let num_runs_left = job.num_runs_left - 1;
-        let changed = transaction.execute(
-            "UPDATE tasks
-             SET status = 'running', numRunsLeft = ?1, allocationId = ?2, expireAt = ?3
-             WHERE id = ?4 AND allocationId = ?5",
-            params![
-                num_runs_left,
+            if changed != 1 {
+                if mutated {
+                    transaction.commit()?;
+                }
+                return Ok(None);
+            }
+            transaction.commit()?;
+            return Ok(Some(DequeuedJob {
                 allocation_id,
-                expire_at,
-                job.id,
-                job.allocation_id
-            ],
-        )?;
-        if changed != 1 {
-            return Ok(None);
+                num_runs_left,
+                ..job
+            }));
         }
-        transaction.commit()?;
-        Ok(Some(DequeuedJob {
-            allocation_id,
-            num_runs_left,
-            ..job
-        }))
     }
 
     pub fn finalize(
@@ -506,6 +522,110 @@ mod tests {
             .expect("reclaim")
             .expect("reclaimed job");
         assert_eq!(reclaimed.num_runs_left, 0);
+    }
+
+    #[test]
+    fn expired_exhausted_running_job_persists_failed_status() {
+        let (directory, queue) = test_queue();
+        let path = directory.path().join("queue.db");
+        queue
+            .enqueue("{\"value\":1}", 0, "expired-exhausted-1", 1_000)
+            .expect("enqueue");
+
+        let first = queue
+            .attempt_dequeue_at(1, 1_000)
+            .expect("dequeue")
+            .expect("first attempt");
+        assert_eq!(first.num_runs_left, 0);
+        assert!(has_queued_jobs(&path, queue.name()));
+
+        assert!(
+            queue
+                .attempt_dequeue_at(1, 2_001)
+                .expect("dequeue after expiry")
+                .is_none()
+        );
+        let stats = queue.stats().expect("stats");
+        assert_eq!(
+            stats,
+            QueueStats {
+                pending: 0,
+                pending_retry: 0,
+                running: 0,
+                failed: 1,
+            }
+        );
+        assert!(!stats.has_work());
+        assert!(!has_queued_jobs(&path, queue.name()));
+
+        assert!(
+            queue
+                .attempt_dequeue_at(1, 2_002)
+                .expect("subsequent dequeue")
+                .is_none()
+        );
+        assert_eq!(queue.stats().expect("stats").failed, 1);
+    }
+
+    #[test]
+    fn expired_exhausted_running_jobs_do_not_block_subsequent_tasks() {
+        let (directory, queue) = test_queue();
+        let path = directory.path().join("queue.db");
+        queue
+            .enqueue("{\"value\":1}", 0, "exhausted-1", 1_000)
+            .expect("enqueue first");
+        queue
+            .enqueue("{\"value\":2}", 0, "exhausted-2", 1_001)
+            .expect("enqueue second");
+
+        let first = queue
+            .attempt_dequeue_at(1, 1_000)
+            .expect("dequeue first")
+            .expect("first job");
+        assert_eq!(first.num_runs_left, 0);
+        let second = queue
+            .attempt_dequeue_at(1, 1_001)
+            .expect("dequeue second")
+            .expect("second job");
+        assert_eq!(second.num_runs_left, 0);
+
+        queue
+            .enqueue("{\"value\":3}", 0, "runnable-next", 2_005)
+            .expect("enqueue third");
+
+        let next = queue
+            .attempt_dequeue_at(60, 2_005)
+            .expect("dequeue third")
+            .expect("third job should not be blocked");
+        assert_eq!(next.payload, "{\"value\":3}");
+        assert_eq!(next.num_runs_left, 0);
+
+        let stats = queue.stats().expect("stats");
+        assert_eq!(
+            stats,
+            QueueStats {
+                pending: 0,
+                pending_retry: 0,
+                running: 1,
+                failed: 2,
+            }
+        );
+
+        queue
+            .finalize(next.id, &next.allocation_id, "completed", 2_010, false)
+            .expect("finalize third");
+        let final_stats = queue.stats().expect("final stats");
+        assert_eq!(
+            final_stats,
+            QueueStats {
+                pending: 0,
+                pending_retry: 0,
+                running: 0,
+                failed: 2,
+            }
+        );
+        assert!(!final_stats.has_work());
+        assert!(!has_queued_jobs(&path, queue.name()));
     }
 
     #[test]

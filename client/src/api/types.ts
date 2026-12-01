@@ -1,4 +1,4 @@
-import type { CanonicalLaneId } from "../shared/terminology.js";
+import type { CanonicalLaneId, StoredRoleProfileValue } from "../shared/terminology.js";
 
 /**
  * Role-profile values as the API stores and reports them.
@@ -73,6 +73,26 @@ export type AgyAuthMethod =
   | "gemini-api-key"
   | "agent-platform";
 
+export interface AgyUsageQuotaBucket {
+  id: string;
+  name: string;
+  window: "5h" | "weekly";
+  remainingFraction: number;
+  remainingPercent: number;
+  resetTime?: string | null;
+}
+
+export interface AgyUsageQuotaGroup {
+  name: string;
+  description?: string | null;
+  buckets: AgyUsageQuotaBucket[];
+}
+
+export interface AgyUsageQuotaSnapshot {
+  groups: AgyUsageQuotaGroup[];
+  queriedAt: number;
+}
+
 export interface AgyAccountView {
   id: string;
   agentId: string;
@@ -91,6 +111,9 @@ export interface AgyAccountView {
   modelCount: number;
   loginPending: boolean;
   authorizationUrl?: string | null;
+  usageQuotaSupported?: boolean;
+  usageQuotaUnsupportedReason?: string | null;
+  usageQuota?: AgyUsageQuotaSnapshot | null;
 }
 
 export interface AgyLoginStartView {
@@ -110,6 +133,20 @@ export interface AgyLoginStartView {
  * never appear in a response; they are resolved at the boundary instead.
  */
 export type LaneName = CanonicalLaneId;
+
+export interface RoleProfile {
+  id: string;
+  role: StoredRoleProfileValue;
+  name?: string;
+  model_id: string;
+  agent_id?: string | null;
+  reasoning_effort: string;
+  system_prompt: string;
+  is_enabled?: number;
+  is_default?: number;
+  version?: number;
+  updated_at?: number;
+}
 
 export interface LanePromptVersion {
   lane: LaneName;

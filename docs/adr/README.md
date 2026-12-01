@@ -84,4 +84,9 @@
 - 0073 - [ADR 0073: Implement AgyDriver and AcpPromptRunner for agy acp (Phase 2A)](0073-agy-driver-and-acp-prompt-runner.md)
 - 0074 - [ADR 0074: Dynamic Runtime Auto-Probing, Multi-Account Antigravity Support, and Client-Side Runtime Switching (Phase 2B)](0074-dynamic-runtime-autoprobing-and-multi-account-switcher.md)
 - 0075 - [ADR 0075: Unify Codex and Antigravity on ACP and Scope ADS Providers to Native Runtime](0075-unify-codex-and-antigravity-on-acp-and-scope-providers-to-native.md)
+- 0076 - [ADR 0076: Unified Bounded Transient Retry Policy for Native and ACP Runtimes](0076-unified-bounded-transient-retry-for-native-and-acp.md)
+- 0077 - [ADR 0077: Activity-Aware Liveness Watchdogs and Resilient Transport Timeouts Across Native and ACP Runtimes](0077-activity-aware-liveness-and-resilient-timeouts.md)
+- 0078 - [ADR 0078: Host-Owned `review_action` Agent Handoff for ACP Runtimes and User-Initiated Actions Turns](0078-host-owned-review-action-handoff-for-acp.md)
+- 0079 - [ADR 0079: Harden Web Authentication Boundary and Require Non-Empty Session Pepper](0079-harden-web-auth-boundary-and-require-session-pepper.md)
+- 0080 - [ADR 0080: Single-Lane Workspace with Inline Read-Only Reviewer Subagent and 2-Level Collapsible Cards](0080-single-lane-workspace-with-inline-reviewer-subagent.md)
 <!-- ADS:ADR_INDEX_END -->

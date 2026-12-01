@@ -33,6 +33,7 @@ fn test_app(client_dir: Option<PathBuf>) -> TestApp {
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = directory.path().join("workspace");

@@ -3,12 +3,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
 import MarkdownContent from "./MarkdownContent.vue";
 import MainChatPendingImageViewer from "./MainChatPendingImageViewer.vue";
+import SubagentCard from "./SubagentCard.vue";
 import ThinkingDots from "./mainChat/ThinkingDots.vue";
 import type { ChatMessage, RenderMessage } from "./mainChat/types";
 import type { ChatItem } from "../app/controllerTypes";
 import { PATCH_DIFF_FALLBACK_KEY, splitUnifiedDiffByPath } from "../lib/patchDiff";
 import { normalizeTurnSemanticOrder } from "../lib/chat_sync";
 import { TURN_FAILURE_CARD_PREFIX, turnFailureCardId } from "../lib/turnFailure";
+import { formatTurnTimingLabel } from "../lib/workDuration";
 
 const LIVE_STEP_MESSAGE_ID = "live-step";
 const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^)]+)\)/g;
@@ -105,6 +107,7 @@ function userMessageAttachments(content: string): Array<{ alt: string; url: stri
 
 const props = defineProps<{
   messages: ChatMessage[];
+  serverClockOffsetMs?: number;
   copiedMessageId: string | null;
   formatMessageTs: (ts: number) => string;
   liveStepExpanded: boolean;
@@ -553,10 +556,68 @@ watch(
 // page can repeatedly fire while still intersecting and eagerly mount all history.
 watch(hasEarlierMessages, observeEarlierMessagesSentinel, { flush: "post" });
 
+const workDurationNowMs = ref(Date.now());
+let workDurationTimer: ReturnType<typeof setInterval> | null = null;
+
+const runningTurnTimingKey = computed(() =>
+  loadedMessages.value
+    .filter(
+      (message) =>
+        !isTurnFailureCard(message) &&
+        (message.role === "user" || message.kind === "agent_handoff") &&
+        message.turnTiming?.status === "running" &&
+        typeof message.turnTiming.startedAt === "number" &&
+        message.turnTiming.startedAt > 0,
+    )
+    .map((message) => `${message.id}:${message.turnTiming!.startedAt}`)
+    .join(","),
+);
+
+function stopWorkDurationTimer(): void {
+  if (workDurationTimer !== null) {
+    clearInterval(workDurationTimer);
+    workDurationTimer = null;
+  }
+}
+
+function syncWorkDurationTimer(): void {
+  if (runningTurnTimingKey.value) {
+    workDurationNowMs.value = Date.now();
+    if (workDurationTimer === null) {
+      workDurationTimer = setInterval(() => {
+        workDurationNowMs.value = Date.now();
+      }, 1000);
+    }
+  } else {
+    stopWorkDurationTimer();
+  }
+}
+
+function handleWorkDurationVisibilityChange(): void {
+  if (typeof document !== "undefined" && document.visibilityState === "visible" && runningTurnTimingKey.value) {
+    workDurationNowMs.value = Date.now();
+  }
+}
+
+watch(runningTurnTimingKey, syncWorkDurationTimer, { immediate: true });
+
+function turnDurationLabel(message: RenderMessage): string {
+  if (message.role !== "user" && message.kind !== "agent_handoff") return "";
+  if (!message.turnTiming) return "";
+  return formatTurnTimingLabel(
+    message.turnTiming,
+    workDurationNowMs.value,
+    props.serverClockOffsetMs ?? 0,
+  );
+}
+
 onMounted(() => {
   messageScrollRoot = (messageListEl.value?.closest(".chat") as HTMLElement | null) ?? messageListEl.value?.parentElement ?? null;
   observeEarlierMessagesSentinel();
   refreshExecuteCommandLayout();
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleWorkDurationVisibilityChange);
+  }
   if (typeof document !== "undefined" && "fonts" in document) {
     void document.fonts.ready.then(() => {
       refreshExecuteCommandLayout();
@@ -565,6 +626,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopWorkDurationTimer();
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", handleWorkDurationVisibilityChange);
+  }
   earlierMessagesObserver?.disconnect();
   earlierMessagesObserver = null;
   executeCommandResizeObserver?.disconnect();
@@ -815,6 +880,11 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
           {{ m.content || "Previous messages above are retained for review only and are NOT injected into model prompt context." }}
         </div>
         </div>
+        <SubagentCard
+          v-else-if="m.kind === 'subagent' && m.subagent"
+          :subagent="m.subagent"
+          :server-clock-offset-ms="serverClockOffsetMs"
+        />
         <div
           v-else-if="m.kind === 'agent_handoff'"
           class="agentHandoffCard"
@@ -1002,6 +1072,21 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
           </div>
         </div>
       </div>
+      <div
+        v-if="!isTurnFailureCard(m) && turnDurationLabel(m)"
+        class="turnDurationRow"
+        :class="{
+          'turnDurationRow--running': m.turnTiming?.status === 'running',
+          'turnDurationRow--stopped': m.turnTiming?.status === 'stopped',
+          'turnDurationRow--failed': m.turnTiming?.status === 'failed',
+        }"
+        :data-status="m.turnTiming?.status"
+        :data-turn-id="m.id"
+        data-testid="turn-duration-row"
+      >
+        <span v-if="m.turnTiming?.status === 'running'" class="turnDurationDot" aria-hidden="true"></span>
+        <span class="turnDurationText">{{ turnDurationLabel(m) }}</span>
+      </div>
     </template>
     <MainChatPendingImageViewer
       v-if="messageImageViewerOpen"
@@ -1035,6 +1120,62 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 .msg[data-role="user"] {
   justify-content: flex-end;
   margin-bottom: 8px;
+}
+
+.turnDurationRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -2px 0 10px 4px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--github-muted, #64748b);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.turnDurationRow--running {
+  color: var(--github-muted, #475569);
+}
+
+.turnDurationRow--stopped {
+  color: var(--github-muted, #64748b);
+}
+
+.turnDurationRow--failed {
+  color: #b91c1c;
+}
+
+.turnDurationDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: var(--accent, #0969da);
+  animation: turnDurationPulse 1.6s ease-in-out infinite;
+}
+
+.turnDurationText {
+  white-space: nowrap;
+}
+
+@keyframes turnDurationPulse {
+  0%,
+  100% {
+    opacity: 0.4;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turnDurationDot {
+    animation: none;
+    opacity: 0.85;
+  }
 }
 
 .command-block {

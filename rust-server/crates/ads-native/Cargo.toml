@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 ads-contract.workspace = true
-ads-reviewer.workspace = true
 ads-runtime.workspace = true
 ads-state.workspace = true
 base64.workspace = true

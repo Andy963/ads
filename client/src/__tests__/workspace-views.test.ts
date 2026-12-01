@@ -80,7 +80,7 @@ describe("project workspace views", () => {
     await settleUi(wrapper);
 
     const tabs = wrapper.findAll('[role="tab"]').map((tab) => tab.attributes("data-testid"));
-    expect(tabs).toEqual(["lane-tab-acopilot", "lane-tab-actions", "lane-tab-prs"]);
+    expect(tabs).toEqual(["lane-tab-acopilot", "lane-tab-prs"]);
     expect(wrapper.find('[data-testid="lane-model-controls"]').exists()).toBe(false);
 
     await wrapper.get('[data-testid="lane-tab-prs"]').trigger("click");
@@ -90,7 +90,7 @@ describe("project workspace views", () => {
     expect(wrapper.find('[data-testid="lane-tab-status-prs"]').exists()).toBe(false);
     expect(wrapper.find('pull-requests-workspace-stub').attributes("projectid")).toBe("p1");
     expect(wrapper.get('[data-testid="lane-panel-acopilot"]').isVisible()).toBe(false);
-    expect(wrapper.get('[data-testid="lane-panel-actions"]').isVisible()).toBe(false);
+    expect(wrapper.find('[data-testid="lane-panel-actions"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="lane-panel-prs"]').isVisible()).toBe(true);
     expect(wrapper.find('[data-testid="active-project-context"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="lane-new-session"]').exists()).toBe(false);
@@ -103,11 +103,11 @@ describe("project workspace views", () => {
     window.dispatchEvent(new Event("resize"));
     await settleUi(wrapper);
 
-    await wrapper.get('[data-testid="lane-tab-actions"]').trigger("click");
+    await wrapper.get('[data-testid="lane-tab-acopilot"]').trigger("click");
     await settleUi(wrapper);
-    expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("actions");
-    expect(wrapper.get('[data-testid="lane-panel-actions"]').attributes("style") ?? "").not.toContain("display: none");
-    expect(wrapper.get('[data-testid="lane-panel-actions"]').attributes("aria-hidden")).toBeUndefined();
+    expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("acopilot");
+    expect(wrapper.get('[data-testid="lane-panel-acopilot"]').attributes("style") ?? "").not.toContain("display: none");
+    expect(wrapper.get('[data-testid="lane-panel-acopilot"]').attributes("aria-hidden")).toBeUndefined();
     expect(wrapper.get('[data-testid="lane-panel-prs"]').attributes("style") ?? "").toContain("display: none");
     expect(wrapper.get('[data-testid="lane-panel-prs"]').attributes("aria-hidden")).toBe("true");
     expect(wrapper.find('pull-requests-workspace-stub').exists()).toBe(false);
@@ -125,8 +125,20 @@ describe("project workspace views", () => {
     await settleUi(wrapper);
     expect(wrapper.find('[data-testid="mobile-context-menu-toggle"]').exists()).toBe(false);
 
-    await wrapper.get('[data-testid="lane-tab-actions"]').trigger("click");
+    await wrapper.get('[data-testid="lane-tab-acopilot"]').trigger("click");
     await settleUi(wrapper);
     expect(wrapper.find('[data-testid="mobile-context-menu-toggle"]').exists()).toBe(true);
+  });
+
+  it("uses an equal 2-column lane tab layout and 50% sliding pill for Acopilot and PRs", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const css = fs.readFileSync(path.resolve(process.cwd(), "src/App.css"), "utf8");
+    expect(css).toContain("grid-template-columns: repeat(2, minmax(0, 1fr));");
+    expect(css).not.toContain("grid-template-columns: repeat(3, minmax(0, 1fr));");
+    expect(css).toContain("width: 50%;");
+    expect(css).not.toContain("width: 33.333333%;");
+    expect(css).not.toContain('data-testid="lane-tab-actions"');
+    expect(css).toContain('lane-tab-prs"].active)::before {\n    transform: translateX(calc(var(--lane-pill-progress, 1) * 100%));');
   });
 });

@@ -1,12 +1,11 @@
-import { normalizeLaneId, type CanonicalLaneId } from "../shared/terminology.js";
+import { type CanonicalLaneId } from "../shared/terminology.js";
 import { readMobileTabPreference, writeMobileTabPreference } from "./preferencesStore.js";
 
 /**
  * The lane remembered per project across both viewports and reloads.
  *
- * Stored values predate the terminology migration and can still be `planner`,
- * `advisor` or `worker`, so reads resolve them through the shared contract
- * rather than accepting the new spellings only. Writes are always canonical.
+ * Stored values predate the single-lane migration and can still be `planner`,
+ * `advisor`, `worker`, or `actions`, so reads normalize them to `acopilot`.
  * The localStorage field stays named `mobileTab` for backward compatibility
  * with records already persisted per project.
  */
@@ -19,14 +18,19 @@ function normalizeProjectId(projectId: unknown): string {
   return normalized;
 }
 
-export function normalizeWorkspaceTab(value: unknown): WorkspaceTab {
-  return normalizeLaneId(value) ?? DEFAULT_WORKSPACE_TAB;
+export function normalizeWorkspaceTab(_value: unknown): WorkspaceTab {
+  return DEFAULT_WORKSPACE_TAB;
 }
 
 export function readWorkspaceTab(projectId: string): WorkspaceTab {
   if (!normalizeProjectId(projectId)) return DEFAULT_WORKSPACE_TAB;
   try {
-    return normalizeWorkspaceTab(readMobileTabPreference(projectId));
+    const stored = readMobileTabPreference(projectId);
+    const normalized = normalizeWorkspaceTab(stored);
+    if (stored && stored !== normalized) {
+      writeMobileTabPreference(projectId, normalized);
+    }
+    return normalized;
   } catch {
     return DEFAULT_WORKSPACE_TAB;
   }

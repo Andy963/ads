@@ -8,19 +8,20 @@ use ads_acp::{
     AcpLaunchContext, AcpPromptRequest, AcpPromptRunner, AcpPromptRunnerConfig, AcpSession,
     AcpSessionConfig, AcpSessionContext, AcpStreamEvent, AgyAuthConfig, AgyAuthMethod,
     AgyAuthUrlKind, AgyDriver, AgyDriverConfig, AgyIsolatedProfile, AgyProbeCache, AgyProbeStatus,
-    AutoApprovePermissionHandler, ClientCapabilities, ConfigOption, ConfigOptionChoice,
-    ConfigOptionValue, ConfigOptionsState, DesiredConfigAlignment, FileSystemCapabilities,
-    GenericAcpDriver, InitializeResponse, PlanEntry, SessionMode, SessionModeInfo,
-    SessionModeState, SessionUpdate, StopReason, ToolCallInfo, build_agy_launch_spec,
-    logout_agy_profile, parse_agy_authorization_url, prepare_agy_isolated_profile,
-    probe_agy_runtime, resolve_agy_binary, resolve_agy_profile_dir, start_agy_login,
-    validate_agy_login_response,
+    AgyUsageQuotaError, AutoApprovePermissionHandler, ClientCapabilities, ConfigOption,
+    ConfigOptionChoice, ConfigOptionValue, ConfigOptionsState, DesiredConfigAlignment,
+    FileSystemCapabilities, GenericAcpDriver, InitializeResponse, PlanEntry, SessionMode,
+    SessionModeInfo, SessionModeState, SessionUpdate, StopReason, ToolCallInfo,
+    agy_usage_quota_unsupported_reason, build_agy_launch_spec, logout_agy_profile,
+    parse_agy_authorization_url, parse_agy_usage_quota_json, prepare_agy_isolated_profile,
+    probe_agy_runtime, query_agy_usage_quota, resolve_agy_binary, resolve_agy_profile_dir,
+    start_agy_login, validate_agy_login_response,
 };
 use ads_runtime::scheduler::{ScheduleExecutor, SchedulerExecutionInput, SchedulerJobPayload};
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueRunner, PromptRunContext};
 use ads_state::{
     HistoryStore, SaveRoleProfile, StateDb, StoredSchedule, WEB_ACOPILOT_NAMESPACE,
-    WEB_ACTIONS_NAMESPACE, get_default_role_profile, save_role_profile,
+    get_default_role_profile, save_role_profile,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -64,6 +65,7 @@ fn build_lane_turn(
         payload,
         history_display_text: None,
         created_at: 1000 + id,
+        started_at: None,
     }
 }
 
@@ -495,6 +497,122 @@ fn agy_driver_hooks_handle_meta_auth_errors_alignment_and_update_normalization()
     assert_eq!(exact_hyphenated.thought_level, None);
     assert_eq!(exact_hyphenated.mode, Some(SessionMode::AcceptEdits));
 
+    let unknown_native_uuid = driver.resolve_alignment(
+        &config_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-5bbcb8c9-4018-4225-9bd0-1678f1872abf".to_string()),
+            thought_level: Some("unsupported-effort".to_string()),
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(
+        unknown_native_uuid.model, None,
+        "unknown model outside agy catalog must be omitted to avoid -32602 Unknown model ID"
+    );
+    assert_eq!(
+        unknown_native_uuid.thought_level, None,
+        "unsupported thought level outside agy catalog must be omitted"
+    );
+
+    let empty_catalog_state = ConfigOptionsState::from_vec(vec![ConfigOption {
+        id: "model".to_string(),
+        name: "Model".to_string(),
+        description: None,
+        category: Some("model".to_string()),
+        option_type: "select".to_string(),
+        current_value: "model-alpha".to_string(),
+        options: Vec::new(),
+        extra: Map::new(),
+    }]);
+    let empty_catalog_alignment = driver.resolve_alignment(
+        &empty_catalog_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-5bbcb8c9-4018-4225-9bd0-1678f1872abf".to_string()),
+            thought_level: None,
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(
+        empty_catalog_alignment.model, None,
+        "unverified model must be omitted when agy model option advertises an empty catalog"
+    );
+
+    // Switching models with a stale/unsupported explicit thought_level must omit it rather than
+    // forwarding an unverified value.
+    let switch_with_bad_effort = driver.resolve_alignment(
+        &config_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-beta".to_string()),
+            thought_level: Some("unsupported-effort".to_string()),
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(switch_with_bad_effort.model.as_deref(), Some("model-beta"));
+    assert_eq!(
+        switch_with_bad_effort.thought_level, None,
+        "unverified explicit thought_level must be omitted even while switching models"
+    );
+
+    // Switching models when the thought_level option advertises an empty catalog must omit
+    // thought_level (including suffix-extracted levels).
+    let empty_thought_catalog_state = ConfigOptionsState::from_vec(vec![
+        ConfigOption {
+            id: "model".to_string(),
+            name: "Model".to_string(),
+            description: None,
+            category: Some("model".to_string()),
+            option_type: "select".to_string(),
+            current_value: "model-alpha".to_string(),
+            options: vec![
+                ConfigOptionChoice::Value(ConfigOptionValue {
+                    value: "model-alpha".to_string(),
+                    name: "Model Alpha".to_string(),
+                    description: None,
+                }),
+                ConfigOptionChoice::Value(ConfigOptionValue {
+                    value: "model-beta".to_string(),
+                    name: "Model Beta".to_string(),
+                    description: None,
+                }),
+            ],
+            extra: Map::new(),
+        },
+        ConfigOption {
+            id: "thought_level".to_string(),
+            name: "Thinking".to_string(),
+            description: None,
+            category: Some("thought_level".to_string()),
+            option_type: "select".to_string(),
+            current_value: "high".to_string(),
+            options: Vec::new(),
+            extra: Map::new(),
+        },
+    ]);
+    let switch_with_empty_thought_catalog = driver.resolve_alignment(
+        &empty_thought_catalog_state,
+        Some(&modes),
+        DesiredConfigAlignment {
+            mode: None,
+            model: Some("model-beta-xhigh".to_string()),
+            thought_level: None,
+            extra_options: Vec::new(),
+        },
+    );
+    assert_eq!(
+        switch_with_empty_thought_catalog.model.as_deref(),
+        Some("model-beta")
+    );
+    assert_eq!(
+        switch_with_empty_thought_catalog.thought_level, None,
+        "thought_level must be omitted when thought_level option advertises an empty catalog"
+    );
+
     let steps_update = driver.normalize_session_update(
         "sess-1",
         SessionUpdate::ToolCall(ToolCallInfo {
@@ -848,41 +966,6 @@ async fn acp_prompt_runner_lifecycle_cancel_timeout_isolation_and_images() {
         Some("ALLOWED:opt-allow-once")
     );
 
-    let mut perm_actions_payload = Map::new();
-    perm_actions_payload.insert("text".to_string(), json!("need_permission"));
-    let evs_perm_r = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let evs_perm_r_h = Arc::clone(&evs_perm_r);
-    let perm_r_turn = build_lane_turn(
-        4,
-        "cm-perm-deny",
-        "user-1::proj-1::main",
-        "user-1::proj-1::main",
-        WEB_ACTIONS_NAMESPACE,
-        &workspace_str,
-        perm_actions_payload,
-    );
-    assert!(
-        runner
-            .run_lane_turn(
-                perm_r_turn,
-                PromptRunContext::new(Arc::new(move |ev| {
-                    evs_perm_r_h.lock().expect("evs").push(ev);
-                })),
-            )
-            .await
-            .expect("perm deny")
-            .ok
-    );
-    assert_eq!(
-        evs_perm_r
-            .lock()
-            .expect("evs")
-            .iter()
-            .find(|e| e["type"] == "result")
-            .and_then(|e| e["output"].as_str()),
-        Some("DENIED:opt-reject-once")
-    );
-
     // 4. `abort_lane_turn` when server returns StopReason::Cancelled must fail, skip `result`, and record error status.
     let mut cancel_payload = Map::new();
     cancel_payload.insert("text".to_string(), json!("cancel_with_trailing"));
@@ -1065,11 +1148,14 @@ async fn acp_prompt_runner_lifecycle_cancel_timeout_isolation_and_images() {
 
     runner.shutdown().await;
 
-    // 7. Short idle_timeout watchdog fires cleanly on hung turn.
+    // 7. Short idle_timeout watchdog fires cleanly on hung turn and recycles the session.
+    let mut timeout_sup_cfg = ads_acp::AcpSupervisorConfig::default();
+    timeout_sup_cfg.session.cancel_drain_timeout = Duration::from_millis(200);
     let timeout_runner = AcpPromptRunner::new(
         db,
         AcpPromptRunnerConfig::new(driver)
             .with_agent_id("mock-timeout")
+            .with_supervisor_config(timeout_sup_cfg)
             .with_idle_timeout(Some(Duration::from_millis(120))),
     );
     let mut hang_payload = Map::new();
@@ -1468,13 +1554,13 @@ fn read_agy_profile_email_extracts_oauth_email_and_ignores_non_oauth_or_malforme
     );
 
     // 4. Non-OAuth isolated profile returns None even if token file exists
-    let api_key_cfg = AgyDriverConfig::isolated(
-        AgyIsolatedProfile::new(&isolated_dir).with_auth(AgyAuthConfig {
+    let api_key_cfg = AgyDriverConfig::isolated(AgyIsolatedProfile::new(&isolated_dir).with_auth(
+        AgyAuthConfig {
             method: AgyAuthMethod::GeminiApiKey,
             api_key: Some("AIza-test".to_string()),
             ..AgyAuthConfig::default()
-        }),
-    );
+        },
+    ));
     assert_eq!(ads_acp::read_agy_profile_email(&api_key_cfg), None);
 
     // 5. Malformed JSON or invalid email returns None cleanly
@@ -1536,7 +1622,8 @@ fn normalize_agy_tier_and_extract_session_meta_cover_known_and_fallback_tiers() 
         Some("Ultra")
     );
     assert_eq!(
-        ads_acp::normalize_agy_tier(Some("gemini-enterprise"), Some("Gemini Enterprise")).as_deref(),
+        ads_acp::normalize_agy_tier(Some("gemini-enterprise"), Some("Gemini Enterprise"))
+            .as_deref(),
         Some("Enterprise")
     );
     // Avoid false match on "profile" containing substring "pro"
@@ -1595,5 +1682,369 @@ fn logout_agy_profile_removes_antigravity_oauth_token_file() {
     assert!(
         settings_file.exists(),
         "settings.json must be preserved on logout"
+    );
+}
+
+#[test]
+fn parse_agy_usage_quota_json_keeps_only_5h_and_weekly_and_discards_tokens() {
+    let raw = serde_json::to_string(&json!({
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "num_turns": 0,
+        "duration_seconds": 9.4,
+        "usage": {
+            "input_tokens": 12345,
+            "output_tokens": 6789,
+            "cached_tokens": 500,
+            "total_cost_usd": 4.25
+        },
+        "response": "Gemini Models\tWeekly Limit Remaining\t86%\t2026-12-06T11:09:12Z",
+        "command": {
+            "name": "usage",
+            "data": {
+                "description": "Account quota summary",
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "description": "Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.8612017035484314,
+                                "reset_time": "2026-12-06T11:09:12Z"
+                            },
+                            {
+                                "id": "gemini-daily",
+                                "name": "Daily Limit",
+                                "window": "daily",
+                                "remaining_fraction": 0.5,
+                                "reset_time": "2026-12-01T00:00:00Z"
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 0.6331926584243774,
+                                "reset_time": "2026-11-30T03:58:31Z"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "description": "Third-party models",
+                        "buckets": [
+                            {
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "2026-12-07T01:21:00Z"
+                            },
+                            {
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 1.2,
+                                "reset_time": "2026-11-30T06:21:00Z"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "Unsupported Window Only",
+                        "buckets": [
+                            {
+                                "id": "other-1",
+                                "name": "Monthly",
+                                "window": "monthly",
+                                "remaining_fraction": 0.9
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    }))
+    .expect("serialize raw usage payload");
+
+    let snapshot = parse_agy_usage_quota_json(&raw, 1_795_900_000_000).expect("parse usage quota");
+    assert_eq!(snapshot.queried_at, 1_795_900_000_000);
+    assert_eq!(snapshot.groups.len(), 2);
+
+    assert_eq!(snapshot.groups[0].name, "Gemini Models");
+    assert_eq!(
+        snapshot.groups[0].description.as_deref(),
+        Some("Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash")
+    );
+    assert_eq!(snapshot.groups[0].buckets.len(), 2);
+    // 5h sorted before weekly
+    assert_eq!(snapshot.groups[0].buckets[0].window, "5h");
+    assert_eq!(snapshot.groups[0].buckets[0].remaining_percent, 63);
+    assert_eq!(
+        snapshot.groups[0].buckets[0].reset_time.as_deref(),
+        Some("2026-11-30T03:58:31Z")
+    );
+    assert_eq!(snapshot.groups[0].buckets[1].window, "weekly");
+    assert_eq!(snapshot.groups[0].buckets[1].remaining_percent, 86);
+
+    // Clamped >1.0 fraction to 100%
+    assert_eq!(snapshot.groups[1].name, "Claude and GPT models");
+    assert_eq!(snapshot.groups[1].buckets[0].window, "5h");
+    assert_eq!(snapshot.groups[1].buckets[0].remaining_fraction, 1.0);
+    assert_eq!(snapshot.groups[1].buckets[0].remaining_percent, 100);
+    assert_eq!(snapshot.groups[1].buckets[1].window, "weekly");
+    assert_eq!(snapshot.groups[1].buckets[1].remaining_percent, 100);
+
+    // Serialized snapshot must never include token usage or cost keys.
+    let encoded = serde_json::to_string(&snapshot).expect("encode snapshot");
+    assert!(!encoded.contains("input_tokens"));
+    assert!(!encoded.contains("output_tokens"));
+    assert!(!encoded.contains("total_cost"));
+    assert!(!encoded.contains("daily"));
+    assert!(!encoded.contains("monthly"));
+
+    // Leading non-JSON diagnostic noise before JSON payload still parses.
+    let noisy = format!("warning: experimental feature enabled\n{raw}\n");
+    let noisy_parsed = parse_agy_usage_quota_json(&noisy, 42).expect("parse noisy usage");
+    assert_eq!(noisy_parsed.groups.len(), 2);
+
+    // Non-success status, wrong command, and missing buckets fail cleanly.
+    let err_status = parse_agy_usage_quota_json(
+        r#"{"status":"ERROR","error":"Quota lookup failed","command":{"name":"usage","data":{"groups":[]}}}"#,
+        1,
+    )
+    .expect_err("error status must fail");
+    assert!(matches!(err_status, AgyUsageQuotaError::Failed(_)));
+
+    let multiline_auth_err = parse_agy_usage_quota_json(
+        r#"{"status":"ERROR","error":"Usage lookup aborted\nAuthentication required for this account"}"#,
+        1,
+    )
+    .expect_err("multiline auth error status must classify as AuthenticationRequired");
+    assert!(matches!(
+        multiline_auth_err,
+        AgyUsageQuotaError::AuthenticationRequired(_)
+    ));
+
+    let wrong_cmd = parse_agy_usage_quota_json(
+        r#"{"status":"SUCCESS","command":{"name":"models","data":{"groups":[]}}}"#,
+        1,
+    )
+    .expect_err("wrong command must fail");
+    assert!(matches!(wrong_cmd, AgyUsageQuotaError::InvalidResponse(_)));
+
+    let empty_buckets = parse_agy_usage_quota_json(
+        r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#,
+        1,
+    )
+    .expect_err("empty buckets must fail");
+    assert!(matches!(
+        empty_buckets,
+        AgyUsageQuotaError::InvalidResponse(_)
+    ));
+}
+
+#[cfg(unix)]
+fn write_executable_script(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, content).expect("write script");
+    let mut perms = fs::metadata(path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn query_agy_usage_quota_runs_official_cli_and_enforces_profile_isolation_and_guards() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let marker = temp.path().join("invoked.txt");
+    let args_log = temp.path().join("args.json");
+    let ok_script = temp.path().join("mock-agy-usage-ok.py");
+    write_executable_script(
+        &ok_script,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+with open("{marker}", "a") as fh:
+    fh.write("called\n")
+with open("{args_log}", "w") as fh:
+    json.dump({{
+        "argv": sys.argv[1:],
+        "display": os.environ.get("DISPLAY"),
+        "wayland": os.environ.get("WAYLAND_DISPLAY"),
+        "browser": os.environ.get("BROWSER"),
+        "disable_auto_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
+    }}, fh)
+print(json.dumps({{
+    "conversation_id": "",
+    "status": "SUCCESS",
+    "num_turns": 0,
+    "usage": {{"input_tokens": 999}},
+    "command": {{
+        "name": "usage",
+        "data": {{
+            "groups": [
+                {{
+                    "name": "Gemini Models",
+                    "description": "Gemini 4",
+                    "buckets": [
+                        {{
+                            "id": "gemini-weekly",
+                            "name": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remaining_fraction": 0.8612,
+                            "reset_time": "2026-12-06T11:09:12Z"
+                        }},
+                        {{
+                            "id": "gemini-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remaining_fraction": 0.6331,
+                            "reset_time": "2026-11-30T03:58:31Z"
+                        }}
+                    ]
+                }}
+            ]
+        }}
+    }}
+}}))
+"#,
+            marker = marker.display(),
+            args_log = args_log.display(),
+        ),
+    );
+
+    // 1. Isolated OAuth and API-key profiles MUST fail with Unsupported WITHOUT spawning binary.
+    let isolated_oauth =
+        AgyDriverConfig::isolated(AgyIsolatedProfile::new(temp.path().join("iso-oauth")))
+            .with_binary(ok_script.to_string_lossy());
+    assert!(agy_usage_quota_unsupported_reason(&isolated_oauth.profile).is_some());
+    let err = query_agy_usage_quota(&isolated_oauth, temp.path())
+        .await
+        .expect_err("isolated oauth must be rejected");
+    assert!(matches!(err, AgyUsageQuotaError::Unsupported(_)));
+    assert!(
+        !marker.exists(),
+        "isolated OAuth usage query must never invoke the binary"
+    );
+
+    let isolated_key = AgyDriverConfig::isolated(
+        AgyIsolatedProfile::new(temp.path().join("iso-key")).with_auth(AgyAuthConfig {
+            method: AgyAuthMethod::GeminiApiKey,
+            api_key: Some("test-key".to_string()),
+            ..AgyAuthConfig::default()
+        }),
+    )
+    .with_binary(ok_script.to_string_lossy());
+    let err = query_agy_usage_quota(&isolated_key, temp.path())
+        .await
+        .expect_err("API key account must be rejected");
+    assert!(matches!(err, AgyUsageQuotaError::Unsupported(_)));
+    assert!(err.to_string().contains("API-key"));
+    assert!(
+        !marker.exists(),
+        "API-key usage query must never invoke the binary"
+    );
+
+    // 2. Host-default runs exact official args with safe sanitized env.
+    let mut host_cfg = AgyDriverConfig::default().with_binary(ok_script.to_string_lossy());
+    host_cfg
+        .extra_env
+        .insert("DISPLAY".to_string(), ":0".to_string());
+    host_cfg
+        .extra_env
+        .insert("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string());
+    host_cfg
+        .extra_env
+        .insert("BROWSER".to_string(), "firefox".to_string());
+    host_cfg.probe_timeout = Duration::from_secs(10);
+
+    let snapshot = query_agy_usage_quota(&host_cfg, temp.path())
+        .await
+        .expect("host-default usage query should succeed");
+    assert_eq!(snapshot.groups.len(), 1);
+    assert_eq!(snapshot.groups[0].buckets[0].window, "5h");
+    assert_eq!(snapshot.groups[0].buckets[0].remaining_percent, 63);
+    assert_eq!(snapshot.groups[0].buckets[1].window, "weekly");
+    assert_eq!(snapshot.groups[0].buckets[1].remaining_percent, 86);
+
+    let captured: Value =
+        serde_json::from_str(&fs::read_to_string(&args_log).expect("read args log"))
+            .expect("parse args log");
+    assert_eq!(
+        captured["argv"],
+        json!(["-p", "/usage", "--output-format", "json"])
+    );
+    assert_eq!(captured["display"], Value::Null);
+    assert_eq!(captured["wayland"], Value::Null);
+    assert_eq!(captured["browser"], Value::Null);
+    assert_eq!(captured["disable_auto_update"], json!("true"));
+
+    // 3. Unauthenticated interactive login prompt aborts immediately (does not wait for timeout).
+    let auth_script = temp.path().join("mock-agy-usage-auth.py");
+    write_executable_script(
+        &auth_script,
+        r#"#!/usr/bin/env python3
+import signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("Authentication required. Please visit the URL to log in:", flush=True)
+print("  https://accounts.google.com/o/oauth2/auth?response_type=code&state=s1", flush=True)
+print("Waiting for authentication (timeout 60s)...", flush=True)
+time.sleep(30)
+"#,
+    );
+    let mut auth_cfg = AgyDriverConfig::default().with_binary(auth_script.to_string_lossy());
+    auth_cfg.probe_timeout = Duration::from_secs(15);
+    let started = std::time::Instant::now();
+    let err = query_agy_usage_quota(&auth_cfg, temp.path())
+        .await
+        .expect_err("auth prompt must abort early");
+    assert!(matches!(err, AgyUsageQuotaError::AuthenticationRequired(_)));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "auth prompt detection should abort well before timeout, elapsed={:?}",
+        started.elapsed()
+    );
+
+    // 4. Exit code 2 (GEMINI_API_KEY) returns clean Unsupported error.
+    let exit2_script = temp.path().join("mock-agy-usage-exit2.py");
+    write_executable_script(
+        &exit2_script,
+        r#"#!/usr/bin/env python3
+import sys
+print("Usage quota is not supported when authenticating with GEMINI_API_KEY.", file=sys.stderr)
+sys.exit(2)
+"#,
+    );
+    let mut exit2_cfg = AgyDriverConfig::default().with_binary(exit2_script.to_string_lossy());
+    exit2_cfg.probe_timeout = Duration::from_secs(10);
+    let err = query_agy_usage_quota(&exit2_cfg, temp.path())
+        .await
+        .expect_err("exit code 2 must fail");
+    assert!(matches!(err, AgyUsageQuotaError::Unsupported(_)));
+    assert!(err.to_string().contains("GEMINI_API_KEY"));
+
+    // 5. Timeout enforces ProcessGroupGuard SIGKILL even when child ignores SIGTERM.
+    let hang_script = temp.path().join("mock-agy-usage-hang.py");
+    write_executable_script(
+        &hang_script,
+        r#"#!/usr/bin/env python3
+import signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(30)
+"#,
+    );
+    let mut hang_cfg = AgyDriverConfig::default().with_binary(hang_script.to_string_lossy());
+    hang_cfg.probe_timeout = Duration::from_millis(400);
+    let started = std::time::Instant::now();
+    let err = query_agy_usage_quota(&hang_cfg, temp.path())
+        .await
+        .expect_err("hanging CLI must time out");
+    assert!(matches!(err, AgyUsageQuotaError::Timeout(_)));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "timeout cleanup should kill process group promptly, elapsed={:?}",
+        started.elapsed()
     );
 }

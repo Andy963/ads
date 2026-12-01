@@ -5,12 +5,17 @@ import type {
   AgyAccountView,
   AgyAuthMethod,
   AgyLoginStartView,
+  AgyUsageQuotaBucket,
+  AgyUsageQuotaGroup,
   RuntimeAgentDescriptor,
   RuntimesSnapshot,
 } from "../api/types";
+import { clearPendingAgyLoginView, markPendingAgyLoginView } from "../lib/agyPendingLogin";
+import { copyTextToClipboard } from "../lib/clipboard";
+import HostDefaultIcon from "./HostDefaultIcon.vue";
 import SettingsSheet from "./SettingsSheet.vue";
 
-const props = defineProps<{ api: ApiClient }>();
+const props = defineProps<{ api: ApiClient; activeAgentId?: string | null }>();
 const emit = defineEmits<{ (e: "changed"): void }>();
 
 const AUTH_METHOD_LABELS: Record<AgyAuthMethod, string> = {
@@ -23,21 +28,114 @@ const AUTH_METHOD_LABELS: Record<AgyAuthMethod, string> = {
 const runtimes = ref<RuntimeAgentDescriptor[]>([]);
 const accounts = ref<AgyAccountView[]>([]);
 const busy = ref(false);
+const usageQueryingTarget = ref<string | null>(null);
 const error = ref("");
 const notice = ref("");
+const copiedAccountId = ref<string | null>(null);
+let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+const normalizedActiveAgentId = computed(() => props.activeAgentId?.trim() || "");
+
+function isActiveAgyAccount(account: AgyAccountView): boolean {
+  return normalizedActiveAgentId.value !== "" && account.agentId === normalizedActiveAgentId.value;
+}
+
+function isUsageQuotaSupported(account: AgyAccountView): boolean {
+  if (typeof account.usageQuotaSupported === "boolean") {
+    return account.usageQuotaSupported;
+  }
+  return account.isDefault;
+}
+
+function usageQuotaUnsupportedReason(account: AgyAccountView): string {
+  const serverReason = account.usageQuotaUnsupportedReason?.trim();
+  if (serverReason) return serverReason;
+  if (account.authMethod === "gemini-api-key" || account.authMethod === "agent-platform") {
+    return "API-key Antigravity accounts do not have 5-hour or weekly quota limits.";
+  }
+  return "Official `agy /usage` only supports the Host-default Antigravity account; isolated ACP profiles store credentials under `antigravity-acp`, which the root `agy` CLI cannot target.";
+}
+
+function usageQuotaUnsupportedShortNote(account: AgyAccountView): string {
+  if (account.authMethod === "gemini-api-key" || account.authMethod === "agent-platform") {
+    return "5h & weekly quota is not available for API-key accounts.";
+  }
+  return "Official agy /usage only supports the Host-default account.";
+}
+
+function usageBucketsForGroup(group: AgyUsageQuotaGroup): AgyUsageQuotaBucket[] {
+  return (group.buckets ?? []).filter(
+    (bucket) => bucket.window === "5h" || bucket.window === "weekly",
+  );
+}
+
+function usageGroupsForAccount(account: AgyAccountView): AgyUsageQuotaGroup[] {
+  const groups = account.usageQuota?.groups;
+  if (!Array.isArray(groups)) return [];
+  return groups.filter((group) => usageBucketsForGroup(group).length > 0);
+}
+
+function usageWindowLabel(window: "5h" | "weekly"): string {
+  return window === "5h" ? "5h remaining" : "Weekly remaining";
+}
+
+function clampedPercent(bucket: AgyUsageQuotaBucket): number {
+  if (Number.isFinite(bucket.remainingPercent)) {
+    return Math.min(100, Math.max(0, Math.round(bucket.remainingPercent)));
+  }
+  if (Number.isFinite(bucket.remainingFraction)) {
+    return Math.min(100, Math.max(0, Math.round(bucket.remainingFraction * 100)));
+  }
+  return 0;
+}
+
+function usageToneClass(percent: number): string {
+  if (percent < 20) return "low";
+  if (percent < 50) return "medium";
+  return "healthy";
+}
+
+function formatQuotaTimestamp(input: string | number | null | undefined): string {
+  if (input === null || input === undefined || input === "") return "";
+  const date = typeof input === "number" ? new Date(input) : new Date(input);
+  if (Number.isNaN(date.getTime())) {
+    return typeof input === "string" ? input : "";
+  }
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
+function applyUpdatedAccount(updated: AgyAccountView): void {
+  const idx = accounts.value.findIndex((item) => item.id === updated.id);
+  if (idx >= 0) {
+    accounts.value = [
+      ...accounts.value.slice(0, idx),
+      updated,
+      ...accounts.value.slice(idx + 1),
+    ];
+  } else {
+    accounts.value = [...accounts.value, updated];
+  }
+}
 
 const accountDialog = ref(false);
 const accountEditor = ref<HTMLFormElement | null>(null);
 const deleteTarget = ref<AgyAccountView | null>(null);
 
 const accountForm = reactive<{
-  label: string;
   authMethod: AgyAuthMethod;
   apiKey: string;
   gcpProject: string;
   gcpLocation: string;
 }>({
-  label: "",
   authMethod: "oauth-personal",
   apiKey: "",
   gcpProject: "",
@@ -46,6 +144,24 @@ const accountForm = reactive<{
 
 const activeLogins = ref<Record<string, { authorizationUrl: string; code: string }>>({});
 
+const isStandalonePwa =
+  (typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(display-mode: standalone)").matches) ||
+  (typeof navigator !== "undefined" &&
+    (navigator as Navigator & { standalone?: boolean }).standalone === true);
+
+const isIosDevice =
+  typeof navigator !== "undefined" &&
+  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+
+const canShare =
+  typeof navigator !== "undefined" && typeof navigator.share === "function";
+
+const canReadClipboard =
+  typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function";
+
 const needsApiKey = computed(
   () => accountForm.authMethod === "gemini-api-key" || accountForm.authMethod === "agent-platform",
 );
@@ -53,11 +169,73 @@ const needsGcp = computed(
   () => accountForm.authMethod === "oauth-business" || accountForm.authMethod === "agent-platform",
 );
 
+/** Collapse all Antigravity account routes (`agy`, `agy:*`) into a single Detected Runtime entry without account details. */
+const detectedRuntimes = computed<RuntimeAgentDescriptor[]>(() => {
+  const nonAgy: RuntimeAgentDescriptor[] = [];
+  const agyEntries: RuntimeAgentDescriptor[] = [];
+  for (const runtime of runtimes.value) {
+    if (runtime.id === "agy" || runtime.id.startsWith("agy:")) {
+      agyEntries.push(runtime);
+    } else {
+      nonAgy.push(runtime);
+    }
+  }
+  if (agyEntries.length === 0) {
+    return nonAgy;
+  }
+  const defaultEntry = agyEntries.find((entry) => entry.id === "agy") ?? agyEntries[0];
+  const readyEntries = agyEntries.filter((entry) => entry.ready);
+  if (readyEntries.length === 0) {
+    return [
+      ...nonAgy,
+      {
+        ...defaultEntry,
+        id: "agy",
+        name: "Antigravity",
+        accountEmail: null,
+        tier: null,
+      },
+    ];
+  }
+  const version = readyEntries.find((entry) => entry.version)?.version ?? defaultEntry.version ?? null;
+  return [
+    ...nonAgy,
+    {
+      id: "agy",
+      name: "Antigravity",
+      kind: "agy",
+      ready: true,
+      version,
+      accountEmail: null,
+      tier: null,
+      error: null,
+    },
+  ];
+});
+
+function accountDisplayName(account: AgyAccountView): string {
+  const email = account.accountEmail?.trim();
+  if (account.ready && email) return email;
+  const project = account.gcpProject?.trim();
+  if (project) return project;
+  const explicit = account.label?.trim();
+  if (explicit && !account.isDefault) return explicit;
+  return AUTH_METHOD_LABELS[account.authMethod] || "Antigravity account";
+}
+
+function accountSubtitle(account: AgyAccountView): string {
+  const methodLabel = AUTH_METHOD_LABELS[account.authMethod] || account.authMethod;
+  const title = accountDisplayName(account);
+  return title !== methodLabel ? methodLabel : "";
+}
+
 function syncPendingLogins(list: AgyAccountView[]): void {
   const next: Record<string, { authorizationUrl: string; code: string }> = {};
+  let hasAnyPending = false;
   for (const account of list) {
     const pendingUrl = account.loginPending ? account.authorizationUrl?.trim() : "";
     if (pendingUrl) {
+      hasAnyPending = true;
       next[account.id] = {
         authorizationUrl: pendingUrl,
         code: activeLogins.value[account.id]?.code ?? "",
@@ -65,6 +243,9 @@ function syncPendingLogins(list: AgyAccountView[]): void {
     }
   }
   activeLogins.value = next;
+  if (!hasAnyPending) {
+    clearPendingAgyLoginView();
+  }
 }
 
 async function load(): Promise<void> {
@@ -95,8 +276,9 @@ function formatRuntimeDetail(runtime: RuntimeAgentDescriptor): string {
   if (!runtime.ready) {
     return runtime.error || "Unavailable";
   }
+  const summary = runtime.id === "agy" ? "" : runtime.accountEmail?.trim() || "";
   const parts = [
-    runtime.accountEmail?.trim() || "",
+    summary,
     runtime.id,
     runtime.version ? `v${runtime.version}` : "",
   ].filter(Boolean);
@@ -115,7 +297,6 @@ function statusLabel(account: AgyAccountView): string {
 
 function openCreateAccount(): void {
   Object.assign(accountForm, {
-    label: "",
     authMethod: "oauth-personal" as AgyAuthMethod,
     apiKey: "",
     gcpProject: "",
@@ -134,7 +315,6 @@ async function saveAccount(): Promise<void> {
   if (accountEditor.value && !accountEditor.value.reportValidity()) return;
   await perform(async () => {
     const payload: Record<string, unknown> = {
-      label: accountForm.label.trim(),
       authMethod: accountForm.authMethod,
     };
     if (needsApiKey.value && accountForm.apiKey.trim()) {
@@ -148,9 +328,10 @@ async function saveAccount(): Promise<void> {
     closeCreateAccount();
     await load();
     emit("changed");
+    const name = accountDisplayName(created);
     notice.value = created.ready
-      ? `Account "${created.label}" is ready.`
-      : `Account "${created.label}" created. Click Sign in to authenticate.`;
+      ? `Account "${name}" is ready.`
+      : `Account "${name}" added. Click Sign in to authenticate.`;
   });
 }
 
@@ -171,7 +352,50 @@ async function refreshAccount(account: AgyAccountView): Promise<void> {
     );
     await load();
     emit("changed");
-    notice.value = `Refreshed "${account.label}".`;
+    notice.value = `Refreshed "${accountDisplayName(account)}".`;
+  });
+}
+
+async function queryActiveUsage(): Promise<void> {
+  await perform(async () => {
+    usageQueryingTarget.value = "active";
+    try {
+      const payload = normalizedActiveAgentId.value
+        ? { activeAgentId: normalizedActiveAgentId.value }
+        : {};
+      const updated = await props.api.post<AgyAccountView>("/api/runtimes/agy/usage", payload);
+      applyUpdatedAccount(updated);
+      notice.value = `Updated 5h & weekly quota for "${accountDisplayName(updated)}".`;
+    } catch (err) {
+      await load().catch(() => {});
+      throw err;
+    } finally {
+      usageQueryingTarget.value = null;
+    }
+  });
+}
+
+async function queryAccountUsage(account: AgyAccountView): Promise<void> {
+  if (!isUsageQuotaSupported(account)) {
+    notice.value = "";
+    error.value = usageQuotaUnsupportedReason(account);
+    return;
+  }
+  await perform(async () => {
+    usageQueryingTarget.value = account.id;
+    try {
+      const updated = await props.api.post<AgyAccountView>(
+        `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/usage`,
+        {},
+      );
+      applyUpdatedAccount(updated);
+      notice.value = `Updated 5h & weekly quota for "${accountDisplayName(updated)}".`;
+    } catch (err) {
+      await load().catch(() => {});
+      throw err;
+    } finally {
+      usageQueryingTarget.value = null;
+    }
   });
 }
 
@@ -188,8 +412,93 @@ async function startLogin(account: AgyAccountView): Promise<void> {
         code: "",
       },
     };
-    notice.value = `Open the Google sign-in link for "${account.label}", then paste the authorization code below.`;
+    markPendingAgyLoginView();
+    notice.value = `Open the Google sign-in link for "${accountDisplayName(account)}", then paste the authorization code below.`;
   });
+}
+
+function openSignInLink(event: MouseEvent, url: string): void {
+  if (
+    !url ||
+    isIosDevice ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  // On desktop (including desktop PWA), open a dedicated popup without `noopener` in
+  // features (which forces `window.open` to return `null` per HTML spec and causes a
+  // duplicate `_blank` tab), sever `opener` while on `about:blank`, then navigate.
+  if (typeof window.open === "function") {
+    const popup = window.open("", "_blank", "popup=yes,width=540,height=720");
+    if (popup) {
+      event.preventDefault();
+      try {
+        popup.opener = null;
+      } catch {
+        // Ignore read-only opener in restricted environments.
+      }
+      if (typeof popup.location?.replace === "function") {
+        popup.location.replace(url);
+      } else if (popup.location) {
+        popup.location.href = url;
+      }
+      popup.focus?.();
+    }
+  }
+}
+
+async function copySignInLink(accountId: string): Promise<void> {
+  const url = activeLogins.value[accountId]?.authorizationUrl?.trim();
+  if (!url) return;
+  const ok = await copyTextToClipboard(url);
+  if (!ok) {
+    error.value = "Unable to copy sign-in link.";
+    return;
+  }
+  copiedAccountId.value = accountId;
+  if (copiedTimer !== null) clearTimeout(copiedTimer);
+  copiedTimer = setTimeout(() => {
+    copiedAccountId.value = null;
+    copiedTimer = null;
+  }, 2000);
+  notice.value = "Sign-in link copied. Open it in Safari or another browser, then paste the code below.";
+}
+
+async function shareSignInLink(account: AgyAccountView): Promise<void> {
+  const url = activeLogins.value[account.id]?.authorizationUrl?.trim();
+  if (!url || !canShare) return;
+  try {
+    await navigator.share({
+      title: "Antigravity Google Sign-In",
+      url,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") return;
+    error.value = "Unable to share sign-in link.";
+  }
+}
+
+async function pasteLoginCode(accountId: string): Promise<void> {
+  if (!activeLogins.value[accountId]) return;
+  error.value = "";
+  try {
+    const text = (await navigator.clipboard?.readText?.()) ?? "";
+    const trimmed = text.trim();
+    if (!trimmed) {
+      error.value = "Clipboard is empty. Copy the authorization code or callback URL first.";
+      return;
+    }
+    const current = activeLogins.value[accountId];
+    if (current) {
+      current.code = trimmed;
+    }
+  } catch {
+    error.value = "Clipboard read permission was denied. Paste manually into the field.";
+  }
 }
 
 async function completeLogin(account: AgyAccountView): Promise<void> {
@@ -212,9 +521,13 @@ async function completeLogin(account: AgyAccountView): Promise<void> {
     const next = { ...activeLogins.value };
     delete next[account.id];
     activeLogins.value = next;
+    if (Object.keys(next).length === 0) {
+      clearPendingAgyLoginView();
+    }
     await load();
     emit("changed");
-    notice.value = `Signed in to "${account.label}".`;
+    const updated = accounts.value.find((item) => item.id === account.id) ?? account;
+    notice.value = `Signed in to "${accountDisplayName(updated)}".`;
   });
 }
 
@@ -227,7 +540,10 @@ async function cancelLogin(account: AgyAccountView): Promise<void> {
     const next = { ...activeLogins.value };
     delete next[account.id];
     activeLogins.value = next;
-    notice.value = `Cancelled sign-in for "${account.label}".`;
+    if (Object.keys(next).length === 0) {
+      clearPendingAgyLoginView();
+    }
+    notice.value = `Cancelled sign-in for "${accountDisplayName(account)}".`;
   });
 }
 
@@ -239,7 +555,7 @@ async function logoutAccount(account: AgyAccountView): Promise<void> {
     );
     await load();
     emit("changed");
-    notice.value = `Signed out "${account.label}".`;
+    notice.value = `Signed out "${accountDisplayName(account)}".`;
   });
 }
 
@@ -251,13 +567,17 @@ async function confirmDeleteAccount(): Promise<void> {
     deleteTarget.value = null;
     await load();
     emit("changed");
-    notice.value = `Deleted "${target.label}".`;
+    notice.value = `Deleted "${accountDisplayName(target)}".`;
   });
 }
 
 onMounted(() => perform(load));
 onBeforeUnmount(() => {
   accountForm.apiKey = "";
+  if (copiedTimer !== null) {
+    clearTimeout(copiedTimer);
+    copiedTimer = null;
+  }
 });
 </script>
 
@@ -273,14 +593,14 @@ onBeforeUnmount(() => {
       <h2 class="settingsBlockTitle">Detected runtimes</h2>
       <div class="settingsList">
         <div
-          v-for="runtime in runtimes"
+          v-for="runtime in detectedRuntimes"
           :key="runtime.id"
           class="settingsRow"
           :data-testid="`runtime-row-${runtime.id}`"
         >
           <span class="settingsRowContent">
-            <span>
-              {{ runtime.name }}
+            <span class="runtimeNameRow">
+              <span>{{ runtime.name }}</span>
               <small
                 v-if="runtime.ready && runtime.tier"
                 class="tierBadge"
@@ -308,7 +628,18 @@ onBeforeUnmount(() => {
     </article>
 
     <article class="settingsBlock" data-testid="agy-accounts-block">
-      <h2 class="settingsBlockTitle">Antigravity accounts</h2>
+      <div class="agySectionHeader">
+        <h2 class="settingsBlockTitle">Antigravity accounts</h2>
+        <button
+          type="button"
+          class="agyActionBtn agyHeaderActionBtn"
+          data-testid="agy-usage-query-active"
+          :disabled="busy || accounts.length === 0"
+          @click="queryActiveUsage"
+        >
+          {{ usageQueryingTarget === "active" ? "Querying…" : "Query usage" }}
+        </button>
+      </div>
       <div class="settingsList">
         <div
           v-for="account in accounts"
@@ -317,27 +648,40 @@ onBeforeUnmount(() => {
           :data-testid="`agy-account-row-${account.id}`"
         >
           <div class="settingsRow agyAccountHeader">
-            <span class="settingsRowContent">
-              <span>
-                {{ account.label }}
-                <small v-if="account.isDefault" class="accountTag">Host default</small>
-                <small
-                  v-if="account.ready && account.tier"
-                  class="tierBadge"
-                  :data-testid="`agy-account-tier-${account.id}`"
-                >{{ account.tier }}</small>
-              </span>
-              <small
+            <span class="agyAccountTitle">
+              <span
                 v-if="account.ready && account.accountEmail"
-                class="settingsDetail agyAccountEmail"
+                class="agyAccountEmail"
                 :data-testid="`agy-account-email-${account.id}`"
-              >{{ account.accountEmail }}</small>
-              <small class="settingsDetail">
-                {{ AUTH_METHOD_LABELS[account.authMethod] || account.authMethod }} · {{ account.agentId }}
+              >{{ account.accountEmail }}</span>
+              <span v-else class="agyAccountName">{{ accountDisplayName(account) }}</span>
+            </span>
+            <span
+              v-if="account.isDefault || isActiveAgyAccount(account) || (account.ready && account.tier)"
+              class="agyAccountBadges"
+            >
+              <HostDefaultIcon v-if="account.isDefault" />
+              <small
+                v-if="isActiveAgyAccount(account)"
+                class="activeBadge"
+                :data-testid="`agy-account-active-${account.id}`"
+              >Active</small>
+              <small
+                v-if="account.ready && account.tier"
+                class="tierBadge"
+                :data-testid="`agy-account-tier-${account.id}`"
+              >{{ account.tier }}</small>
+            </span>
+            <span class="runtimeBadge agyAccountStatus" :class="{ ready: account.ready }">{{ statusLabel(account) }}</span>
+            <span
+              v-if="accountSubtitle(account) || (account.error && !account.ready)"
+              class="agyAccountDetails"
+            >
+              <small v-if="accountSubtitle(account)" class="settingsDetail">
+                {{ accountSubtitle(account) }}
               </small>
               <small v-if="account.error && !account.ready" class="settingsDetail">{{ account.error }}</small>
             </span>
-            <span class="runtimeBadge" :class="{ ready: account.ready }">{{ statusLabel(account) }}</span>
           </div>
 
           <div class="agyAccountActions">
@@ -372,6 +716,16 @@ onBeforeUnmount(() => {
               Refresh models
             </button>
             <button
+              type="button"
+              class="agyActionBtn"
+              :data-testid="`agy-usage-query-${account.id}`"
+              :disabled="busy || !isUsageQuotaSupported(account) || account.status === 'binary_not_found'"
+              :title="isUsageQuotaSupported(account) ? 'Query official agy /usage 5h and weekly remaining quota' : usageQuotaUnsupportedReason(account)"
+              @click="queryAccountUsage(account)"
+            >
+              {{ usageQueryingTarget === account.id ? "Querying…" : "Query usage" }}
+            </button>
+            <button
               v-if="!account.isDefault"
               type="button"
               class="agyActionBtn destructive"
@@ -384,12 +738,75 @@ onBeforeUnmount(() => {
           </div>
 
           <div
+            v-if="usageGroupsForAccount(account).length > 0"
+            class="agyUsageQuotaBox"
+            :data-testid="`agy-usage-quota-${account.id}`"
+          >
+            <div
+              v-for="group in usageGroupsForAccount(account)"
+              :key="group.name"
+              class="agyUsageGroup"
+            >
+              <div class="agyUsageGroupHeader">
+                <span class="agyUsageGroupName">{{ group.name }}</span>
+                <small v-if="group.description" class="agyUsageGroupDesc">{{ group.description }}</small>
+              </div>
+              <div class="agyUsageBuckets">
+                <div
+                  v-for="bucket in usageBucketsForGroup(group)"
+                  :key="bucket.id"
+                  class="agyUsageBucket"
+                  :data-testid="`agy-usage-bucket-${account.id}-${bucket.id}`"
+                >
+                  <div class="agyUsageBucketTop">
+                    <span class="agyUsageWindowLabel">{{ usageWindowLabel(bucket.window) }}</span>
+                    <span
+                      class="agyUsagePercent"
+                      :class="usageToneClass(clampedPercent(bucket))"
+                    >{{ clampedPercent(bucket) }}%</span>
+                  </div>
+                  <div class="agyUsageBarTrack" aria-hidden="true">
+                    <div
+                      class="agyUsageBarFill"
+                      :class="usageToneClass(clampedPercent(bucket))"
+                      :style="{ width: `${clampedPercent(bucket)}%` }"
+                    />
+                  </div>
+                  <small v-if="bucket.resetTime" class="agyUsageResetTime">
+                    Resets {{ formatQuotaTimestamp(bucket.resetTime) }}
+                  </small>
+                </div>
+              </div>
+            </div>
+            <div
+              v-if="account.usageQuota?.queriedAt"
+              class="agyUsageCheckedAt"
+              :data-testid="`agy-usage-checked-at-${account.id}`"
+            >
+              Last checked {{ formatQuotaTimestamp(account.usageQuota.queriedAt) }}
+            </div>
+          </div>
+          <p
+            v-else-if="!isUsageQuotaSupported(account)"
+            class="agyUsageUnsupportedNote"
+            :title="usageQuotaUnsupportedReason(account)"
+            :data-testid="`agy-usage-unsupported-${account.id}`"
+          >
+            {{ usageQuotaUnsupportedShortNote(account) }}
+          </p>
+
+          <div
             v-if="activeLogins[account.id]"
             class="agyLoginBox"
             :data-testid="`agy-login-flow-${account.id}`"
           >
             <p class="settingsNote agyLoginHint">
-              1. Open Google sign-in and approve access. 2. Copy the authorization code (or full callback URL) and paste it below.
+              <template v-if="isStandalonePwa">
+                1. Open Google sign-in (opens an in-app sheet — copy the code, then tap Done to return), or use Copy link / Share to sign in from Safari or another browser without covering this app. 2. Paste the authorization code or callback URL below.
+              </template>
+              <template v-else>
+                1. Open Google sign-in and approve access. 2. Copy the authorization code (or full callback URL) and paste it below.
+              </template>
             </p>
             <div class="agyLoginLinkRow">
               <a
@@ -398,23 +815,56 @@ onBeforeUnmount(() => {
                 rel="noopener noreferrer"
                 class="agyOAuthLink"
                 :data-testid="`agy-login-link-${account.id}`"
+                @click="openSignInLink($event, activeLogins[account.id].authorizationUrl)"
               >
                 Open Google Sign-In ↗
               </a>
+              <button
+                type="button"
+                class="agyActionBtn agyCompactBtn"
+                :data-testid="`agy-login-copy-${account.id}`"
+                :disabled="busy"
+                @click="copySignInLink(account.id)"
+              >
+                {{ copiedAccountId === account.id ? "Copied" : "Copy link" }}
+              </button>
+              <button
+                v-if="canShare"
+                type="button"
+                class="agyActionBtn agyCompactBtn"
+                :data-testid="`agy-login-share-${account.id}`"
+                :disabled="busy"
+                @click="shareSignInLink(account)"
+              >
+                Share…
+              </button>
             </div>
-            <label class="settingsField agyCodeField">
-              <span>Authorization code or callback URL</span>
-              <input
-                v-model="activeLogins[account.id].code"
-                type="text"
-                autocomplete="off"
-                autocapitalize="none"
-                spellcheck="false"
-                :data-testid="`agy-login-code-${account.id}`"
-                placeholder="Paste code or callback URL"
-              />
+            <label class="agyCodeField">
+              <span class="agyCodeLabel">Authorization code or callback URL</span>
+              <span class="agyCodeInputRow">
+                <input
+                  v-model="activeLogins[account.id].code"
+                  type="text"
+                  class="agyCodeInput"
+                  autocomplete="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  :data-testid="`agy-login-code-${account.id}`"
+                  placeholder="Paste code or callback URL"
+                />
+                <button
+                  v-if="canReadClipboard"
+                  type="button"
+                  class="agyActionBtn agyCompactBtn"
+                  :data-testid="`agy-login-paste-${account.id}`"
+                  :disabled="busy"
+                  @click="pasteLoginCode(account.id)"
+                >
+                  Paste
+                </button>
+              </span>
             </label>
-            <div class="agyAccountActions">
+            <div class="agyAccountActions agyLoginActions">
               <button
                 type="button"
                 class="agyActionBtn primary"
@@ -467,16 +917,6 @@ onBeforeUnmount(() => {
         <fieldset :disabled="busy">
           <div class="settingsBlock settingsList">
             <label class="settingsField">
-              <span>Account label</span>
-              <input
-                v-model="accountForm.label"
-                required
-                maxlength="80"
-                data-testid="agy-account-label"
-                placeholder="e.g. Work Google, Personal Gemini"
-              />
-            </label>
-            <label class="settingsField">
               <span>Authentication method</span>
               <select v-model="accountForm.authMethod" data-testid="agy-account-auth-method">
                 <option value="oauth-personal">Google OAuth (Personal)</option>
@@ -524,7 +964,12 @@ onBeforeUnmount(() => {
             </label>
           </div>
           <p class="settingsNote">
-            API keys are encrypted on the server and never written to browser storage or plaintext profile files.
+            <template v-if="accountForm.authMethod === 'oauth-personal' || accountForm.authMethod === 'oauth-business'">
+              After adding, sign in with Google to bind your account email automatically.
+            </template>
+            <template v-else>
+              API keys are encrypted on the server and never written to browser storage or plaintext profile files.
+            </template>
           </p>
         </fieldset>
       </form>
@@ -541,7 +986,7 @@ onBeforeUnmount(() => {
       @submit="confirmDeleteAccount"
     >
       <div class="settingsBlock">
-        <p>Delete {{ deleteTarget.label }}?</p>
+        <p>Delete {{ accountDisplayName(deleteTarget) }}?</p>
         <p class="settingsNote">
           This removes the isolated Antigravity profile directory and stored credentials on the server.
         </p>
@@ -552,8 +997,15 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.settingsRowContent > .runtimeNameRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
 .runtimeBadge {
   flex: 0 0 auto;
+  white-space: nowrap;
   font-size: 12px;
   font-weight: 500;
   color: var(--settings-secondary);
@@ -561,33 +1013,188 @@ onBeforeUnmount(() => {
 .runtimeBadge.ready {
   color: #248a3d;
 }
-.accountTag {
-  margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 500;
-  background: rgba(15, 23, 42, 0.06);
-  color: var(--settings-secondary);
-}
 .tierBadge {
-  margin-left: 6px;
-  padding: 1px 6px;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
   border-radius: 6px;
   font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
   font-weight: 600;
   background: rgba(0, 122, 255, 0.12);
   color: var(--settings-tint);
 }
-.agyAccountEmail {
+.activeBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  font-weight: 600;
+  background: rgba(36, 138, 61, 0.14);
+  color: #248a3d;
+}
+.agySectionHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.agySectionHeader .settingsBlockTitle {
+  margin: 0;
+}
+.agyHeaderActionBtn {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.agyActionBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.agyUsageQuotaBox {
+  margin: 0 16px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--settings-separator);
+  border-radius: 10px;
+  background: rgba(128, 128, 128, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.agyUsageGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.agyUsageGroup + .agyUsageGroup {
+  padding-top: 8px;
+  border-top: 0.5px solid var(--settings-separator);
+}
+.agyUsageGroupHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.agyUsageGroupName {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--settings-text);
+}
+.agyUsageGroupDesc {
+  font-size: 11px;
+  color: var(--settings-secondary);
+}
+.agyUsageBuckets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px 12px;
+}
+.agyUsageBucket {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.agyUsageBucketTop {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.agyUsageWindowLabel {
+  color: var(--settings-secondary);
+}
+.agyUsagePercent {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--settings-text);
+}
+.agyUsagePercent.healthy {
+  color: #248a3d;
+}
+.agyUsagePercent.medium {
+  color: #b25000;
+}
+.agyUsagePercent.low {
+  color: var(--settings-danger);
+}
+.agyUsageBarTrack {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(128, 128, 128, 0.18);
+  overflow: hidden;
+}
+.agyUsageBarFill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+.agyUsageBarFill.healthy {
+  background: #34c759;
+}
+.agyUsageBarFill.medium {
+  background: #ff9f0a;
+}
+.agyUsageBarFill.low {
+  background: #ff3b30;
+}
+.agyUsageResetTime {
+  font-size: 11px;
+  color: var(--settings-secondary);
+}
+.agyUsageCheckedAt {
+  font-size: 11px;
+  color: var(--settings-secondary);
+  border-top: 0.5px solid var(--settings-separator);
+  padding-top: 6px;
+}
+.agyUsageUnsupportedNote {
+  margin: 0 16px 12px;
+  font-size: 12px;
+  color: var(--settings-secondary);
+}
+.agyAccountTitle {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.agyAccountEmail,
+.agyAccountName {
   color: var(--settings-text);
   font-weight: 500;
 }
-.agyAccountCard + .agyAccountCard {
+.agyAccountBadges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.agyAccountStatus {
+  margin-left: auto;
+}
+.agyAccountDetails {
+  flex: 1 0 100%;
+  min-width: 0;
+}
+.agyAccountDetails .settingsDetail:first-child {
+  margin-top: 0;
+}
+.agyAccountCard + .agyAccountCard,
+.agyAccountCard + .settingsRow {
   border-top: 0.5px solid var(--settings-separator);
 }
-.agyAccountHeader {
-  padding-bottom: 6px;
+.agyAccountCard .settingsRow.agyAccountHeader {
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 4px;
+  padding: 12px 16px 8px;
 }
 .agyAccountActions {
   display: flex;
@@ -595,7 +1202,11 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 0 16px 12px;
 }
+.agyLoginActions {
+  padding: 4px 0 0;
+}
 .agyActionBtn {
+  min-height: 32px;
   padding: 6px 12px;
   border: 1px solid var(--settings-separator);
   border-radius: 8px;
@@ -603,6 +1214,7 @@ onBeforeUnmount(() => {
   color: var(--settings-text);
   font-size: 13px;
   font-weight: 500;
+  line-height: 1.25;
 }
 .agyActionBtn.primary {
   border-color: var(--settings-tint);
@@ -612,21 +1224,35 @@ onBeforeUnmount(() => {
   border-color: rgba(255, 59, 48, 0.35);
   color: var(--settings-danger);
 }
+.agyCompactBtn {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+  background: var(--settings-surface);
+}
+.agyCodeInputRow .agyCompactBtn {
+  min-height: 40px;
+}
 .agyLoginBox {
   margin: 0 16px 14px;
-  padding: 10px 12px;
+  padding: 12px;
   border: 1px solid var(--settings-separator);
   border-radius: 10px;
   background: rgba(0, 122, 255, 0.04);
 }
 .agyLoginHint {
-  margin: 0 0 8px;
+  margin: 0 0 10px;
 }
 .agyLoginLinkRow {
-  margin-bottom: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 .agyOAuthLink {
   display: inline-block;
+  margin-right: auto;
   font-size: 14px;
   font-weight: 600;
   color: var(--settings-tint);
@@ -636,6 +1262,91 @@ onBeforeUnmount(() => {
   text-decoration: underline;
 }
 .agyCodeField {
-  padding: 8px 0;
+  display: block;
+  padding: 6px 0 8px;
+}
+.agyCodeLabel {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 13px;
+  color: var(--settings-secondary);
+}
+.agyCodeInputRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.agyCodeInput {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  height: 40px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--settings-separator);
+  border-radius: 8px;
+  background: var(--settings-surface);
+  color: var(--settings-text);
+  font-size: 16px;
+  line-height: 22px;
+}
+.agyCodeInput::placeholder {
+  color: #8e8e93;
+}
+.agyCodeInput:focus {
+  outline: none;
+  border-color: var(--settings-tint);
+  box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.14);
+}
+@media (max-width: 900px) {
+  .agyAccountCard .settingsRow.agyAccountHeader {
+    padding: 12px 12px 8px;
+    row-gap: 6px;
+  }
+  .agyAccountTitle {
+    flex: 1 0 100%;
+  }
+  .agyAccountStatus {
+    margin-left: 0;
+  }
+  .agyAccountBadges + .agyAccountStatus {
+    margin-left: auto;
+  }
+  .agyAccountActions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding: 0 12px 12px;
+  }
+  .agyAccountActions .agyActionBtn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    min-height: 38px;
+    padding: 8px 10px;
+    text-align: center;
+  }
+  .agyAccountActions > .agyActionBtn:only-child,
+  .agyAccountActions > .agyActionBtn.primary:first-child:nth-last-child(3) {
+    grid-column: 1 / -1;
+  }
+  .agyAccountActions.agyLoginActions {
+    padding: 4px 0 0;
+  }
+  .agyLoginBox {
+    margin: 0 12px 12px;
+  }
+  .agyUsageQuotaBox,
+  .agyUsageUnsupportedNote {
+    margin: 0 12px 12px;
+  }
+  .agyOAuthLink {
+    flex: 1 0 100%;
+    margin-right: 0;
+  }
 }
 </style>

@@ -1,6 +1,7 @@
 import type { Ref } from "vue";
 
 import type { createLiveActivityWindow } from "../lib/live_activity";
+import type { TurnTiming } from "../lib/workDuration";
 import type { TranscriptViewport } from "./transcriptCache";
 
 export type WorkspaceState = { path?: string; modified?: string[]; branch?: string };
@@ -132,6 +133,35 @@ export type ChatPlan = {
   items: ChatPlanItem[];
 };
 
+export type SubagentStep = {
+  id: string;
+  kind: string;
+  title: string;
+  status: "running" | "completed" | "failed";
+  detail?: string;
+  output?: string;
+  exitCode?: number;
+  startedAt?: number;
+  completedAt?: number;
+};
+
+export type SubagentCardData = {
+  id: string;
+  role: string;
+  title: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  prompt?: string;
+  startedAt?: number;
+  completedAt?: number;
+  elapsedMs?: number;
+  runtimeId?: string;
+  modelId?: string;
+  summary?: string;
+  output?: string;
+  steps: SubagentStep[];
+  revision?: number;
+};
+
 export type ChatItem = {
   assistantTurnId?: string;
   assistantAggregate?: boolean;
@@ -139,11 +169,12 @@ export type ChatItem = {
   providerCommandId?: string;
   id: string;
   role: "user" | "assistant" | "system";
-  kind: "text" | "command" | "execute" | "patch" | "error" | "plan" | "thought" | "divider" | "agent_handoff";
+  kind: "text" | "command" | "execute" | "patch" | "error" | "plan" | "thought" | "divider" | "agent_handoff" | "subagent";
   content: string;
   fullContent?: string;
   patch?: ChatPatch;
   plan?: ChatPlan;
+  subagent?: SubagentCardData;
   command?: string;
   hiddenLineCount?: number;
   // When commands are truncated for UI safety, preserve the real count so the UI can
@@ -156,6 +187,7 @@ export type ChatItem = {
   ts?: number;
   streaming?: boolean;
   execution?: ChatExecutionContext;
+  turnTiming?: TurnTiming;
   agentHandoff?: {
     messageId: string;
     status: "pending" | "running" | "delivered" | "failed" | "superseded" | "unknown";
@@ -203,6 +235,8 @@ export type ProjectRuntime = {
   connected: Ref<boolean>;
   /** Terminal WebSocket/bootstrap error only; operational failures remain in wsError. */
   connectionError: Ref<string | null>;
+  /** Server clock minus local clock in ms (derived from welcome.serverNowMs). */
+  serverClockOffsetMs?: Ref<number>;
   /** Invalidates the derived connection phase for non-reactive runtime fields. */
   connectionPhaseRevision: Ref<number>;
   needsChatSync: boolean;

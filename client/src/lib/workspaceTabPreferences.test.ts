@@ -18,14 +18,12 @@ describe("workspaceTabPreferences", () => {
     localStorage.clear();
   });
 
-  it("resolves every legacy spelling to its canonical lane", () => {
-    // Values written before the terminology migration are still in users'
-    // localStorage, so reads have to keep resolving them.
+  it("resolves every legacy spelling to the single canonical acopilot lane", () => {
     expect(normalizeWorkspaceTab("advisor")).toBe("acopilot");
     expect(normalizeWorkspaceTab("planner")).toBe("acopilot");
     expect(normalizeWorkspaceTab("acopilot")).toBe("acopilot");
-    expect(normalizeWorkspaceTab("worker")).toBe("actions");
-    expect(normalizeWorkspaceTab("actions")).toBe("actions");
+    expect(normalizeWorkspaceTab("worker")).toBe("acopilot");
+    expect(normalizeWorkspaceTab("actions")).toBe("acopilot");
   });
 
   it("falls back to the Acopilot lane for values that denote no lane", () => {
@@ -42,19 +40,19 @@ describe("workspaceTabPreferences", () => {
 
   it("lazily migrates the legacy scattered key into the unified project record", () => {
     localStorage.setItem("ads.mobileWorkspaceTab.p1", "worker");
-    expect(readWorkspaceTab("p1")).toBe("actions");
-    expect(readStoredMobileTab("p1")).toBe("actions");
+    expect(readWorkspaceTab("p1")).toBe("acopilot");
+    expect(readStoredMobileTab("p1")).toBe("acopilot");
     expect(localStorage.getItem("ads.mobileWorkspaceTab.p1")).toBeNull();
   });
 
-  it("reads and writes values independently for each project", () => {
+  it("normalizes writes to acopilot per project", () => {
     writeWorkspaceTab("p1", "actions");
     writeWorkspaceTab("p2", "acopilot");
 
-    expect(readWorkspaceTab("p1")).toBe("actions");
+    expect(readWorkspaceTab("p1")).toBe("acopilot");
     expect(readWorkspaceTab("p2")).toBe("acopilot");
     expect(readWorkspaceTab("p3")).toBe("acopilot");
-    expect(readStoredMobileTab("p1")).toBe("actions");
+    expect(readStoredMobileTab("p1")).toBe("acopilot");
     expect(readStoredMobileTab("p2")).toBe("acopilot");
   });
 

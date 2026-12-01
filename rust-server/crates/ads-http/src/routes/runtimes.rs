@@ -25,6 +25,13 @@ struct CompleteLoginRequest {
     code: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryAgyUsageRequest {
+    #[serde(default)]
+    active_agent_id: Option<String>,
+}
+
 fn require_registry(state: &AppState) -> Result<&std::sync::Arc<RuntimeRegistry>, ApiError> {
     state.runtime_registry.as_ref().ok_or_else(|| {
         ApiError::new(
@@ -195,6 +202,37 @@ pub(super) async fn refresh_agy_account(
     let registry = require_registry(&state)?;
     let view = registry
         .refresh_agy_account(&account_id)
+        .await
+        .map_err(map_runtime_error)?;
+    Ok(Json(view))
+}
+
+pub(super) async fn query_active_agy_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Request,
+) -> Result<Json<AgyAccountView>, ApiError> {
+    let _session = require_session(&state, &headers).await?;
+    let registry = require_registry(&state)?.clone();
+    let payload = read_json_payload::<Option<QueryAgyUsageRequest>>(body, &state)
+        .await?
+        .unwrap_or_default();
+    let view = registry
+        .query_active_agy_usage(payload.active_agent_id.as_deref())
+        .await
+        .map_err(map_runtime_error)?;
+    Ok(Json(view))
+}
+
+pub(super) async fn query_agy_account_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(account_id): Path<String>,
+) -> Result<Json<AgyAccountView>, ApiError> {
+    let _session = require_session(&state, &headers).await?;
+    let registry = require_registry(&state)?;
+    let view = registry
+        .query_agy_account_usage(&account_id)
         .await
         .map_err(map_runtime_error)?;
     Ok(Json(view))

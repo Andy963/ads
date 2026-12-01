@@ -11,11 +11,11 @@ use ads_runtime::LaneTurn;
 use ads_state::{
     AppendSyncEvent, CancelPromptInput, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
     DEFAULT_HISTORY_MAX_TEXT_LENGTH, EnqueuePromptInput, HistoryStore, PromptQueueCancelReason,
-    PromptQueueEntry, PromptQueueLane, PromptQueueStatus, PromptQueueStore, ROLE_ACOPILOT,
+    PromptQueueEntry, PromptQueueLane, PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS,
     ReconcilePromptIdentitiesInput, StateDb, StateError, SyncEventStore, UpdateWebProject,
-    bump_lane_generation, get_default_role_profile, get_lane_generation, get_web_project,
-    history_client_message_id, initialize_model_services, lane_history_keys, logical_history_key,
-    resolve_conversation_model, update_web_project,
+    bump_lane_generation, get_lane_generation, get_web_project, history_client_message_id,
+    initialize_model_services, lane_history_keys, resolve_conversation_model,
+    update_web_project,
 };
 use axum::body::Bytes;
 use axum::extract::State;
@@ -33,7 +33,7 @@ use crate::command::{
 use crate::command_snapshot::CommandSnapshotCoalescer;
 use crate::delta_stream::{DeltaStreamCoalescer, DeltaStreamIdentity};
 use crate::origin::is_origin_allowed_for_request;
-use crate::routes::authenticate_request;
+use crate::routes::require_session;
 use crate::{ApiError, AppState};
 
 const DEFAULT_MAX_CLIENTS: usize = 32;
@@ -161,7 +161,6 @@ impl HistoryConfig {
 struct LaneBinding {
     auth_user_id: String,
     session_id: String,
-    connector: bool,
     chat_session_id: String,
     namespace: String,
     logical_history_key: String,
@@ -176,7 +175,6 @@ impl LaneBinding {
         chat_session_id: impl Into<String>,
         logical_history_key: impl Into<String>,
         generation: i64,
-        connector: bool,
     ) -> Self {
         let auth_user_id = auth_user_id.into();
         let session_id = session_id.into();
@@ -188,7 +186,6 @@ impl LaneBinding {
             namespace: resolve_namespace(&chat_session_id).to_string(),
             auth_user_id,
             session_id,
-            connector,
             chat_session_id,
             logical_history_key,
             generation,
@@ -203,7 +200,6 @@ impl LaneBinding {
             self.chat_session_id.clone(),
             self.logical_history_key.clone(),
             generation,
-            self.connector,
         )
     }
 }
@@ -249,7 +245,6 @@ struct ConnectionRegistration {
     workspace_root: Option<String>,
     workspace_cwd: PathBuf,
     generation: i64,
-    connector: bool,
     lane_index: usize,
     sender: tokio::sync::mpsc::Sender<(usize, ControlEvent)>,
     overflow_notify: tokio::sync::watch::Sender<bool>,
@@ -408,7 +403,7 @@ impl WebSocketHub {
             .lock()
             .expect("websocket connection registry lock")
             .values()
-            .any(|entry| !entry.connector && entry.auth_user_id == target)
+            .any(|entry| entry.auth_user_id == target)
     }
 
     pub fn broadcast_task_terminal(&self, event: &Value) -> usize {
@@ -462,7 +457,6 @@ impl WebSocketHub {
                 .expect("websocket connection registry lock");
             connections
                 .values()
-                .filter(|connection| !connection.connector)
                 .map(|connection| {
                     (
                         OutboundTarget {
@@ -708,7 +702,6 @@ impl WebSocketHub {
                     if *id == exclude_id
                         || connection.auth_user_id != auth_user_id
                         || connection.session_id != session_id
-                        || connection.connector
                         || connection.chat_session_id == ACOPILOT_CHAT_SESSION_ID
                     {
                         return None;
@@ -1099,11 +1092,11 @@ pub async fn handler(
     uri: Uri,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let auth = match authenticate_request(&state, &headers).await {
-        Ok(auth) => auth,
+    let session = match require_session(&state, &headers).await {
+        Ok(session) => session,
         Err(error) => return error.into_response(),
     };
-    if !auth.connector && !is_origin_allowed_for_request(&headers, &state.allowed_origins) {
+    if !is_origin_allowed_for_request(&headers, &state.allowed_origins) {
         return ApiError::forbidden().into_response();
     }
 
@@ -1116,14 +1109,14 @@ pub async fn handler(
         upgrade = upgrade.protocols(protocols);
     }
     upgrade.on_upgrade(move |socket| async move {
-        serve(socket, state, auth, headers, uri).await;
+        serve(socket, state, session, headers, uri).await;
     })
 }
 
 async fn serve(
     mut socket: WebSocket,
     state: AppState,
-    auth: crate::routes::AuthenticatedRequest,
+    session: ads_auth::AuthenticatedSession,
     headers: HeaderMap,
     uri: Uri,
 ) {
@@ -1153,15 +1146,15 @@ async fn serve(
     for (index, chat_session_id) in chat_session_ids.into_iter().enumerate() {
         let logical_history_key = format!(
             "{}::{}::{}",
-            auth.session.user.id, session_id, chat_session_id
+            session.user.id, session_id, chat_session_id
         );
         let resume = parse_resume(&query, &chat_session_id, multiplexed);
 
         let db = state.auth.db().clone();
+        let registry_for_db = state.runtime_registry.clone();
         let ws = Arc::clone(&state.ws);
         let allowed_dirs = (*state.allowed_dirs).clone();
-        let auth_for_db = auth.session.user.id.clone();
-        let connector = auth.connector;
+        let auth_for_db = session.user.id.clone();
         let lane_for_db = session_id.clone();
         let chat_for_db = chat_session_id.clone();
         let logical_key_for_db = logical_history_key;
@@ -1177,7 +1170,6 @@ async fn serve(
                 chat_for_db,
                 logical_key_for_db,
                 generation,
-                connector,
             );
             let cwd_key = derive_web_user_id(&lane).to_string();
             let mut current_cwd = default_user_cwd(&allowed_dirs);
@@ -1221,6 +1213,7 @@ async fn serve(
             }
             let bootstrap = load_bootstrap_for_lane(
                 &mut connection,
+                registry_for_db.as_deref(),
                 &lane,
                 history_config,
                 &current_cwd,
@@ -1258,13 +1251,16 @@ async fn serve(
             workspace_root,
             workspace_cwd: current_cwd.clone(),
             generation: lane.generation,
-            connector: lane.connector,
             lane_index: index,
             sender: control_tx.clone(),
             overflow_notify: overflow_tx.clone(),
         });
-        let active_agent_id =
-            resolve_lane_active_agent_async(&state, &lane.logical_history_key).await;
+        let active_agent_id = resolve_lane_active_agent_async(
+            &state,
+            &lane.namespace,
+            &lane.logical_history_key,
+        )
+        .await;
         let connection = ConnectionContext {
             state: &state,
             lane,
@@ -1488,11 +1484,13 @@ struct Bootstrap {
     replay: Vec<Value>,
     effective_model: Option<String>,
     effective_model_reasoning_effort: Option<String>,
+    authoritative: bool,
     workspace: Value,
 }
 
 fn load_bootstrap_for_lane(
     connection: &mut rusqlite::Connection,
+    registry: Option<&crate::runtimes::RuntimeRegistry>,
     lane: &LaneBinding,
     history_config: HistoryConfig,
     workspace_root: &Path,
@@ -1501,7 +1499,9 @@ fn load_bootstrap_for_lane(
     let store = SyncEventStore::default();
     let latest_seq = store.get_latest_seq(connection, &lane.namespace, &lane.history_key)?;
     initialize_model_services(connection)?;
-    let (effective_model, effective_model_reasoning_effort) = effective_model(connection);
+    let (effective_model, effective_model_reasoning_effort) =
+        effective_model_for_lane(connection, registry, &lane.namespace, &lane.logical_history_key);
+    let authoritative = false;
     let history_store = HistoryStore::new(
         &lane.namespace,
         history_config.max_entries_per_session,
@@ -1568,6 +1568,7 @@ fn load_bootstrap_for_lane(
         replay,
         effective_model,
         effective_model_reasoning_effort,
+        authoritative,
         workspace: workspace_state(workspace_root),
     })
 }
@@ -1664,26 +1665,6 @@ async fn send_bootstrap_frames(
         {
             return false;
         }
-        if lane.chat_session_id == ACOPILOT_CHAT_SESSION_ID {
-            let entries = crate::agent_message_snapshots(
-                state.auth.db(),
-                &lane.auth_user_id,
-                &lane.session_id,
-                lane.generation,
-            );
-            if !entries.is_empty()
-                && !send_json(
-                    socket,
-                    json!({
-                        "type": "agent_message_snapshot",
-                        "entries": entries,
-                    }),
-                )
-                .await
-            {
-                return false;
-            }
-        }
     }
     true
 }
@@ -1696,10 +1677,6 @@ fn bootstrap_in_flight(state: &AppState, lane: Option<&LaneBinding>) -> bool {
         .prompt_queue
         .as_ref()
         .is_some_and(|service| service.is_lane_active(&lane.history_key))
-        || state
-            .agent_messages
-            .as_ref()
-            .is_some_and(|service| service.is_lane_active(&lane.history_key))
 }
 
 async fn load_prompt_queue_entries(state: &AppState, lane: &LaneBinding) -> Vec<PromptQueueEntry> {
@@ -1938,7 +1915,7 @@ pub(crate) fn emit_lane_turn_event_with(
         .to_string();
     if matches!(
         event_type.as_str(),
-        "delta" | "assistant_item" | "result" | "error"
+        "in_flight" | "delta" | "assistant_item" | "subagent" | "result" | "error"
     ) {
         let turn_client_message_id = turn.client_message_id.trim();
         if !turn_client_message_id.is_empty()
@@ -1956,7 +1933,7 @@ pub(crate) fn emit_lane_turn_event_with(
     }
     if event_type == "delta" {
         attach_delta_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
-    } else if event_type == "command" || event_type == "phase_complete" {
+    } else if event_type == "command" || event_type == "phase_complete" || event_type == "subagent" {
         ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
             .finish_phase(db);
     } else if event_type == "result" || event_type == "error" {
@@ -1967,6 +1944,9 @@ pub(crate) fn emit_lane_turn_event_with(
     }
     if event_type == "command" {
         attach_command_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
+    }
+    if event_type == "subagent" {
+        persist_terminal_subagent_history(db, turn, &framed);
     }
     if !event_type.is_empty()
         && !ads_state::TRANSIENT_SYNC_EVENT_TYPES.contains(&event_type.as_str())
@@ -1982,6 +1962,10 @@ pub(crate) fn emit_lane_turn_event_with(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
+        let explicit_revision = framed
+            .as_object()
+            .and_then(|record| record.get("revision"))
+            .and_then(Value::as_i64);
         let seq = db.connect().ok().and_then(|mut connection| {
             let store = SyncEventStore::default();
             let ts = ads_contract::time::now_unix_millis();
@@ -1994,6 +1978,20 @@ pub(crate) fn emit_lane_turn_event_with(
                         event_type: &event_type,
                         event_id: Some(&format!("prompt_queue:{}", turn.client_message_id)),
                         revision: prompt_queue_revision,
+                        payload: &framed,
+                        ts: Some(ts),
+                        run_id: None,
+                    },
+                )
+            } else if event_type == "subagent" && explicit_event_id.is_some() {
+                store.append_coalesced(
+                    &mut connection,
+                    AppendSyncEvent {
+                        namespace: &turn.lane_namespace,
+                        lane_key: &turn.history_key,
+                        event_type: &event_type,
+                        event_id: explicit_event_id.as_deref(),
+                        revision: explicit_revision,
                         payload: &framed,
                         ts: Some(ts),
                         run_id: None,
@@ -2022,7 +2020,7 @@ pub(crate) fn emit_lane_turn_event_with(
                 .ok()
                 .flatten()
         });
-        if event_type == "prompt_queue" {
+        if matches!(event_type.as_str(), "prompt_queue" | "subagent") {
             if let Some(seq) = seq {
                 if let Some(record) = framed.as_object_mut() {
                     record.insert("seq".to_string(), json!(seq));
@@ -2040,107 +2038,60 @@ pub(crate) fn emit_lane_turn_event_with(
     );
 }
 
-pub struct ActionsLaneMessage<'a> {
-    pub auth_user_id: &'a str,
-    pub project_id: &'a str,
-    pub chat_session_id: &'a str,
-    pub lane_generation: i64,
-    pub job_id: &'a str,
-    pub role: &'a str,
-    pub text: &'a str,
-    pub kind: &'a str,
-}
-
-pub fn publish_actions_lane_message(
-    db: &StateDb,
-    hub: &WebSocketHub,
-    message: &ActionsLaneMessage<'_>,
-) -> Result<(), String> {
-    let auth_user_id = message.auth_user_id.trim();
-    let project_id = message.project_id.trim();
-    let chat_session_id = message.chat_session_id.trim();
-    let job_id = message.job_id.trim();
-    let kind = message.kind.trim();
-    if auth_user_id.is_empty()
-        || project_id.is_empty()
-        || chat_session_id.is_empty()
-        || job_id.is_empty()
-        || kind.is_empty()
-        || message.lane_generation < 1
-    {
-        return Err("refusing unscoped Actions lane message".to_string());
+fn persist_terminal_subagent_history(db: &ads_state::StateDb, turn: &LaneTurn, framed: &Value) {
+    let Some(subagent) = framed.get("subagent").and_then(Value::as_object) else {
+        return;
+    };
+    let status = subagent
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(
+        status,
+        "completed" | "failed" | "cancelled" | "pass" | "reject" | "incomplete"
+    ) {
+        return;
     }
-    let mut connection = db.connect().map_err(|error| error.to_string())?;
-    let logical_key = logical_history_key(auth_user_id, project_id, chat_session_id);
-    let now = ads_contract::time::now_unix_millis();
-    let current_generation =
-        get_lane_generation(&mut connection, ACTIONS_NAMESPACE, &logical_key, now)
-            .map_err(|error| error.to_string())?;
-    if current_generation != message.lane_generation {
-        return Err(format!(
-            "refusing stale Actions lane message generation={} current={current_generation}",
-            message.lane_generation
-        ));
-    }
-    let history_key = history_key_for_generation(&logical_key, message.lane_generation);
-    let role = message.role.trim();
-    let history_config = HistoryConfig::from_env();
-    HistoryStore::new(
-        ACTIONS_NAMESPACE,
-        history_config.max_entries_per_session,
-        history_config.max_text_length,
-    )
-    .add(
-        &connection,
-        &history_key,
-        HistoryEntry {
-            role: role.to_string(),
-            text: message.text.to_string(),
-            ts: now,
-            kind: Some(kind.to_string()),
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    let event_id = format!("{job_id}:{kind}:{now}");
-    let payload = json!({
-        "type": "message",
-        "role": role,
-        "text": message.text,
-        "jobId": job_id,
-        "kind": kind,
-        "id": event_id,
-        "eventId": event_id,
-        "ts": now,
-    });
-    let seq = SyncEventStore::default()
-        .append(
-            &mut connection,
-            AppendSyncEvent {
-                namespace: ACTIONS_NAMESPACE,
-                lane_key: &history_key,
-                event_type: "message",
-                event_id: Some(&event_id),
-                revision: None,
-                payload: &payload,
-                ts: Some(now),
-                run_id: None,
-            },
-        )
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "failed to persist Actions lane message".to_string())?;
-    let mut framed = payload;
-    if let Some(record) = framed.as_object_mut() {
-        record.insert("seq".to_string(), json!(seq));
-    }
-    hub.broadcast_lane_frame(
-        auth_user_id,
-        project_id,
-        chat_session_id,
-        &logical_key,
-        message.lane_generation,
-        &framed,
+    let Some(subagent_id) = subagent
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return;
+    };
+    let Ok(text) = serde_json::to_string(&Value::Object(subagent.clone())) else {
+        return;
+    };
+    let ts = subagent
+        .get("completedAt")
+        .and_then(Value::as_i64)
+        .or_else(|| framed.get("ts").and_then(Value::as_i64))
+        .unwrap_or_else(ads_contract::time::now_unix_millis);
+    let kind = format!("subagent:{subagent_id}");
+    let Ok(connection) = db.connect() else {
+        return;
+    };
+    let store = HistoryStore::new(
+        &turn.lane_namespace,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
     );
-    Ok(())
+    if let Ok(existing) = store.get(&connection, &turn.history_key)
+        && existing.iter().any(|entry| entry.kind.as_deref() == Some(kind.as_str()))
+    {
+        return;
+    }
+    let _ = store.add(
+        &connection,
+        &turn.history_key,
+        HistoryEntry {
+            role: "status".to_string(),
+            text,
+            ts,
+            kind: Some(kind),
+        },
+    );
 }
 
 fn prompt_queue_cancelled_payload(
@@ -2295,12 +2246,17 @@ fn prompt_history_text(payload: &Map<String, Value>) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-async fn resolve_lane_active_agent_async(state: &AppState, logical_history_key: &str) -> String {
+async fn resolve_lane_active_agent_async(
+    state: &AppState,
+    lane_namespace: &str,
+    logical_history_key: &str,
+) -> String {
     let Some(registry) = state.runtime_registry.clone() else {
         return "codex".to_string();
     };
+    let namespace = lane_namespace.to_string();
     let key = logical_history_key.to_string();
-    tokio::task::spawn_blocking(move || registry.resolve_active_agent_for_lane(&key))
+    tokio::task::spawn_blocking(move || registry.resolve_active_agent_for_namespace(&namespace, &key))
         .await
         .unwrap_or_else(|_| "codex".to_string())
 }
@@ -2356,8 +2312,15 @@ fn build_welcome(
     if let Some(effort) = bootstrap.effective_model_reasoning_effort.as_deref() {
         frame.insert("effectiveModelReasoningEffort".to_string(), json!(effort));
     }
+    if bootstrap.authoritative {
+        frame.insert("authoritative".to_string(), json!(true));
+    }
     frame.insert("activeAgentId".to_string(), json!(active_agent_id));
     frame.insert("contextMode".to_string(), json!("fresh"));
+    frame.insert(
+        "serverNowMs".to_string(),
+        json!(ads_contract::time::now_unix_millis()),
+    );
     Value::Object(frame)
 }
 
@@ -2683,6 +2646,15 @@ async fn handle_text_frame(
             handle_retry_agent_message(socket, connection, frame.get("payload")).await
         }
         "set_agent" => handle_set_agent(socket, connection, frame.get("payload")).await,
+        "model_override" => {
+            handle_model_override(
+                socket,
+                connection,
+                frame.get("payload"),
+                client_message_id.as_deref(),
+            )
+            .await
+        }
         _ => true,
     }
 }
@@ -2742,32 +2714,20 @@ async fn refresh_lane_generation(connection: &mut ConnectionContext<'_>) {
 
 fn abort_prompt_queue_lane(connection: &ConnectionContext<'_>) -> usize {
     let lane = prompt_queue_lane(&connection.lane);
-    let prompt_turns = connection
+    connection
         .state
         .prompt_queue
         .as_ref()
-        .map_or(0, |service| service.abort_lane(&lane));
-    let agent_turns = connection
-        .state
-        .agent_messages
-        .as_ref()
-        .map_or(0, |service| service.abort_lane(&lane));
-    prompt_turns + agent_turns
+        .map_or(0, |service| service.abort_lane(&lane))
 }
 
 fn supersede_prompt_queue_lane(connection: &ConnectionContext<'_>) -> usize {
     let lane = prompt_queue_lane(&connection.lane);
-    let prompt_turns = connection
+    connection
         .state
         .prompt_queue
         .as_ref()
-        .map_or(0, |service| service.abort_lane(&lane));
-    let agent_turns = connection
-        .state
-        .agent_messages
-        .as_ref()
-        .map_or(0, |service| service.supersede_lane(&lane));
-    prompt_turns + agent_turns
+        .map_or(0, |service| service.abort_lane(&lane))
 }
 
 fn derive_web_user_id(lane: &LaneBinding) -> i64 {
@@ -3042,6 +3002,7 @@ async fn handle_set_agent(
     }
 
     if let Some(registry) = connection.state.runtime_registry.as_ref() {
+        registry.ensure_probed().await;
         if let Err(message) = registry.is_agent_ready(&requested) {
             if !send_json(socket, json!({ "type": "error", "message": message })).await {
                 return false;
@@ -3078,6 +3039,163 @@ async fn handle_set_agent(
         build_agents(connection.state, &connection.active_agent_id),
     )
     .await
+}
+
+async fn handle_model_override(
+    socket: &mut LaneSocket<'_>,
+    connection: &mut ConnectionContext<'_>,
+    payload: Option<&Value>,
+    client_message_id: Option<&str>,
+) -> bool {
+    let requested_model = payload
+        .and_then(Value::as_object)
+        .and_then(|map| {
+            map.get("model")
+                .or_else(|| map.get("modelId"))
+                .or_else(|| map.get("model_id"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let requested_effort = payload
+        .and_then(Value::as_object)
+        .and_then(|map| {
+            map.get("model_reasoning_effort")
+                .or_else(|| map.get("modelReasoningEffort"))
+                .or_else(|| map.get("reasoning_effort"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    let build_failure = |message: String, requested: &str| {
+        let mut frame = Map::new();
+        frame.insert("type".to_string(), json!("result"));
+        frame.insert("ok".to_string(), json!(false));
+        frame.insert("kind".to_string(), json!("model_override"));
+        frame.insert("output".to_string(), json!(message));
+        frame.insert(
+            "errorInfo".to_string(),
+            json!({
+                "code": "conversation_model_unavailable",
+                "retryable": false,
+                "needsReset": false,
+                "requestedModel": requested,
+            }),
+        );
+        if let Some(id) = client_message_id {
+            frame.insert("client_message_id".to_string(), json!(id));
+            frame.insert("clientMessageId".to_string(), json!(id));
+        }
+        Value::Object(frame)
+    };
+
+    if requested_model.is_empty() || requested_model.eq_ignore_ascii_case("auto") {
+        return send_json(
+            socket,
+            build_failure("Model selection is required.".to_string(), &requested_model),
+        )
+        .await;
+    }
+
+    if let Some(registry) = connection.state.runtime_registry.as_ref() {
+        registry.ensure_probed().await;
+    }
+
+    let normalized_effort = match requested_effort.as_deref() {
+        Some(raw) => {
+            let lowered = raw.to_ascii_lowercase();
+            if REASONING_EFFORTS.contains(&lowered.as_str()) {
+                lowered
+            } else {
+                return send_json(
+                    socket,
+                    build_failure(
+                        format!("Unsupported reasoning effort '{raw}'."),
+                        &requested_model,
+                    ),
+                )
+                .await;
+            }
+        }
+        None => "high".to_string(),
+    };
+
+    let db = connection.state.auth.db().clone();
+    let registry = connection.state.runtime_registry.clone();
+    let agent_id = connection.active_agent_id.clone();
+    let model_for_lookup = requested_model.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        let conn = db.connect().map_err(|error| error.to_string())?;
+        initialize_model_services(&conn).map_err(|error| error.to_string())?;
+        let (resolved_id, label) = if let Some(registry) = registry.as_deref() {
+            registry
+                .resolve_catalog_model_for_agent(&conn, &agent_id, &model_for_lookup)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| {
+                    format!("Model '{model_for_lookup}' is not available for runtime '{agent_id}'.")
+                })?
+        } else {
+            let model = resolve_conversation_model(&conn, &model_for_lookup)
+                .map_err(|error| error.to_string())?;
+            let label = if !model.display_name.trim().is_empty() {
+                model.display_name.trim().to_string()
+            } else {
+                model.model_id.clone()
+            };
+            (model.id, label)
+        };
+        Ok::<(String, String), String>((resolved_id, label))
+    })
+    .await;
+
+    match resolved {
+        Ok(Ok((resolved_id, label))) => {
+            let mut frame = Map::new();
+            frame.insert("type".to_string(), json!("result"));
+            frame.insert("ok".to_string(), json!(true));
+            frame.insert("kind".to_string(), json!("model_override"));
+            frame.insert("model".to_string(), json!(resolved_id));
+            frame.insert("model_display_name".to_string(), json!(label));
+            frame.insert(
+                "model_reasoning_effort".to_string(),
+                json!(normalized_effort),
+            );
+            frame.insert(
+                "activeAgentId".to_string(),
+                json!(connection.active_agent_id),
+            );
+            frame.insert("effectiveModel".to_string(), json!(resolved_id));
+            frame.insert(
+                "effectiveModelReasoningEffort".to_string(),
+                json!(normalized_effort),
+            );
+            frame.insert(
+                "output".to_string(),
+                json!(format!(
+                    "Model switched to {label} ({normalized_effort})"
+                )),
+            );
+            if let Some(id) = client_message_id {
+                frame.insert("client_message_id".to_string(), json!(id));
+                frame.insert("clientMessageId".to_string(), json!(id));
+            }
+            send_json(socket, Value::Object(frame)).await
+        }
+        Ok(Err(message)) => send_json(socket, build_failure(message, &requested_model)).await,
+        Err(error) => {
+            send_json(
+                socket,
+                build_failure(
+                    format!("Model switch failed: {error}"),
+                    &requested_model,
+                ),
+            )
+            .await
+        }
+    }
 }
 
 async fn handle_command_message(
@@ -3687,74 +3805,17 @@ async fn handle_cancel_prompt(
 
 async fn handle_retry_agent_message(
     socket: &mut LaneSocket<'_>,
-    connection: &ConnectionContext<'_>,
-    payload: Option<&Value>,
+    _connection: &ConnectionContext<'_>,
+    _payload: Option<&Value>,
 ) -> bool {
-    let message_id = payload
-        .and_then(Value::as_object)
-        .and_then(|payload| {
-            payload
-                .get("messageId")
-                .or_else(|| payload.get("message_id"))
-        })
-        .map(node_string)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if message_id.is_empty() {
-        return send_json(
-            socket,
-            json!({ "type": "agent_message_retry_error", "message": "Missing agent message id" }),
-        )
-        .await;
-    }
-    if connection.lane.chat_session_id != ACOPILOT_CHAT_SESSION_ID {
-        return send_json(
-            socket,
-            json!({ "type": "agent_message_retry_error", "message": "Agent handoffs belong to the Acopilot lane" }),
-        )
-        .await;
-    }
-    let Some(service) = connection.state.agent_messages.as_ref() else {
-        return send_json(
-            socket,
-            json!({ "type": "agent_message_retry_error", "message": "Agent message service is unavailable" }),
-        )
-        .await;
-    };
-    let retried = service.retry_failed(
-        &message_id,
-        &connection.lane.auth_user_id,
-        &connection.lane.session_id,
-        connection.lane.generation,
-    );
-    match retried {
-        Ok(Some(message)) => {
-            send_json(
-                socket,
-                json!({
-                    "type": "agent_message_retry_ack",
-                    "messageId": message.message_id,
-                    "status": message.status.as_str(),
-                }),
-            )
-            .await
-        }
-        Ok(None) => {
-            send_json(
-                socket,
-                json!({ "type": "agent_message_retry_error", "message": "Agent handoff is not failed in this lane" }),
-            )
-            .await
-        }
-        Err(error) => {
-            send_json(
-                socket,
-                json!({ "type": "agent_message_retry_error", "message": error }),
-            )
-            .await
-        }
-    }
+    send_json(
+        socket,
+        json!({
+            "type": "agent_message_retry_error",
+            "message": "Cross-lane agent handoffs are retired; reviews now run inline as subagents."
+        }),
+    )
+    .await
 }
 
 async fn handle_prompt_reconcile(
@@ -3884,10 +3945,10 @@ async fn switch_chat_and_reply(
         &connection.lane.session_id,
     ));
     let _shared_guard = shared_gate.lock().await;
-    let publish_selection = !connection.lane.connector
-        && connection.lane.chat_session_id != ACOPILOT_CHAT_SESSION_ID
+    let publish_selection = connection.lane.chat_session_id != ACOPILOT_CHAT_SESSION_ID
         && target_chat_session_id != ACOPILOT_CHAT_SESSION_ID;
     let db = state.auth.db().clone();
+    let registry_for_db = state.runtime_registry.clone();
     let current_lane = connection.lane.clone();
     let target_chat_session_id = target_chat_session_id.to_string();
     let workspace_root = connection.current_cwd.clone();
@@ -3895,6 +3956,7 @@ async fn switch_chat_and_reply(
     let switched = tokio::task::spawn_blocking(move || {
         switch_lane_state(
             &db,
+            registry_for_db.as_deref(),
             &current_lane,
             &target_chat_session_id,
             publish_selection,
@@ -3948,8 +4010,12 @@ async fn switch_chat_and_reply(
         );
     }
     socket.rebind(&connection.lane.chat_session_id);
-    connection.active_agent_id =
-        resolve_lane_active_agent_async(state, &connection.lane.logical_history_key).await;
+    connection.active_agent_id = resolve_lane_active_agent_async(
+        state,
+        &connection.lane.namespace,
+        &connection.lane.logical_history_key,
+    )
+    .await;
     send_bootstrap_frames(
         socket,
         state,
@@ -3978,7 +4044,6 @@ async fn apply_session_switch(
         chat_session_id,
         logical_history_key,
         generation,
-        connection.lane.connector,
     );
     state
         .ws
@@ -3990,6 +4055,7 @@ async fn apply_session_switch(
     );
 
     let db = state.auth.db().clone();
+    let registry_for_db = state.runtime_registry.clone();
     let lane_for_db = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
@@ -3997,6 +4063,7 @@ async fn apply_session_switch(
         let mut connection = db.connect()?;
         load_bootstrap_for_lane(
             &mut connection,
+            registry_for_db.as_deref(),
             &lane_for_db,
             history_config,
             &workspace_root,
@@ -4024,8 +4091,12 @@ async fn apply_session_switch(
         }
     };
     socket.rebind(&connection.lane.chat_session_id);
-    connection.active_agent_id =
-        resolve_lane_active_agent_async(state, &connection.lane.logical_history_key).await;
+    connection.active_agent_id = resolve_lane_active_agent_async(
+        state,
+        &connection.lane.namespace,
+        &connection.lane.logical_history_key,
+    )
+    .await;
     send_bootstrap_frames(
         socket,
         state,
@@ -4038,6 +4109,7 @@ async fn apply_session_switch(
 
 fn switch_lane_state(
     db: &StateDb,
+    registry: Option<&crate::runtimes::RuntimeRegistry>,
     current_lane: &LaneBinding,
     target_chat_session_id: &str,
     publish_selection: bool,
@@ -4081,10 +4153,10 @@ fn switch_lane_state(
         target_chat_session_id,
         logical_history_key,
         generation,
-        current_lane.connector,
     );
     let bootstrap = load_bootstrap_for_lane(
         &mut connection,
+        registry,
         &next_lane,
         history_config,
         workspace_root,
@@ -4150,12 +4222,14 @@ async fn reset_shared_and_reply(
         .ws
         .shared_chat_session_ids(&connection.lane.auth_user_id, &connection.lane.session_id);
     let db = state.auth.db().clone();
+    let registry_for_db = state.runtime_registry.clone();
     let source_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
     let reset = tokio::task::spawn_blocking(move || {
         reset_shared_state(
             &db,
+            registry_for_db.as_deref(),
             &source_lane,
             &chat_session_ids,
             history_config,
@@ -4245,11 +4319,18 @@ async fn reset_lane_and_reply(
         .lane_reset_lock(&connection.lane.logical_history_key);
     let _reset_guard = reset_lock.lock().await;
     let db = state.auth.db().clone();
+    let registry_for_db = state.runtime_registry.clone();
     let current_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
     let reset = tokio::task::spawn_blocking(move || {
-        reset_lane_state(&db, &current_lane, history_config, &workspace_root)
+        reset_lane_state(
+            &db,
+            registry_for_db.as_deref(),
+            &current_lane,
+            history_config,
+            &workspace_root,
+        )
     })
     .await;
 
@@ -4331,6 +4412,7 @@ async fn apply_lane_reset(
     }
 
     let db = connection.state.auth.db().clone();
+    let registry_for_db = connection.state.runtime_registry.clone();
     let lane_for_db = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
@@ -4338,6 +4420,7 @@ async fn apply_lane_reset(
         let mut connection = db.connect()?;
         load_bootstrap_for_lane(
             &mut connection,
+            registry_for_db.as_deref(),
             &lane_for_db,
             history_config,
             &workspace_root,
@@ -4376,6 +4459,7 @@ async fn apply_lane_reset(
 
 fn reset_shared_state(
     db: &StateDb,
+    registry: Option<&crate::runtimes::RuntimeRegistry>,
     source_lane: &LaneBinding,
     chat_session_ids: &[String],
     history_config: HistoryConfig,
@@ -4414,6 +4498,7 @@ fn reset_shared_state(
     let next_lane = source_lane.with_generation(source_generation);
     let bootstrap = load_bootstrap_for_lane(
         &mut connection,
+        registry,
         &next_lane,
         history_config,
         workspace_root,
@@ -4424,6 +4509,7 @@ fn reset_shared_state(
 
 fn reset_lane_state(
     db: &StateDb,
+    registry: Option<&crate::runtimes::RuntimeRegistry>,
     lane: &LaneBinding,
     history_config: HistoryConfig,
     workspace_root: &Path,
@@ -4458,10 +4544,10 @@ fn reset_lane_state(
         lane.chat_session_id.clone(),
         lane.logical_history_key.clone(),
         next_generation,
-        lane.connector,
     );
     let bootstrap = load_bootstrap_for_lane(
         &mut connection,
+        registry,
         &next_lane,
         history_config,
         workspace_root,
@@ -4648,24 +4734,16 @@ fn parse_non_negative_int(value: &str) -> Option<i64> {
     value.parse::<i64>().ok()
 }
 
-fn effective_model(connection: &rusqlite::Connection) -> (Option<String>, Option<String>) {
-    let Ok(Some(profile)) = get_default_role_profile(connection, ROLE_ACOPILOT) else {
-        return (None, None);
-    };
-    if profile.is_enabled == 0 || profile.model_id.trim().is_empty() {
-        return (None, None);
+fn effective_model_for_lane(
+    connection: &rusqlite::Connection,
+    registry: Option<&crate::runtimes::RuntimeRegistry>,
+    _lane_namespace: &str,
+    logical_history_key: &str,
+) -> (Option<String>, Option<String>) {
+    if let Some(registry) = registry {
+        return registry.resolve_default_model_for_lane(connection, logical_history_key);
     }
-    match resolve_conversation_model(connection, profile.model_id.trim()) {
-        Ok(model) => (
-            Some(model.id),
-            Some(if profile.reasoning_effort.trim().is_empty() {
-                "high".to_string()
-            } else {
-                profile.reasoning_effort
-            }),
-        ),
-        Err(_) => (None, None),
-    }
+    (None, None)
 }
 
 fn workspace_state(workspace_root: &Path) -> Value {
@@ -5024,6 +5102,7 @@ fn normalize_env_integer(raw: Option<&str>, fallback: f64, minimum: f64) -> f64 
 
 #[cfg(test)]
 mod tests {
+    use ads_state::logical_history_key;
     use axum::http::HeaderValue;
     use tempfile::tempdir;
 
@@ -5033,33 +5112,6 @@ mod tests {
         let directory = tempdir().expect("temp dir");
         let db = StateDb::open(directory.path().join("state.db")).expect("state db");
         (db, directory)
-    }
-
-    fn register_hub_lane(
-        hub: &WebSocketHub,
-        auth_user_id: &str,
-        session_id: &str,
-        chat_session_id: &str,
-        generation: i64,
-    ) -> tokio::sync::mpsc::Receiver<(usize, ControlEvent)> {
-        let (sender, receiver) = tokio::sync::mpsc::channel(8);
-        let (overflow_notify, _) = tokio::sync::watch::channel(false);
-        let guard = hub.register_connection(ConnectionRegistration {
-            physical_id: uuid::Uuid::new_v4().to_string(),
-            auth_user_id: auth_user_id.to_string(),
-            session_id: session_id.to_string(),
-            chat_session_id: chat_session_id.to_string(),
-            logical_history_key: logical_history_key(auth_user_id, session_id, chat_session_id),
-            generation,
-            connector: false,
-            workspace_root: None,
-            workspace_cwd: PathBuf::from("/workspace"),
-            sender,
-            lane_index: 0,
-            overflow_notify,
-        });
-        std::mem::forget(guard);
-        receiver
     }
 
     fn protocol_headers(value: &str) -> HeaderMap {
@@ -5104,7 +5156,6 @@ mod tests {
                 workspace_root: None,
                 workspace_cwd: PathBuf::from(cwd),
                 generation: 1,
-                connector: false,
                 sender,
                 lane_index: 0,
                 overflow_notify,
@@ -5146,7 +5197,6 @@ mod tests {
             "acopilot".to_string(),
             logical_history_key("user-1", "session-1", "acopilot"),
             1,
-            false,
         );
         let user_hash = hex::encode(Sha256::digest(
             format!("{}:thread-storage-salt", derive_web_user_id(&lane)).as_bytes(),
@@ -5173,59 +5223,6 @@ mod tests {
     }
 
     #[test]
-    fn publishes_actions_messages_as_replayable_lane_frames() {
-        let (db, _directory) = test_state();
-        let hub = WebSocketHub::new(WebSocketConfig::default());
-        let mut receiver = register_hub_lane(&hub, "user-1", "project-1", "main", 1);
-        publish_actions_lane_message(
-            &db,
-            &hub,
-            &ActionsLaneMessage {
-                auth_user_id: "user-1",
-                project_id: "project-1",
-                chat_session_id: "main",
-                lane_generation: 1,
-                job_id: "job-1",
-                role: "status",
-                text: "Review started.",
-                kind: "action_step:job-1:started",
-            },
-        )
-        .expect("publish message");
-
-        let (_, ControlEvent::Frame(frame)) = receiver.try_recv().expect("frame") else {
-            panic!("expected a frame");
-        };
-        assert_eq!(frame["type"], "message");
-        assert_eq!(frame["jobId"], "job-1");
-        assert_eq!(frame["role"], "status");
-        assert!(frame["seq"].as_i64().unwrap_or_default() > 0);
-
-        let connection = db.connect().expect("connection");
-        let history = HistoryStore::new(
-            ACTIONS_NAMESPACE,
-            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
-            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
-        )
-        .get(&connection, "user-1::project-1::main")
-        .expect("history");
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].text, "Review started.");
-        let replay = SyncEventStore::default()
-            .read_after(
-                &connection,
-                ACTIONS_NAMESPACE,
-                "user-1::project-1::main",
-                None,
-                None,
-            )
-            .expect("replay")
-            .events;
-        assert_eq!(replay.len(), 1);
-        assert_eq!(replay[0].event_type, "message");
-    }
-
-    #[test]
     fn truncated_replay_falls_back_to_a_history_snapshot() {
         let (db, _directory) = test_state();
         let mut connection = db.connect().expect("connection");
@@ -5235,7 +5232,6 @@ mod tests {
             "main",
             "user-1::project-1::main",
             1,
-            false,
         );
         HistoryStore::new(
             &lane.namespace,
@@ -5278,6 +5274,7 @@ mod tests {
 
         let bootstrap = load_bootstrap_for_lane(
             &mut connection,
+            None,
             &lane,
             HistoryConfig {
                 max_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
@@ -5293,25 +5290,23 @@ mod tests {
     }
 
     #[test]
-    fn broadcasts_task_terminal_to_matching_workspaces_and_connectors() {
+    fn broadcasts_task_terminal_to_matching_and_unscoped_workspaces() {
         let hub = WebSocketHub::new(WebSocketConfig::default());
         let (matching_tx, mut matching_rx) = tokio::sync::mpsc::channel(8);
         let (other_tx, mut other_rx) = tokio::sync::mpsc::channel(8);
-        let (connector_tx, mut connector_rx) = tokio::sync::mpsc::channel(8);
-        for (lane_index, (physical_id, workspace_root, connector, sender)) in [
+        let (unscoped_tx, mut unscoped_rx) = tokio::sync::mpsc::channel(8);
+        for (lane_index, (physical_id, workspace_root, sender)) in [
             (
                 "physical-matching",
                 Some("/work/a".to_string()),
-                false,
                 matching_tx,
             ),
             (
                 "physical-other",
                 Some("/work/b".to_string()),
-                false,
                 other_tx,
             ),
-            ("physical-connector", None, true, connector_tx),
+            ("physical-unscoped", None, unscoped_tx),
         ]
         .into_iter()
         .enumerate()
@@ -5326,7 +5321,6 @@ mod tests {
                 workspace_root,
                 workspace_cwd: PathBuf::from("/workspace"),
                 generation: 1,
-                connector,
                 sender,
                 lane_index,
                 overflow_notify,
@@ -5340,7 +5334,7 @@ mod tests {
             (_, ControlEvent::Frame(frame)) if frame["type"] == "task_terminal" && frame["event"] == event
         ));
         assert!(matches!(
-            connector_rx.try_recv().expect("connector frame"),
+            unscoped_rx.try_recv().expect("unscoped frame"),
             (_, ControlEvent::Frame(frame)) if frame["event"]["taskId"] == "task-1"
         ));
         assert!(other_rx.try_recv().is_err());
@@ -5363,7 +5357,6 @@ mod tests {
             workspace_root: None,
             workspace_cwd: PathBuf::from("/workspace"),
             generation: 1,
-            connector: false,
             lane_index: 0,
             sender,
             overflow_notify,
@@ -5779,7 +5772,6 @@ mod tests {
             workspace_root: None,
             workspace_cwd: PathBuf::from("/workspace"),
             generation: 1,
-            connector: false,
             sender: sender.clone(),
             lane_index: 0,
             overflow_notify: overflow_notify.clone(),
@@ -5869,7 +5861,6 @@ mod tests {
                 "main",
                 "user-1::session-1::main",
                 generation,
-                false,
             )
         };
         assert_eq!(derive_web_user_id(&lane(1)), 318_554_378_648_853);
@@ -5990,11 +5981,11 @@ mod tests {
         );
     }
 
-    fn make_registration(auth_user_id: &str, connector: bool) -> ConnectionRegistration {
+    fn make_registration(auth_user_id: &str) -> ConnectionRegistration {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let (overflow_notify, _) = tokio::sync::watch::channel(false);
         ConnectionRegistration {
-            physical_id: format!("phys-{auth_user_id}-{connector}"),
+            physical_id: format!("phys-{auth_user_id}"),
             auth_user_id: auth_user_id.to_string(),
             session_id: "sess-1".to_string(),
             chat_session_id: "acopilot".to_string(),
@@ -6002,7 +5993,6 @@ mod tests {
             workspace_root: Some("/tmp/ads".to_string()),
             workspace_cwd: PathBuf::from("/tmp/ads"),
             generation: 1,
-            connector,
             sender: tx,
             lane_index: 0,
             overflow_notify,
@@ -6010,19 +6000,18 @@ mod tests {
     }
 
     #[test]
-    fn tracks_open_non_connector_web_clients_per_user() {
+    fn tracks_open_web_clients_per_user() {
         let hub = WebSocketHub::new(WebSocketConfig::default());
         assert!(!hub.has_open_web_client("user-1"));
         assert!(!hub.has_open_web_client("   "));
 
-        // Connector sockets and other users' browser sockets do not count as user-1's web client.
-        let _connector = hub.register_connection(make_registration("user-1", true));
-        let _other_user = hub.register_connection(make_registration("user-2", false));
+        // Other users' browser sockets do not count as user-1's web client.
+        let _other_user = hub.register_connection(make_registration("user-2"));
         assert!(!hub.has_open_web_client("user-1"));
         assert!(hub.has_open_web_client("user-2"));
 
         {
-            let _web_client = hub.register_connection(make_registration("user-1", false));
+            let _web_client = hub.register_connection(make_registration("user-1"));
             assert!(hub.has_open_web_client("user-1"));
         }
         // Guard drop simulates disconnect.
@@ -6089,6 +6078,7 @@ mod tests {
                 sliding_sessions: false,
                 login_max_attempts: 5,
                 login_base_lockout: std::time::Duration::from_secs(1),
+                ..AuthConfig::default()
             },
         ));
         let transport = Arc::new(RecordingTransport {
@@ -6111,8 +6101,10 @@ mod tests {
             .expect("save sub");
 
         let ws = Arc::new(WebSocketHub::new(WebSocketConfig::default()));
+        let login_semaphore = Arc::new(tokio::sync::Semaphore::new(auth.login_max_concurrency()));
         let state = AppState {
             auth,
+            login_semaphore,
             cookie_secure: crate::CookieSecureMode::Never,
             allowed_dirs: Arc::new(vec![dir.path().to_path_buf()]),
             allowed_origins: Arc::new(HashSet::new()),
@@ -6122,10 +6114,8 @@ mod tests {
             workspace_state_dir: Arc::new(dir.path().to_path_buf()),
             ws: Arc::clone(&ws),
             prompt_queue: None,
-            agent_messages: None,
             schedule_compiler: None,
             scheduler: None,
-            review_queue: None,
             pull_request_manager: Arc::new(crate::routes::pull_requests::PullRequestManager::new(
                 Arc::new(crate::routes::pull_requests::DefaultGhRunner),
             )),
@@ -6165,7 +6155,6 @@ mod tests {
         };
 
         // 1. No open web client -> "result" and "error" each dispatch one push notification.
-        let _connector_only = ws.register_connection(make_registration("user-1", true));
         emit_prompt_event(
             &state,
             &make_entry(None),
@@ -6190,8 +6179,8 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(transport.sent.lock().expect("sent").len(), 2);
 
-        // 2. Open non-connector web client suppresses push dispatch.
-        let _browser = ws.register_connection(make_registration("user-1", false));
+        // 2. Open web client suppresses push dispatch.
+        let _browser = ws.register_connection(make_registration("user-1"));
         emit_prompt_event(
             &state,
             &make_entry(None),
@@ -6222,7 +6211,6 @@ mod tests {
             workspace_root: Some("/tmp/ads".to_string()),
             workspace_cwd: PathBuf::from("/tmp/ads"),
             generation: 1,
-            connector: false,
             sender: tx,
             lane_index: 0,
             overflow_notify,
@@ -6243,6 +6231,7 @@ mod tests {
             payload: Map::new(),
             history_display_text: None,
             created_at: 1_000,
+            started_at: None,
         };
 
         emit_lane_turn_event_with(

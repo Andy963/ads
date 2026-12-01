@@ -17,7 +17,8 @@ const REVIEW_HANDOFF_CUTOVER_KEY: &str = "review_handoff_cutover_at";
 const RETIRED_UNCONDITIONAL_IMPLEMENTATION_GATE_INSTRUCTION: &str = "- Before changing files or branches for an Issue, call begin_implementation with its issue_id. After opening the PR, call review_action to enqueue a pinned review in the Actions lane; the Actions lane runs only the read-only Reviewer, records PASS or REJECT in its queue and conversation, and returns the structured result to Acopilot.";
 const RETIRED_CONDITIONAL_IMPLEMENTATION_GATE_INSTRUCTION: &str = "- Before changing files or branches for an Issue, validate that it owns the workspace task slot. When the dynamic begin_implementation tool is available, call it with the Issue id. If the current execution environment does not expose that tool, perform equivalent read-only checks of the branch, working tree, and open pull requests. The tool's absence alone is not a blocker. After opening the PR, call review_action to enqueue a pinned review in the Actions lane; the Actions lane runs only the read-only Reviewer, records PASS or REJECT in its queue and conversation, and returns the structured result to Acopilot.";
 const RETIRED_REVIEW_ACTION_WAKE_INSTRUCTION: &str = "- After opening the PR, call review_action to enqueue the read-only Actions Reviewer. The call returns immediately with a job id; it does not wait for or return the verdict.\n- The verdict is published as a structured comment on the backing GitHub Issue (marker `<!-- ads:review-verdict -->`), and the Acopilot lane is woken when it is ready. Read the newest comment for the current PR head.\n- PASS: ask the user for delivery authorization. REJECT: fix the findings, push, then call review_action again. INCOMPLETE or ERROR: restore the stated precondition, then call review_action again.\n- Only the newest comment whose head and base match the current PR applies; a verdict for an older head does not.";
-const REVIEW_ACTION_INSTRUCTION: &str = "- After opening the PR, call review_action to enqueue the read-only Actions Reviewer. The call returns immediately with a job id; it does not wait for or return the verdict.\n- The verdict is published as a structured comment on the backing GitHub Issue (marker `<!-- ads:review-verdict -->`). The server creates a visible Reviewer-to-Acopilot agent message; it is not user input and does not enter prompt_queue. Read the newest matching comment and respond to the handoff shown in this lane.\n- PASS: ask the user for delivery authorization. REJECT: classify the defect family, record root cause, governing invariant, audited affected scope, changed behavior, regression cases, verification evidence, and residual risks. Complete the repair, push the new head, and call review_action with the required declaration tied to the rejected job, Issue, PR, base, rejected head, and new head. INCOMPLETE or ERROR: restore the reported precondition, then call review_action again without a rework declaration.\n- Only the newest comment whose head and base match the current PR applies; a verdict for an older head does not.";
+const RETIRED_REVIEW_ACTION_HANDOFF_INSTRUCTION: &str = "- After opening the PR, call review_action to enqueue the read-only Actions Reviewer. The call returns immediately with a job id; it does not wait for or return the verdict.\n- The verdict is published as a structured comment on the backing GitHub Issue (marker `<!-- ads:review-verdict -->`). The server creates a visible Reviewer-to-Acopilot agent message; it is not user input and does not enter prompt_queue. Read the newest matching comment and respond to the handoff shown in this lane.\n- PASS: ask the user for delivery authorization. REJECT: classify the defect family, record root cause, governing invariant, audited affected scope, changed behavior, regression cases, verification evidence, and residual risks. Complete the repair, push the new head, and call review_action with the required declaration tied to the rejected job, Issue, PR, base, rejected head, and new head. INCOMPLETE or ERROR: restore the reported precondition, then call review_action again without a rework declaration.\n- Only the newest comment whose head and base match the current PR applies; a verdict for an older head does not.";
+const REVIEW_ACTION_INSTRUCTION: &str = "- After opening the PR, call review_action to run the isolated, read-only Reviewer subagent inline inside this turn. The subagent pins the exact PR base/head commits, runs read-only inspection and verification checks with the Reviewer role profile, publishes the structured verdict comment (`<!-- ads:review-verdict -->`) on the backing GitHub Issue, and returns the PASS / REJECT / INCOMPLETE verdict directly.\n- PASS: summarize the result and ask the user for delivery authorization. REJECT: fix the reported defects, run checks, push the updated branch, and call review_action again. INCOMPLETE or ERROR: restore the reported precondition, then call review_action again.\n- Only a PASS verdict matching the current PR head and base applies; a verdict for an older head does not.";
 const COMMON_PROMPT: &str = concat!(
     "You are operating inside ADS, an AI agent workspace and orchestration system.\n\n",
     "General operating rules:\n",
@@ -235,6 +236,9 @@ pub(crate) fn migrate_state(connection: &Connection, from: i64, to: i64) -> Stat
     }
     if from < 52 {
         migrate_state_52(&transaction)?;
+    }
+    if from < 53 {
+        migrate_state_53(&transaction)?;
     }
     transaction.execute(
         "UPDATE schema_version SET version = ?1, updated_at = datetime('now') WHERE id = 1",
@@ -2287,6 +2291,20 @@ fn migrate_state_51(connection: &Connection) -> StateResult<()> {
 
 fn migrate_state_52(connection: &Connection) -> StateResult<()> {
     crate::ensure_project_notes_table(connection)
+}
+
+fn migrate_state_53(connection: &Connection) -> StateResult<()> {
+    rewrite_acopilot_prompts(connection, |prompt| {
+        prompt
+            .replace(
+                RETIRED_REVIEW_ACTION_HANDOFF_INSTRUCTION,
+                REVIEW_ACTION_INSTRUCTION,
+            )
+            .replace(
+                RETIRED_REVIEW_ACTION_WAKE_INSTRUCTION,
+                REVIEW_ACTION_INSTRUCTION,
+            )
+    })
 }
 fn migrate_legacy_review_wakes(connection: &Connection) -> StateResult<Vec<String>> {
     let mut migrated_client_message_ids = Vec::new();

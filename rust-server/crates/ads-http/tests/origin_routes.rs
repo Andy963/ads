@@ -37,6 +37,7 @@ fn test_app(allowed_origins: &[&str]) -> TestApp {
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let origins = allowed_origins
@@ -155,6 +156,7 @@ async fn reverse_proxy_headers_drive_origin_cookie_secure_and_cache_transparency
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = directory.path().join("workspace");

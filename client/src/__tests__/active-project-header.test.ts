@@ -118,9 +118,9 @@ async function emitWorkspaceBranch(
   wrapper: ReturnType<typeof shallowMount>,
   branch: string,
 ): Promise<void> {
-  const actionsSocket = sockets.find((socket) => socket.sessionId === "p1" && socket.lane === "actions");
-  expect(actionsSocket).toBeDefined();
-  actionsSocket!.onMessage?.({ type: "workspace", data: { path: "/w/ads", branch } });
+  const acopilotSocket = sockets.find((socket) => socket.sessionId === "p1" && socket.lane === "acopilot");
+  expect(acopilotSocket).toBeDefined();
+  acopilotSocket!.onMessage?.({ type: "workspace", data: { path: "/w/ads", branch } });
   await settleUi(wrapper);
 }
 

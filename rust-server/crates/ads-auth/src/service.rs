@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ads_contract::auth::LoginRequest;
@@ -6,9 +6,9 @@ use ads_contract::time::now_unix_seconds;
 use ads_contract::{DEFAULT_SESSION_TTL_SECONDS, MIN_SESSION_TTL_SECONDS};
 use ads_state::{
     NewWebSession, ResetAdminRecord, StateDb, StateError, WebUser, count_users, create_session,
-    find_primary_active_user, find_user_by_id, find_user_credential_by_username,
-    insert_user_if_empty, lookup_session_by_token_hash, record_login, reset_admin_user,
-    revoke_session_by_token_hash, touch_session,
+    find_user_by_id, find_user_credential_by_username, insert_user_if_empty,
+    lookup_session_by_token_hash, record_login, reset_admin_user, revoke_session_by_token_hash,
+    touch_session,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -18,10 +18,29 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::password::verify_password_scrypt;
+use crate::password::{DUMMY_SCRYPT_HASH, verify_password_scrypt};
 use crate::rate_limit::{
     DEFAULT_BASE_LOCKOUT, DEFAULT_MAX_ATTEMPTS, LoginRateLimiter, build_login_rate_limit_keys,
 };
+
+/// Conservative default maximum simultaneous login scrypt verifications.
+/// Each verification allocates ~16 MiB (`N=16384, r=8, p=1`), so 4 caps active
+/// scrypt memory at ~64 MiB while preventing Tokio blocking-pool exhaustion.
+pub const DEFAULT_LOGIN_MAX_CONCURRENCY: usize = 4;
+pub const LOGIN_MAX_CONCURRENCY_ENV: &str = "ADS_WEB_LOGIN_MAX_CONCURRENCY";
+pub const SESSION_PEPPER_ENV: &str = "ADS_WEB_SESSION_PEPPER";
+
+pub type PasswordVerifier = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AuthConfigError {
+    #[error(
+        "ADS_WEB_SESSION_PEPPER must be set to a non-empty secret to start the ADS Web server. \
+         Configure ADS_WEB_SESSION_PEPPER in your environment or .env file \
+         (note: enabling or changing the pepper invalidates existing Web sessions and requires users to log in again)."
+    )]
+    MissingSessionPepper,
+}
 
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
@@ -30,15 +49,33 @@ pub struct AuthConfig {
     pub sliding_sessions: bool,
     pub login_max_attempts: u32,
     pub login_base_lockout: Duration,
+    pub login_max_concurrency: usize,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            session_ttl_seconds: DEFAULT_SESSION_TTL_SECONDS,
+            session_pepper: String::new(),
+            sliding_sessions: false,
+            login_max_attempts: DEFAULT_MAX_ATTEMPTS,
+            login_base_lockout: DEFAULT_BASE_LOCKOUT,
+            login_max_concurrency: DEFAULT_LOGIN_MAX_CONCURRENCY,
+        }
+    }
 }
 
 impl AuthConfig {
+    /// Reads auth settings from environment variables without enforcing the
+    /// Web-server-only `ADS_WEB_SESSION_PEPPER` requirement. Appropriate for
+    /// offline admin CLI commands (`init-admin`, `reset-admin`) that do not
+    /// issue Web sessions.
     pub fn from_env() -> Self {
         Self {
             session_ttl_seconds: parse_env_i64("ADS_WEB_SESSION_TTL_SECONDS")
                 .unwrap_or(DEFAULT_SESSION_TTL_SECONDS)
                 .max(MIN_SESSION_TTL_SECONDS),
-            session_pepper: std::env::var("ADS_WEB_SESSION_PEPPER")
+            session_pepper: std::env::var(SESSION_PEPPER_ENV)
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
@@ -51,7 +88,32 @@ impl AuthConfig {
                     .unwrap_or(DEFAULT_BASE_LOCKOUT.as_millis() as u64)
                     .max(1_000),
             ),
+            login_max_concurrency: parse_login_max_concurrency(
+                std::env::var(LOGIN_MAX_CONCURRENCY_ENV).ok().as_deref(),
+            ),
         }
+    }
+
+    /// Reads auth settings from the environment and validates all requirements
+    /// for starting the HTTP/WebSocket server (including a non-empty
+    /// `ADS_WEB_SESSION_PEPPER`).
+    pub fn from_env_for_server() -> Result<Self, AuthConfigError> {
+        let config = Self::from_env();
+        config.validate_for_server()?;
+        Ok(config)
+    }
+
+    /// Validates that this configuration is safe for starting the Web server.
+    pub fn validate_for_server(&self) -> Result<(), AuthConfigError> {
+        if self.session_pepper.trim().is_empty() {
+            return Err(AuthConfigError::MissingSessionPepper);
+        }
+        Ok(())
+    }
+
+    pub fn with_login_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.login_max_concurrency = max_concurrency.max(1);
+        self
     }
 }
 
@@ -109,20 +171,142 @@ pub enum AuthError {
     State(#[from] StateError),
 }
 
+struct VerificationSemaphore {
+    state: Mutex<usize>,
+    available: Condvar,
+}
+
+impl VerificationSemaphore {
+    fn new(permits: usize) -> Self {
+        Self {
+            state: Mutex::new(permits.max(1)),
+            available: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> VerificationPermit<'_> {
+        let mut available = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *available == 0 {
+            available = self
+                .available
+                .wait(available)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *available -= 1;
+        VerificationPermit { semaphore: self }
+    }
+}
+
+struct VerificationPermit<'a> {
+    semaphore: &'a VerificationSemaphore,
+}
+
+impl Drop for VerificationPermit<'_> {
+    fn drop(&mut self) {
+        let mut available = self
+            .semaphore
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *available += 1;
+        self.semaphore.available.notify_one();
+    }
+}
+
+struct RateLimitReservationGuard<'a> {
+    limiter: &'a Mutex<LoginRateLimiter>,
+    keys: Vec<String>,
+    settled: bool,
+}
+
+impl<'a> RateLimitReservationGuard<'a> {
+    fn new(limiter: &'a Mutex<LoginRateLimiter>, keys: Vec<String>) -> Self {
+        Self {
+            limiter,
+            keys,
+            settled: false,
+        }
+    }
+
+    fn complete_failure(mut self) {
+        self.settled = true;
+        self.limiter
+            .lock()
+            .expect("login limiter lock")
+            .complete_failure(&self.keys);
+    }
+
+    fn complete_success(mut self) {
+        self.settled = true;
+        self.limiter
+            .lock()
+            .expect("login limiter lock")
+            .complete_success(&self.keys);
+    }
+}
+
+impl Drop for RateLimitReservationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.limiter
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .release_reservation(&self.keys);
+        }
+    }
+}
+
 pub struct AuthService {
     db: StateDb,
     config: AuthConfig,
     limiter: Mutex<LoginRateLimiter>,
+    verification_semaphore: VerificationSemaphore,
+    password_verifier: PasswordVerifier,
 }
 
 impl AuthService {
-    pub fn new(db: StateDb, config: AuthConfig) -> Self {
+    pub fn new(db: StateDb, mut config: AuthConfig) -> Self {
+        config.login_max_concurrency = config.login_max_concurrency.max(1);
         let limiter = LoginRateLimiter::new(config.login_max_attempts, config.login_base_lockout);
+        let verification_semaphore = VerificationSemaphore::new(config.login_max_concurrency);
         Self {
             db,
             config,
             limiter: Mutex::new(limiter),
+            verification_semaphore,
+            password_verifier: Arc::new(verify_password_scrypt),
         }
+    }
+
+    pub fn with_password_verifier(mut self, verifier: PasswordVerifier) -> Self {
+        self.password_verifier = verifier;
+        self
+    }
+
+    pub fn login_max_concurrency(&self) -> usize {
+        self.config.login_max_concurrency
+    }
+
+    pub fn check_login_locked(
+        &self,
+        request: &LoginRequest,
+        metadata: &RequestMetadata,
+    ) -> Option<Duration> {
+        let keys = build_login_rate_limit_keys(request.username.trim(), metadata.ip.as_deref());
+        let state = self
+            .limiter
+            .lock()
+            .expect("login limiter lock")
+            .check(&keys);
+        state.locked.then_some(state.retry_after)
+    }
+
+    fn verify_password_bounded(&self, password: &str, stored_hash: &str) -> bool {
+        let _permit = self.verification_semaphore.acquire();
+        (self.password_verifier)(password, stored_hash)
     }
 
     pub fn db(&self) -> &StateDb {
@@ -237,29 +421,26 @@ impl AuthService {
             .limiter
             .lock()
             .expect("login limiter lock")
-            .check(&keys);
+            .try_reserve(&keys);
         if lock_state.locked {
             return Ok(LoginOutcome::Locked {
                 retry_after: lock_state.retry_after,
             });
         }
+        let reservation = RateLimitReservationGuard::new(&self.limiter, keys);
 
         let credential = find_user_credential_by_username(&self.db, username)?;
-        let valid = credential.as_ref().is_some_and(|credential| {
-            credential.user.disabled_at.is_none()
-                && verify_password_scrypt(&request.password, &credential.password_hash)
-        });
+        let (target_hash, account_active) = match credential.as_ref() {
+            Some(cred) if cred.user.disabled_at.is_none() => (cred.password_hash.as_str(), true),
+            _ => (DUMMY_SCRYPT_HASH, false),
+        };
+        let password_matches = self.verify_password_bounded(&request.password, target_hash);
+        let valid = account_active && password_matches;
         if !valid {
-            self.limiter
-                .lock()
-                .expect("login limiter lock")
-                .record_failure(&keys);
+            reservation.complete_failure();
             return Ok(LoginOutcome::Unauthorized);
         }
-        self.limiter
-            .lock()
-            .expect("login limiter lock")
-            .record_success(&keys);
+        reservation.complete_success();
 
         let credential = credential.expect("validated credential is present");
         let token = generate_session_token();
@@ -285,59 +466,6 @@ impl AuthService {
             expires_at,
             user: credential.user,
         })
-    }
-
-    pub fn authenticate_connector(
-        &self,
-        authorization: Option<&str>,
-    ) -> Result<Option<AuthenticatedSession>, AuthError> {
-        let connector_token = std::env::var("ADS_CONNECTOR_TOKEN")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if connector_token.is_empty() {
-            return Ok(None);
-        }
-        let Some(bearer_token) = parse_bearer_token(authorization) else {
-            return Ok(None);
-        };
-        if bearer_token != connector_token {
-            return Ok(None);
-        }
-
-        let configured_user_id = std::env::var("ADS_CONNECTOR_USER_ID")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let (user_id, username) =
-            if !configured_user_id.is_empty() && configured_user_id != "connector" {
-                (configured_user_id.clone(), configured_user_id)
-            } else {
-                match find_primary_active_user(&self.db) {
-                    Ok(Some(user)) => (user.id, user.username),
-                    _ => {
-                        let fallback = if configured_user_id.is_empty() {
-                            "connector".to_string()
-                        } else {
-                            configured_user_id
-                        };
-                        (fallback.clone(), fallback)
-                    }
-                }
-            };
-
-        Ok(Some(AuthenticatedSession {
-            user: WebUser {
-                id: user_id,
-                username,
-                created_at: 0,
-                updated_at: 0,
-                last_login_at: None,
-                disabled_at: None,
-            },
-            token_hash: hash_session_token(&bearer_token, &self.config.session_pepper),
-            refresh_expires_at: None,
-        }))
     }
 
     pub fn authenticate(
@@ -415,16 +543,6 @@ impl AuthService {
     }
 }
 
-fn parse_bearer_token(authorization: Option<&str>) -> Option<String> {
-    let raw = authorization?.trim();
-    let (scheme, token) = raw.split_once(char::is_whitespace)?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let token = token.trim();
-    (!token.is_empty()).then(|| token.to_string())
-}
-
 pub fn hash_session_token(token: &str, pepper: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
@@ -453,6 +571,12 @@ fn parse_env_u32(name: &str) -> Option<u32> {
     std::env::var(name).ok()?.trim().parse().ok()
 }
 
+fn parse_login_max_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_LOGIN_MAX_CONCURRENCY)
+        .max(1)
+}
+
 fn parse_env_bool(name: &str, default: bool) -> bool {
     let Ok(raw) = std::env::var(name) else {
         return default;
@@ -466,20 +590,19 @@ fn parse_env_bool(name: &str, default: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_bearer_token;
+    use super::{DEFAULT_LOGIN_MAX_CONCURRENCY, parse_login_max_concurrency};
 
     #[test]
-    fn parses_bearer_tokens_like_node() {
+    fn parses_login_max_concurrency_with_conservative_default_and_lower_bound() {
         assert_eq!(
-            parse_bearer_token(Some("Bearer connector-secret")).as_deref(),
-            Some("connector-secret")
+            parse_login_max_concurrency(None),
+            DEFAULT_LOGIN_MAX_CONCURRENCY
         );
         assert_eq!(
-            parse_bearer_token(Some("bearer\ttoken")).as_deref(),
-            Some("token")
+            parse_login_max_concurrency(Some("invalid")),
+            DEFAULT_LOGIN_MAX_CONCURRENCY
         );
-        assert_eq!(parse_bearer_token(Some("Basic abc")), None);
-        assert_eq!(parse_bearer_token(Some("Bearer   ")), None);
-        assert_eq!(parse_bearer_token(None), None);
+        assert_eq!(parse_login_max_concurrency(Some("0")), 1);
+        assert_eq!(parse_login_max_concurrency(Some("8")), 8);
     }
 }

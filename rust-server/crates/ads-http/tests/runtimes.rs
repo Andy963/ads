@@ -9,9 +9,9 @@ use ads_acp::{
 };
 use ads_auth::{AuthConfig, AuthService, hash_password_scrypt};
 use ads_http::{
-    AGY_DEFAULT_AGENT_ID, CODEX_AGENT_ID, CookieSecureMode, NATIVE_AGENT_ID, RouterConfig,
-    RoutingPromptRunner, RuntimeRegistry, RuntimeRegistryConfig, WebSocketConfig, WebSocketHub,
-    build_router,
+    AGY_DEFAULT_AGENT_ID, AGY_USAGE_QUOTA_NAMESPACE, CODEX_AGENT_ID, CookieSecureMode,
+    NATIVE_AGENT_ID, RouterConfig, RoutingPromptRunner, RuntimeRegistry, RuntimeRegistryConfig,
+    WebSocketConfig, WebSocketHub, build_router,
 };
 use ads_runtime::scheduler::{ScheduleExecuteFuture, ScheduleExecutor, SchedulerExecutionInput};
 use ads_runtime::{
@@ -146,6 +146,9 @@ def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
+current_model = "gemini-2.5-pro"
+current_thought = "medium"
+
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -172,6 +175,8 @@ for raw in sys.stdin:
                 "error": {{"code": -32000, "message": "Authentication required"}}
             }})
             continue
+        current_model = "gemini-2.5-pro"
+        current_thought = "medium"
         send({{
             "jsonrpc": "2.0",
             "id": req_id,
@@ -191,7 +196,7 @@ for raw in sys.stdin:
                         "name": "Model",
                         "category": "model",
                         "type": "select",
-                        "currentValue": "gemini-2.5-pro",
+                        "currentValue": current_model,
                         "options": [
                             {{"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}},
                             {{"value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"}}
@@ -202,7 +207,7 @@ for raw in sys.stdin:
                         "name": "Thinking",
                         "category": "thought_level",
                         "type": "select",
-                        "currentValue": "medium",
+                        "currentValue": current_thought,
                         "options": [
                             {{"value": "low", "name": "Low"}},
                             {{"value": "medium", "name": "Medium"}},
@@ -213,6 +218,20 @@ for raw in sys.stdin:
             }}
         }})
     elif method == "session/set_config_option":
+        params = msg.get("params") or {{}}
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model":
+            if val not in ("gemini-2.5-pro", "gemini-2.5-flash"):
+                send({{
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {{"code": -32602, "message": f"Invalid params: unknown model {{val}}"}}
+                }})
+                continue
+            current_model = val
+        elif cid == "thought_level":
+            current_thought = str(val)
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": []}}}})
     elif method == "session/set_mode":
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
@@ -221,6 +240,21 @@ for raw in sys.stdin:
         session_id = params.get("sessionId", "agy-sess-1")
         blocks = params.get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        home = os.environ.get("GEMINI_HOME", "").strip()
+        profile_tag = (
+            os.path.basename(home.rstrip(os.sep))
+            if home and home.startswith(ISOLATED_ROOT)
+            else "host-default"
+        )
+        reply = (
+            json.dumps({{
+                "status": "PASS",
+                "summary": f"Mock Agy reviewer pass (profile={{profile_tag}}, model={{current_model}}, thought={{current_thought}})",
+                "defects": []
+            }})
+            if "Review runtime protocol:" in text
+            else f"{{text}} [via-mock-agy]"
+        )
         send({{
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -228,7 +262,7 @@ for raw in sys.stdin:
                 "sessionId": session_id,
                 "update": {{
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {{"type": "text", "text": f"{{text}} [via-mock-agy]"}}
+                    "content": {{"type": "text", "text": reply}}
                 }}
             }}
         }})
@@ -280,6 +314,7 @@ fn build_runtime_fixture() -> TestRuntimeFixture {
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = dir.path().join("workspace");
@@ -1048,16 +1083,14 @@ async fn handoff_turns_abort_scheduler_model_collision_and_multiplexed_broadcast
     );
     assert_eq!(aligned.model.as_deref(), Some("gemini-2.5-pro"));
 
-    // 2. LaneTurnKind::AgentHandoff with legacy `"agentId": "codex"` routes to the lane's
-    // active ready runtime (`native`) even when `codex` is unavailable.
+    // 2. Turn without explicit `agentId` routes to the lane's default ready runtime (`native`).
     let routing = RoutingPromptRunner::new(Arc::clone(&fixture.registry));
-    let mut handoff_payload = serde_json::Map::new();
-    handoff_payload.insert("agentId".to_string(), json!(CODEX_AGENT_ID));
-    handoff_payload.insert("text".to_string(), json!("review handoff wake"));
-    let handoff_turn = LaneTurn {
-        kind: LaneTurnKind::AgentHandoff,
-        key: LaneTurnKey::AgentHandoff("42".to_string()),
-        client_message_id: "handoff-42".to_string(),
+    let mut default_payload = serde_json::Map::new();
+    default_payload.insert("text".to_string(), json!("default route prompt"));
+    let routed_turn = LaneTurn {
+        kind: LaneTurnKind::UserPrompt,
+        key: LaneTurnKey::PromptQueue(42),
+        client_message_id: "prompt-42".to_string(),
         auth_user_id: "user-1".to_string(),
         user_id: 1,
         session_id: "proj-1".to_string(),
@@ -1067,32 +1100,33 @@ async fn handoff_turns_abort_scheduler_model_collision_and_multiplexed_broadcast
         lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
         lane_generation: 1,
         workspace_root: "/tmp/ws".to_string(),
-        payload: handoff_payload,
+        payload: default_payload,
         history_display_text: None,
         created_at: 1_000,
+        started_at: None,
     };
     let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
     let emitted_clone = Arc::clone(&emitted);
     let outcome = routing
         .run_lane_turn(
-            handoff_turn.clone(),
+            routed_turn.clone(),
             PromptRunContext::new(Arc::new(move |val| {
                 emitted_clone.lock().expect("emitted").push(val);
             })),
         )
         .await
-        .expect("handoff run");
+        .expect("routed run");
     assert!(outcome.ok);
     assert_eq!(
         fixture.native_runner.calls(),
-        vec!["review handoff wake".to_string()]
+        vec!["default route prompt".to_string()]
     );
 
     // 3. abort_lane_turn & ScheduleExecutor resolution (native, agy, and unready codex fallback).
-    routing.abort_lane_turn(&handoff_turn);
+    routing.abort_lane_turn(&routed_turn);
     assert_eq!(
         fixture.native_runner.aborted(),
-        vec!["handoff-42".to_string()]
+        vec!["prompt-42".to_string()]
     );
     assert!(
         fixture
@@ -1227,7 +1261,11 @@ async fn agy_account_email_and_tier_are_exposed_and_cleared_on_logout() {
     let (status, runtimes_body) =
         authed_request(&fixture.app, "GET", "/api/runtimes", &cookie, None).await;
     assert_eq!(status, StatusCode::OK, "{runtimes_body}");
-    assert!(!runtimes_body.to_string().contains("super-secret-oauth-token"));
+    assert!(
+        !runtimes_body
+            .to_string()
+            .contains("super-secret-oauth-token")
+    );
     let work_agent = runtimes_body["agents"]
         .as_array()
         .expect("agents array")
@@ -1264,7 +1302,9 @@ async fn agy_account_email_and_tier_are_exposed_and_cleared_on_logout() {
     });
     let req = Request::builder()
         .method("GET")
-        .uri(format!("ws://{addr}/ws?session=proj-email&chat_session_id=main"))
+        .uri(format!(
+            "ws://{addr}/ws?session=proj-email&chat_session_id=main"
+        ))
         .header(header::HOST, addr.to_string())
         .header(header::CONNECTION, "Upgrade")
         .header(header::UPGRADE, "websocket")
@@ -1280,7 +1320,11 @@ async fn agy_account_email_and_tier_are_exposed_and_cleared_on_logout() {
         .expect("ws req");
     let (mut ws, _) = connect_async(req).await.expect("ws connect");
     let agents_frame = recv_frame_of_type(&mut ws, "agents").await;
-    assert!(!agents_frame.to_string().contains("super-secret-oauth-token"));
+    assert!(
+        !agents_frame
+            .to_string()
+            .contains("super-secret-oauth-token")
+    );
     let ws_work = agents_frame["agents"]
         .as_array()
         .expect("ws agents array")
@@ -1406,7 +1450,53 @@ for raw in sys.stdin:
             }
         })
     elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
+        params = msg.get("params") or {}
+        cid = params.get("configId")
+        val = params.get("value")
+        if cid == "model" and val not in ("gpt-5.3-codex", "gpt-4.1"):
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Invalid params: unknown model {val}"}
+            })
+            continue
+        if cid == "reasoning_effort" and val not in ("medium", "high"):
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Invalid params: unsupported effort {val}"}
+            })
+            continue
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": val if cid == "model" else "gpt-5.3-codex",
+                        "options": [
+                            {"value": "gpt-5.3-codex", "name": "GPT-5.3 Codex"},
+                            {"value": "gpt-4.1", "name": "GPT-4.1 (Codex)"}
+                        ]
+                    },
+                    {
+                        "id": "reasoning_effort",
+                        "name": "Reasoning Effort",
+                        "category": "reasoning_effort",
+                        "type": "select",
+                        "currentValue": val if cid == "reasoning_effort" else "high",
+                        "options": [
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"}
+                        ]
+                    }
+                ]
+            }
+        })
     elif method == "session/set_mode":
         send({"jsonrpc": "2.0", "id": req_id, "result": {}})
     elif method == "session/prompt":
@@ -1414,6 +1504,11 @@ for raw in sys.stdin:
         session_id = params.get("sessionId", "codex-sess-1")
         blocks = params.get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        reply = (
+            json.dumps({"status": "PASS", "summary": "Mock Codex reviewer pass", "defects": []})
+            if "Review runtime protocol:" in text
+            else f"{text} [via-mock-codex-acp]"
+        )
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -1421,7 +1516,7 @@ for raw in sys.stdin:
                 "sessionId": session_id,
                 "update": {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": f"{text} [via-mock-codex-acp]"}
+                    "content": {"type": "text", "text": reply}
                 }
             }
         })
@@ -1460,6 +1555,7 @@ async fn codex_acp_probing_three_way_runtime_switching_and_persistent_auth_reuse
             sliding_sessions: false,
             login_max_attempts: 5,
             login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
         },
     ));
     let workspace = dir.path().join("workspace");
@@ -1517,7 +1613,10 @@ async fn codex_acp_probing_three_way_runtime_switching_and_persistent_auth_reuse
         authed_request(&app, "GET", "/api/models", &cookie, None).await;
     assert_eq!(status, StatusCode::OK, "{initial_models_body}");
     let mut saw_seeded_codex_model = false;
-    for model in initial_models_body.as_array().expect("initial models array") {
+    for model in initial_models_body
+        .as_array()
+        .expect("initial models array")
+    {
         let provider = model["provider"].as_str().unwrap_or_default();
         if provider != "codex" && provider != "antigravity" {
             let allowed = model["configJson"]["allowedAgents"]
@@ -1528,10 +1627,7 @@ async fn codex_acp_probing_three_way_runtime_switching_and_persistent_auth_reuse
                 "DB-seeded/provider model {} must not leak into codex ACP: {model}",
                 model["id"]
             );
-            if model["id"]
-                .as_str()
-                .is_some_and(|id| id.contains("codex"))
-            {
+            if model["id"].as_str().is_some_and(|id| id.contains("codex")) {
                 saw_seeded_codex_model = true;
                 assert!(
                     allowed.iter().any(|v| v == NATIVE_AGENT_ID),
@@ -1659,7 +1755,9 @@ async fn codex_acp_probing_three_way_runtime_switching_and_persistent_auth_reuse
 
     let req = Request::builder()
         .method("GET")
-        .uri(format!("ws://{addr}/ws?session=proj-3way&chat_session_id=main"))
+        .uri(format!(
+            "ws://{addr}/ws?session=proj-3way&chat_session_id=main"
+        ))
         .header(header::HOST, addr.to_string())
         .header(header::CONNECTION, "Upgrade")
         .header(header::UPGRADE, "websocket")
@@ -1843,4 +1941,906 @@ async fn codex_acp_probing_three_way_runtime_switching_and_persistent_auth_reuse
             .contains("auth")
     );
     unauth_registry.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn agy_account_creation_allows_omitted_label_and_falls_back_to_email() {
+    let fixture = build_runtime_fixture();
+    fixture.registry.probe_all().await;
+    let cookie = login_cookie(&fixture.app).await;
+
+    let (status, created) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        Some(json!({
+            "authMethod": "oauth-personal"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let account_id = created["id"].as_str().expect("account id").to_string();
+    assert!(account_id.starts_with("acct-"));
+    assert_eq!(created["label"], json!("Google OAuth (Personal)"));
+    assert_eq!(created["ready"], json!(false));
+
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/start"),
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, completed) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/login/complete"),
+        &cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["ready"], json!(true));
+    assert_eq!(completed["accountEmail"], json!("work.user@example.com"));
+    assert_eq!(completed["label"], json!("work.user@example.com"));
+
+    // /api/runtimes descriptor `name` for the label-less isolated account also resolves to email.
+    let (status, runtimes_body) =
+        authed_request(&fixture.app, "GET", "/api/runtimes", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{runtimes_body}");
+    let agent_id = completed["agentId"].as_str().expect("agentId");
+    let runtime_entry = runtimes_body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|entry| entry["id"] == agent_id)
+        .expect("label-less agent in /api/runtimes");
+    assert_eq!(runtime_entry["name"], json!("work.user@example.com"));
+
+    // Logging out reverts the resolved label from email back to the auth method display label.
+    let (status, logged_out) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{account_id}/logout"),
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{logged_out}");
+    assert_eq!(logged_out["label"], json!("Google OAuth (Personal)"));
+
+    // Whitespace-only label is treated as omitted, and oauth-business seeds ID/label from gcpProject.
+    let (status, gcp_created) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        Some(json!({
+            "label": "   ",
+            "authMethod": "oauth-business",
+            "gcpProject": "Acme Prod",
+            "gcpLocation": "us-central1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{gcp_created}");
+    assert_eq!(gcp_created["id"], json!("acme-prod"));
+    assert_eq!(gcp_created["label"], json!("Acme Prod"));
+
+    let too_long_label = "x".repeat(81);
+    let (status, err_body) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        Some(json!({
+            "label": too_long_label,
+            "authMethod": "oauth-personal"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{err_body}");
+
+    fixture.registry.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn runtime_registry_config_defaults_to_native_without_env_override() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let codex_home = dir.path().join("codex-home");
+    fs::create_dir_all(&codex_home).expect("codex home");
+    fs::write(
+        codex_home.join("auth.json"),
+        r#"{"auth_mode":"chatgpt","account_email":"codex.user@example.com","tokens":{"access_token":"tok"}}"#,
+    )
+    .expect("auth.json");
+
+    let mock_codex = write_mock_codex_acp_script(dir.path());
+    let mock_agy = write_mock_agy_script(dir.path(), &state_dir.join("providers").join("agy"));
+    let native_runner = Arc::new(RecordingNativeRunner::new());
+
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir, workspace);
+    assert_eq!(reg_cfg.preferred_default_agent_id, NATIVE_AGENT_ID);
+    reg_cfg.native_runner = Some(native_runner);
+    reg_cfg.codex_acp_binary = mock_codex.to_string_lossy().to_string();
+    reg_cfg.codex_home = Some(codex_home);
+    reg_cfg.codex_probe_timeout = Duration::from_secs(10);
+    reg_cfg.agy_binary = mock_agy.to_string_lossy().to_string();
+    reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+
+    let registry = RuntimeRegistry::new(reg_cfg);
+    registry.probe_all().await;
+
+    assert_eq!(registry.default_active_agent_id(), NATIVE_AGENT_ID);
+    assert_eq!(
+        registry.resolve_active_agent_for_lane("user-1::proj-new::acopilot"),
+        NATIVE_AGENT_ID
+    );
+
+    registry
+        .save_lane_agent("user-1::proj-new::acopilot", CODEX_AGENT_ID)
+        .expect("save client lane agent");
+    assert_eq!(
+        registry.resolve_active_agent_for_lane("user-1::proj-new::acopilot"),
+        CODEX_AGENT_ID
+    );
+
+    registry.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routing_prompt_runner_emits_turn_timing_when_runtime_is_unavailable() {
+    let fixture = build_runtime_fixture();
+    fixture.registry.probe_all().await;
+    let routing = RoutingPromptRunner::new(Arc::clone(&fixture.registry));
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_sink = Arc::clone(&events);
+
+    let now = ads_contract::time::now_unix_millis();
+    let started_at = now - 350;
+    let mut payload = serde_json::Map::new();
+    payload.insert("agentId".to_string(), json!(CODEX_AGENT_ID));
+    payload.insert("text".to_string(), json!("run on missing codex"));
+
+    // Pre-seed a persisted user history entry to verify retry failure metadata is also updated.
+    {
+        let conn = fixture.db.connect().expect("conn");
+        ads_state::HistoryStore::new(ads_state::WEB_ACOPILOT_NAMESPACE, 100, 10_000)
+            .add(
+                &conn,
+                "user-1::proj-777-unavail::acopilot",
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "run on missing codex".to_string(),
+                    ts: started_at - 10_000,
+                    kind: Some(ads_state::build_client_message_history_kind(
+                        "cm-unavail-777",
+                        Some(&ads_state::PromptExecutionMetadata {
+                            agent_id: Some(CODEX_AGENT_ID.to_string()),
+                            turn_started_at: Some(started_at - 5_000),
+                            ..ads_state::PromptExecutionMetadata::default()
+                        }),
+                    )),
+                },
+            )
+            .expect("seed history");
+    }
+
+    let outcome = routing
+        .run_lane_turn(
+            LaneTurn {
+                kind: LaneTurnKind::UserPrompt,
+                key: LaneTurnKey::PromptQueue(777),
+                client_message_id: "cm-unavail-777".to_string(),
+                auth_user_id: "user-1".to_string(),
+                user_id: 1,
+                session_id: "proj-777-unavail".to_string(),
+                chat_session_id: "acopilot".to_string(),
+                history_key: "user-1::proj-777-unavail::acopilot".to_string(),
+                logical_history_key: "user-1::proj-777-unavail::acopilot".to_string(),
+                lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+                lane_generation: 1,
+                workspace_root: "/tmp/ws".to_string(),
+                payload,
+                history_display_text: None,
+                created_at: started_at - 10_000,
+                started_at: Some(started_at),
+            },
+            PromptRunContext::new(Arc::new(move |ev| {
+                events_sink.lock().expect("events").push(ev);
+            })),
+        )
+        .await
+        .expect("routing run_lane_turn");
+    assert!(!outcome.ok);
+
+    let recorded = events.lock().expect("events").clone();
+    let err = recorded
+        .iter()
+        .find(|ev| ev["type"] == json!("error"))
+        .expect("terminal error frame");
+    assert_eq!(err["clientMessageId"], json!("cm-unavail-777"));
+    assert_eq!(err["aborted"], json!(false));
+    assert_eq!(err["outcome"], json!("failed"));
+    assert_eq!(err["startedAt"], json!(started_at));
+    let completed_at = err["completedAt"].as_i64().expect("error completedAt");
+    assert_eq!(err["ts"].as_i64(), Some(completed_at));
+    assert_eq!(err["elapsedMs"].as_i64(), Some(completed_at - started_at));
+
+    let conn = fixture.db.connect().expect("conn");
+    let entries = ads_state::HistoryStore::new(ads_state::WEB_ACOPILOT_NAMESPACE, 100, 10_000)
+        .get(&conn, "user-1::proj-777-unavail::acopilot")
+        .expect("history");
+    let meta = ads_state::parse_prompt_execution_metadata(entries[0].kind.as_deref());
+    assert_eq!(meta.turn_started_at, Some(started_at));
+    assert_eq!(meta.turn_completed_at, Some(completed_at));
+    assert_eq!(meta.turn_outcome.as_deref(), Some("failed"));
+}
+
+#[cfg(unix)]
+fn write_mock_agy_usage_script(
+    dir: &Path,
+    isolated_root: &Path,
+    usage_counter: &Path,
+    usage_mode: &Path,
+) -> PathBuf {
+    let script_path = dir.join("mock-agy-usage.py");
+    let isolated_root_escaped = isolated_root.to_string_lossy().replace('\\', "\\\\");
+    let counter_escaped = usage_counter.to_string_lossy().replace('\\', "\\\\");
+    let mode_escaped = usage_mode.to_string_lossy().replace('\\', "\\\\");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+ISOLATED_ROOT = "{isolated_root_escaped}"
+COUNTER_PATH = "{counter_escaped}"
+MODE_PATH = "{mode_escaped}"
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("1.5.18")
+    sys.exit(0)
+
+if "-p" in args and "/usage" in args:
+    with open(COUNTER_PATH, "a") as fh:
+        fh.write("1\n")
+    mode = "ok"
+    if os.path.exists(MODE_PATH):
+        with open(MODE_PATH) as fh:
+            mode = fh.read().strip() or "ok"
+    if mode.startswith("gate:"):
+        _, started_path, release_path = mode.split(":", 2)
+        with open(started_path, "w") as fh:
+            fh.write("started\n")
+        import time
+        deadline = time.time() + 15.0
+        while not os.path.exists(release_path) and time.time() < deadline:
+            time.sleep(0.02)
+        mode = "ok"
+    if mode == "auth_required":
+        print("Authentication required. Please visit the URL to log in:", flush=True)
+        print("Waiting for authentication (timeout 60s)...", flush=True)
+        sys.exit(1)
+    if mode == "api_key_exit2":
+        print("GEMINI_API_KEY does not support /usage", file=sys.stderr)
+        sys.exit(2)
+    pct_5h = 0.6331 if mode == "ok" else 0.4211
+    pct_weekly = 0.8612 if mode == "ok" else 0.7501
+    print(json.dumps({{
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "num_turns": 0,
+        "usage": {{"input_tokens": 555, "output_tokens": 777}},
+        "command": {{
+            "name": "usage",
+            "data": {{
+                "groups": [
+                    {{
+                        "name": "Gemini Models",
+                        "description": "Gemini 4 Hydrogen, Gemini 3.8 Flash",
+                        "buckets": [
+                            {{
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": pct_weekly,
+                                "reset_time": "2026-12-06T11:09:12Z"
+                            }},
+                            {{
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": pct_5h,
+                                "reset_time": "2026-11-30T03:58:31Z"
+                            }}
+                        ]
+                    }},
+                    {{
+                        "name": "Claude and GPT models",
+                        "description": "Third-party models",
+                        "buckets": [
+                            {{
+                                "id": "3p-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "2026-12-07T01:21:00Z"
+                            }},
+                            {{
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "2026-11-30T06:21:00Z"
+                            }}
+                        ]
+                    }}
+                ]
+            }}
+        }}
+    }}))
+    sys.exit(0)
+
+if "--login" in args:
+    print("Please visit the following URL to authorize the application:", flush=True)
+    print("https://accounts.google.com/o/oauth2/auth?response_type=code&state=teststate&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback", flush=True)
+    line = sys.stdin.readline().strip()
+    if line == "ok-code":
+        home = os.environ.get("GEMINI_HOME")
+        if home:
+            acp_dir = os.path.join(home, "antigravity-acp")
+            os.makedirs(acp_dir, exist_ok=True)
+            with open(os.path.join(acp_dir, "antigravity-oauth-token"), "w") as fh:
+                json.dump({{"token": "tok", "auth_method": "oauth-personal", "id_token_email": "iso@example.com"}}, fh)
+        sys.exit(0)
+    sys.exit(1)
+
+def is_authenticated():
+    if os.environ.get("GEMINI_API_KEY", "").strip():
+        return True
+    home = os.environ.get("GEMINI_HOME", "").strip()
+    if not home or not home.startswith(ISOLATED_ROOT):
+        return True
+    acp_dir = os.path.join(home, "antigravity-acp")
+    return os.path.exists(os.path.join(acp_dir, "antigravity-oauth-token"))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "antigravity", "version": "1.5.18"}},
+                "agentCapabilities": {{}},
+                "authMethods": [{{"id": "oauth-personal", "name": "Google OAuth"}}]
+            }}
+        }})
+    elif method == "session/new":
+        if not is_authenticated():
+            send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": "Authentication required"}}}})
+            continue
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": "agy-sess-1",
+                "configOptions": [
+                    {{
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "gemini-2.5-pro",
+                        "options": [{{"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}}]
+                    }}
+                ]
+            }}
+        }})
+    elif req_id is not None:
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+"#
+    );
+    fs::write(&script_path, script).expect("write mock agy usage script");
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).expect("chmod");
+    script_path
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on_logout_and_delete()
+{
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
+
+    let usage_counter = dir.path().join("usage-counter.txt");
+    let usage_mode = dir.path().join("usage-mode.txt");
+    let mock_agy = write_mock_agy_usage_script(
+        dir.path(),
+        &state_dir.join("providers").join("agy"),
+        &usage_counter,
+        &usage_mode,
+    );
+
+    let read_usage_calls = || -> usize {
+        fs::read_to_string(&usage_counter)
+            .map(|content| content.lines().count())
+            .unwrap_or(0)
+    };
+
+    let make_registry = || {
+        let mut reg_cfg =
+            RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+        reg_cfg.preferred_default_agent_id = NATIVE_AGENT_ID.to_string();
+        reg_cfg.codex_acp_binary = dir
+            .path()
+            .join("missing-codex")
+            .to_string_lossy()
+            .to_string();
+        reg_cfg.agy_binary = mock_agy.to_string_lossy().to_string();
+        reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+        RuntimeRegistry::new(reg_cfg)
+    };
+
+    let registry = make_registry();
+    let mut origins = HashSet::new();
+    origins.insert("http://localhost".to_string());
+    let app = build_router(
+        Arc::clone(&auth),
+        RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![workspace.clone()],
+            origins.clone(),
+            Arc::clone(&workspace_db),
+            workspace.clone(),
+        )
+        .with_workspace_state_dir(state_dir.clone())
+        .with_runtime_registry(Arc::clone(&registry)),
+    );
+    let cookie = login_cookie(&app).await;
+
+    // 1. Startup probe and /api/runtimes/refresh must NEVER invoke `/usage`.
+    registry.probe_all().await;
+    let (status, _) = authed_request(&app, "POST", "/api/runtimes/refresh", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/refresh",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        read_usage_calls(),
+        0,
+        "startup probe and runtime refresh must never invoke agy /usage"
+    );
+
+    // 2. Create an isolated OAuth account and an API-key account.
+    let (status, iso_acct) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        Some(json!({ "id": "work", "authMethod": "oauth-personal" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(iso_acct["usageQuotaSupported"], json!(false));
+    assert!(iso_acct["usageQuotaUnsupportedReason"].as_str().is_some());
+
+    let (status, key_acct) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        Some(json!({ "id": "apikey", "authMethod": "gemini-api-key", "apiKey": "fake-key" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(key_acct["usageQuotaSupported"], json!(false));
+
+    // 3. Query active usage with isolated activeAgentId MUST fail with 400 and NEVER invoke CLI.
+    let (status, iso_err) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/usage",
+        &cookie,
+        Some(json!({ "activeAgentId": "agy:work" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        iso_err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Host-default"),
+        "expected explicit host-default limitation message, got {iso_err}"
+    );
+    let (status, _) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/work/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, key_err) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/apikey/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        key_err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("API-key")
+    );
+    assert_eq!(
+        read_usage_calls(),
+        0,
+        "unsupported isolated/API-key usage queries must never invoke agy /usage"
+    );
+
+    // 4. Query active usage when active runtime is `native` falls back to host-default `agy`.
+    let (status, updated) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/usage",
+        &cookie,
+        Some(json!({ "activeAgentId": "native" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read_usage_calls(), 1);
+    assert_eq!(updated["id"], json!("default"));
+    assert_eq!(updated["usageQuotaSupported"], json!(true));
+    assert_eq!(
+        updated["usageQuota"]["groups"][0]["name"],
+        json!("Gemini Models")
+    );
+    assert_eq!(
+        updated["usageQuota"]["groups"][0]["buckets"][0]["window"],
+        json!("5h")
+    );
+    assert_eq!(
+        updated["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(63)
+    );
+    assert_eq!(
+        updated["usageQuota"]["groups"][0]["buckets"][1]["window"],
+        json!("weekly")
+    );
+    assert_eq!(
+        updated["usageQuota"]["groups"][0]["buckets"][1]["remainingPercent"],
+        json!(86)
+    );
+    assert!(updated["usageQuota"]["queriedAt"].as_i64().is_some());
+    let serialized = updated.to_string();
+    assert!(!serialized.contains("input_tokens"));
+    assert!(!serialized.contains("output_tokens"));
+
+    // 5. Empty body on /api/runtimes/agy/usage and explicit /accounts/default/usage also work.
+    fs::write(&usage_mode, "updated").expect("set updated mode");
+    let (status, refreshed) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read_usage_calls(), 2);
+    assert_eq!(
+        refreshed["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(42)
+    );
+    assert_eq!(
+        refreshed["usageQuota"]["groups"][0]["buckets"][1]["remainingPercent"],
+        json!(75)
+    );
+
+    // 6. Fresh RuntimeRegistry reload returns cached quota from kv_state immediately without re-running CLI.
+    let restarted_registry = make_registry();
+    let restarted_app = build_router(
+        Arc::clone(&auth),
+        RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![workspace.clone()],
+            origins,
+            Arc::clone(&workspace_db),
+            workspace.clone(),
+        )
+        .with_workspace_state_dir(state_dir.clone())
+        .with_runtime_registry(Arc::clone(&restarted_registry)),
+    );
+    let (status, accounts_after_restart) = authed_request(
+        &restarted_app,
+        "GET",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read_usage_calls(), 2);
+    let default_after_restart = accounts_after_restart
+        .as_array()
+        .expect("accounts array")
+        .iter()
+        .find(|entry| entry["id"] == json!("default"))
+        .expect("default account");
+    assert_eq!(
+        default_after_restart["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(42)
+    );
+    assert_eq!(
+        default_after_restart["usageQuota"]["groups"][0]["buckets"][1]["remainingPercent"],
+        json!(75)
+    );
+
+    // 7. Logout and Delete clear any cached quota entry for that account in StateDb kv_state.
+    let seed_quota_in_db = |account_id: &str| {
+        let conn = db.connect().expect("conn");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            rusqlite::params![
+                AGY_USAGE_QUOTA_NAMESPACE,
+                account_id,
+                json!({
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [{
+                            "id": "gemini-5h",
+                            "name": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remainingFraction": 0.5,
+                            "remainingPercent": 50
+                        }]
+                    }],
+                    "queriedAt": 1_795_900_000_000i64
+                })
+                .to_string(),
+                1_795_900_000_000i64
+            ],
+        )
+        .expect("seed kv_state quota");
+    };
+    let count_quota_rows = |account_id: &str| -> i64 {
+        let conn = db.connect().expect("conn");
+        conn.query_row(
+            "SELECT COUNT(*) FROM kv_state WHERE namespace = ?1 AND key = ?2",
+            rusqlite::params![AGY_USAGE_QUOTA_NAMESPACE, account_id],
+            |row| row.get(0),
+        )
+        .expect("count quota rows")
+    };
+
+    seed_quota_in_db("work");
+    assert_eq!(count_quota_rows("work"), 1);
+    let (status, logged_out) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/accounts/work/logout",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(logged_out.get("usageQuota").is_none());
+    assert_eq!(
+        count_quota_rows("work"),
+        0,
+        "logout must delete cached quota row from kv_state"
+    );
+
+    seed_quota_in_db("work");
+    assert_eq!(count_quota_rows("work"), 1);
+    let (status, _) = authed_request(
+        &restarted_app,
+        "DELETE",
+        "/api/runtimes/agy/accounts/work",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        count_quota_rows("work"),
+        0,
+        "delete must delete cached quota row from kv_state"
+    );
+
+    // 8. Non-ASCII multi-byte activeAgentId must not panic on UTF-8 char boundaries and falls back cleanly.
+    let (status, utf8_fallback) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/usage",
+        &cookie,
+        Some(json!({ "activeAgentId": "你好" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(utf8_fallback["id"], json!("default"));
+
+    let (status, emoji_fallback) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/usage",
+        &cookie,
+        Some(json!({ "activeAgentId": "a🔥" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(emoji_fallback["id"], json!("default"));
+
+    // 9. When host-default CLI reports unauthenticated, query fails with 503 and clears stale cache.
+    fs::write(&usage_mode, "auth_required").expect("set auth_required mode");
+    let (status, unauth_err) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        unauth_err["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not signed in")
+    );
+    assert_eq!(
+        count_quota_rows("default"),
+        0,
+        "unauthenticated host CLI must clear stale cached quota"
+    );
+
+    // 10. In-flight host-default /usage query across complete_agy_account_login must return 409 Conflict
+    // and never resurrect stale pre-login quota in kv_state or memory.
+    let started_gate = dir.path().join("usage-gate-started.txt");
+    let release_gate = dir.path().join("usage-gate-release.txt");
+    let (status, _) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    fs::write(
+        &usage_mode,
+        format!("gate:{}:{}", started_gate.display(), release_gate.display()),
+    )
+    .expect("set gate mode");
+
+    let app_for_inflight = restarted_app.clone();
+    let cookie_for_inflight = cookie.clone();
+    let inflight = tokio::spawn(async move {
+        authed_request(
+            &app_for_inflight,
+            "POST",
+            "/api/runtimes/agy/usage",
+            &cookie_for_inflight,
+            Some(json!({ "activeAgentId": "agy" })),
+        )
+        .await
+    });
+
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !started_gate.exists() && std::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        started_gate.exists(),
+        "in-flight /usage CLI subprocess should have started"
+    );
+
+    // Re-authenticate host-default while /usage is still running.
+    let (status, completed_login) = authed_request(
+        &restarted_app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(completed_login.get("usageQuota").is_none());
+
+    // Release the stale in-flight CLI and verify it is rejected with 409 Conflict without persisting.
+    fs::write(&release_gate, "go\n").expect("release gate");
+    let (inflight_status, _) = inflight.await.expect("join inflight usage");
+    assert_eq!(
+        inflight_status,
+        StatusCode::CONFLICT,
+        "stale in-flight /usage query across re-auth must fail with 409 Conflict"
+    );
+    assert_eq!(
+        count_quota_rows("default"),
+        0,
+        "stale in-flight /usage query must not resurrect kv_state quota after re-auth"
+    );
+    let (status, post_reauth_accounts) = authed_request(
+        &restarted_app,
+        "GET",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let post_reauth_default = post_reauth_accounts
+        .as_array()
+        .expect("accounts array")
+        .iter()
+        .find(|entry| entry["id"] == json!("default"))
+        .expect("default account");
+    assert!(
+        post_reauth_default.get("usageQuota").is_none(),
+        "stale in-flight /usage query must not overwrite in-memory usageQuota after re-auth"
+    );
+
+    registry.shutdown_all().await;
+    restarted_registry.shutdown_all().await;
 }
