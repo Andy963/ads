@@ -1829,6 +1829,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         : (msg.entry && typeof msg.entry === "object" ? [msg.entry] : []);
       const activeIds = new Set<string>();
       const runningClientMessageIds = new Set<string>();
+      let terminalCurrentGenEntry: { clientMessageId: string; status: "completed" | "failed" } | null = null;
       for (const raw of entries) {
         if (!raw || typeof raw !== "object") continue;
         const record = raw as Record<string, unknown>;
@@ -1842,33 +1843,41 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         if (matchesCurrentGeneration) {
           const startedAt = finiteTimestamp(record.startedAt ?? record.started_at);
           const completedAt = finiteTimestamp(record.completedAt ?? record.completed_at);
-          if (status === "running" && startedAt !== undefined) {
+          if (status === "running") {
             runningClientMessageIds.add(clientMessageId);
-            applyTurnTimingToMessage(clientMessageId, { startedAt, status: "running" });
-          } else if (status === "completed" && startedAt !== undefined && completedAt !== undefined) {
-            const clampedCompletedAt = Math.max(startedAt, completedAt);
-            applyTurnTimingToMessage(
-              clientMessageId,
-              {
-                startedAt,
-                completedAt: clampedCompletedAt,
-                elapsedMs: clampedCompletedAt - startedAt,
-                status: "completed",
-              },
-              { onlyIfUnsettled: true },
-            );
-          } else if (status === "failed" && startedAt !== undefined && completedAt !== undefined) {
-            const clampedCompletedAt = Math.max(startedAt, completedAt);
-            applyTurnTimingToMessage(
-              clientMessageId,
-              {
-                startedAt,
-                completedAt: clampedCompletedAt,
-                elapsedMs: clampedCompletedAt - startedAt,
-                status: isUserAbortFailure(lastError) ? "stopped" : "failed",
-              },
-              { onlyIfUnsettled: true },
-            );
+            if (startedAt !== undefined) {
+              applyTurnTimingToMessage(clientMessageId, { startedAt, status: "running" });
+            }
+          } else if (status === "completed") {
+            terminalCurrentGenEntry = { clientMessageId, status };
+            if (startedAt !== undefined && completedAt !== undefined) {
+              const clampedCompletedAt = Math.max(startedAt, completedAt);
+              applyTurnTimingToMessage(
+                clientMessageId,
+                {
+                  startedAt,
+                  completedAt: clampedCompletedAt,
+                  elapsedMs: clampedCompletedAt - startedAt,
+                  status: "completed",
+                },
+                { onlyIfUnsettled: true },
+              );
+            }
+          } else if (status === "failed") {
+            terminalCurrentGenEntry = { clientMessageId, status };
+            if (startedAt !== undefined && completedAt !== undefined) {
+              const clampedCompletedAt = Math.max(startedAt, completedAt);
+              applyTurnTimingToMessage(
+                clientMessageId,
+                {
+                  startedAt,
+                  completedAt: clampedCompletedAt,
+                  elapsedMs: clampedCompletedAt - startedAt,
+                  status: isUserAbortFailure(lastError) ? "stopped" : "failed",
+                },
+                { onlyIfUnsettled: true },
+              );
+            }
           }
         }
         // A reconnect snapshot describes the old failed attempt, not the
@@ -1949,10 +1958,52 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           }];
         }
       }
-      if (type === "prompt_queue_snapshot") {
-        if (runningClientMessageIds.size > 0 || !rt.turnInFlight) {
-          clearStaleRunningTurnTimings({ keepIds: runningClientMessageIds, onlyRole: "user" });
+
+      const reconcileIdleFromPromptQueue = (options: {
+        keepRunningIds: Set<string>;
+        terminalClientMessageId?: string;
+        preserveErrorStatus?: boolean;
+      }): void => {
+        const wasWorking = rt.busy.value || rt.turnInFlight;
+        clearStaleRunningTurnTimings({ keepIds: options.keepRunningIds, onlyRole: "user" });
+        const hasRunningAgentHandoff = rt.messages.value.some(
+          (message) => message.kind === "agent_handoff" && message.turnTiming?.status === "running",
+        );
+        if (options.keepRunningIds.size > 0 || hasRunningAgentHandoff || !wasWorking) {
+          return;
         }
+        if (finiteSequence((msg as Record<string, unknown>).seq) !== null) {
+          markTurnTerminal(msg as Record<string, unknown>);
+        }
+        recoveredBackendActivitySeen = false;
+        clearTransientRetryNotice();
+        cancelPendingResume(rt);
+        rt.busy.value = false;
+        rt.turnInFlight = false;
+        rt.turnHasPatch = false;
+        clearStreamTracking();
+        resetTurnPatchSummary();
+        if (!rt.resumeReplacePending && !rt.awaitingBootstrapHistory) {
+          rt.inputLocked.value = false;
+        }
+        if (rt.laneStatus.value?.kind === "progress") {
+          rt.laneStatus.value = null;
+        }
+        const terminalId = options.terminalClientMessageId?.trim();
+        if (terminalId && rt.pendingAckClientMessageId === terminalId) {
+          rt.pendingAckClientMessageId = null;
+        }
+        clearStepLive(rt);
+        finalizeCommandBlock(rt);
+        finalizeAssistant("", rt);
+        if (!rt.awaitingBootstrapHistory) {
+          void flushQueuedPrompts(rt, {
+            preserveErrorStatus: options.preserveErrorStatus,
+          });
+        }
+      };
+
+      if (type === "prompt_queue_snapshot") {
         rt.queuedPrompts.value = rt.queuedPrompts.value.map((prompt) =>
           !activeIds.has(prompt.clientMessageId) &&
           !prompt.serverQueueTracked &&
@@ -1969,6 +2020,41 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           (prompt) => !dismissed.has(prompt.clientMessageId)
             && (prompt.deliveryStatus === "offline" || activeIds.has(prompt.clientMessageId)),
         );
+        reconcileIdleFromPromptQueue({ keepRunningIds: runningClientMessageIds });
+      } else if (terminalCurrentGenEntry) {
+        const hasAuthoritativeEntriesList = Array.isArray(msg.entries);
+        if (hasAuthoritativeEntriesList) {
+          for (const raw of msg.entries as unknown[]) {
+            if (!raw || typeof raw !== "object") continue;
+            const record = raw as Record<string, unknown>;
+            const id = String(record.clientMessageId ?? "").trim();
+            if (!id || id === terminalCurrentGenEntry.clientMessageId) continue;
+            const entryStatus = String(record.status ?? "").trim();
+            const entryGen = Number(record.laneGeneration);
+            const sameGen = !(entryGen > 0 && Number(rt.laneGeneration) > 0 && entryGen !== Number(rt.laneGeneration));
+            if (sameGen && entryStatus === "running") {
+              runningClientMessageIds.add(id);
+            }
+          }
+        }
+        const otherRunningUserIds = !hasAuthoritativeEntriesList
+          ? rt.messages.value
+              .filter(
+                (message) =>
+                  message.role === "user" &&
+                  message.turnTiming?.status === "running" &&
+                  message.id !== terminalCurrentGenEntry!.clientMessageId,
+              )
+              .map((message) => message.id)
+          : [];
+        for (const id of otherRunningUserIds) {
+          runningClientMessageIds.add(id);
+        }
+        reconcileIdleFromPromptQueue({
+          keepRunningIds: runningClientMessageIds,
+          terminalClientMessageId: terminalCurrentGenEntry.clientMessageId,
+          preserveErrorStatus: terminalCurrentGenEntry.status === "failed",
+        });
       }
       return;
     }

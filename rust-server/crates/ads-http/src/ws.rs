@@ -226,6 +226,11 @@ enum ControlEvent {
         generation: i64,
     },
     Frame(Value),
+    LaneFrame {
+        chat_session_id: String,
+        generation: i64,
+        frame: Value,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -874,7 +879,11 @@ impl WebSocketHub {
                             sender: connection.sender.clone(),
                             overflow_notify: connection.overflow_notify.clone(),
                         },
-                        ControlEvent::Frame(payload.clone()),
+                        ControlEvent::LaneFrame {
+                            chat_session_id: chat_session_id.to_string(),
+                            generation,
+                            frame: payload.clone(),
+                        },
                     ))
                 })
                 .collect()
@@ -1209,37 +1218,31 @@ async fn serve(
             {
                 eprintln!("[ads-ws] failed to persist initial cwd: {error}");
             }
-            let bootstrap = load_bootstrap_for_lane(
-                &mut connection,
-                registry_for_db.as_deref(),
-                &lane,
-                history_config,
-                &current_cwd,
-                resume,
-            )?;
-            Ok::<(LaneBinding, PathBuf, Bootstrap, Option<String>), StateError>((
+            Ok::<(LaneBinding, PathBuf, Option<String>), StateError>((
                 lane,
                 current_cwd,
-                bootstrap,
                 project_workspace_root,
             ))
         })
         .await;
 
-        let (lane, current_cwd, bootstrap, workspace_root) = match initial {
+        let (lane, current_cwd, workspace_root) = match initial {
             Ok(Ok(initial)) => initial,
             Ok(Err(error)) => {
-                eprintln!("[ads-ws] bootstrap failed: {error}");
+                eprintln!("[ads-ws] bootstrap binding failed: {error}");
                 close_raw_socket(&mut socket, 1011, "bootstrap failed").await;
                 return;
             }
             Err(error) => {
-                eprintln!("[ads-ws] bootstrap worker failed: {error}");
+                eprintln!("[ads-ws] bootstrap binding worker failed: {error}");
                 close_raw_socket(&mut socket, 1011, "bootstrap failed").await;
                 return;
             }
         };
 
+        // Register before reading SyncEventStore / HistoryStore / PromptQueueStore so
+        // no live `result`, `error`, or `prompt_queue` broadcast can fall through the gap
+        // between snapshotting bootstrap state and subscribing to live broadcasts.
         let connection_guard = state.ws.register_connection(ConnectionRegistration {
             physical_id: physical_id.clone(),
             auth_user_id: lane.auth_user_id.clone(),
@@ -1253,6 +1256,37 @@ async fn serve(
             sender: control_tx.clone(),
             overflow_notify: overflow_tx.clone(),
         });
+
+        let db_for_bootstrap = state.auth.db().clone();
+        let lane_for_bootstrap = lane.clone();
+        let cwd_for_bootstrap = current_cwd.clone();
+        let bootstrap_loaded = tokio::task::spawn_blocking(move || {
+            let mut connection = db_for_bootstrap.connect()?;
+            load_bootstrap_for_lane(
+                &mut connection,
+                registry_for_db.as_deref(),
+                &lane_for_bootstrap,
+                history_config,
+                &cwd_for_bootstrap,
+                resume,
+            )
+        })
+        .await;
+
+        let bootstrap = match bootstrap_loaded {
+            Ok(Ok(bootstrap)) => bootstrap,
+            Ok(Err(error)) => {
+                eprintln!("[ads-ws] bootstrap failed: {error}");
+                close_raw_socket(&mut socket, 1011, "bootstrap failed").await;
+                return;
+            }
+            Err(error) => {
+                eprintln!("[ads-ws] bootstrap worker failed: {error}");
+                close_raw_socket(&mut socket, 1011, "bootstrap failed").await;
+                return;
+            }
+        };
+
         let active_agent_id =
             resolve_lane_active_agent_async(&state, &lane.namespace, &lane.logical_history_key)
                 .await;
@@ -1264,6 +1298,7 @@ async fn serve(
             current_cwd,
             active_agent_id,
             last_received_at: 0,
+            bootstrap_guard: BootstrapDeliveryGuard::default(),
         };
         let meta = LaneMeta {
             tag: multiplexed.then(|| LaneTag {
@@ -1294,6 +1329,7 @@ async fn serve(
             &bootstrap,
             Some(&connection.lane),
             &connection.active_agent_id,
+            &mut connection.bootstrap_guard,
         )
         .await
         {
@@ -1440,6 +1476,25 @@ async fn serve(
                             break;
                         }
                     }
+                    ControlEvent::LaneFrame {
+                        chat_session_id,
+                        generation,
+                        frame,
+                    } => {
+                        if chat_session_id != connection.lane.chat_session_id
+                            || generation != connection.lane.generation
+                        {
+                            continue;
+                        }
+                        if !connection.bootstrap_guard.should_forward_live_frame(&frame) {
+                            continue;
+                        }
+                        let mut lane_socket =
+                            LaneSocket::new(&mut socket, meta, Some(overflow_rx.clone()));
+                        if !send_json(&mut lane_socket, frame).await {
+                            break;
+                        }
+                    }
                 }
             }
             Incoming::Control(None) => break,
@@ -1578,8 +1633,25 @@ async fn send_bootstrap_frames(
     bootstrap: &Bootstrap,
     prompt_queue_lane: Option<&LaneBinding>,
     active_agent_id: &str,
+    bootstrap_guard: &mut BootstrapDeliveryGuard,
 ) -> bool {
-    let in_flight = bootstrap_in_flight(state, prompt_queue_lane);
+    let is_active = bootstrap_in_flight(state, prompt_queue_lane);
+    let prompt_queue_entries = match prompt_queue_lane {
+        Some(lane) => Some(load_prompt_queue_entries(state, lane).await),
+        None => None,
+    };
+    let in_flight = match (prompt_queue_lane, prompt_queue_entries.as_ref()) {
+        (Some(lane), Some(Some(entries))) => {
+            is_active
+                && entries.iter().any(|entry| {
+                    entry.lane_generation == lane.generation
+                        && entry.status == PromptQueueStatus::Running
+                })
+        }
+        (Some(_), _) => is_active,
+        (None, _) => false,
+    };
+    bootstrap_guard.reset(bootstrap.latest_seq, in_flight);
     if !send_json(
         socket,
         build_welcome(
@@ -1647,8 +1719,8 @@ async fn send_bootstrap_frames(
             return false;
         }
     }
-    if let Some(lane) = prompt_queue_lane {
-        let entries = load_prompt_queue_entries(state, lane).await;
+    if let Some(entries) = prompt_queue_entries {
+        let entries = entries.unwrap_or_default();
         if !send_json(
             socket,
             json!({
@@ -1678,7 +1750,10 @@ fn bootstrap_in_flight(state: &AppState, lane: Option<&LaneBinding>) -> bool {
         .is_some_and(|service| service.is_lane_active(&lane.history_key))
 }
 
-async fn load_prompt_queue_entries(state: &AppState, lane: &LaneBinding) -> Vec<PromptQueueEntry> {
+async fn load_prompt_queue_entries(
+    state: &AppState,
+    lane: &LaneBinding,
+) -> Option<Vec<PromptQueueEntry>> {
     let db = state.auth.db().clone();
     let queue_lane = PromptQueueLane {
         auth_user_id: lane.auth_user_id.clone(),
@@ -1696,14 +1771,14 @@ async fn load_prompt_queue_entries(state: &AppState, lane: &LaneBinding) -> Vec<
     })
     .await
     {
-        Ok(Ok(entries)) => entries,
+        Ok(Ok(entries)) => Some(entries),
         Ok(Err(error)) => {
             eprintln!("[ads-ws] prompt queue snapshot failed: {error}");
-            Vec::new()
+            None
         }
         Err(error) => {
             eprintln!("[ads-ws] prompt queue snapshot worker failed: {error}");
-            Vec::new()
+            None
         }
     }
 }
@@ -2020,12 +2095,10 @@ pub(crate) fn emit_lane_turn_event_with(
                 .ok()
                 .flatten()
         });
-        if matches!(event_type.as_str(), "prompt_queue" | "subagent") {
-            if let Some(seq) = seq {
-                if let Some(record) = framed.as_object_mut() {
-                    record.insert("seq".to_string(), json!(seq));
-                }
-            }
+        if let Some(seq) = seq
+            && let Some(record) = framed.as_object_mut()
+        {
+            record.insert("seq".to_string(), json!(seq));
         }
     }
     ws.broadcast_lane_frame(
@@ -2343,6 +2416,46 @@ fn build_agents(state: &AppState, active_agent_id: &str) -> Value {
     })
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct BootstrapDeliveryGuard {
+    covered_seq: i64,
+    in_flight: bool,
+    seen_post_bootstrap_event: bool,
+}
+
+impl BootstrapDeliveryGuard {
+    fn reset(&mut self, covered_seq: i64, in_flight: bool) {
+        self.covered_seq = covered_seq.max(0);
+        self.in_flight = in_flight;
+        self.seen_post_bootstrap_event = false;
+    }
+
+    fn should_forward_live_frame(&mut self, frame: &Value) -> bool {
+        let seq = frame
+            .as_object()
+            .and_then(|record| record.get("seq"))
+            .and_then(Value::as_i64)
+            .filter(|seq| *seq > 0);
+        if let Some(seq) = seq {
+            if seq <= self.covered_seq {
+                return false;
+            }
+            self.seen_post_bootstrap_event = true;
+            return true;
+        }
+        let event_type = frame
+            .as_object()
+            .and_then(|record| record.get("type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if event_type == "delta" && !self.in_flight && !self.seen_post_bootstrap_event {
+            return false;
+        }
+        true
+    }
+}
+
 struct ConnectionContext<'a> {
     state: &'a AppState,
     lane: LaneBinding,
@@ -2351,6 +2464,7 @@ struct ConnectionContext<'a> {
     current_cwd: PathBuf,
     active_agent_id: String,
     last_received_at: i64,
+    bootstrap_guard: BootstrapDeliveryGuard,
 }
 
 struct LaneRuntime<'a> {
@@ -3950,19 +4064,16 @@ async fn switch_chat_and_reply(
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
     let switched = tokio::task::spawn_blocking(move || {
-        switch_lane_state(
+        resolve_switched_lane_binding(
             &db,
-            registry_for_db.as_deref(),
             &current_lane,
             &target_chat_session_id,
             publish_selection,
-            history_config,
-            &workspace_root,
         )
     })
     .await;
 
-    let (next_lane, bootstrap, project_changed) = match switched {
+    let (next_lane, project_changed) = match switched {
         Ok(Ok(switched)) => switched,
         Ok(Err(error)) => {
             eprintln!("[ads-ws] switch_chat_session failed: {error}");
@@ -3988,6 +4099,8 @@ async fn switch_chat_and_reply(
 
     abort_prompt_queue_lane(connection);
     connection.lane = next_lane;
+    // Update the live lane binding before reading bootstrap state so broadcasts on the
+    // destination session cannot slip between SyncEventStore snapshotting and subscription.
     state
         .ws
         .update_lane_binding(connection.connection_id, &connection.lane);
@@ -3996,6 +4109,43 @@ async fn switch_chat_and_reply(
         &connection.lane.session_id,
         &connection.lane.chat_session_id,
     );
+    let db_for_bootstrap = state.auth.db().clone();
+    let lane_for_bootstrap = connection.lane.clone();
+    let bootstrap_loaded = tokio::task::spawn_blocking(move || {
+        let mut connection = db_for_bootstrap.connect()?;
+        load_bootstrap_for_lane(
+            &mut connection,
+            registry_for_db.as_deref(),
+            &lane_for_bootstrap,
+            history_config,
+            &workspace_root,
+            None,
+        )
+    })
+    .await;
+    let bootstrap = match bootstrap_loaded {
+        Ok(Ok(bootstrap)) => bootstrap,
+        Ok(Err(error)) => {
+            eprintln!("[ads-ws] switch_chat_session bootstrap failed: {error}");
+            let _ = send_json(
+                socket,
+                json!({ "type": "error", "message": "Failed to switch chat session" }),
+            )
+            .await;
+            close_socket(socket, 1012, "session selection failed").await;
+            return false;
+        }
+        Err(error) => {
+            eprintln!("[ads-ws] switch_chat_session bootstrap worker failed: {error}");
+            let _ = send_json(
+                socket,
+                json!({ "type": "error", "message": "Failed to switch chat session" }),
+            )
+            .await;
+            close_socket(socket, 1012, "session selection failed").await;
+            return false;
+        }
+    };
     if project_changed {
         state.ws.broadcast_session_switch(
             &connection.lane.auth_user_id,
@@ -4018,6 +4168,7 @@ async fn switch_chat_and_reply(
         &bootstrap,
         Some(&connection.lane),
         &connection.active_agent_id,
+        &mut connection.bootstrap_guard,
     )
     .await
 }
@@ -4099,19 +4250,17 @@ async fn apply_session_switch(
         &bootstrap,
         Some(&connection.lane),
         &connection.active_agent_id,
+        &mut connection.bootstrap_guard,
     )
     .await
 }
 
-fn switch_lane_state(
+fn resolve_switched_lane_binding(
     db: &StateDb,
-    registry: Option<&crate::runtimes::RuntimeRegistry>,
     current_lane: &LaneBinding,
     target_chat_session_id: &str,
     publish_selection: bool,
-    history_config: HistoryConfig,
-    workspace_root: &Path,
-) -> Result<(LaneBinding, Bootstrap, bool), StateError> {
+) -> Result<(LaneBinding, bool), StateError> {
     let mut connection = db.connect()?;
     let now = ads_contract::time::now_unix_millis();
     let mut project_changed = false;
@@ -4150,15 +4299,7 @@ fn switch_lane_state(
         logical_history_key,
         generation,
     );
-    let bootstrap = load_bootstrap_for_lane(
-        &mut connection,
-        registry,
-        &next_lane,
-        history_config,
-        workspace_root,
-        None,
-    )?;
-    Ok((next_lane, bootstrap, project_changed))
+    Ok((next_lane, project_changed))
 }
 
 fn resolve_clear_history_scope(
@@ -4280,7 +4421,16 @@ async fn reset_shared_and_reply(
     if !send_json(socket, reset_payload).await {
         return false;
     }
-    if !send_bootstrap_frames(socket, state, &bootstrap, None, &connection.active_agent_id).await {
+    if !send_bootstrap_frames(
+        socket,
+        state,
+        &bootstrap,
+        None,
+        &connection.active_agent_id,
+        &mut connection.bootstrap_guard,
+    )
+    .await
+    {
         return false;
     }
     send_json(
@@ -4371,7 +4521,16 @@ async fn reset_lane_and_reply(
     if !send_json(socket, reset_payload).await {
         return false;
     }
-    if !send_bootstrap_frames(socket, state, &bootstrap, None, &connection.active_agent_id).await {
+    if !send_bootstrap_frames(
+        socket,
+        state,
+        &bootstrap,
+        None,
+        &connection.active_agent_id,
+        &mut connection.bootstrap_guard,
+    )
+    .await
+    {
         return false;
     }
     send_json(
@@ -4449,6 +4608,7 @@ async fn apply_lane_reset(
         &bootstrap,
         None,
         &connection.active_agent_id,
+        &mut connection.bootstrap_guard,
     )
     .await
 }
@@ -6260,7 +6420,7 @@ mod tests {
 
         let mut frames = Vec::new();
         while let Ok(frame) = rx.try_recv() {
-            if let (_, ControlEvent::Frame(value)) = frame {
+            if let (_, ControlEvent::LaneFrame { frame: value, .. }) = frame {
                 frames.push(value);
             }
         }
@@ -6289,5 +6449,109 @@ mod tests {
         assert_eq!(snapshots[0].payload["clientMessageId"], "turn-cm-1");
         assert_eq!(snapshots[0].payload["assistantItemId"], "msg-phase-1");
         assert_eq!(snapshots[0].payload["active"], false);
+    }
+
+    #[test]
+    fn emit_lane_turn_event_attaches_monotonic_seq_to_persisted_events_and_not_transient() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let hub = WebSocketHub::new(WebSocketConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (overflow_notify, _) = tokio::sync::watch::channel(false);
+        let _guard = hub.register_connection(ConnectionRegistration {
+            physical_id: "phys-seq-live".to_string(),
+            auth_user_id: "user-1".to_string(),
+            session_id: "sess-1".to_string(),
+            chat_session_id: "main".to_string(),
+            logical_history_key: "user-1::sess-1::main".to_string(),
+            workspace_root: Some("/tmp/ads".to_string()),
+            workspace_cwd: PathBuf::from("/tmp/ads"),
+            generation: 1,
+            sender: tx,
+            lane_index: 0,
+            overflow_notify,
+        });
+        let turn = LaneTurn {
+            kind: ads_runtime::LaneTurnKind::UserPrompt,
+            key: ads_runtime::LaneTurnKey::PromptQueue(7),
+            client_message_id: "turn-seq-7".to_string(),
+            auth_user_id: "user-1".to_string(),
+            user_id: 1,
+            session_id: "sess-1".to_string(),
+            chat_session_id: "main".to_string(),
+            history_key: "user-1::sess-1::main".to_string(),
+            logical_history_key: "user-1::sess-1::main".to_string(),
+            lane_namespace: ads_state::WEB_ACTIONS_NAMESPACE.to_string(),
+            lane_generation: 1,
+            workspace_root: "/tmp/ads".to_string(),
+            payload: Map::new(),
+            history_display_text: None,
+            created_at: 1_000,
+            started_at: Some(1_050),
+        };
+
+        for payload in [
+            json!({ "type": "in_flight", "inFlight": true, "startedAt": 1_050 }),
+            json!({ "type": "delta", "delta": "thinking", "ts": 1_060 }),
+            json!({ "type": "command", "command": { "id": "c1", "command": "ls", "status": "completed" }, "ts": 1_070 }),
+            json!({ "type": "assistant_item", "assistantItemId": "ai-1", "assistantItemText": "hi", "ts": 1_080 }),
+            json!({ "type": "phase_complete", "phase": "assistant", "ts": 1_090 }),
+            json!({ "type": "result", "ok": true, "output": "hi", "ts": 1_100 }),
+            json!({ "type": "error", "message": "boom", "ts": 1_110 }),
+        ] {
+            emit_lane_turn_event_with(&db, &hub, &turn, None, payload);
+        }
+
+        let mut frames = Vec::new();
+        while let Ok((_, ControlEvent::LaneFrame { frame: value, .. })) = rx.try_recv() {
+            frames.push(value);
+        }
+        assert_eq!(frames.len(), 7);
+
+        let mut last_seq = 0_i64;
+        for frame in &frames {
+            let kind = frame["type"].as_str().expect("frame type");
+            if kind == "delta" {
+                assert!(
+                    frame.get("seq").is_none(),
+                    "transient delta frame must not carry seq: {frame}"
+                );
+            } else {
+                let seq = frame["seq"].as_i64().unwrap_or_else(|| {
+                    panic!("persisted live frame '{kind}' missing seq: {frame}")
+                });
+                assert!(
+                    seq > last_seq,
+                    "expected monotonic seq for '{kind}': {seq} <= {last_seq}"
+                );
+                last_seq = seq;
+            }
+        }
+    }
+
+    #[test]
+    fn bootstrap_delivery_guard_drops_covered_seq_and_pre_bootstrap_idle_deltas() {
+        let mut idle_guard = BootstrapDeliveryGuard::default();
+        idle_guard.reset(10, false);
+
+        // Pre-bootstrap frames (seq <= 10 or delta before post-bootstrap event) are dropped.
+        assert!(!idle_guard.should_forward_live_frame(&json!({ "type": "delta", "delta": "old" })));
+        assert!(!idle_guard.should_forward_live_frame(&json!({ "type": "result", "seq": 10 })));
+        assert!(idle_guard.should_forward_live_frame(&json!({ "type": "agents", "agents": [] })));
+
+        // First post-bootstrap sequenced event unlocks subsequent deltas.
+        assert!(idle_guard.should_forward_live_frame(&json!({ "type": "in_flight", "seq": 11 })));
+        assert!(idle_guard.should_forward_live_frame(&json!({ "type": "delta", "delta": "new" })));
+
+        // Active in-flight bootstrap forwards deltas immediately while still dropping covered seqs.
+        let mut active_guard = BootstrapDeliveryGuard::default();
+        active_guard.reset(20, true);
+        assert!(
+            active_guard.should_forward_live_frame(&json!({ "type": "delta", "delta": "live" }))
+        );
+        assert!(!active_guard.should_forward_live_frame(&json!({ "type": "command", "seq": 20 })));
+        assert!(
+            active_guard.should_forward_live_frame(&json!({ "type": "prompt_queue", "seq": 21 }))
+        );
     }
 }

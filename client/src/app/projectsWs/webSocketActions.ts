@@ -902,8 +902,43 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       }, 3000);
     };
 
+    const isTerminalPromptQueuePayload = (payload: Record<string, unknown>): boolean => {
+      if (payload.type !== "prompt_queue") return false;
+      const entry =
+        payload.entry && typeof payload.entry === "object" && !Array.isArray(payload.entry)
+          ? (payload.entry as Record<string, unknown>)
+          : null;
+      if (!entry) return false;
+      const status = String(entry.status ?? "").trim();
+      if (status !== "completed" && status !== "failed") return false;
+      const entryGen = Number(entry.laneGeneration);
+      if (entryGen > 0 && Number(rt.laneGeneration) > 0 && entryGen !== Number(rt.laneGeneration)) {
+        return false;
+      }
+      if (Array.isArray(payload.entries)) {
+        const entryId = String(entry.clientMessageId ?? "").trim();
+        const hasOtherRunning = payload.entries.some((raw) => {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+          const record = raw as Record<string, unknown>;
+          const id = String(record.clientMessageId ?? "").trim();
+          if (id && id === entryId) return false;
+          const gen = Number(record.laneGeneration);
+          if (gen > 0 && Number(rt.laneGeneration) > 0 && gen !== Number(rt.laneGeneration)) {
+            return false;
+          }
+          return String(record.status ?? "").trim() === "running";
+        });
+        if (hasOtherRunning) return false;
+      }
+      return true;
+    };
+
     const applySyncPayload = (payload: Record<string, unknown>): void => {
-      if ((payload.type === "result" && !payload.kind) || (payload.type === "error" && !payload.transient)) {
+      if (
+        (payload.type === "result" && !payload.kind) ||
+        (payload.type === "error" && !payload.transient) ||
+        isTerminalPromptQueuePayload(payload)
+      ) {
         observedTerminalSeq = Math.max(observedTerminalSeq, Number(payload.seq) || 0);
       }
       handleWsPayload?.(payload);

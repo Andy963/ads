@@ -7,11 +7,14 @@ use ads_http::{
     CookieSecureMode, OUTBOUND_QUEUE_OVERFLOW_CLOSE_CODE, RouterConfig, WebSocketConfig,
     WebSocketHub, build_router,
 };
-use ads_state::{StateDb, WorkspaceDb, insert_user};
+use ads_runtime::{
+    LaneTurn, PromptQueueFuture, PromptQueueRunOutcome, PromptQueueRunner, PromptRunContext,
+};
+use ads_state::{StateDb, StateResult, WorkspaceDb, insert_user};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -102,6 +105,7 @@ fn websocket_request_with_headers(
     cookie: Option<&str>,
     authorization: Option<&str>,
     origin: Option<&str>,
+    protocol: Option<&str>,
 ) -> Request<()> {
     let host = url
         .strip_prefix("ws://")
@@ -124,11 +128,23 @@ fn websocket_request_with_headers(
     if let Some(origin) = origin {
         builder = builder.header(header::ORIGIN, origin);
     }
+    if let Some(protocol) = protocol {
+        builder = builder.header(header::SEC_WEBSOCKET_PROTOCOL, protocol);
+    }
     builder.body(()).expect("websocket request")
 }
 
 fn websocket_request(url: &str, cookie: Option<&str>, origin: Option<&str>) -> Request<()> {
-    websocket_request_with_headers(url, cookie, None, origin)
+    websocket_request_with_headers(url, cookie, None, origin, None)
+}
+
+fn websocket_request_with_protocol(
+    url: &str,
+    cookie: Option<&str>,
+    origin: Option<&str>,
+    protocol: &str,
+) -> Request<()> {
+    websocket_request_with_headers(url, cookie, None, origin, Some(protocol))
 }
 
 async fn spawn_router(router: Router) -> (String, tokio::task::JoinHandle<()>) {
@@ -293,5 +309,273 @@ async fn websocket_disconnects_slow_consumer_with_4429_on_bounded_queue_overflow
         "slow connection slot was not released"
     );
 
+    server.abort();
+}
+
+struct GatedResultRunner {
+    result_emitted: Arc<tokio::sync::Notify>,
+    allow_return: Arc<tokio::sync::Notify>,
+}
+
+impl PromptQueueRunner for GatedResultRunner {
+    fn run_lane_turn<'a>(
+        &'a self,
+        entry: LaneTurn,
+        context: PromptRunContext,
+    ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
+        let result_emitted = Arc::clone(&self.result_emitted);
+        let allow_return = Arc::clone(&self.allow_return);
+        Box::pin(async move {
+            let started_at = entry
+                .started_at
+                .unwrap_or_else(ads_contract::time::now_unix_millis);
+            context.emit(json!({
+                "type": "in_flight",
+                "inFlight": true,
+                "clientMessageId": entry.client_message_id,
+                "startedAt": started_at,
+            }));
+            context.emit(json!({
+                "type": "result",
+                "ok": true,
+                "clientMessageId": entry.client_message_id,
+                "output": "Gated ACP reply complete",
+                "outcome": "completed",
+                "startedAt": started_at,
+                "completedAt": started_at + 100,
+                "elapsedMs": 100,
+                "ts": started_at + 100,
+            }));
+            // Pause between emitting `result` and returning to `PromptQueueService::drain_lane`
+            // (which marks the queue row completed, removes `active_entries`, and emits `prompt_queue`).
+            result_emitted.notify_one();
+            allow_return.notified().await;
+            Ok(PromptQueueRunOutcome::success())
+        })
+    }
+
+    fn abort_lane_turn(&self, _entry: &LaneTurn) {}
+}
+
+#[tokio::test]
+async fn websocket_live_result_carries_seq_and_reconnect_during_completion_receives_terminal_queue_update()
+ {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db,
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces"));
+    let origins = HashSet::from(["https://allowed.example".to_string()]);
+    let result_emitted = Arc::new(tokio::sync::Notify::new());
+    let allow_return = Arc::new(tokio::sync::Notify::new());
+    let runner = Arc::new(GatedResultRunner {
+        result_emitted: Arc::clone(&result_emitted),
+        allow_return: Arc::clone(&allow_return),
+    });
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        origins,
+        workspace_db,
+        workspace,
+    )
+    .with_workspace_state_dir(directory.path().join("state"))
+    .with_prompt_queue_runner(runner);
+    let router = build_router(auth, config);
+    let cookie = login_cookie(&router, "https://allowed.example").await;
+    let (url, server) = spawn_router(router).await;
+
+    let protocol = "ads-v1, ads-session.race-796, ads-chat.main";
+
+    // 1. Connect initial socket and drain bootstrap frames.
+    let (mut first_ws, _) = connect_async(websocket_request_with_protocol(
+        &url,
+        Some(&cookie),
+        Some("https://allowed.example"),
+        protocol,
+    ))
+    .await
+    .expect("first ws");
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), first_ws.next())
+            .await
+            .expect("bootstrap timeout")
+            .expect("frame")
+            .expect("ok");
+        let parsed: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
+        if parsed["type"] == "prompt_queue_snapshot" {
+            break;
+        }
+    }
+
+    // 2. Submit a prompt and observe live `in_flight` and `result` carrying monotonic `seq`.
+    first_ws
+        .send(Message::Text(
+            json!({
+                "type": "prompt",
+                "client_message_id": "cm-race-796",
+                "payload": { "text": "hello race" },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send prompt");
+
+    let mut live_in_flight_seq = None;
+    let mut live_result_seq = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while live_result_seq.is_none() {
+            if let Some(Ok(Message::Text(text))) = first_ws.next().await {
+                let parsed: Value = serde_json::from_str(&text).expect("json");
+                if parsed["type"] == "in_flight" && parsed["inFlight"] == true {
+                    live_in_flight_seq = parsed["seq"].as_i64();
+                } else if parsed["type"] == "result" && parsed["clientMessageId"] == "cm-race-796" {
+                    live_result_seq = parsed["seq"].as_i64();
+                }
+            }
+        }
+    })
+    .await
+    .expect("live result frame timeout");
+
+    let in_flight_seq = live_in_flight_seq.expect("live in_flight must carry seq");
+    let result_seq = live_result_seq.expect("live result must carry seq");
+    assert!(
+        result_seq > in_flight_seq,
+        "expected result seq ({result_seq}) > in_flight seq ({in_flight_seq})"
+    );
+
+    // 3. Wait until the runner has reached the post-`result` barrier (BEFORE `drain_lane` marks
+    // the queue row completed), then open a reconnecting socket on the same session.
+    tokio::time::timeout(Duration::from_secs(5), result_emitted.notified())
+        .await
+        .expect("runner barrier timeout");
+    let (mut reconnect_ws, _) = connect_async(websocket_request_with_protocol(
+        &url,
+        Some(&cookie),
+        Some("https://allowed.example"),
+        protocol,
+    ))
+    .await
+    .expect("reconnect ws");
+
+    let mut reconnect_welcome = None;
+    let mut reconnect_snapshot = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = reconnect_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "welcome" {
+                reconnect_welcome = Some(parsed);
+            } else if parsed["type"] == "prompt_queue_snapshot" {
+                reconnect_snapshot = Some(parsed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("reconnect bootstrap timeout");
+
+    let welcome = reconnect_welcome.expect("reconnect welcome");
+    assert_eq!(welcome["inFlight"], true);
+    let latest_seq = welcome["latestSeq"].as_i64().expect("welcome latestSeq");
+    assert!(
+        latest_seq >= result_seq,
+        "bootstrap latestSeq ({latest_seq}) should cover already-persisted result ({result_seq})"
+    );
+    let snapshot_entries = reconnect_snapshot.expect("reconnect prompt_queue_snapshot")["entries"]
+        .as_array()
+        .expect("reconnect entries array")
+        .clone();
+    assert!(
+        snapshot_entries
+            .iter()
+            .any(|entry| entry["clientMessageId"] == "cm-race-796" && entry["status"] == "running"),
+        "expected reconnect prompt_queue_snapshot to contain running cm-race-796, got {snapshot_entries:?}"
+    );
+
+    // 4. Release the runner so `drain_lane` completes the prompt and broadcasts `prompt_queue(completed)`.
+    allow_return.notify_one();
+
+    let terminal_queue_frame = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = reconnect_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue"
+                && parsed["entry"]["clientMessageId"] == "cm-race-796"
+                && parsed["entry"]["status"] == "completed"
+            {
+                return parsed;
+            }
+        }
+        panic!("reconnect socket closed before terminal prompt_queue arrived");
+    })
+    .await
+    .expect("terminal prompt_queue timeout");
+
+    let queue_seq = terminal_queue_frame["seq"]
+        .as_i64()
+        .expect("terminal prompt_queue seq");
+    assert!(
+        queue_seq > latest_seq,
+        "terminal prompt_queue seq ({queue_seq}) should advance past bootstrap latestSeq ({latest_seq})"
+    );
+
+    // 5. A subsequent connection after completion must see `welcome.inFlight == false` and an empty queue snapshot.
+    let (mut post_ws, _) = connect_async(websocket_request_with_protocol(
+        &url,
+        Some(&cookie),
+        Some("https://allowed.example"),
+        protocol,
+    ))
+    .await
+    .expect("post-completion ws");
+    let mut post_welcome = None;
+    let mut post_snapshot = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = post_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "welcome" {
+                post_welcome = Some(parsed);
+            } else if parsed["type"] == "prompt_queue_snapshot" {
+                post_snapshot = Some(parsed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("post-completion bootstrap timeout");
+
+    assert_eq!(post_welcome.expect("post welcome")["inFlight"], false);
+    assert_eq!(
+        post_snapshot.expect("post snapshot")["entries"]
+            .as_array()
+            .expect("entries array")
+            .len(),
+        0
+    );
+
+    drop(first_ws);
+    drop(reconnect_ws);
+    drop(post_ws);
     server.abort();
 }

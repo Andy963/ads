@@ -2525,4 +2525,81 @@ describe("WS reconnect preserves UI unless thread_reset", () => {
 
     wrapper.unmount();
   });
+
+  it("reconciles stuck working state and drops stale deferred delta_snapshot when prompt_queue completes after snapshot welcome", async () => {
+    const { wrapper, rt } = await mountReconnectHarness();
+    const startMs = 1_700_000_900_000;
+    const endMs = startMs + 4_500;
+
+    lastWs!.onOpen?.();
+    lastWs!.onMessage?.({
+      type: "welcome",
+      inFlight: true,
+      historyMode: "snapshot",
+      bootstrapHistory: true,
+      latestSeq: 50,
+      laneGeneration: 1,
+      serverNowMs: endMs,
+    });
+    lastWs!.onMessage?.({
+      type: "history",
+      laneGeneration: 1,
+      items: [
+        {
+          role: "user",
+          text: "agy task",
+          ts: startMs - 500,
+          kind: `client_message_id:turn-snap-race;prompt_meta:agent=agy,started_at=${startMs}`,
+        },
+        { role: "ai", text: "Final agy reply", ts: endMs },
+      ],
+    });
+    lastWs!.onMessage?.({
+      type: "delta_snapshot",
+      bootstrap: true,
+      afterSeq: 49,
+      snapshotSeq: 49,
+      text: "Partial agy stream...",
+      revision: 1,
+      active: true,
+    });
+    lastWs!.onMessage?.({
+      type: "prompt_queue_snapshot",
+      entries: [
+        {
+          clientMessageId: "turn-snap-race",
+          status: "running",
+          laneGeneration: 1,
+          startedAt: startMs,
+        },
+      ],
+    });
+    lastWs!.onMessage?.({
+      type: "prompt_queue",
+      seq: 51,
+      entry: {
+        clientMessageId: "turn-snap-race",
+        status: "completed",
+        laneGeneration: 1,
+        startedAt: startMs,
+        completedAt: endMs,
+      },
+      entries: [],
+    });
+    await settleUi(wrapper);
+
+    expect(rt.busy.value).toBe(false);
+    expect(rt.turnInFlight).toBe(false);
+    expect(rt.laneStatus.value).toBeNull();
+    expect(rt.messages.value.map((m) => m.content)).toContain("Final agy reply");
+    expect(rt.messages.value.map((m) => m.content)).not.toContain("Partial agy stream...");
+    expect(rt.messages.value.find((m) => m.id === "turn-snap-race")?.turnTiming).toEqual({
+      startedAt: startMs,
+      completedAt: endMs,
+      elapsedMs: 4_500,
+      status: "completed",
+    });
+
+    wrapper.unmount();
+  });
 });
