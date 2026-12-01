@@ -225,3 +225,122 @@ fn matches_logical_lane_keys_and_enumerates_generations() {
         ]
     );
 }
+
+#[test]
+fn upsert_assistant_phase_preserves_chronological_position_and_terminal_promotion() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    let connection = db.connect().expect("connection");
+    let store = HistoryStore::new("web-acopilot", 50, 4096);
+    let session_id = "u:1:s:p:c:acopilot";
+
+    store
+        .add(
+            &connection,
+            session_id,
+            HistoryEntry {
+                role: "user".to_string(),
+                text: "Review this PR".to_string(),
+                ts: 1_000,
+                kind: Some("client_message_id:cm-803".to_string()),
+            },
+        )
+        .expect("add user");
+
+    // 1. Intermediate phase 1 persisted before subagent card.
+    assert!(
+        store
+            .upsert_assistant_phase(
+                &connection,
+                session_id,
+                "cm-803",
+                "cm-803-assistant-1",
+                "Launching independent review...",
+                1_100,
+                false,
+            )
+            .expect("upsert phase 1")
+    );
+    store
+        .add(
+            &connection,
+            session_id,
+            HistoryEntry {
+                role: "status".to_string(),
+                text: r#"{"id":"sub-1","status":"completed"}"#.to_string(),
+                ts: 1_200,
+                kind: Some("subagent:subagent-111".to_string()),
+            },
+        )
+        .expect("add subagent");
+
+    // 2. Final phase 2 persisted after subagent card.
+    assert!(
+        store
+            .upsert_assistant_phase(
+                &connection,
+                session_id,
+                "cm-803",
+                "cm-803-assistant-2",
+                "Review complete: no blockers.",
+                1_300,
+                true,
+            )
+            .expect("upsert phase 2")
+    );
+
+    // 3. Updating phase 1 in place preserves its position BEFORE the subagent card.
+    assert!(
+        store
+            .upsert_assistant_phase(
+                &connection,
+                session_id,
+                "cm-803",
+                "cm-803-assistant-1",
+                "Launching independent review (cleaned).",
+                1_350,
+                false,
+            )
+            .expect("update phase 1")
+    );
+    // 4. Attempting to re-upsert phase 2 with terminal=false must NOT downgrade assistant_item: to assistant_phase:.
+    assert!(
+        store
+            .upsert_assistant_phase(
+                &connection,
+                session_id,
+                "cm-803",
+                "cm-803-assistant-2",
+                "Review complete: no blockers.",
+                1_360,
+                false,
+            )
+            .expect("no downgrade phase 2")
+    );
+
+    let entries = store.get(&connection, session_id).expect("read history");
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0].role, "user");
+    assert_eq!(entries[1].role, "ai");
+    assert_eq!(entries[1].text, "Launching independent review (cleaned).");
+    assert!(ads_state::is_intermediate_assistant_history_kind(
+        entries[1].kind.as_deref()
+    ));
+    assert_eq!(entries[2].kind.as_deref(), Some("subagent:subagent-111"));
+    assert_eq!(entries[3].role, "ai");
+    assert_eq!(entries[3].text, "Review complete: no blockers.");
+    assert!(!ads_state::is_intermediate_assistant_history_kind(
+        entries[3].kind.as_deref()
+    ));
+    assert_eq!(
+        entries[3].kind.as_deref(),
+        Some(
+            ads_state::build_assistant_phase_history_kind(
+                "cm-803",
+                "cm-803-assistant-2",
+                true
+            )
+            .as_str()
+        )
+    );
+}

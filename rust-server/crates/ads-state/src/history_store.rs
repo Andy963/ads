@@ -133,6 +133,91 @@ impl HistoryStore {
         Ok(updated > 0)
     }
 
+    /// Chronologically insert or update an assistant phase row (`assistant_phase:`
+    /// for intermediate/partial phases, `assistant_item:` for terminal completion)
+    /// without moving its original row position relative to interleaved tool or
+    /// subagent cards.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_assistant_phase(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        client_message_id: &str,
+        assistant_item_id: &str,
+        text: &str,
+        ts: i64,
+        terminal: bool,
+    ) -> StateResult<bool> {
+        let session_id = session_id.trim();
+        let client_message_id = client_message_id.trim();
+        let assistant_item_id = assistant_item_id.trim();
+        if session_id.is_empty() || client_message_id.is_empty() || assistant_item_id.is_empty() {
+            return Ok(false);
+        }
+        let phase_kind =
+            build_assistant_phase_history_kind(client_message_id, assistant_item_id, false);
+        let item_kind =
+            build_assistant_phase_history_kind(client_message_id, assistant_item_id, true);
+        let desired_kind = if terminal {
+            item_kind.clone()
+        } else {
+            phase_kind.clone()
+        };
+        let Some(entry) = self.normalize(HistoryEntry {
+            role: "ai".to_string(),
+            text: text.to_string(),
+            ts,
+            kind: Some(desired_kind),
+        }) else {
+            return Ok(false);
+        };
+
+        let transaction = write_transaction(connection)?;
+        let existing = transaction
+            .query_row(
+                "SELECT id, kind FROM history_entries
+                 WHERE namespace = ?1 AND session_id = ?2 AND role = 'ai'
+                   AND (kind = ?3 OR kind = ?4)
+                 ORDER BY id ASC LIMIT 1",
+                params![&self.namespace, session_id, &phase_kind, &item_kind],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+
+        if let Some((row_id, existing_kind)) = existing {
+            let final_kind = if existing_kind.as_deref() == Some(item_kind.as_str()) {
+                item_kind
+            } else {
+                entry.kind.unwrap_or(phase_kind)
+            };
+            transaction.execute(
+                "UPDATE history_entries SET text = ?1, kind = ?2 WHERE id = ?3",
+                params![entry.text, final_kind, row_id],
+            )?;
+            transaction.commit()?;
+            return Ok(true);
+        }
+
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO history_entries
+               (namespace, session_id, role, text, ts, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &self.namespace,
+                session_id,
+                entry.role,
+                entry.text,
+                entry.ts,
+                entry.kind
+            ],
+        )?;
+        if inserted > 0 {
+            self.trim_sqlite(&transaction, session_id)?;
+        }
+        transaction.commit()?;
+        Ok(inserted > 0)
+    }
+
     pub fn replace_entries(
         &self,
         connection: &Connection,
@@ -377,6 +462,44 @@ fn prefer(primary: &Option<String>, fallback: &Option<String>) -> Option<String>
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
         })
+}
+
+pub const ASSISTANT_PHASE_HISTORY_PREFIX: &str = "assistant_phase:";
+pub const ASSISTANT_ITEM_HISTORY_PREFIX: &str = "assistant_item:";
+
+pub fn build_assistant_phase_history_kind(
+    client_message_id: &str,
+    assistant_item_id: &str,
+    terminal: bool,
+) -> String {
+    let prefix = if terminal {
+        ASSISTANT_ITEM_HISTORY_PREFIX
+    } else {
+        ASSISTANT_PHASE_HISTORY_PREFIX
+    };
+    let encoded = serde_json::to_string(&[client_message_id.trim(), assistant_item_id.trim()])
+        .unwrap_or_else(|_| format!("{}:{}", client_message_id.trim(), assistant_item_id.trim()));
+    format!("{prefix}{encoded}")
+}
+
+pub fn is_intermediate_assistant_history_kind(kind: Option<&str>) -> bool {
+    kind.map(str::trim)
+        .is_some_and(|value| value.starts_with(ASSISTANT_PHASE_HISTORY_PREFIX))
+}
+
+pub fn assistant_phase_client_message_id(kind: Option<&str>) -> Option<String> {
+    let raw = kind.map(str::trim)?;
+    let rest = raw
+        .strip_prefix(ASSISTANT_PHASE_HISTORY_PREFIX)
+        .or_else(|| raw.strip_prefix(ASSISTANT_ITEM_HISTORY_PREFIX))?;
+    if let Ok(parts) = serde_json::from_str::<Vec<String>>(rest) {
+        let cmid = parts.first().map(|value| value.trim()).unwrap_or("");
+        if !cmid.is_empty() {
+            return Some(cmid.to_string());
+        }
+    }
+    let cmid = rest.split(':').next().map(str::trim).unwrap_or("");
+    (!cmid.is_empty()).then(|| cmid.to_string())
 }
 
 pub fn build_client_message_history_kind(

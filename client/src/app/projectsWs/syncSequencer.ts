@@ -148,11 +148,14 @@ export function createSyncEventSequencer(args: {
     for (const bufferedSeq of buffered.keys()) {
       if (bufferedSeq <= lastAppliedSeq) buffered.delete(bufferedSeq);
     }
-    // A full snapshot covers all barriers through its cursor. Future-barrier
-    // frames remain queued for the next observed sequence.
+    // A full snapshot covers all durable events through `lastAppliedSeq` and any
+    // transient frames emitted strictly before that cursor (`afterSeq < seq`).
+    // Same-boundary transient frames (`afterSeq === seq`, such as live deltas
+    // emitted while an in-flight turn continues past `latestSeq`) and future
+    // barriers remain eligible to flush.
     for (let index = pendingLive.length - 1; index >= 0; index -= 1) {
       const barrier = pendingLive[index]!.afterSeq;
-      if (barrier !== null && barrier <= lastAppliedSeq) pendingLive.splice(index, 1);
+      if (barrier !== null && barrier < lastAppliedSeq) pendingLive.splice(index, 1);
     }
     flushReadyLive();
   };

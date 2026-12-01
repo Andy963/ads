@@ -1113,3 +1113,406 @@ async fn subagent_default_workspace_allowlist_multiplex_switch_and_project_delet
     drop(parent_ws);
     server.abort();
 }
+
+struct MultiPhaseEdgeCaseRunner {
+    db: StateDb,
+    phase1_ready: Arc<Notify>,
+    allow_finish: Arc<Notify>,
+}
+
+impl PromptQueueRunner for MultiPhaseEdgeCaseRunner {
+    fn run_lane_turn<'a>(
+        &'a self,
+        entry: LaneTurn,
+        context: PromptRunContext,
+    ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
+        let cmid = entry.client_message_id.clone();
+        let db = self.db.clone();
+        let phase1_ready = Arc::clone(&self.phase1_ready);
+        let allow_finish = Arc::clone(&self.allow_finish);
+        Box::pin(async move {
+            let subagent_id = "sub-803-race";
+            let child_session_id = subagent_chat_session_id(&cmid, subagent_id);
+            let ts = ads_contract::time::now_unix_millis();
+
+            // Persist the user row just like real AcpPromptRunner/NativePromptRunner so
+            // collect_completed_client_message_ids and prompt_history_status genuinely inspect this turn.
+            let history = ads_state::HistoryStore::new(
+                &entry.lane_namespace,
+                ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+                ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+            );
+            let conn = db.connect()?;
+            history.add(
+                &conn,
+                &entry.history_key,
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "Run multi-phase review".to_string(),
+                    ts,
+                    kind: Some(ads_state::build_client_message_history_kind(&cmid, None)),
+                },
+            )?;
+
+            // 1. Flood main-lane `thought` tokens (> 2050) to prove Durable sync_events are never evicted.
+            for idx in 0..2_050 {
+                context.emit(json!({
+                    "type": "thought",
+                    "clientMessageId": cmid,
+                    "delta": format!("t{idx} "),
+                    "ts": ts + 1,
+                }));
+            }
+
+            // 2. Phase 1 assistant prose sealed BEFORE subagent card.
+            context.emit(json!({
+                "type": "delta",
+                "clientMessageId": cmid,
+                "assistantItemId": format!("{cmid}-assistant-1"),
+                "delta": "Phase 1 before subagent.",
+                "ts": ts + 2,
+            }));
+            context.emit(json!({
+                "type": "assistant_item",
+                "clientMessageId": cmid,
+                "assistantItemId": format!("{cmid}-assistant-1"),
+                "assistantItemText": "Phase 1 before subagent.",
+                "persistHistory": true,
+                "terminal": false,
+                "ts": ts + 3,
+            }));
+            context.emit(json!({
+                "type": "phase_complete",
+                "phase": "assistant",
+                "ts": ts + 3,
+            }));
+
+            // 3. Subagent starts and completes.
+            context.emit(json!({
+                "type": "subagent",
+                "eventId": format!("subagent:{subagent_id}"),
+                "revision": 1,
+                "ts": ts + 4,
+                "subagent": {
+                    "id": subagent_id,
+                    "childSessionId": child_session_id,
+                    "role": "reviewer",
+                    "title": "Audit PR",
+                    "prompt": "Audit diff",
+                    "status": "running",
+                    "readOnly": true,
+                    "transcriptMode": "upstream_snapshot",
+                    "startedAt": ts + 4,
+                    "steps": [],
+                }
+            }));
+
+            // 4. Phase 2 starts streaming concurrently with a metadataOnly acp_bridged promotion.
+            let phase2_id = format!("{cmid}-assistant-2");
+            context.emit(json!({
+                "type": "delta",
+                "clientMessageId": cmid,
+                "assistantItemId": phase2_id,
+                "delta": "Hello ",
+                "ts": ts + 5,
+            }));
+            context.emit(json!({
+                "type": "subagent",
+                "eventId": format!("subagent:{subagent_id}"),
+                "revision": 2,
+                "metadataOnly": true,
+                "ts": ts + 6,
+                "subagent": {
+                    "id": subagent_id,
+                    "childSessionId": child_session_id,
+                    "role": "reviewer",
+                    "title": "Audit PR",
+                    "prompt": "Audit diff",
+                    "status": "running",
+                    "readOnly": true,
+                    "transcriptMode": "acp_bridged",
+                    "startedAt": ts + 4,
+                    "steps": [],
+                }
+            }));
+            context.emit(json!({
+                "type": "delta",
+                "clientMessageId": cmid,
+                "assistantItemId": phase2_id,
+                "delta": "world!",
+                "ts": ts + 7,
+            }));
+
+            phase1_ready.notify_one();
+            allow_finish.notified().await;
+
+            // 5. Subagent completes, then turn fails mid-flight after sealing phase 2 partial prose.
+            context.emit(json!({
+                "type": "subagent",
+                "eventId": format!("subagent:{subagent_id}"),
+                "revision": 3,
+                "ts": ts + 8,
+                "subagent": {
+                    "id": subagent_id,
+                    "childSessionId": child_session_id,
+                    "role": "reviewer",
+                    "title": "Audit PR",
+                    "prompt": "Audit diff",
+                    "status": "completed",
+                    "readOnly": true,
+                    "transcriptMode": "acp_bridged",
+                    "summary": "Audit done",
+                    "output": "Audit done",
+                    "startedAt": ts + 4,
+                    "completedAt": ts + 8,
+                    "elapsedMs": 4,
+                    "steps": [],
+                }
+            }));
+            context.emit(json!({
+                "type": "assistant_item",
+                "clientMessageId": cmid,
+                "assistantItemId": phase2_id,
+                "assistantItemText": "Hello world!",
+                "persistHistory": true,
+                "terminal": false,
+                "ts": ts + 9,
+            }));
+            context.emit(json!({
+                "type": "error",
+                "clientMessageId": cmid,
+                "message": "quota exhausted",
+                "outcome": "failed",
+                "ts": ts + 10,
+                "errorInfo": { "code": "acp_runtime_error", "retryable": false, "needsReset": false },
+            }));
+            Ok(PromptQueueRunOutcome::failure("quota exhausted"))
+        })
+    }
+
+    fn abort_lane_turn(&self, _entry: &LaneTurn) {}
+}
+
+#[tokio::test]
+async fn multi_phase_assistant_persistence_thought_sync_hygiene_and_metadata_only_subagent_stream_continuity()
+{
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "alice",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user-1");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces"));
+    let origin = "https://allowed.example";
+    let origins = HashSet::from([origin.to_string()]);
+    let phase1_ready = Arc::new(Notify::new());
+    let allow_finish = Arc::new(Notify::new());
+    let runner = Arc::new(MultiPhaseEdgeCaseRunner {
+        db: db.clone(),
+        phase1_ready: Arc::clone(&phase1_ready),
+        allow_finish: Arc::clone(&allow_finish),
+    });
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        origins,
+        workspace_db,
+        workspace,
+    )
+    .with_workspace_state_dir(directory.path().join("state"))
+    .with_websocket_hub(Arc::new(ads_http::WebSocketHub::new(
+        ads_http::WebSocketConfig {
+            outbound_queue_capacity: 4_096,
+            ..ads_http::WebSocketConfig::default()
+        },
+    )))
+    .with_prompt_queue_runner(runner);
+    let router = build_router(auth, config);
+    let alice_cookie = login_cookie_for(&router, "alice", "secret", origin).await;
+    let (ws_url, server) = spawn_router(router.clone()).await;
+
+    let protocol = "ads-v1, ads-session.proj-803, ads-chat.acopilot";
+    let (mut parent_ws, _) = connect_async(ws_request(&ws_url, &alice_cookie, origin, protocol))
+        .await
+        .expect("parent ws");
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), parent_ws.next())
+            .await
+            .expect("bootstrap timeout")
+            .expect("frame")
+            .expect("ok");
+        let parsed: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
+        if parsed["type"] == "prompt_queue_snapshot" {
+            break;
+        }
+    }
+
+    parent_ws
+        .send(Message::Text(
+            json!({
+                "type": "prompt",
+                "client_message_id": "cm-803-e2e",
+                "payload": { "text": "Run multi-phase review" },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send prompt");
+
+    tokio::time::timeout(Duration::from_secs(5), phase1_ready.notified())
+        .await
+        .expect("phase1 ready timeout");
+
+    // Collect live delta frames for phase 2 and confirm metadataOnly promotion did NOT reset offsets.
+    let mut phase2_deltas: Vec<Value> = Vec::new();
+    let mut saw_live_thought = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while phase2_deltas.len() < 2 {
+            let Some(frame) = parent_ws.next().await else {
+                panic!("parent_ws closed before phase2 deltas arrived");
+            };
+            if let Ok(Message::Text(text)) = frame {
+                let parsed: Value = serde_json::from_str(&text).expect("json");
+                if parsed["type"] == "thought" {
+                    saw_live_thought = true;
+                } else if parsed["type"] == "delta"
+                    && parsed["assistantItemId"] == "cm-803-e2e-assistant-2"
+                {
+                    phase2_deltas.push(parsed);
+                }
+            }
+        }
+    })
+    .await
+    .expect("phase2 deltas timeout");
+    assert!(saw_live_thought, "main-lane thought frames must still broadcast live");
+    assert_eq!(phase2_deltas[0]["startOffset"], json!(0));
+    assert_eq!(phase2_deltas[0]["endOffset"], json!(6));
+    assert_eq!(phase2_deltas[1]["startOffset"], json!(6));
+    assert_eq!(phase2_deltas[1]["endOffset"], json!(12));
+    assert_eq!(
+        phase2_deltas[0]["streamId"], phase2_deltas[1]["streamId"],
+        "metadataOnly acp_bridged promotion must not split delta_coalescer streamId"
+    );
+
+    // Mid-turn reconnect before completion: check sync_events were NOT truncated by 2,050 thought frames,
+    // and intermediate assistant_phase does NOT mark cm-803-e2e completed!
+    let (mut mid_ws, _) = connect_async(ws_request(&ws_url, &alice_cookie, origin, protocol))
+        .await
+        .expect("mid-turn ws");
+    let mid_welcome = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = mid_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "welcome" {
+                return parsed;
+            }
+        }
+        panic!("mid_ws closed before welcome");
+    })
+    .await
+    .expect("mid welcome timeout");
+    let completed_ids = mid_welcome["completedClientMessageIds"]
+        .as_array()
+        .expect("completedClientMessageIds");
+    assert!(
+        !completed_ids.iter().any(|v| v == "cm-803-e2e"),
+        "intermediate assistant_phase must NOT prematurely mark turn completed mid-flight: {completed_ids:?}"
+    );
+
+    // Resending the in-flight client_message_id mid-turn must report queue_status="running",
+    // NOT "completed" (exercises prompt_history_status with persisted user + assistant_phase rows).
+    mid_ws
+        .send(Message::Text(
+            json!({
+                "type": "prompt",
+                "client_message_id": "cm-803-e2e",
+                "payload": { "text": "Run multi-phase review" },
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("resend in-flight prompt");
+    let duplicate_ack = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = mid_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "ack" && parsed["client_message_id"] == "cm-803-e2e" {
+                return parsed;
+            }
+        }
+        panic!("mid_ws closed before duplicate ack");
+    })
+    .await
+    .expect("duplicate ack timeout");
+    assert_eq!(duplicate_ack["duplicate"], json!(true));
+    assert_eq!(
+        duplicate_ack["queue_status"],
+        json!("running"),
+        "intermediate assistant_phase must keep prompt_history_status='running', got {duplicate_ack}"
+    );
+
+    // Verify sync_events contain 0 main-lane `thought` rows and are NOT truncated.
+    let conn = db.connect().expect("conn");
+    let history_key = ads_state::logical_history_key("user-1", "proj-803", "acopilot");
+    let sync_read = ads_state::SyncEventStore::default()
+        .read_after(&conn, ads_state::WEB_ACOPILOT_NAMESPACE, &history_key, Some(0), Some(500))
+        .expect("sync read");
+    assert!(!sync_read.truncated, "main-lane thought flood must not truncate durable sync_events");
+    assert!(
+        !sync_read.events.iter().any(|e| e.event_type == "thought"),
+        "main-lane thought events must not persist into sync_events"
+    );
+
+    // Release failure and verify chronological HistoryStore preservation of Phase 1, Subagent, and Phase 2.
+    allow_finish.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = parent_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "error" && parsed["clientMessageId"] == "cm-803-e2e" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("terminal error timeout");
+
+    let history_entries = ads_state::HistoryStore::new(
+        ads_state::WEB_ACOPILOT_NAMESPACE,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    )
+    .get(&conn, &history_key)
+    .expect("read parent history");
+    let ai_and_subagents: Vec<(&str, &str)> = history_entries
+        .iter()
+        .filter(|e| e.role == "ai" || e.kind.as_deref().is_some_and(|k| k.starts_with("subagent:")))
+        .map(|e| (e.role.as_str(), e.text.as_str()))
+        .collect();
+    assert_eq!(ai_and_subagents.len(), 3, "expected [phase1, subagent, phase2], got {ai_and_subagents:?}");
+    assert_eq!(ai_and_subagents[0], ("ai", "Phase 1 before subagent."));
+    assert_eq!(ai_and_subagents[1].0, "status");
+    assert_eq!(ai_and_subagents[2], ("ai", "Hello world!"));
+
+    drop(mid_ws);
+    drop(parent_ws);
+    server.abort();
+}

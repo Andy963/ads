@@ -413,6 +413,7 @@ pub struct AcpEventBridge {
     retry_fence: Option<Arc<AtomicBool>>,
     phase_index: usize,
     in_assistant_phase: bool,
+    current_phase_text: String,
     response_text: String,
     thought_text: String,
     tool_calls: HashMap<String, ToolCallInfo>,
@@ -431,6 +432,7 @@ impl AcpEventBridge {
             retry_fence: None,
             phase_index: 0,
             in_assistant_phase: false,
+            current_phase_text: String::new(),
             response_text: String::new(),
             thought_text: String::new(),
             tool_calls: HashMap::new(),
@@ -463,6 +465,37 @@ impl AcpEventBridge {
         }
     }
 
+    /// Seals any currently open parent assistant streaming phase by emitting an
+    /// intermediate `assistant_item` (`persistHistory: true`, `terminal: false`)
+    /// followed by `phase_complete`. Called before parent tool/subagent transitions
+    /// and on abnormal turn termination so emitted prose is preserved chronologically.
+    pub fn seal_active_assistant_phase(&mut self, ts: i64) {
+        if !self.in_assistant_phase {
+            return;
+        }
+        self.in_assistant_phase = false;
+        let phase_text = std::mem::take(&mut self.current_phase_text);
+        let trimmed = phase_text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let assistant_item_id = format!("{}-assistant-{}", self.client_message_id, self.phase_index);
+        self.emit_ads(json!({
+            "type": "assistant_item",
+            "clientMessageId": self.client_message_id,
+            "assistantItemId": assistant_item_id,
+            "assistantItemText": trimmed,
+            "persistHistory": true,
+            "terminal": false,
+            "ts": ts,
+        }));
+        self.emit_ads(json!({
+            "type": "phase_complete",
+            "phase": "assistant",
+            "ts": ts,
+        }));
+    }
+
     pub fn handle_update(&mut self, update: SessionUpdate) {
         let ts = now_unix_millis();
         match update {
@@ -477,9 +510,11 @@ impl AcpEventBridge {
                 if !self.in_assistant_phase {
                     self.phase_index += 1;
                     self.in_assistant_phase = true;
+                    self.current_phase_text.clear();
                 }
                 let assistant_item_id =
                     format!("{}-assistant-{}", self.client_message_id, self.phase_index);
+                self.current_phase_text.push_str(text);
                 self.response_text.push_str(text);
                 self.events.push(AcpStreamEvent::MessageDelta {
                     text: text.to_string(),
@@ -516,7 +551,7 @@ impl AcpEventBridge {
             }
             SessionUpdate::ToolCall(info) => {
                 self.mark_retry_unsafe();
-                self.in_assistant_phase = false;
+                self.seal_active_assistant_phase(ts);
                 let merged = self.merge_tool_call(info);
                 self.events.push(AcpStreamEvent::ToolCall {
                     tool_call: merged.clone(),
@@ -527,7 +562,7 @@ impl AcpEventBridge {
             }
             SessionUpdate::ToolCallUpdate(info) => {
                 self.mark_retry_unsafe();
-                self.in_assistant_phase = false;
+                self.seal_active_assistant_phase(ts);
                 let merged = self.merge_tool_call(info);
                 self.events.push(AcpStreamEvent::ToolCall {
                     tool_call: merged.clone(),
@@ -1012,6 +1047,7 @@ impl AcpEventBridge {
                     "clientMessageId": self.client_message_id,
                     "eventId": format!("subagent:{}", state.subagent_id),
                     "revision": state.revision,
+                    "metadataOnly": true,
                     "ts": ts,
                     "subagent": Value::Object(subagent),
                 }));
@@ -2273,5 +2309,111 @@ mod tests {
                 && f["event"]["aborted"] == true
         });
         assert!(a_child_error.is_some());
+    }
+
+    #[test]
+    fn seals_intermediate_assistant_phase_before_subagent_and_marks_acp_bridged_promotion_metadata_only()
+    {
+        let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        let ctx = PromptRunContext::new(Arc::new(move |payload: Value| {
+            sink.lock().expect("emitted").push(payload);
+        }));
+        let mut bridge =
+            AcpEventBridge::new("msg-803", Some(ctx)).with_parent_session_id("parent-803");
+
+        // 1. Parent streams phase 1 prose before launching a subagent.
+        bridge.handle_update(SessionUpdate::AgentMessageChunk {
+            content: crate::protocol::ContentBlock::Text {
+                text: "Starting parallel review.".to_string(),
+                annotations: None,
+            },
+        });
+
+        // 2. Parent invokes subagent -> must seal phase 1 BEFORE subagent card.
+        bridge.handle_update(SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "sub-803".to_string(),
+            title: Some("invoke_subagent".to_string()),
+            kind: Some("subagent".to_string()),
+            status: Some("in_progress".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: Some(json!({ "role": "reviewer", "prompt": "Audit diff" })),
+            raw_output: None,
+            extra: Map::new(),
+        }));
+
+        // 3. Parent begins streaming phase 2 concurrently while subagent promotes to acp_bridged.
+        bridge.handle_update(SessionUpdate::AgentMessageChunk {
+            content: crate::protocol::ContentBlock::Text {
+                text: "While review runs, ".to_string(),
+                annotations: None,
+            },
+        });
+        assert!(bridge.handle_child_session_update(
+            "child-803",
+            SessionUpdate::AgentMessageChunk {
+                content: crate::protocol::ContentBlock::Text {
+                    text: "Inspecting files".to_string(),
+                    annotations: None,
+                },
+            },
+        ));
+        bridge.handle_update(SessionUpdate::AgentMessageChunk {
+            content: crate::protocol::ContentBlock::Text {
+                text: "checking tests.".to_string(),
+                annotations: None,
+            },
+        });
+
+        // 4. Simulate mid-turn interruption sealing partial phase 2.
+        bridge.seal_active_assistant_phase(now_unix_millis());
+
+        let frames = emitted.lock().expect("emitted").clone();
+        let phase1_item_idx = frames
+            .iter()
+            .position(|f| {
+                f["type"] == "assistant_item"
+                    && f["assistantItemId"] == "msg-803-assistant-1"
+                    && f["persistHistory"] == true
+                    && f["terminal"] == false
+            })
+            .expect("phase 1 assistant_item sealed before subagent");
+        let first_subagent_idx = frames
+            .iter()
+            .position(|f| f["type"] == "subagent" && f["subagent"]["id"] == "sub-803")
+            .expect("initial subagent frame");
+        assert!(
+            phase1_item_idx < first_subagent_idx,
+            "phase 1 assistant_item ({phase1_item_idx}) must precede subagent card ({first_subagent_idx})"
+        );
+
+        let promoted_frame = frames
+            .iter()
+            .find(|f| {
+                f["type"] == "subagent"
+                    && f["subagent"]["id"] == "sub-803"
+                    && f["subagent"]["transcriptMode"] == SUBAGENT_TRANSCRIPT_ACP_BRIDGED
+            })
+            .expect("acp_bridged promotion frame");
+        assert_eq!(promoted_frame["metadataOnly"], json!(true));
+
+        let phase2_deltas: Vec<&Value> = frames
+            .iter()
+            .filter(|f| f["type"] == "delta" && f["assistantItemId"] == "msg-803-assistant-2")
+            .collect();
+        assert_eq!(phase2_deltas.len(), 2);
+
+        let phase2_sealed = frames.iter().find(|f| {
+            f["type"] == "assistant_item"
+                && f["assistantItemId"] == "msg-803-assistant-2"
+                && f["assistantItemText"] == "While review runs, checking tests."
+                && f["persistHistory"] == true
+                && f["terminal"] == false
+        });
+        assert!(
+            phase2_sealed.is_some(),
+            "partial phase 2 must seal with persistHistory=true on interruption"
+        );
     }
 }

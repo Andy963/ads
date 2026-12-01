@@ -2809,3 +2809,232 @@ async fn records_execution_turn_timing_excluding_queue_wait_on_completed_and_can
     assert_eq!(cancel_meta.turn_outcome.as_deref(), Some("stopped"));
     cancel_harness.drain().await;
 }
+
+#[tokio::test]
+async fn preserves_intermediate_assistant_prose_around_subagent_and_on_mid_turn_failure() {
+    let calls = Arc::new(Mutex::new(0usize));
+    let calls_ref = Arc::clone(&calls);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_ref = Arc::clone(&requests);
+    let router = Router::new().route(
+        "/v1/responses",
+        post(move |body: String| {
+            let calls = Arc::clone(&calls_ref);
+            let requests = Arc::clone(&requests_ref);
+            async move {
+                let payload: Value =
+                    serde_json::from_str(&body).expect("responses request body");
+                requests.lock().expect("requests").push(payload);
+                let round = {
+                    let mut guard = calls.lock().expect("calls");
+                    *guard += 1;
+                    *guard
+                };
+                let events: Vec<Value> = match round {
+                    // Turn 1 round 0: visible assistant message + invoke_subagent call
+                    1 => {
+                        let args = json!({
+                            "prompt": "Read hello.txt",
+                            "role": "reviewer",
+                            "title": "Review hello.txt",
+                            "read_only": true
+                        })
+                        .to_string();
+                        vec![
+                            json!({"type": "response.created", "response": {"id": "resp-1", "status": "in_progress"}}),
+                            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg-1", "role": "assistant", "status": "in_progress", "content": []}}),
+                            json!({"type": "response.content_part.added", "item_id": "msg-1", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
+                            json!({"type": "response.output_text.delta", "item_id": "msg-1", "output_index": 0, "content_index": 0, "delta": "Launching isolated review."}),
+                            json!({"type": "response.content_part.done", "item_id": "msg-1", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "Launching isolated review.", "annotations": []}}),
+                            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg-1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Launching isolated review.", "annotations": []}]}}),
+                            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc-1", "call_id": "call-sub-803", "name": "invoke_subagent", "arguments": args, "status": "completed"}}),
+                            json!({"type": "response.completed", "response": {"id": "resp-1", "status": "completed", "output": [
+                                {"type": "message", "id": "msg-1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Launching isolated review.", "annotations": []}]},
+                                {"type": "function_call", "id": "fc-1", "call_id": "call-sub-803", "name": "invoke_subagent", "arguments": args, "status": "completed"}
+                            ]}}),
+                        ]
+                    }
+                    // Subagent child completion
+                    2 => vec![
+                        json!({"type": "response.created", "response": {"id": "resp-sub", "status": "in_progress"}}),
+                        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg-sub", "role": "assistant", "status": "in_progress", "content": []}}),
+                        json!({"type": "response.content_part.added", "item_id": "msg-sub", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
+                        json!({"type": "response.output_text.delta", "item_id": "msg-sub", "output_index": 0, "content_index": 0, "delta": "hello.txt looks fine."}),
+                        json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg-sub", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "hello.txt looks fine.", "annotations": []}]}}),
+                        json!({"type": "response.completed", "response": {"id": "resp-sub", "status": "completed", "output": [
+                            {"type": "message", "id": "msg-sub", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "hello.txt looks fine.", "annotations": []}]}
+                        ]}}),
+                    ],
+                    // Turn 1 round 1: final summary
+                    3 => vec![
+                        json!({"type": "response.created", "response": {"id": "resp-2", "status": "in_progress"}}),
+                        json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg-2", "role": "assistant", "status": "in_progress", "content": []}}),
+                        json!({"type": "response.content_part.added", "item_id": "msg-2", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
+                        json!({"type": "response.output_text.delta", "item_id": "msg-2", "output_index": 0, "content_index": 0, "delta": "All checks passed."}),
+                        json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg-2", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "All checks passed.", "annotations": []}]}}),
+                        json!({"type": "response.completed", "response": {"id": "resp-2", "status": "completed", "output": [
+                            {"type": "message", "id": "msg-2", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "All checks passed.", "annotations": []}]}
+                        ]}}),
+                    ],
+                    // Turn 2 round 0: visible intermediate prose + read_file tool call
+                    4 => {
+                        let args = json!({ "file": "hello.txt" }).to_string();
+                        vec![
+                            json!({"type": "response.created", "response": {"id": "resp-3", "status": "in_progress"}}),
+                            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg-3", "role": "assistant", "status": "in_progress", "content": []}}),
+                            json!({"type": "response.content_part.added", "item_id": "msg-3", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
+                            json!({"type": "response.output_text.delta", "item_id": "msg-3", "output_index": 0, "content_index": 0, "delta": "Before failure prose."}),
+                            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "id": "msg-3", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Before failure prose.", "annotations": []}]}}),
+                            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "function_call", "id": "fc-3", "call_id": "call-read-803", "name": "read_file", "arguments": args, "status": "completed"}}),
+                            json!({"type": "response.completed", "response": {"id": "resp-3", "status": "completed", "output": [
+                                {"type": "message", "id": "msg-3", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Before failure prose.", "annotations": []}]},
+                                {"type": "function_call", "id": "fc-3", "call_id": "call-read-803", "name": "read_file", "arguments": args, "status": "completed"}
+                            ]}}),
+                        ]
+                    }
+                    // Turn 2 round 1: non-retryable upstream 400 failure after partial work
+                    _ => {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(json!({ "error": { "message": "quota exceeded" } })),
+                        )
+                            .into_response();
+                    }
+                };
+                let body = events
+                    .into_iter()
+                    .map(|value| format!("data: {value}\n\n"))
+                    .collect::<String>();
+                ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+            }
+        }),
+    );
+
+    let harness = Harness::start_with_wire(router, "responses", requests).await;
+    std::fs::write(harness.workspace.join("hello.txt"), "hello 803\n").expect("write hello.txt");
+
+    // Turn 1: multi-phase turn with intermediate prose before invoke_subagent
+    let entry1 = harness.enqueue("cm-native-803-ok", "Review hello.txt");
+    let outcome1 = harness
+        .runner
+        .run_prompt(entry1, harness.context())
+        .await
+        .expect("run turn 1");
+    assert!(outcome1.ok);
+
+    let result1 = harness
+        .events_of("result")
+        .into_iter()
+        .last()
+        .expect("result event");
+    assert_eq!(
+        result1["output"],
+        json!("Launching isolated review.\n\nAll checks passed.")
+    );
+    let items1 = result1["assistantItems"]
+        .as_array()
+        .expect("assistantItems");
+    assert_eq!(items1.len(), 2);
+    assert_eq!(items1[0]["text"], json!("Launching isolated review."));
+    assert_eq!(items1[1]["text"], json!("All checks passed."));
+
+    let history1 = harness.history();
+    let ai1: Vec<(&str, bool)> = history1
+        .iter()
+        .filter(|e| e.role == "ai")
+        .map(|e| {
+            (
+                e.text.as_str(),
+                ads_state::is_intermediate_assistant_history_kind(e.kind.as_deref()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ai1,
+        vec![
+            ("Launching isolated review.", true),
+            ("All checks passed.", false),
+        ]
+    );
+
+    // Turn 2: mid-turn failure preserves intermediate prose emitted before tool call
+    let entry2 = harness.enqueue("cm-native-803-fail", "Read and fail");
+    let outcome2 = harness
+        .runner
+        .run_prompt(entry2, harness.context())
+        .await
+        .expect("run turn 2");
+    assert!(!outcome2.ok);
+
+    let history2 = harness.history();
+    let tail_start = history2
+        .iter()
+        .position(|e| {
+            e.role == "user"
+                && ads_state::history_client_message_id(e.kind.as_deref()) == "cm-native-803-fail"
+        })
+        .expect("turn 2 user row");
+    let turn2_rows = &history2[tail_start..];
+    assert!(
+        turn2_rows.iter().any(|e| {
+            e.role == "ai"
+                && e.text == "Before failure prose."
+                && ads_state::is_intermediate_assistant_history_kind(e.kind.as_deref())
+        }),
+        "expected intermediate prose to survive mid-turn failure in HistoryStore: {turn2_rows:?}"
+    );
+    assert!(
+        turn2_rows
+            .iter()
+            .any(|e| e.role == "status" && e.kind.as_deref() == Some("error")),
+        "expected error entry after preserved intermediate prose"
+    );
+
+    // Verify reconcile_lane_turn treats a turn with ONLY an intermediate assistant_phase row
+    // (e.g. crashed mid-turn before completion or error) as still incomplete (None), NOT Completed.
+    let crashed_entry = harness.enqueue("cm-native-803-crashed", "Crashed mid-turn");
+    {
+        let conn = harness.db.connect().expect("conn");
+        let history = ads_state::HistoryStore::new(
+            &crashed_entry.lane_namespace,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        history
+            .add(
+                &conn,
+                &crashed_entry.history_key,
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "Crashed mid-turn".to_string(),
+                    ts: 90_000,
+                    kind: Some(ads_state::build_client_message_history_kind(
+                        "cm-native-803-crashed",
+                        None,
+                    )),
+                },
+            )
+            .expect("add user");
+        history
+            .upsert_assistant_phase(
+                &conn,
+                &crashed_entry.history_key,
+                "cm-native-803-crashed",
+                "cm-native-803-crashed-message-0",
+                "Mid-turn prose before crash.",
+                90_001,
+                false,
+            )
+            .expect("upsert phase");
+    }
+    let reconciled = harness
+        .runner
+        .reconcile_before_run(&crashed_entry)
+        .await
+        .expect("reconcile");
+    assert!(
+        reconciled.is_none(),
+        "intermediate assistant_phase must NOT reconcile crashed native turn as Completed: {reconciled:?}"
+    );
+    harness.drain().await;
+}

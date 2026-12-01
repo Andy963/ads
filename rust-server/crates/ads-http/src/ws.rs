@@ -2236,9 +2236,16 @@ pub(crate) fn emit_lane_turn_event_with(
             }
         }
     }
+    let is_metadata_only_subagent = event_type == "subagent"
+        && framed
+            .get("metadataOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     if event_type == "delta" {
         attach_delta_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
-    } else if event_type == "command" || event_type == "phase_complete" || event_type == "subagent"
+    } else if event_type == "command"
+        || event_type == "phase_complete"
+        || (event_type == "subagent" && !is_metadata_only_subagent)
     {
         if !is_subagent_lane || ws.delta_snapshot_for(db, &turn.lane_namespace, &turn.history_key).is_some() {
             ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
@@ -2262,13 +2269,23 @@ pub(crate) fn emit_lane_turn_event_with(
     if event_type == "command" && !is_subagent_lane {
         attach_command_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
     }
+    if event_type == "assistant_item" && !is_subagent_lane {
+        persist_assistant_item_history(db, turn, &framed);
+    }
     if event_type == "subagent" && !is_subagent_lane {
         enrich_and_persist_subagent_session(db, ws, turn, &mut framed);
         persist_terminal_subagent_history(db, turn, &framed);
     }
-    if !event_type.is_empty()
+    // Main lanes (`web-acopilot`, `web-actions`) do not render `thought` tokens
+    // in the chat transcript. Persisting every reasoning token into Durable
+    // `sync_events` quickly exhausts the 2,000-row retention cap and evicts
+    // sealed `delta_snapshot` / `subagent` / `assistant_item` rows. Keep
+    // broadcasting `thought` live for activity signals and keep persisting
+    // child subagent lane `thought` events intact for #799 child threads.
+    let should_persist_sync_event = !event_type.is_empty()
         && !ads_state::TRANSIENT_SYNC_EVENT_TYPES.contains(&event_type.as_str())
-    {
+        && (is_subagent_lane || event_type != "thought");
+    if should_persist_sync_event {
         let explicit_event_id = framed
             .as_object()
             .and_then(|record| {
@@ -2763,6 +2780,64 @@ fn enrich_and_persist_subagent_session(
                 eprintln!("[ads-ws] failed to persist subagent session metadata: {error}");
             }
         }
+    }
+}
+
+fn persist_assistant_item_history(db: &ads_state::StateDb, turn: &LaneTurn, framed: &Value) {
+    if turn.payload.get("skipHistoryPersist") == Some(&Value::Bool(true)) {
+        return;
+    }
+    if framed.get("persistHistory").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    let client_message_id = framed
+        .get("clientMessageId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(turn.client_message_id.trim());
+    let Some(assistant_item_id) = framed
+        .get("assistantItemId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return;
+    };
+    let Some(text) = framed
+        .get("assistantItemText")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return;
+    };
+    let terminal = framed
+        .get("terminal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ts = framed
+        .get("ts")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .unwrap_or_else(ads_contract::time::now_unix_millis);
+    let Ok(connection) = db.connect() else {
+        return;
+    };
+    let store = HistoryStore::new(
+        &turn.lane_namespace,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    );
+    if let Err(error) = store.upsert_assistant_phase(
+        &connection,
+        &turn.history_key,
+        client_message_id,
+        assistant_item_id,
+        text,
+        ts,
+        terminal,
+    ) {
+        eprintln!("[ads-ws] failed to persist assistant phase history: {error}");
     }
 }
 
@@ -3616,7 +3691,9 @@ fn prompt_history_status(
         if !in_turn {
             continue;
         }
-        if entry.role == "ai" {
+        if entry.role == "ai"
+            && !ads_state::is_intermediate_assistant_history_kind(entry.kind.as_deref())
+        {
             last_terminal = Some("completed");
         } else if entry.role == "status" && entry.kind.as_deref() == Some("error") {
             last_terminal = Some("failed");
@@ -5876,7 +5953,9 @@ fn collect_completed_client_message_ids(entries: &[HistoryEntry]) -> Vec<String>
         if current.is_empty() {
             continue;
         }
-        if entry.role == "ai" || (entry.role == "status" && entry.kind.as_deref() == Some("error"))
+        if (entry.role == "ai"
+            && !ads_state::is_intermediate_assistant_history_kind(entry.kind.as_deref()))
+            || (entry.role == "status" && entry.kind.as_deref() == Some("error"))
         {
             if seen.insert(current.clone()) {
                 completed.push(current.clone());
@@ -6823,6 +6902,29 @@ mod tests {
                     entry("user", Some("client_message_id:cm-1")),
                     entry("status", Some("error")),
                     entry("ai", None),
+                ],
+                "cm-1"
+            ),
+            Some("completed")
+        );
+        let phase_kind = ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-1", false);
+        let terminal_kind = ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-2", true);
+        assert_eq!(
+            prompt_history_status(
+                &[
+                    entry("user", Some("client_message_id:cm-1")),
+                    entry("ai", Some(phase_kind.as_str())),
+                ],
+                "cm-1"
+            ),
+            Some("running")
+        );
+        assert_eq!(
+            prompt_history_status(
+                &[
+                    entry("user", Some("client_message_id:cm-1")),
+                    entry("ai", Some(phase_kind.as_str())),
+                    entry("ai", Some(terminal_kind.as_str())),
                 ],
                 "cm-1"
             ),

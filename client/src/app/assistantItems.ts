@@ -104,9 +104,20 @@ export function reconcileAssistantItems(
   );
   const owned = next.slice(start, end).filter(message => message.role === "assistant" && message.kind === "text");
   // Text equality selects the display shape, never the owning turn or item.
-  // Restore missing item/command anchors before collapsing transformed output.
-  if (items.map(item => item.text).join("").trim() !== output.trim()
-    || owned.some(message => message.assistantAggregate === true)) {
+  // Multi-phase turns join non-empty phases with "\n\n" (or "\n" / "") to build
+  // result.output; keep each phase bubble in its exact chronological position
+  // around tool/subagent cards unless the output was genuinely transformed or
+  // an aggregate bubble was already restored from legacy history.
+  const trimmedOutput = output.trim();
+  const joinedTight = items.map(item => item.text).join("").trim();
+  const nonEmptyTexts = items.map(item => item.text.trim()).filter(Boolean);
+  const joinedNewline = nonEmptyTexts.join("\n").trim();
+  const joinedParagraphs = nonEmptyTexts.join("\n\n").trim();
+  const matchesPhaseItems =
+    trimmedOutput === joinedTight ||
+    trimmedOutput === joinedNewline ||
+    trimmedOutput === joinedParagraphs;
+  if (!matchesPhaseItems || owned.some(message => message.assistantAggregate === true)) {
     const ids = new Set(owned.map(message => message.id));
     const first = next.findIndex((message, index) => index >= start && index < end && ids.has(message.id));
     next = next.filter((message, index) => !(index >= start && index < end && ids.has(message.id)));

@@ -17,7 +17,8 @@ use ads_runtime::{
 use ads_state::{
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
     HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult,
-    build_client_message_history_kind, history_client_message_id,
+    assistant_phase_client_message_id, build_client_message_history_kind,
+    history_client_message_id, is_intermediate_assistant_history_kind,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -457,7 +458,7 @@ impl AcpPromptRunner {
             blocks
         };
 
-        let supervised = match self
+        let (supervised, emitted_mid_turn) = match self
             .execute_supervised_turn(
                 supervisor,
                 &storage_key,
@@ -475,7 +476,7 @@ impl AcpPromptRunner {
             )
             .await?
         {
-            Ok(supervised) => supervised,
+            Ok(result) => result,
             Err(outcome) => return Ok(outcome),
         };
 
@@ -542,6 +543,12 @@ impl AcpPromptRunner {
 
         let completed_at = now_unix_millis().max(turn_started_at);
         let elapsed_ms = completed_at.saturating_sub(turn_started_at);
+        let assistant_phases = finalize_assistant_phases(
+            accumulated_phases,
+            &entry.client_message_id,
+            &output,
+            &accumulated_extra_results,
+        );
         if !skip_history_persist {
             let connection = self.db.connect()?;
             history.update_prompt_execution_metadata(
@@ -558,7 +565,24 @@ impl AcpPromptRunner {
                     ..PromptExecutionMetadata::default()
                 },
             )?;
-            if !output.is_empty() {
+            let non_empty_phases: Vec<&(String, String)> = assistant_phases
+                .iter()
+                .filter(|(_, text)| !text.trim().is_empty())
+                .collect();
+            if !non_empty_phases.is_empty() {
+                let last_idx = non_empty_phases.len() - 1;
+                for (idx, (item_id, item_text)) in non_empty_phases.iter().enumerate() {
+                    history.upsert_assistant_phase(
+                        &connection,
+                        &entry.history_key,
+                        &entry.client_message_id,
+                        item_id,
+                        item_text,
+                        completed_at,
+                        idx == last_idx,
+                    )?;
+                }
+            } else if !output.is_empty() {
                 history.add(
                     &connection,
                     &entry.history_key,
@@ -572,19 +596,21 @@ impl AcpPromptRunner {
             }
         }
 
-        let assistant_phases = finalize_assistant_phases(
-            accumulated_phases,
-            &entry.client_message_id,
-            &output,
-            &accumulated_extra_results,
-        );
         let ts = completed_at;
-        for (item_id, item_text) in &assistant_phases {
+        let last_phase_idx = assistant_phases.len().saturating_sub(1);
+        for (idx, (item_id, item_text)) in assistant_phases.iter().enumerate() {
+            if emitted_mid_turn
+                .get(item_id)
+                .is_some_and(|emitted| emitted == item_text)
+            {
+                continue;
+            }
             context.emit(json!({
                 "type": "assistant_item",
                 "clientMessageId": entry.client_message_id,
                 "assistantItemId": item_id,
                 "assistantItemText": item_text,
+                "terminal": idx == last_phase_idx,
                 "ts": ts,
             }));
         }
@@ -641,7 +667,7 @@ impl AcpPromptRunner {
         phase_index_offset: usize,
         cancel_tx: &watch::Sender<bool>,
         cancel_rx: &watch::Receiver<bool>,
-    ) -> StateResult<Result<SupervisedTurnResult, PromptQueueRunOutcome>>
+    ) -> StateResult<Result<(SupervisedTurnResult, HashMap<String, String>), PromptQueueRunOutcome>>
     where
         F: Fn(SessionAttachMode) -> Vec<ContentBlock>,
     {
@@ -675,7 +701,22 @@ impl AcpPromptRunner {
             let liveness = AcpTurnLiveness::new();
             let timed_out = Arc::new(AtomicBool::new(false));
             let unsafe_to_retry = Arc::new(AtomicBool::new(false));
-            let activity_context = wrap_context_with_activity(context, Arc::clone(&liveness));
+            let emitted_assistant_items = Arc::new(StdMutex::new(HashMap::new()));
+            let skip_history_persist =
+                entry.payload.get("skipHistoryPersist") == Some(&Value::Bool(true));
+            let activity_context = wrap_context_with_activity(
+                context,
+                Arc::clone(&liveness),
+                (!skip_history_persist).then(|| {
+                    (
+                        self.db.clone(),
+                        self.history(&entry.lane_namespace),
+                        entry.history_key.clone(),
+                        entry.client_message_id.clone(),
+                    )
+                }),
+                Arc::clone(&emitted_assistant_items),
+            );
 
             let (watchdog_stop_tx, watchdog_stop_rx) = watch::channel(false);
             let watchdog_handle = self
@@ -729,7 +770,11 @@ impl AcpPromptRunner {
 
             match turn_res {
                 Ok(supervised) => {
-                    completed_turn = Some((supervised, is_timed_out, is_signal_cancelled));
+                    let emitted = emitted_assistant_items
+                        .lock()
+                        .expect("emitted assistant items")
+                        .clone();
+                    completed_turn = Some((supervised, emitted, is_timed_out, is_signal_cancelled));
                     break;
                 }
                 Err(error) => {
@@ -811,7 +856,9 @@ impl AcpPromptRunner {
             }
         }
 
-        let Some((supervised, is_timed_out, is_signal_cancelled)) = completed_turn else {
+        let Some((supervised, emitted_assistant_items, is_timed_out, is_signal_cancelled)) =
+            completed_turn
+        else {
             return Ok(Err(self.fail_after_user_persisted(
                 entry,
                 context,
@@ -823,18 +870,55 @@ impl AcpPromptRunner {
             )?));
         };
 
-        if is_timed_out {
-            return Ok(Err(self.fail_after_user_persisted(
-                entry,
-                context,
-                turn_started_at,
-                timeout_message(),
-                "acp_timeout",
-                false,
-                false,
-            )?));
-        }
-        if is_signal_cancelled || supervised.turn.stop_reason == StopReason::Cancelled {
+        if is_timed_out
+            || is_signal_cancelled
+            || supervised.turn.stop_reason == StopReason::Cancelled
+        {
+            let skip_history_persist =
+                entry.payload.get("skipHistoryPersist") == Some(&Value::Bool(true));
+            let seal_ts = now_unix_millis();
+            for (phase_id, raw_text) in collect_raw_assistant_phases(&supervised.turn.events) {
+                let trimmed = raw_text.trim();
+                if trimmed.is_empty() || emitted_assistant_items.contains_key(&phase_id) {
+                    continue;
+                }
+                if !skip_history_persist {
+                    let _ = upsert_assistant_phase_with_retry(
+                        &self.db,
+                        &self.history(&entry.lane_namespace),
+                        &entry.history_key,
+                        &entry.client_message_id,
+                        &phase_id,
+                        trimmed,
+                        seal_ts,
+                        false,
+                    );
+                }
+                context.emit(json!({
+                    "type": "assistant_item",
+                    "clientMessageId": entry.client_message_id,
+                    "assistantItemId": phase_id,
+                    "assistantItemText": trimmed,
+                    "terminal": false,
+                    "ts": seal_ts,
+                }));
+                context.emit(json!({
+                    "type": "phase_complete",
+                    "phase": "assistant",
+                    "ts": seal_ts,
+                }));
+            }
+            if is_timed_out {
+                return Ok(Err(self.fail_after_user_persisted(
+                    entry,
+                    context,
+                    turn_started_at,
+                    timeout_message(),
+                    "acp_timeout",
+                    false,
+                    false,
+                )?));
+            }
             return Ok(Err(self.fail_after_user_persisted(
                 entry,
                 context,
@@ -846,7 +930,7 @@ impl AcpPromptRunner {
             )?));
         }
 
-        Ok(Ok(supervised))
+        Ok(Ok((supervised, emitted_assistant_items)))
     }
 
     pub async fn run_schedule_prompt(
@@ -1063,13 +1147,124 @@ fn finalize_assistant_phases(
     phases
 }
 
+#[allow(clippy::too_many_arguments)]
+fn upsert_assistant_phase_with_retry(
+    db: &StateDb,
+    history: &HistoryStore,
+    history_key: &str,
+    client_message_id: &str,
+    assistant_item_id: &str,
+    text: &str,
+    ts: i64,
+    terminal: bool,
+) -> StateResult<bool> {
+    for delay_ms in [0u64, 10, 25, 60, 120] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let result = db.connect().and_then(|connection| {
+            history.upsert_assistant_phase(
+                &connection,
+                history_key,
+                client_message_id,
+                assistant_item_id,
+                text,
+                ts,
+                terminal,
+            )
+        });
+        match result {
+            Ok(updated) => return Ok(updated),
+            Err(StateError::Sqlite(ref err)) if is_sqlite_busy(err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let connection = db.connect()?;
+    history.upsert_assistant_phase(
+        &connection,
+        history_key,
+        client_message_id,
+        assistant_item_id,
+        text,
+        ts,
+        terminal,
+    )
+}
+
+fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 fn wrap_context_with_activity(
     inner: &PromptRunContext,
     liveness: Arc<AcpTurnLiveness>,
+    history_target: Option<(StateDb, HistoryStore, String, String)>,
+    emitted_assistant_items: Arc<StdMutex<HashMap<String, String>>>,
 ) -> PromptRunContext {
     let inner = inner.clone();
-    PromptRunContext::new(Arc::new(move |payload: Value| {
+    PromptRunContext::new(Arc::new(move |mut payload: Value| {
         liveness.touch();
+        if payload.get("type").and_then(Value::as_str) == Some("assistant_item") {
+            let item_id = payload
+                .get("assistantItemId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let item_text = payload
+                .get("assistantItemText")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let wants_persist =
+                payload.get("persistHistory").and_then(Value::as_bool) == Some(true);
+            if !item_id.is_empty() {
+                emitted_assistant_items
+                    .lock()
+                    .expect("emitted assistant items")
+                    .insert(item_id.clone(), item_text.clone());
+            }
+            if wants_persist {
+                if let Some((db, history, history_key, default_cmid)) = history_target.as_ref()
+                    && !item_id.is_empty()
+                    && !item_text.trim().is_empty()
+                {
+                    let cmid = payload
+                        .get("clientMessageId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or(default_cmid.as_str());
+                    let terminal = payload
+                        .get("terminal")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let ts = payload
+                        .get("ts")
+                        .and_then(Value::as_i64)
+                        .filter(|value| *value > 0)
+                        .unwrap_or_else(now_unix_millis);
+                    let _ = upsert_assistant_phase_with_retry(
+                        db,
+                        history,
+                        history_key,
+                        cmid,
+                        &item_id,
+                        &item_text,
+                        ts,
+                        terminal,
+                    );
+                }
+                // Strip persistHistory once handled (or suppressed by skipHistoryPersist)
+                // so ads-http does not issue a redundant duplicate DB write.
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("persistHistory");
+                }
+            }
+        }
         inner.emit(payload);
     }))
 }
@@ -1239,6 +1434,8 @@ fn format_prior_history(
         let text = entry.text.trim();
         if text.is_empty()
             || history_client_message_id(entry.kind.as_deref()) == current_client_message_id
+            || assistant_phase_client_message_id(entry.kind.as_deref()).as_deref()
+                == Some(current_client_message_id)
         {
             continue;
         }
@@ -1495,7 +1692,7 @@ fn prompt_history_outcome(
         if !in_turn {
             continue;
         }
-        if entry.role == "ai" {
+        if entry.role == "ai" && !is_intermediate_assistant_history_kind(entry.kind.as_deref()) {
             terminal = Some(PromptHistoryOutcome::Completed);
         } else if entry.role == "status"
             && (entry.kind.as_deref() == Some("error")

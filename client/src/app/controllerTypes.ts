@@ -324,6 +324,8 @@ export type ProjectRuntime = {
   /** Last absolute end offset observed for each assistant stream. */
   streamEndOffsets?: Map<string, number>;
   streamSnapshotRevisions?: Map<string, number>;
+  /** Exact post-reconnect live delta suffix captured before a bootstrap delta_snapshot restores chars 0..startOffset. */
+  streamLiveSuffixes?: Map<string, { startOffset: number; text: string }>;
   pendingImages: Ref<IncomingImage[]>;
   queuedPrompts: Ref<QueuedPrompt[]>;
   pendingAgentHandoffs: Ref<PendingAgentHandoffItem[]>;

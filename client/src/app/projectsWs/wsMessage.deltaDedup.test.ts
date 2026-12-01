@@ -138,6 +138,7 @@ describe("Acopilot delta, delta_snapshot, and result deduplication", () => {
     // Simulate reconnect clearing stream offset caches before replay.
     rt.streamEndOffsets?.clear();
     rt.streamSnapshotRevisions?.clear();
+    rt.streamLiveSuffixes?.clear();
 
     handler({
       type: "delta_snapshot",
