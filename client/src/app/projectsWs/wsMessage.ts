@@ -1965,11 +1965,17 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         preserveErrorStatus?: boolean;
       }): void => {
         const wasWorking = rt.busy.value || rt.turnInFlight;
-        clearStaleRunningTurnTimings({ keepIds: options.keepRunningIds, onlyRole: "user" });
+        const terminalId = options.terminalClientMessageId?.trim() ?? "";
+        const pendingAckId = String(rt.pendingAckClientMessageId ?? "").trim();
+        const hasOtherPendingAck = Boolean(pendingAckId && pendingAckId !== terminalId);
+        const keepIds = hasOtherPendingAck
+          ? new Set([...options.keepRunningIds, pendingAckId])
+          : options.keepRunningIds;
+        clearStaleRunningTurnTimings({ keepIds, onlyRole: "user" });
         const hasRunningAgentHandoff = rt.messages.value.some(
           (message) => message.kind === "agent_handoff" && message.turnTiming?.status === "running",
         );
-        if (options.keepRunningIds.size > 0 || hasRunningAgentHandoff || !wasWorking) {
+        if (keepIds.size > 0 || hasRunningAgentHandoff || !wasWorking) {
           return;
         }
         if (finiteSequence((msg as Record<string, unknown>).seq) !== null) {
@@ -1989,7 +1995,6 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         if (rt.laneStatus.value?.kind === "progress") {
           rt.laneStatus.value = null;
         }
-        const terminalId = options.terminalClientMessageId?.trim();
         if (terminalId && rt.pendingAckClientMessageId === terminalId) {
           rt.pendingAckClientMessageId = null;
         }
@@ -2306,7 +2311,12 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       const content = firstWireText(msg.message, msg.output, msg.text).trim();
       if (!content) return;
       if (!showsContextRestoreNotices && CONTEXT_RESTORE_STATUS_MESSAGES.has(content)) return;
-      if (recoveredBackendActivitySeen && BACKEND_WAITING_STATUS_MESSAGES.has(content)) return;
+      if (
+        BACKEND_WAITING_STATUS_MESSAGES.has(content) &&
+        (recoveredBackendActivitySeen || terminalFenceActive || (!rt.busy.value && !rt.turnInFlight))
+      ) {
+        return;
+      }
       const kind = String(msg.kind ?? "").trim() === "error"
         ? "error"
         : BACKEND_WAITING_STATUS_MESSAGES.has(content)

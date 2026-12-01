@@ -2526,7 +2526,7 @@ describe("WS reconnect preserves UI unless thread_reset", () => {
     wrapper.unmount();
   });
 
-  it("reconciles stuck working state and drops stale deferred delta_snapshot when prompt_queue completes after snapshot welcome", async () => {
+  it("reconciles stuck working state and drops stale deferred delta_snapshot and waiting status when prompt_queue completes after snapshot welcome", async () => {
     const { wrapper, rt } = await mountReconnectHarness();
     const startMs = 1_700_000_900_000;
     const endMs = startMs + 4_500;
@@ -2549,7 +2549,7 @@ describe("WS reconnect preserves UI unless thread_reset", () => {
           role: "user",
           text: "agy task",
           ts: startMs - 500,
-          kind: `client_message_id:turn-snap-race;prompt_meta:agent=agy,started_at=${startMs}`,
+          kind: "client_message_id:turn-snap-race;prompt_meta:agent=agy",
         },
         { role: "ai", text: "Final agy reply", ts: endMs },
       ],
@@ -2562,6 +2562,13 @@ describe("WS reconnect preserves UI unless thread_reset", () => {
       text: "Partial agy stream...",
       revision: 1,
       active: true,
+    });
+    lastWs!.onMessage?.({
+      type: "status",
+      kind: "status",
+      message: "上一轮仍在执行，正在等待后端结果。",
+      bootstrap: true,
+      afterSeq: 50,
     });
     lastWs!.onMessage?.({
       type: "prompt_queue_snapshot",
@@ -2598,6 +2605,88 @@ describe("WS reconnect preserves UI unless thread_reset", () => {
       completedAt: endMs,
       elapsedMs: 4_500,
       status: "completed",
+    });
+
+    // Even an untagged waiting status frame arriving after completion must not resurrect the banner.
+    lastWs!.onMessage?.({
+      type: "status",
+      kind: "status",
+      message: "上一轮仍在执行，正在等待后端结果。",
+    });
+    await settleUi(wrapper);
+    expect(rt.laneStatus.value).toBeNull();
+
+    wrapper.unmount();
+  });
+
+  it("applies bootstrap prompt_queue_snapshot before post-bootstrap sequenced frames so an idle-to-busy burst is not clobbered", async () => {
+    const { wrapper, rt } = await mountReconnectHarness();
+    const startMs = 1_700_000_950_000;
+
+    lastWs!.onOpen?.();
+    lastWs!.onMessage?.({
+      type: "welcome",
+      inFlight: false,
+      historyMode: "snapshot",
+      bootstrapHistory: true,
+      latestSeq: 50,
+      laneGeneration: 1,
+      serverNowMs: startMs,
+    });
+    lastWs!.onMessage?.({
+      type: "history",
+      laneGeneration: 1,
+      items: [
+        { role: "user", text: "previous prompt", ts: startMs - 5_000 },
+        { role: "ai", text: "previous reply", ts: startMs - 4_000 },
+      ],
+    });
+    lastWs!.onMessage?.({
+      type: "prompt_queue_snapshot",
+      entries: [],
+    });
+    // Another client starts a new turn right as bootstrap flushes, so sequenced live frames
+    // arrive in the same burst before the snapshot catch-up microtask executes.
+    lastWs!.onMessage?.({
+      type: "prompt_queue",
+      seq: 51,
+      entry: {
+        clientMessageId: "turn-new-51",
+        status: "running",
+        laneGeneration: 1,
+        startedAt: startMs,
+      },
+      entries: [
+        {
+          clientMessageId: "turn-new-51",
+          status: "running",
+          laneGeneration: 1,
+          startedAt: startMs,
+        },
+      ],
+    });
+    lastWs!.onMessage?.({
+      type: "user",
+      seq: 52,
+      clientMessageId: "turn-new-51",
+      text: "fresh prompt from another tab",
+      ts: startMs,
+    });
+    lastWs!.onMessage?.({
+      type: "in_flight",
+      seq: 53,
+      inFlight: true,
+      clientMessageId: "turn-new-51",
+      startedAt: startMs,
+    });
+    await settleUi(wrapper);
+
+    expect(rt.busy.value).toBe(true);
+    expect(rt.turnInFlight).toBe(true);
+    expect(rt.laneStatus.value?.kind).toBe("progress");
+    expect(rt.messages.value.find((m) => m.id === "turn-new-51")?.turnTiming).toEqual({
+      startedAt: startMs,
+      status: "running",
     });
 
     wrapper.unmount();

@@ -693,5 +693,64 @@ describe("turn work duration tracking & UI", () => {
       elapsedMs: 6_200,
       status: "failed",
     });
+
+    // Case 5: Consecutive prompt P2 dispatched with pendingAckClientMessageId="P2" after P1's
+    // result arrived must NOT be clobbered when P1's trailing prompt_queue(completed, entries: []) lands.
+    const consecutive = createTestHarness();
+    consecutive.rt.messages.value = [
+      { id: "turn-p1", role: "user", kind: "text", content: "first", ts: startMs - 1_000 },
+      { id: "a-p1", role: "assistant", kind: "text", content: "first reply", ts: endMs },
+      { id: "turn-p2", role: "user", kind: "text", content: "second", ts: endMs + 10 },
+      { id: "stream-p2", role: "assistant", kind: "text", content: "", streaming: true, ts: endMs + 10 },
+    ];
+    consecutive.rt.busy.value = true;
+    consecutive.rt.turnInFlight = true;
+    consecutive.rt.pendingAckClientMessageId = "turn-p2";
+    consecutive.rt.laneStatus.value = { kind: "progress", message: "正在发送…" };
+
+    consecutive.handler({
+      type: "prompt_queue",
+      seq: 80,
+      entry: {
+        clientMessageId: "turn-p1",
+        status: "completed",
+        laneGeneration: 1,
+        startedAt: startMs,
+        completedAt: endMs,
+      },
+      entries: [],
+    });
+
+    expect(consecutive.rt.busy.value).toBe(true);
+    expect(consecutive.rt.turnInFlight).toBe(true);
+    expect(consecutive.rt.pendingAckClientMessageId).toBe("turn-p2");
+    expect(consecutive.rt.laneStatus.value).toEqual({ kind: "progress", message: "正在发送…" });
+    expect(consecutive.rt.messages.value.find((m) => m.id === "turn-p1")?.turnTiming).toEqual({
+      startedAt: startMs,
+      completedAt: endMs,
+      elapsedMs: 6_200,
+      status: "completed",
+    });
+
+    // Case 6: Prompt P1 dispatched between welcome(inFlight: false) and prompt_queue_snapshot([])
+    // must keep working state active while awaiting server ack.
+    const preSnapshot = createTestHarness();
+    preSnapshot.handler({ type: "welcome", inFlight: false, serverNowMs: endMs });
+    preSnapshot.rt.messages.value = [
+      { id: "turn-pending-1", role: "user", kind: "text", content: "new prompt", ts: endMs + 20 },
+      { id: "stream-pending-1", role: "assistant", kind: "text", content: "", streaming: true, ts: endMs + 20 },
+    ];
+    preSnapshot.rt.busy.value = true;
+    preSnapshot.rt.turnInFlight = true;
+    preSnapshot.rt.pendingAckClientMessageId = "turn-pending-1";
+
+    preSnapshot.handler({
+      type: "prompt_queue_snapshot",
+      entries: [],
+    });
+
+    expect(preSnapshot.rt.busy.value).toBe(true);
+    expect(preSnapshot.rt.turnInFlight).toBe(true);
+    expect(preSnapshot.rt.pendingAckClientMessageId).toBe("turn-pending-1");
   });
 });

@@ -1546,8 +1546,6 @@ fn load_bootstrap_for_lane(
     workspace_root: &Path,
     resume: Option<(i64, i64)>,
 ) -> Result<Bootstrap, StateError> {
-    let store = SyncEventStore::default();
-    let latest_seq = store.get_latest_seq(connection, &lane.namespace, &lane.history_key)?;
     initialize_model_services(connection)?;
     let (effective_model, effective_model_reasoning_effort) = effective_model_for_lane(
         connection,
@@ -1556,12 +1554,18 @@ fn load_bootstrap_for_lane(
         &lane.logical_history_key,
     );
     let authoritative = false;
+    let store = SyncEventStore::default();
     let history_store = HistoryStore::new(
         &lane.namespace,
         history_config.max_entries_per_session,
         history_config.max_text_length,
     );
-    let history_entries = history_store.get(connection, &lane.history_key)?;
+    // Read latest_seq, history, and resume replay inside one SQLite read
+    // transaction so welcome.latestSeq, history, replay, and BootstrapDeliveryGuard
+    // share the exact same snapshot boundary.
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let mut latest_seq = store.get_latest_seq(&tx, &lane.namespace, &lane.history_key)?;
+    let history_entries = history_store.get(&tx, &lane.history_key)?;
     let has_history = !history_entries.is_empty();
 
     let mut resumed = false;
@@ -1569,7 +1573,7 @@ fn load_bootstrap_for_lane(
     if let Some((after_seq, lane_generation)) = resume {
         if lane_generation == lane.generation && !(after_seq == 0 && has_history) {
             let probe = store.read_after(
-                connection,
+                &tx,
                 &lane.namespace,
                 &lane.history_key,
                 Some(after_seq),
@@ -1577,19 +1581,22 @@ fn load_bootstrap_for_lane(
             )?;
             if !probe.truncated && after_seq <= probe.latest_seq {
                 resumed = true;
+                latest_seq = latest_seq.max(probe.latest_seq);
                 let mut cursor = after_seq;
                 loop {
                     let page = store.read_after(
-                        connection,
+                        &tx,
                         &lane.namespace,
                         &lane.history_key,
                         Some(cursor),
                         Some(1000),
                     )?;
+                    latest_seq = latest_seq.max(page.latest_seq);
                     for event in &page.events {
                         replay.push(frame_sync_event(event));
                         cursor = event.seq;
                     }
+                    latest_seq = latest_seq.max(cursor);
                     if !page.has_more || page.events.is_empty() {
                         break;
                     }
@@ -1597,6 +1604,7 @@ fn load_bootstrap_for_lane(
             }
         }
     }
+    tx.commit()?;
 
     let history_payload = if !resumed && has_history {
         Some(build_history_bootstrap_payload(
@@ -1712,6 +1720,8 @@ async fn send_bootstrap_frames(
                 "type": "status",
                 "message": "上一轮仍在执行，正在等待后端结果。",
                 "kind": "status",
+                "bootstrap": true,
+                "afterSeq": bootstrap.latest_seq,
             }),
         )
         .await
@@ -1719,8 +1729,7 @@ async fn send_bootstrap_frames(
             return false;
         }
     }
-    if let Some(entries) = prompt_queue_entries {
-        let entries = entries.unwrap_or_default();
+    if let Some(Some(entries)) = prompt_queue_entries {
         if !send_json(
             socket,
             json!({
@@ -2449,8 +2458,17 @@ impl BootstrapDeliveryGuard {
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
-        if event_type == "delta" && !self.in_flight && !self.seen_post_bootstrap_event {
-            return false;
+        if event_type == "delta" {
+            if !self.in_flight && !self.seen_post_bootstrap_event {
+                return false;
+            }
+            let after_seq = frame
+                .as_object()
+                .and_then(|record| record.get("afterSeq"))
+                .and_then(Value::as_i64);
+            if self.covered_seq > 0 && after_seq.is_some_and(|after| after < self.covered_seq) {
+                return false;
+            }
         }
         true
     }
@@ -6539,19 +6557,98 @@ mod tests {
         assert!(!idle_guard.should_forward_live_frame(&json!({ "type": "result", "seq": 10 })));
         assert!(idle_guard.should_forward_live_frame(&json!({ "type": "agents", "agents": [] })));
 
-        // First post-bootstrap sequenced event unlocks subsequent deltas.
+        // First post-bootstrap sequenced event unlocks subsequent deltas at or past covered_seq.
         assert!(idle_guard.should_forward_live_frame(&json!({ "type": "in_flight", "seq": 11 })));
-        assert!(idle_guard.should_forward_live_frame(&json!({ "type": "delta", "delta": "new" })));
+        assert!(!idle_guard.should_forward_live_frame(
+            &json!({ "type": "delta", "delta": "stale", "afterSeq": 9 })
+        ));
+        assert!(idle_guard.should_forward_live_frame(
+            &json!({ "type": "delta", "delta": "new", "afterSeq": 11 })
+        ));
 
-        // Active in-flight bootstrap forwards deltas immediately while still dropping covered seqs.
+        // Active in-flight bootstrap forwards current/post-bootstrap deltas immediately,
+        // while dropping stale pre-bootstrap deltas (`afterSeq < covered_seq`) and covered seqs.
         let mut active_guard = BootstrapDeliveryGuard::default();
         active_guard.reset(20, true);
+        assert!(!active_guard.should_forward_live_frame(
+            &json!({ "type": "delta", "delta": "stale-phase", "afterSeq": 19 })
+        ));
+        assert!(active_guard.should_forward_live_frame(
+            &json!({ "type": "delta", "delta": "same-boundary", "afterSeq": 20 })
+        ));
         assert!(
-            active_guard.should_forward_live_frame(&json!({ "type": "delta", "delta": "live" }))
+            active_guard.should_forward_live_frame(
+                &json!({ "type": "delta", "delta": "untagged-reasoning" })
+            )
         );
         assert!(!active_guard.should_forward_live_frame(&json!({ "type": "command", "seq": 20 })));
         assert!(
             active_guard.should_forward_live_frame(&json!({ "type": "prompt_queue", "seq": 21 }))
+        );
+    }
+
+    #[test]
+    fn load_bootstrap_for_lane_resume_keeps_latest_seq_aligned_with_replay_tail() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let mut connection = db.connect().expect("connection");
+        let lane = LaneBinding::new("user-1", "sess-1", "main", "user-1::sess-1::main", 1);
+        let store = SyncEventStore::default();
+        let mut last_seq = 0_i64;
+        for (event_type, payload) in [
+            (
+                "in_flight",
+                json!({ "type": "in_flight", "inFlight": true }),
+            ),
+            (
+                "result",
+                json!({ "type": "result", "ok": true, "output": "done" }),
+            ),
+            (
+                "prompt_queue",
+                json!({ "type": "prompt_queue", "entry": { "clientMessageId": "cm-1", "status": "completed" } }),
+            ),
+        ] {
+            last_seq = store
+                .append(
+                    &mut connection,
+                    AppendSyncEvent {
+                        namespace: &lane.namespace,
+                        lane_key: &lane.history_key,
+                        event_type,
+                        event_id: None,
+                        revision: None,
+                        payload: &payload,
+                        ts: Some(1_000),
+                        run_id: None,
+                    },
+                )
+                .expect("append")
+                .expect("seq");
+        }
+
+        let bootstrap = load_bootstrap_for_lane(
+            &mut connection,
+            None,
+            &lane,
+            HistoryConfig {
+                max_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+                max_text_length: DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+            },
+            dir.path(),
+            Some((1, 1)),
+        )
+        .expect("resume bootstrap");
+        assert_eq!(bootstrap.history_mode, "resume");
+        assert_eq!(bootstrap.latest_seq, last_seq);
+        assert_eq!(bootstrap.replay.len(), 2);
+        assert_eq!(
+            bootstrap
+                .replay
+                .last()
+                .and_then(|frame| frame.get("seq"))
+                .and_then(Value::as_i64),
+            Some(last_seq)
         );
     }
 }
