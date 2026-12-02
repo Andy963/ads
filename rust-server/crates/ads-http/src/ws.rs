@@ -2503,7 +2503,7 @@ fn finalize_parent_turn_running_subagents(
         "Subagent ended before reporting a terminal status."
     };
     let now = ads_contract::time::now_unix_millis();
-    let Ok(connection) = db.connect() else {
+    let Ok(mut connection) = db.connect() else {
         return;
     };
     let finalized = match finalize_running_subagent_sessions_for_parent_turn(
@@ -2529,14 +2529,11 @@ fn finalize_parent_turn_running_subagents(
         .collect();
     ws.subagent_sync().cancel_for_keys(&finalized_keys);
 
-    let parent_history_store = HistoryStore::new(
-        &parent_turn.lane_namespace,
-        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
-        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
-    );
+    let mut broadcasts: Vec<PreparedLaneBroadcast> = Vec::with_capacity(finalized.len() * 2);
     for record in finalized {
         ws.set_subagent_active(&record.child_history_key, false);
         ws.release_subagent_coalescers(&record.child_history_key);
+        let completed_at = record.completed_at.unwrap_or(now);
         let child_error = json!({
             "type": "error",
             "clientMessageId": format!("subagent:{}", record.subagent_id),
@@ -2544,24 +2541,28 @@ fn finalize_parent_turn_running_subagents(
             "aborted": is_cancelled,
             "outcome": if is_cancelled { "stopped" } else { "failed" },
             "startedAt": record.started_at,
-            "completedAt": record.completed_at.unwrap_or(now),
+            "completedAt": completed_at,
             "elapsedMs": record.elapsed_ms.unwrap_or(0),
-            "ts": now,
+            "ts": completed_at,
             "errorInfo": {
                 "code": if is_cancelled { "turn_cancelled" } else { "subagent_interrupted" },
                 "retryable": false,
                 "needsReset": false,
             }
         });
-        ws.broadcast_lane_frame(
-            &record.auth_user_id,
-            &record.session_id,
+        // `finalize_running_subagent_sessions_for_parent_turn` already persisted the
+        // error row into child history inside its transaction; persist into child
+        // `sync_events` and broadcast without duplicating history.
+        if let Some(child_broadcast) = persist_subagent_child_event_on_conn(
+            &mut connection,
+            parent_turn,
+            &record.subagent_id,
             &record.child_session_id,
-            &record.child_history_key,
-            1,
-            &child_error,
-        );
-        let completed_at = record.completed_at.unwrap_or(now);
+            child_error,
+            None,
+        ) {
+            broadcasts.push(child_broadcast);
+        }
         let mut parent_card_map = Map::new();
         parent_card_map.insert("id".to_string(), json!(record.subagent_id));
         parent_card_map.insert("childSessionId".to_string(), json!(record.child_session_id));
@@ -2591,16 +2592,18 @@ fn finalize_parent_turn_running_subagents(
         }
         parent_card_map.insert("steps".to_string(), json!([]));
         let sanitized_card = sanitize_subagent_card_for_history(&parent_card_map);
-        let kind = format!("subagent:{}", record.child_session_id);
-        if let Ok(text) = serde_json::to_string(&sanitized_card) {
-            let _ = parent_history_store.upsert_status_by_kind(
-                &connection,
-                &parent_turn.history_key,
-                &kind,
-                &text,
-                completed_at,
-            );
-        }
+        broadcasts.push(persist_subagent_parent_snapshot_on_conn(
+            &mut connection,
+            parent_turn,
+            &record.subagent_id,
+            record.revision,
+            completed_at,
+            sanitized_card,
+        ));
+    }
+    drop(connection);
+    for broadcast in broadcasts {
+        broadcast.send(ws);
     }
 }
 
@@ -2899,20 +2902,6 @@ fn emit_subagent_child_event(
         &child_session_id,
     );
 
-    if let Some(history_obj) = record
-        .remove("persistHistory")
-        .and_then(|value| value.as_object().cloned())
-    {
-        match db.connect() {
-            Ok(connection) => {
-                persist_child_history_entry_on_conn(&connection, &child_history_key, &history_obj);
-            }
-            Err(error) => {
-                eprintln!("[ads-ws] failed to open db for subagent child history: {error}");
-            }
-        }
-    }
-
     let Some(mut inner_event) = record.remove("event") else {
         return;
     };
@@ -2925,6 +2914,37 @@ fn emit_subagent_child_event(
         .to_string();
     if inner_type.is_empty() || inner_type == "subagent_child_event" {
         return;
+    }
+
+    // Never let a late/synthetic terminal error (such as parent-turn cancel cleanup)
+    // pollute an already-terminal `background_async` subagent thread.
+    if inner_type == "error"
+        && is_terminal_child_error(&inner_event)
+        && let Ok(connection) = db.connect()
+        && let Ok(Some(existing)) = get_subagent_session(
+            &connection,
+            &parent_turn.auth_user_id,
+            &parent_turn.session_id,
+            &child_session_id,
+        )
+        && existing.background_async
+        && existing.status != "running"
+    {
+        return;
+    }
+
+    if let Some(history_obj) = record
+        .remove("persistHistory")
+        .and_then(|value| value.as_object().cloned())
+    {
+        match db.connect() {
+            Ok(connection) => {
+                persist_child_history_entry_on_conn(&connection, &child_history_key, &history_obj);
+            }
+            Err(error) => {
+                eprintln!("[ads-ws] failed to open db for subagent child history: {error}");
+            }
+        }
     }
     if inner_type == "result"
         && let Some(obj) = inner_event.as_object_mut()

@@ -1202,3 +1202,474 @@ for raw in sys.stdin:
     );
     loaded_runner.shutdown().await;
 }
+
+const MOCK_POST_OUTPUT_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import threading
+import time
+
+session_counter = 0
+cancel_events = {}
+state_file = os.environ.get("MOCK_POST_OUTPUT_STATE_FILE")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def record(event):
+    if not state_file:
+        return
+    with open(state_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(event) + "\n")
+
+def send_update(session_id, update):
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": update,
+        },
+    })
+
+def handle_prompt(req_id, session_id, prompt_text):
+    cancel_ev = cancel_events.setdefault(session_id, threading.Event())
+    cancel_ev.clear()
+    lines = [line.strip() for line in prompt_text.splitlines() if line.strip()]
+    active_line = lines[-1] if lines else ""
+
+    if active_line == "stall_after_output_with_usage":
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Complete answer before stall"},
+        })
+        time.sleep(0.05)
+        # Stray usage update must NOT mask the post-output stall.
+        send_update(session_id, {
+            "sessionUpdate": "usage_update",
+            "size": 1000000,
+            "used": 305460,
+        })
+        if cancel_ev.wait(timeout=10.0):
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+        return
+
+    if active_line == "interim_output_then_thought":
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Starting phase 2..."},
+        })
+        time.sleep(0.08)
+        send_update(session_id, {
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": "Deep reasoning in progress"},
+        })
+        # Sleep longer than post_output_idle_timeout (200ms), shorter than idle_timeout (5s).
+        time.sleep(0.32)
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": " Finished phase 2."},
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if active_line == "interim_output_waiting_bg_subagent":
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Waiting on background subagent..."},
+        })
+        # Exceeds post_output_idle_timeout (180ms); must NOT time out while DB reports running bg child.
+        time.sleep(0.35)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if active_line == "bg_subagent_then_cancel":
+        send_update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-bg-814",
+            "title": "Run invoke_subagent",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {
+                "TypeName": "research",
+                "Role": "Clean-Room PR Reviewer",
+                "Prompt": "Review PR thoroughly."
+            }
+        })
+        time.sleep(0.03)
+        send_update(session_id, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-bg-814",
+            "status": "completed",
+            "content": [{
+                "type": "text",
+                "text": "Created the following subagent:\n{\"conversationId\": \"bg-child-814\"}\nThe subagent will send you a message when it has completed its task."
+            }]
+        })
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Summary after subagent completed."},
+        })
+        if cancel_ev.wait(timeout=10.0):
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+        return
+
+    send_update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": f"Recovered:{os.getpid()}"},
+    })
+    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method:
+        record({"method": method, "pid": os.getpid()})
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-post-output", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": False},
+                "authMethods": [],
+            },
+        })
+    elif method == "session/new":
+        session_counter += 1
+        sid = f"sess-{os.getpid()}-{session_counter}"
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": sid,
+                "modes": {
+                    "currentModeId": "accept-edits",
+                    "availableModes": [{"id": "accept-edits", "name": "Accept Edits"}],
+                },
+                "configOptions": [],
+            },
+        })
+    elif method == "session/set_mode" or method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "")
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        threading.Thread(target=handle_prompt, args=(req_id, sid, text), daemon=True).start()
+    elif method == "session/cancel":
+        sid = params.get("sessionId", "")
+        ev = cancel_events.get(sid)
+        if ev is not None:
+            ev.set()
+"#;
+
+fn write_post_output_mock(dir: &TempDir, name: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    fs::write(&path, MOCK_POST_OUTPUT_SCRIPT).expect("write post-output mock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod");
+    }
+    path
+}
+
+#[tokio::test]
+async fn post_output_silence_watchdog_recovers_after_text_and_stray_usage_preserving_output_and_unblocking_next_turn()
+{
+    let temp = TempDir::new().expect("temp dir");
+    let script = write_post_output_mock(&temp, "mock_post_output.py");
+    let state_file = temp.path().join("events.jsonl");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let db = StateDb::open(temp.path().join("state.db")).expect("db");
+
+    let driver: Arc<dyn AcpDriver> = Arc::new(
+        GenericAcpDriver::new("mock-post-output", script.to_string_lossy().to_string()).with_env(
+            "MOCK_POST_OUTPUT_STATE_FILE",
+            state_file.to_string_lossy().to_string(),
+        ),
+    );
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(driver)
+            .with_agent_id("mock-post-output")
+            .with_idle_timeout(Some(Duration::from_secs(30)))
+            .with_post_output_idle_timeout(Some(Duration::from_millis(200))),
+    );
+
+    let lane_key = "user-1::proj-1::post-output-stall";
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_h = Arc::clone(&events);
+    let out = runner
+        .run_lane_turn(
+            lane_turn(
+                10,
+                "cm-post-output-stall",
+                lane_key,
+                &workspace_str,
+                "stall_after_output_with_usage",
+            ),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events_h.lock().expect("evs").push(ev);
+            })),
+        )
+        .await
+        .expect("run post-output stall turn");
+    assert!(!out.ok, "post-output stall must terminate with acp_timeout");
+
+    let captured = events.lock().expect("evs").clone();
+    let err_ev = captured
+        .iter()
+        .find(|ev| ev["type"] == "error")
+        .expect("error event");
+    assert_eq!(err_ev["errorInfo"]["code"], json!("acp_timeout"));
+    assert!(
+        err_ev["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("finished streaming output")),
+        "expected post-output stall error message, got: {err_ev:?}"
+    );
+    assert!(
+        captured.iter().any(|ev| {
+            ev["type"] == "assistant_item"
+                && ev["assistantItemText"] == json!("Complete answer before stall")
+        }),
+        "streamed assistant text must be sealed and preserved: {captured:?}"
+    );
+
+    // Persisted history must retain the streamed answer.
+    let conn = db.connect().expect("conn");
+    let history = ads_state::HistoryStore::new(
+        WEB_ACOPILOT_NAMESPACE,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    )
+    .get(&conn, lane_key)
+    .expect("history");
+    assert!(
+        history
+            .iter()
+            .any(|h| h.role == "ai" && h.text.contains("Complete answer before stall")),
+        "expected preserved assistant response in history: {history:?}"
+    );
+    assert!(
+        read_saved_acp_session_id(&db, lane_key).is_none(),
+        "stalled ACP session must be discarded"
+    );
+
+    // Next queued turn on the same lane must proceed immediately on a fresh subprocess.
+    let next_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let next_events_h = Arc::clone(&next_events);
+    let next_out = runner
+        .run_lane_turn(
+            lane_turn(
+                11,
+                "cm-post-output-followup",
+                lane_key,
+                &workspace_str,
+                "followup after recovery",
+            ),
+            PromptRunContext::new(Arc::new(move |ev| {
+                next_events_h.lock().expect("evs").push(ev);
+            })),
+        )
+        .await
+        .expect("run followup");
+    assert!(next_out.ok, "followup turn must succeed: {:?}", next_out.error);
+    let next_result = next_events
+        .lock()
+        .expect("evs")
+        .iter()
+        .find(|ev| ev["type"] == "result")
+        .cloned()
+        .expect("followup result");
+    assert!(
+        next_result["output"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("Recovered:")),
+        "expected fresh recovered output: {next_result:?}"
+    );
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_output_silence_resets_on_new_thought_and_pauses_while_background_subagent_is_running() {
+    let temp = TempDir::new().expect("temp dir");
+    let script = write_post_output_mock(&temp, "mock_post_output_safe.py");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let db = StateDb::open(temp.path().join("state.db")).expect("db");
+
+    let driver: Arc<dyn AcpDriver> = Arc::new(GenericAcpDriver::new(
+        "mock-post-output-safe",
+        script.to_string_lossy().to_string(),
+    ));
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(driver)
+            .with_agent_id("mock-post-output-safe")
+            .with_idle_timeout(Some(Duration::from_secs(5)))
+            .with_post_output_idle_timeout(Some(Duration::from_millis(180))),
+    );
+
+    // 1. Interim output followed by a new AgentThoughtChunk resets trailing output state.
+    let thought_out = runner
+        .run_lane_turn(
+            lane_turn(
+                20,
+                "cm-thought-reset",
+                "user-1::proj-1::thought-reset",
+                &workspace_str,
+                "interim_output_then_thought",
+            ),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("run thought reset turn");
+    assert!(
+        thought_out.ok,
+        "new thought chunk must clear post-output silence timer: {:?}",
+        thought_out.error
+    );
+
+    // 2. Interim output while a DB-tracked `background_async` subagent is still `running` must not time out.
+    let bg_lane_key = "user-1::proj-1::bg-wait";
+    let child_id = ads_state::subagent_chat_session_id("cm-bg-wait", "sub-bg-1");
+    let child_key = ads_state::logical_history_key("user-1", "proj-1", &child_id);
+    {
+        let conn = db.connect().expect("conn");
+        ads_state::upsert_subagent_session(
+            &conn,
+            &ads_state::UpsertSubagentSession {
+                child_session_id: &child_id,
+                subagent_id: "sub-bg-1",
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                parent_namespace: WEB_ACOPILOT_NAMESPACE,
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: bg_lane_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: "cm-bg-wait",
+                child_history_key: &child_key,
+                role: "research",
+                title: "Background Reviewer",
+                prompt: "Audit",
+                runtime_id: Some("agy"),
+                model_id: None,
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: 1_000,
+                completed_at: None,
+                elapsed_ms: None,
+                upstream_session_id: Some("conv-bg-wait"),
+                parent_upstream_session_id: None,
+                transcript_path: None,
+                background_async: true,
+                ingested_step_count: 0,
+                revision: 1,
+                updated_at: 1_000,
+            },
+        )
+        .expect("seed running bg subagent");
+    }
+
+    let bg_out = runner
+        .run_lane_turn(
+            lane_turn(
+                21,
+                "cm-bg-wait",
+                bg_lane_key,
+                &workspace_str,
+                "interim_output_waiting_bg_subagent",
+            ),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("run bg wait turn");
+    assert!(
+        bg_out.ok,
+        "running background_async subagent must suppress post-output silence timeout: {:?}",
+        bg_out.error
+    );
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_parent_turn_never_emits_synthetic_cancel_for_background_async_subagent() {
+    let temp = TempDir::new().expect("temp dir");
+    let script = write_post_output_mock(&temp, "mock_bg_cancel.py");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let db = StateDb::open(temp.path().join("state.db")).expect("db");
+
+    // Use `agy` driver id so `invoke_subagent` is classified as `background_async = true`.
+    let driver: Arc<dyn AcpDriver> = Arc::new(GenericAcpDriver::new(
+        "agy",
+        script.to_string_lossy().to_string(),
+    ));
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(driver)
+            .with_agent_id("agy")
+            .with_idle_timeout(Some(Duration::from_secs(30)))
+            .with_post_output_idle_timeout(Some(Duration::from_millis(180))),
+    );
+
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_h = Arc::clone(&events);
+    let out = runner
+        .run_lane_turn(
+            lane_turn(
+                30,
+                "cm-bg-cancel",
+                "user-1::proj-1::bg-cancel",
+                &workspace_str,
+                "bg_subagent_then_cancel",
+            ),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events_h.lock().expect("evs").push(ev);
+            })),
+        )
+        .await
+        .expect("run bg cancel turn");
+    assert!(!out.ok);
+
+    let captured = events.lock().expect("evs").clone();
+    assert!(
+        !captured.iter().any(|ev| {
+            ev["type"] == "subagent_child_event"
+                && ev["event"]["type"] == "error"
+                && ev["event"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Subagent cancelled"))
+        }),
+        "AcpEventBridge must NOT emit synthetic 'Subagent cancelled.' error for background_async subagents: {captured:?}"
+    );
+    assert!(
+        !captured.iter().any(|ev| {
+            ev["type"] == "subagent" && ev["subagent"]["status"] == json!("cancelled")
+        }),
+        "AcpEventBridge must NOT emit synthetic cancelled parent card for background_async subagents: {captured:?}"
+    );
+    runner.shutdown().await;
+}

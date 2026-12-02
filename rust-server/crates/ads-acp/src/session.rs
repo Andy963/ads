@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -25,18 +25,40 @@ use crate::transport::{AcpTransport, AcpTransportConfig, StdoutLineInterceptor, 
 
 pub const DEFAULT_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const TIMEOUT_KIND_NONE: u8 = 0;
+const TIMEOUT_KIND_INACTIVITY: u8 = 1;
+const TIMEOUT_KIND_POST_OUTPUT_SILENCE: u8 = 2;
+
+pub type ActiveSubagentCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogTimeoutKind {
+    None,
+    Inactivity,
+    PostOutputSilence,
+}
 
 /// Activity-aware, tool-paused liveness tracker modeled after T3 Code's `watchPromptInactivity`.
 ///
 /// Tracks incoming ACP wire activity (stdout/stderr + all `session/update` notifications,
 /// including `Unknown` frames) and pauses inactivity checks before `session/prompt` begins,
 /// while any tool call is in flight, or while a permission prompt is awaiting resolution.
+///
+/// Additionally tracks trailing assistant text output (`trailing_output_since_ms`) so the
+/// watchdog can detect an upstream ACP process that finishes streaming text and then stalls
+/// silently without returning `session/prompt`, while never firing while thinking, tool calls,
+/// permissions, or native/background subagents are active.
 pub struct AcpTurnLiveness {
     prompt_started: AtomicBool,
     last_activity_ms: AtomicI64,
+    trailing_output_since_ms: AtomicI64,
     transport_activity: StdMutex<Option<Arc<AtomicI64>>>,
     in_flight_tools: StdMutex<HashSet<String>>,
+    in_flight_subagents: StdMutex<HashSet<String>>,
+    seen_subagents: StdMutex<HashSet<String>>,
     pending_permissions: AtomicUsize,
+    active_background_subagent_check: StdMutex<Option<ActiveSubagentCheck>>,
+    timeout_kind: AtomicU8,
 }
 
 impl Default for AcpTurnLiveness {
@@ -44,9 +66,14 @@ impl Default for AcpTurnLiveness {
         Self {
             prompt_started: AtomicBool::new(false),
             last_activity_ms: AtomicI64::new(now_unix_millis()),
+            trailing_output_since_ms: AtomicI64::new(0),
             transport_activity: StdMutex::new(None),
             in_flight_tools: StdMutex::new(HashSet::new()),
+            in_flight_subagents: StdMutex::new(HashSet::new()),
+            seen_subagents: StdMutex::new(HashSet::new()),
             pending_permissions: AtomicUsize::new(0),
+            active_background_subagent_check: StdMutex::new(None),
+            timeout_kind: AtomicU8::new(TIMEOUT_KIND_NONE),
         }
     }
 }
@@ -56,9 +83,48 @@ impl AcpTurnLiveness {
         Arc::new(Self::default())
     }
 
+    pub fn set_active_background_subagent_check(&self, check: ActiveSubagentCheck) {
+        *self
+            .active_background_subagent_check
+            .lock()
+            .expect("liveness background subagent check lock") = Some(check);
+    }
+
+    fn background_subagent_check(&self) -> Option<ActiveSubagentCheck> {
+        self.active_background_subagent_check
+            .lock()
+            .expect("liveness background subagent check lock")
+            .clone()
+    }
+
     pub fn touch(&self) {
         self.last_activity_ms
             .store(now_unix_millis(), Ordering::Release);
+    }
+
+    fn clear_trailing_output(&self) {
+        self.trailing_output_since_ms.store(0, Ordering::Release);
+    }
+
+    pub fn trailing_output_since_ms(&self) -> i64 {
+        self.trailing_output_since_ms.load(Ordering::Acquire)
+    }
+
+    pub fn timeout_kind(&self) -> WatchdogTimeoutKind {
+        match self.timeout_kind.load(Ordering::Acquire) {
+            TIMEOUT_KIND_INACTIVITY => WatchdogTimeoutKind::Inactivity,
+            TIMEOUT_KIND_POST_OUTPUT_SILENCE => WatchdogTimeoutKind::PostOutputSilence,
+            _ => WatchdogTimeoutKind::None,
+        }
+    }
+
+    fn set_timeout_kind(&self, kind: WatchdogTimeoutKind) {
+        let raw = match kind {
+            WatchdogTimeoutKind::None => TIMEOUT_KIND_NONE,
+            WatchdogTimeoutKind::Inactivity => TIMEOUT_KIND_INACTIVITY,
+            WatchdogTimeoutKind::PostOutputSilence => TIMEOUT_KIND_POST_OUTPUT_SILENCE,
+        };
+        self.timeout_kind.store(raw, Ordering::Release);
     }
 
     pub(crate) fn mark_prompt_started(&self, transport_activity: Arc<AtomicI64>) {
@@ -66,12 +132,27 @@ impl AcpTurnLiveness {
             .transport_activity
             .lock()
             .expect("liveness transport lock") = Some(transport_activity);
+        self.in_flight_tools
+            .lock()
+            .expect("liveness tools lock")
+            .clear();
+        self.in_flight_subagents
+            .lock()
+            .expect("liveness subagents lock")
+            .clear();
+        self.seen_subagents
+            .lock()
+            .expect("liveness seen subagents lock")
+            .clear();
+        self.clear_trailing_output();
+        self.set_timeout_kind(WatchdogTimeoutKind::None);
         self.touch();
         self.prompt_started.store(true, Ordering::Release);
     }
 
     pub(crate) fn mark_prompt_ended(&self) {
         self.prompt_started.store(false, Ordering::Release);
+        self.clear_trailing_output();
         *self
             .transport_activity
             .lock()
@@ -80,12 +161,32 @@ impl AcpTurnLiveness {
             .lock()
             .expect("liveness tools lock")
             .clear();
+        self.in_flight_subagents
+            .lock()
+            .expect("liveness subagents lock")
+            .clear();
+        self.seen_subagents
+            .lock()
+            .expect("liveness seen subagents lock")
+            .clear();
     }
 
     pub fn observe_update(&self, update: &SessionUpdate) {
         self.touch();
         match update {
+            SessionUpdate::AgentMessageChunk { content } => {
+                if content.as_text().is_some_and(|text| !text.is_empty()) {
+                    self.trailing_output_since_ms
+                        .store(now_unix_millis(), Ordering::Release);
+                }
+            }
+            SessionUpdate::AgentThoughtChunk { content } => {
+                if content.as_text().is_some_and(|text| !text.is_empty()) {
+                    self.clear_trailing_output();
+                }
+            }
             SessionUpdate::ToolCall(info) | SessionUpdate::ToolCallUpdate(info) => {
+                self.clear_trailing_output();
                 let id = info.tool_call_id.trim();
                 if id.is_empty() {
                     return;
@@ -97,12 +198,97 @@ impl AcpTurnLiveness {
                     tools.insert(id.to_string());
                 }
             }
+            SessionUpdate::SubagentSpawned(info) => {
+                self.clear_trailing_output();
+                let id = info.subagent_session_id.trim();
+                if !id.is_empty() {
+                    self.seen_subagents
+                        .lock()
+                        .expect("liveness seen subagents lock")
+                        .insert(id.to_string());
+                    self.in_flight_subagents
+                        .lock()
+                        .expect("liveness subagents lock")
+                        .insert(id.to_string());
+                }
+            }
+            SessionUpdate::SubagentUpdate(info) => {
+                self.clear_trailing_output();
+                let id = info.session_id.trim();
+                if id.is_empty() {
+                    return;
+                }
+                if let Some(state_update) = info.state.as_ref() {
+                    self.record_subagent_state(id, &state_update.state);
+                } else {
+                    let newly_seen = self
+                        .seen_subagents
+                        .lock()
+                        .expect("liveness seen subagents lock")
+                        .insert(id.to_string());
+                    if newly_seen {
+                        self.in_flight_subagents
+                            .lock()
+                            .expect("liveness subagents lock")
+                            .insert(id.to_string());
+                    }
+                }
+            }
+            SessionUpdate::SubagentStateUpdate(info) => {
+                self.clear_trailing_output();
+                let id = info.subagent_session_id.trim();
+                if id.is_empty() {
+                    return;
+                }
+                if let Some(state_str) = extract_subagent_state_str(&info.state) {
+                    self.record_subagent_state(id, state_str);
+                }
+            }
+            SessionUpdate::Plan { .. }
+            | SessionUpdate::SessionMessage(_)
+            | SessionUpdate::SessionMessageChunk(_)
+            | SessionUpdate::CompactionUpdate(_) => {
+                self.clear_trailing_output();
+            }
             _ => {}
+        }
+    }
+
+    pub fn observe_child_session_update(&self, child_session_id: &str, update: &SessionUpdate) {
+        self.touch();
+        self.clear_trailing_output();
+        let id = child_session_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        if let SessionUpdate::StateUpdate(state_update) = update {
+            self.record_subagent_state(id, &state_update.state);
+        }
+    }
+
+    fn record_subagent_state(&self, subagent_session_id: &str, raw_state: &str) {
+        let state = raw_state.trim();
+        if state.is_empty() {
+            return;
+        }
+        self.seen_subagents
+            .lock()
+            .expect("liveness seen subagents lock")
+            .insert(subagent_session_id.to_string());
+        let mut active = self
+            .in_flight_subagents
+            .lock()
+            .expect("liveness subagents lock");
+        if is_terminal_subagent_state(state) {
+            active.remove(subagent_session_id);
+        } else if is_active_subagent_state(state) {
+            active.insert(subagent_session_id.to_string());
         }
     }
 
     pub fn enter_permission(self: &Arc<Self>) -> PermissionLivenessGuard {
         self.pending_permissions.fetch_add(1, Ordering::AcqRel);
+        self.clear_trailing_output();
         self.touch();
         PermissionLivenessGuard {
             liveness: Arc::clone(self),
@@ -123,6 +309,13 @@ impl AcpTurnLiveness {
         self.in_flight_tools
             .lock()
             .expect("liveness tools lock")
+            .len()
+    }
+
+    pub fn in_flight_subagent_count(&self) -> usize {
+        self.in_flight_subagents
+            .lock()
+            .expect("liveness subagents lock")
             .len()
     }
 
@@ -175,6 +368,28 @@ fn is_terminal_tool_call_status(status: Option<&str>) -> bool {
     )
 }
 
+fn is_active_subagent_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "running" | "requires_action" | "in_progress"
+    )
+}
+
+fn is_terminal_subagent_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "idle" | "completed" | "failed" | "cancelled" | "canceled" | "unknown" | "done" | "error"
+    )
+}
+
+fn extract_subagent_state_str(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(raw) => Some(raw.as_str()),
+        Value::Object(map) => map.get("state").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
 /// Spawns an activity-aware inactivity watchdog that pauses while the session is attaching,
 /// executing tool calls, or awaiting permission approval, and cancels only after `idle_timeout`
 /// elapses with no ACP wire/stderr activity.
@@ -183,22 +398,91 @@ pub fn spawn_inactivity_watchdog(
     liveness: Arc<AcpTurnLiveness>,
     timed_out: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    let poll_interval = (idle_timeout / 4).clamp(Duration::from_millis(25), MAX_WATCHDOG_POLL_INTERVAL);
-    let timeout_ms = i64::try_from(idle_timeout.as_millis()).unwrap_or(i64::MAX);
-    tokio::spawn(async move {
+    spawn_turn_watchdog(
+        Some(idle_timeout),
+        None,
+        liveness,
+        timed_out,
+        cancel_tx,
+        stop_rx,
+    )
+    .unwrap_or_else(|| tokio::spawn(async {}))
+}
+
+/// Spawns a unified ACP turn watchdog supporting both the general inactivity window
+/// (`idle_timeout`) and the shorter post-output silence guard (`post_output_idle_timeout`).
+///
+/// Returns `None` when both timeouts are `None` or zero.
+pub fn spawn_turn_watchdog(
+    idle_timeout: Option<Duration>,
+    post_output_idle_timeout: Option<Duration>,
+    liveness: Arc<AcpTurnLiveness>,
+    timed_out: Arc<AtomicBool>,
+    cancel_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let idle = idle_timeout.filter(|d| !d.is_zero());
+    let post_output = post_output_idle_timeout.filter(|d| !d.is_zero());
+    let shortest = match (idle, post_output) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let poll_interval = (shortest / 4).clamp(Duration::from_millis(25), MAX_WATCHDOG_POLL_INTERVAL);
+    let idle_ms = idle.map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let post_output_ms = post_output.map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+
+    Some(tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(poll_interval) => {
-                    if liveness.is_paused() {
+                    if *stop_rx.borrow() || liveness.is_paused() {
                         continue;
                     }
-                    let elapsed = now_unix_millis().saturating_sub(liveness.last_activity_ms());
-                    if elapsed >= timeout_ms {
-                        timed_out.store(true, Ordering::Release);
-                        let _ = cancel_tx.send(true);
-                        return;
+                    let now = now_unix_millis();
+                    if let Some(limit_ms) = idle_ms {
+                        let elapsed = now.saturating_sub(liveness.last_activity_ms());
+                        if elapsed >= limit_ms {
+                            liveness.set_timeout_kind(WatchdogTimeoutKind::Inactivity);
+                            timed_out.store(true, Ordering::Release);
+                            let _ = cancel_tx.send(true);
+                            return;
+                        }
+                    }
+                    if let Some(limit_ms) = post_output_ms
+                        && liveness.in_flight_subagent_count() == 0
+                    {
+                        let trailing_since = liveness.trailing_output_since_ms();
+                        if trailing_since > 0
+                            && now.saturating_sub(trailing_since) >= limit_ms
+                        {
+                            let bg_running = if let Some(check) = liveness.background_subagent_check() {
+                                tokio::task::spawn_blocking(move || check())
+                                    .await
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            if bg_running {
+                                continue;
+                            }
+                            // Re-verify liveness after blocking check so concurrent progress
+                            // or turn completion never triggers a spurious cancel.
+                            if *stop_rx.borrow()
+                                || liveness.is_paused()
+                                || liveness.in_flight_subagent_count() > 0
+                                || liveness.trailing_output_since_ms() != trailing_since
+                            {
+                                continue;
+                            }
+                            liveness.set_timeout_kind(WatchdogTimeoutKind::PostOutputSilence);
+                            timed_out.store(true, Ordering::Release);
+                            let _ = cancel_tx.send(true);
+                            return;
+                        }
                     }
                 }
                 changed = stop_rx.changed() => {
@@ -208,7 +492,7 @@ pub fn spawn_inactivity_watchdog(
                 }
             }
         }
-    })
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,9 +724,13 @@ impl Drop for ActiveTurnGuard<'_> {
             && let Ok(mut guard) = bridge.lock()
         {
             guard.seal_active_assistant_phase(now_unix_millis());
-            guard.finalize_unfinished_subagents(
+            // Keep `background_async` subagents out of in-memory bridge finalization:
+            // `ads-http::ws::finalize_parent_turn_running_subagents` resolves them
+            // authoritatively against SQLite so completed background subagents are not polluted.
+            guard.finalize_unfinished_subagents_with(
                 "cancelled",
                 "Subagent cancelled because parent turn was interrupted.",
+                false,
             );
         }
     }
@@ -1282,7 +1570,9 @@ impl AcpSession {
                 };
                 if let Ok(mut guard) = bridge.lock() {
                     guard.seal_active_assistant_phase(now_unix_millis());
-                    guard.finalize_unfinished_subagents(status, &reason);
+                    // Only finalize synchronous/native subagents from in-memory bridge state;
+                    // `background_async` children are finalized authoritatively against SQLite.
+                    guard.finalize_unfinished_subagents_with(status, &reason, false);
                 }
                 return Err(error);
             }
@@ -1292,9 +1582,10 @@ impl AcpSession {
             Err(error) => {
                 if let Ok(mut guard) = bridge.lock() {
                     guard.seal_active_assistant_phase(now_unix_millis());
-                    guard.finalize_unfinished_subagents(
+                    guard.finalize_unfinished_subagents_with(
                         "failed",
                         &format!("Parent ACP turn returned invalid response: {error}"),
+                        false,
                     );
                 }
                 return Err(AcpError::InvalidResponse {
@@ -1319,11 +1610,10 @@ impl AcpSession {
                     "Subagent did not report a terminal status before parent turn ended.",
                 )
             };
-            guard.finalize_unfinished_subagents_with(
-                fallback_status,
-                fallback_reason,
-                is_cancelled,
-            );
+            // Never finalize `background_async` subagents from stale in-memory bridge state:
+            // `SubagentSyncRegistry` may have already marked them `completed` in SQLite, and
+            // `ads-http::ws::finalize_parent_turn_running_subagents` handles still-running ones.
+            guard.finalize_unfinished_subagents_with(fallback_status, fallback_reason, false);
             let dummy = AcpEventBridge::new("", None);
             std::mem::replace(&mut *guard, dummy).into_parts()
         };
@@ -1539,6 +1829,9 @@ fn handle_session_update(
         )
     };
     if is_child_session {
+        if let Some(liveness) = liveness {
+            liveness.observe_child_session_update(&notification.session_id, &notification.update);
+        }
         if let Some(bridge) = bridge {
             let _ = bridge
                 .lock()

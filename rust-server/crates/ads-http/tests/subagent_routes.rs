@@ -2304,3 +2304,299 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
             .is_some_and(|s| s.contains("Backfill Verdict: PASS"))
     );
 }
+
+struct ParentCancelBgSubagentsRunner {
+    db: StateDb,
+}
+
+impl PromptQueueRunner for ParentCancelBgSubagentsRunner {
+    fn run_lane_turn<'a>(
+        &'a self,
+        entry: LaneTurn,
+        context: PromptRunContext,
+    ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
+        let db = self.db.clone();
+        Box::pin(async move {
+            let ts = ads_contract::time::now_unix_millis();
+            let cmid = entry.client_message_id.clone();
+            let done_sub_id = "call-bg-done";
+            let run_sub_id = "call-bg-still-running";
+            let done_child_id = subagent_chat_session_id(&cmid, done_sub_id);
+            let run_child_id = subagent_chat_session_id(&cmid, run_sub_id);
+
+            // Spawn both background_async subagents.
+            for (sub_id, child_id, title) in [
+                (done_sub_id, done_child_id.as_str(), "Completed Reviewer"),
+                (run_sub_id, run_child_id.as_str(), "Running Reviewer"),
+            ] {
+                context.emit(json!({
+                    "type": "subagent",
+                    "clientMessageId": cmid,
+                    "eventId": format!("subagent:{sub_id}"),
+                    "revision": 1,
+                    "ts": ts,
+                    "subagent": {
+                        "id": sub_id,
+                        "childSessionId": child_id,
+                        "role": "research",
+                        "title": title,
+                        "status": "running",
+                        "readOnly": true,
+                        "transcriptMode": ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                        "runtimeId": "agy",
+                        "prompt": format!("Task for {title}"),
+                        "startedAt": ts,
+                        "steps": [],
+                        "backgroundAsync": true,
+                    }
+                }));
+            }
+
+            // Simulate background transcript watcher completing the first child in SQLite before parent cancel.
+            {
+                let conn = db.connect()?;
+                ads_state::update_synced_subagent_session(
+                    &conn,
+                    &ads_state::UpdateSyncedSubagentSession {
+                        auth_user_id: &entry.auth_user_id,
+                        session_id: &entry.session_id,
+                        child_session_id: &done_child_id,
+                        model_id: Some("gemini-4"),
+                        reasoning_effort: None,
+                        transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                        status: "completed",
+                        summary: Some("Clean review passed."),
+                        output: Some("Clean review passed."),
+                        started_at: ts,
+                        completed_at: Some(ts + 500),
+                        elapsed_ms: Some(500),
+                        upstream_session_id: Some("conv-bg-done-814"),
+                        parent_upstream_session_id: None,
+                        transcript_path: None,
+                        ingested_step_count: 4,
+                        updated_at: ts + 500,
+                        clear_restart_error_summary: false,
+                    },
+                )?;
+            }
+
+            // Simulate a late/stale synthetic terminal cancel child event aimed at the already-completed child.
+            context.emit(json!({
+                "type": "subagent_child_event",
+                "subagentId": done_sub_id,
+                "childSessionId": done_child_id,
+                "event": {
+                    "type": "error",
+                    "clientMessageId": format!("subagent:{done_sub_id}"),
+                    "message": "Subagent cancelled.",
+                    "aborted": true,
+                    "outcome": "stopped",
+                    "ts": ts + 900,
+                    "errorInfo": {
+                        "code": "turn_cancelled",
+                        "retryable": false,
+                        "needsReset": false,
+                    }
+                },
+                "persistHistory": {
+                    "role": "status",
+                    "text": "Subagent cancelled.",
+                    "ts": ts + 900,
+                    "kind": "error",
+                }
+            }));
+
+            // Parent turn terminates with explicit cancellation (`aborted: true`, `outcome: "stopped"`).
+            context.emit(json!({
+                "type": "error",
+                "clientMessageId": cmid,
+                "message": "已中断，输出可能不完整",
+                "aborted": true,
+                "outcome": "stopped",
+                "ts": ts + 1_000,
+                "errorInfo": {
+                    "code": "turn_cancelled",
+                    "retryable": false,
+                    "needsReset": false,
+                }
+            }));
+            Ok(PromptQueueRunOutcome::failure("cancelled"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn parent_turn_cancel_preserves_completed_background_async_subagent_and_cancels_running_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-814",
+        "alice",
+        &hash_password_scrypt("secret-pass"),
+        1_700_000_000,
+    )
+    .expect("user-814");
+    let workspace_db = Arc::new(WorkspaceDb::open(dir.path().join("ws.db")).expect("ws db"));
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let origin = "https://allowed.example";
+    let runner: Arc<dyn PromptQueueRunner> = Arc::new(ParentCancelBgSubagentsRunner {
+        db: db.clone(),
+    });
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        HashSet::from([origin.to_string()]),
+        workspace_db,
+        workspace.clone(),
+    )
+    .with_prompt_queue_runner(runner);
+    let router = build_router(auth, config);
+    let cookie = login_cookie_for(&router, "alice", "secret-pass", origin).await;
+    let (ws_url, server) = spawn_router(router.clone()).await;
+
+    let (mut parent_ws, _) = connect_async(ws_request(
+        &ws_url,
+        &cookie,
+        origin,
+        "ads-v1, ads-session.proj-814, ads-chat.acopilot",
+    ))
+    .await
+    .expect("parent ws connect");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = parent_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue_snapshot" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("welcome timeout");
+
+    let cmid = "cm-parent-cancel-814";
+    parent_ws
+        .send(Message::Text(
+            json!({
+                "type": "prompt",
+                "client_message_id": cmid,
+                "payload": { "text": "Run two background subagents then stop" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send prompt");
+
+    let mut saw_running_cancelled_card = false;
+    let mut saw_done_cancelled_card = false;
+    let done_child_id = subagent_chat_session_id(cmid, "call-bg-done");
+    let run_child_id = subagent_chat_session_id(cmid, "call-bg-still-running");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = parent_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "subagent" && parsed["subagent"]["status"] == "cancelled" {
+                if parsed["subagent"]["childSessionId"] == run_child_id {
+                    saw_running_cancelled_card = true;
+                }
+                if parsed["subagent"]["childSessionId"] == done_child_id {
+                    saw_done_cancelled_card = true;
+                }
+            }
+            if parsed["type"] == "error" && parsed["clientMessageId"] == cmid {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("parent error timeout");
+    assert!(
+        saw_running_cancelled_card,
+        "parent WS must receive cancelled card update for still-running background subagent"
+    );
+    assert!(
+        !saw_done_cancelled_card,
+        "parent WS must NOT receive cancelled card update for already-completed background subagent"
+    );
+
+    let done_child_key = ads_state::logical_history_key("user-814", "proj-814", &done_child_id);
+    let run_child_key = ads_state::logical_history_key("user-814", "proj-814", &run_child_id);
+    let parent_key = ads_state::logical_history_key("user-814", "proj-814", "acopilot");
+
+    let conn = db.connect().expect("conn");
+    let done_row = ads_state::get_subagent_session(&conn, "user-814", "proj-814", &done_child_id)
+        .expect("query done")
+        .expect("done row");
+    assert_eq!(done_row.status, "completed");
+    assert_eq!(done_row.summary.as_deref(), Some("Clean review passed."));
+
+    let child_history = ads_state::HistoryStore::new(
+        ads_state::WEB_SUBAGENT_NAMESPACE,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    );
+    let done_history = child_history.get(&conn, &done_child_key).expect("done hist");
+    assert!(
+        !done_history.iter().any(|h| h.kind.as_deref() == Some("error")),
+        "already-completed background_async child must NOT get synthetic cancel error in history: {done_history:?}"
+    );
+    let sync = ads_state::SyncEventStore::default();
+    let done_sync = sync
+        .read_after(&conn, ads_state::WEB_SUBAGENT_NAMESPACE, &done_child_key, None, Some(50))
+        .expect("done sync");
+    assert!(
+        !done_sync.events.iter().any(|e| e.event_type == "error"),
+        "already-completed background_async child must NOT get synthetic cancel error in sync_events"
+    );
+
+    // Genuinely still-running background_async child MUST be cancelled and persisted cleanly.
+    let run_row = ads_state::get_subagent_session(&conn, "user-814", "proj-814", &run_child_id)
+        .expect("query run")
+        .expect("run row");
+    assert_eq!(run_row.status, "cancelled");
+    let run_history = child_history.get(&conn, &run_child_key).expect("run hist");
+    assert_eq!(
+        run_history
+            .iter()
+            .filter(|h| h.kind.as_deref() == Some("error"))
+            .count(),
+        1,
+        "running child must have exactly one persisted cancel error row: {run_history:?}"
+    );
+    let run_sync = sync
+        .read_after(&conn, ads_state::WEB_SUBAGENT_NAMESPACE, &run_child_key, None, Some(50))
+        .expect("run sync");
+    assert!(
+        run_sync.events.iter().any(|e| e.event_type == "error"),
+        "cancelled running child must persist error frame into sync_events"
+    );
+
+    let parent_history = ads_state::HistoryStore::new(
+        ads_state::WEB_ACOPILOT_NAMESPACE,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    )
+    .get(&conn, &parent_key)
+    .expect("parent hist");
+    let run_card_row = parent_history
+        .iter()
+        .find(|e| e.kind.as_deref() == Some(format!("subagent:{run_child_id}").as_str()))
+        .expect("running child card row in parent history");
+    let run_card: Value = serde_json::from_str(&run_card_row.text).expect("parse card");
+    assert_eq!(run_card["status"], "cancelled");
+
+    drop(parent_ws);
+    server.abort();
+}

@@ -55,6 +55,7 @@ ADS (`rust-server`) 在启动时直接读取进程环境变量（不会自动解
 | `ADS_AGY_BIN` | `agy` | Antigravity CLI 二进制路径或别名，通过 `agy acp --stdio` 接入 |
 | `ADS_ACP_PROBE_TIMEOUT_MS` / `ADS_AGENT_PROBE_TIMEOUT_MS` | `60000` (60秒) | 启动时探测 ACP Agent（`codex` / `agy*`）可用性与模型目录的超时时间（毫秒）；`ADS_ACP_PROBE_TIMEOUT_MS` 优先 |
 | `ADS_ACP_IDLE_TIMEOUT_MS` / `ADS_AGENT_IDLE_TIMEOUT_MS` | `900000` (15分钟) | ACP 活跃 turn 的无活动看门狗超时（毫秒），`0` 表示禁用。任一 ACP 协议帧/stderr 均刷新活跃度，工具执行与权限审批期间自动暂停计时，不会对持续进展的长 turn 做 wall-clock 硬超时；真正静默超时后自动终止并重启卡死子进程 |
+| `ADS_ACP_POST_OUTPUT_IDLE_TIMEOUT_MS` | `120000` (2分钟) | ACP 尾部输出静默兜底超时（毫秒），`0` 表示禁用。仅在已流式输出最终助手正文、且当前无运行中工具、无待审批权限、无活跃原生或后台子代理时生效；可快速回收上游 ACP 在吐完正文后卡死不返回 `session/prompt` 终态的进程，保留已输出正文并释放排队消息 |
 | `ADS_ACP_SESSION_IDLE_TTL_MS` | `1800000` (30分钟) | ACP 空闲子进程在 turn 之间的保活 TTL（毫秒），`0` 表示禁用自动回收；仅回收非运行中会话，不影响活跃 turn |
 | `ADS_ACP_RPC_TIMEOUT_MS` | `60000`（生命周期 RPC 默认 `180000`） | ACP 控制面 JSON-RPC 请求超时（毫秒）；`initialize` / `session/new` / `session/resume` / `session/load` 至少使用 180 秒窗口，resume/load 超时后自动重建子进程并回退 `session/new` |
 | `ADS_UPSTREAM_RETRY_COUNT` | `3` | Native 与 ACP（`codex` / `agy*`）运行时遭遇上游瞬态网络/服务故障或提前 SSE 断流时的默认自动安全重试次数（按轮次在当前轮输出/工具前生效，`0` 表示关闭） |
