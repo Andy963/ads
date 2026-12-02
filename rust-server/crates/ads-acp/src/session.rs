@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -25,18 +25,49 @@ use crate::transport::{AcpTransport, AcpTransportConfig, StdoutLineInterceptor, 
 
 pub const DEFAULT_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const TIMEOUT_KIND_NONE: u8 = 0;
+const TIMEOUT_KIND_INACTIVITY: u8 = 1;
+const TIMEOUT_KIND_POST_OUTPUT_SILENCE: u8 = 2;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackgroundSubagentState {
+    pub has_running: bool,
+    pub latest_activity_ms: i64,
+}
+
+/// Callback querying durable `background_async` subagent state for the active turn.
+/// Returning `None` signals a transient lookup error and fails closed (defers timeout).
+pub type ActiveSubagentCheck = Arc<dyn Fn() -> Option<BackgroundSubagentState> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogTimeoutKind {
+    None,
+    Inactivity,
+    PostOutputSilence,
+}
 
 /// Activity-aware, tool-paused liveness tracker modeled after T3 Code's `watchPromptInactivity`.
 ///
 /// Tracks incoming ACP wire activity (stdout/stderr + all `session/update` notifications,
 /// including `Unknown` frames) and pauses inactivity checks before `session/prompt` begins,
 /// while any tool call is in flight, or while a permission prompt is awaiting resolution.
+///
+/// Additionally tracks trailing assistant text output (`trailing_output_since_ms`) so the
+/// watchdog can detect an upstream ACP process that finishes streaming text and then stalls
+/// silently without returning `session/prompt`, while never firing while thinking, tool calls,
+/// permissions, or native/background subagents are active.
 pub struct AcpTurnLiveness {
     prompt_started: AtomicBool,
     last_activity_ms: AtomicI64,
+    trailing_output_since_ms: AtomicI64,
+    parent_session_id: StdMutex<Option<String>>,
     transport_activity: StdMutex<Option<Arc<AtomicI64>>>,
     in_flight_tools: StdMutex<HashSet<String>>,
+    in_flight_subagents: StdMutex<HashSet<String>>,
+    seen_subagents: StdMutex<HashSet<String>>,
     pending_permissions: AtomicUsize,
+    active_background_subagent_check: StdMutex<Option<ActiveSubagentCheck>>,
+    timeout_kind: AtomicU8,
 }
 
 impl Default for AcpTurnLiveness {
@@ -44,9 +75,15 @@ impl Default for AcpTurnLiveness {
         Self {
             prompt_started: AtomicBool::new(false),
             last_activity_ms: AtomicI64::new(now_unix_millis()),
+            trailing_output_since_ms: AtomicI64::new(0),
+            parent_session_id: StdMutex::new(None),
             transport_activity: StdMutex::new(None),
             in_flight_tools: StdMutex::new(HashSet::new()),
+            in_flight_subagents: StdMutex::new(HashSet::new()),
+            seen_subagents: StdMutex::new(HashSet::new()),
             pending_permissions: AtomicUsize::new(0),
+            active_background_subagent_check: StdMutex::new(None),
+            timeout_kind: AtomicU8::new(TIMEOUT_KIND_NONE),
         }
     }
 }
@@ -56,22 +93,112 @@ impl AcpTurnLiveness {
         Arc::new(Self::default())
     }
 
+    pub fn set_parent_session_id(&self, session_id: impl Into<String>) {
+        let trimmed = session_id.into().trim().to_string();
+        *self
+            .parent_session_id
+            .lock()
+            .expect("liveness parent session lock") = (!trimmed.is_empty()).then_some(trimmed);
+    }
+
+    fn is_parent_session_id(&self, candidate: &str) -> bool {
+        self.parent_session_id
+            .lock()
+            .expect("liveness parent session lock")
+            .as_deref()
+            .is_some_and(|parent| parent == candidate)
+    }
+
+    pub fn set_active_background_subagent_check(&self, check: ActiveSubagentCheck) {
+        *self
+            .active_background_subagent_check
+            .lock()
+            .expect("liveness background subagent check lock") = Some(check);
+    }
+
+    fn background_subagent_check(&self) -> Option<ActiveSubagentCheck> {
+        self.active_background_subagent_check
+            .lock()
+            .expect("liveness background subagent check lock")
+            .clone()
+    }
+
     pub fn touch(&self) {
         self.last_activity_ms
             .store(now_unix_millis(), Ordering::Release);
     }
 
-    pub(crate) fn mark_prompt_started(&self, transport_activity: Arc<AtomicI64>) {
+    fn clear_trailing_output(&self) {
+        self.trailing_output_since_ms.store(0, Ordering::Release);
+    }
+
+    fn advance_trailing_output_from(&self, expected: i64, next: i64) {
+        if expected > 0 && next > expected {
+            let _ = self.trailing_output_since_ms.compare_exchange(
+                expected,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    pub fn trailing_output_since_ms(&self) -> i64 {
+        self.trailing_output_since_ms.load(Ordering::Acquire)
+    }
+
+    pub fn timeout_kind(&self) -> WatchdogTimeoutKind {
+        match self.timeout_kind.load(Ordering::Acquire) {
+            TIMEOUT_KIND_INACTIVITY => WatchdogTimeoutKind::Inactivity,
+            TIMEOUT_KIND_POST_OUTPUT_SILENCE => WatchdogTimeoutKind::PostOutputSilence,
+            _ => WatchdogTimeoutKind::None,
+        }
+    }
+
+    fn set_timeout_kind(&self, kind: WatchdogTimeoutKind) {
+        let raw = match kind {
+            WatchdogTimeoutKind::None => TIMEOUT_KIND_NONE,
+            WatchdogTimeoutKind::Inactivity => TIMEOUT_KIND_INACTIVITY,
+            WatchdogTimeoutKind::PostOutputSilence => TIMEOUT_KIND_POST_OUTPUT_SILENCE,
+        };
+        self.timeout_kind.store(raw, Ordering::Release);
+    }
+
+    pub(crate) fn mark_prompt_started(
+        &self,
+        parent_session_id: &str,
+        transport_activity: Arc<AtomicI64>,
+    ) {
+        self.set_parent_session_id(parent_session_id);
         *self
             .transport_activity
             .lock()
             .expect("liveness transport lock") = Some(transport_activity);
+        self.in_flight_tools
+            .lock()
+            .expect("liveness tools lock")
+            .clear();
+        self.in_flight_subagents
+            .lock()
+            .expect("liveness subagents lock")
+            .clear();
+        self.seen_subagents
+            .lock()
+            .expect("liveness seen subagents lock")
+            .clear();
+        self.clear_trailing_output();
+        self.set_timeout_kind(WatchdogTimeoutKind::None);
         self.touch();
         self.prompt_started.store(true, Ordering::Release);
     }
 
     pub(crate) fn mark_prompt_ended(&self) {
         self.prompt_started.store(false, Ordering::Release);
+        self.clear_trailing_output();
+        *self
+            .parent_session_id
+            .lock()
+            .expect("liveness parent session lock") = None;
         *self
             .transport_activity
             .lock()
@@ -80,12 +207,111 @@ impl AcpTurnLiveness {
             .lock()
             .expect("liveness tools lock")
             .clear();
+        self.in_flight_subagents
+            .lock()
+            .expect("liveness subagents lock")
+            .clear();
+        self.seen_subagents
+            .lock()
+            .expect("liveness seen subagents lock")
+            .clear();
+    }
+
+    fn observe_subagent_spawned(&self, info: &crate::protocol::SubagentSpawnedInfo) {
+        let id = info.subagent_session_id.trim();
+        if id.is_empty() || self.is_parent_session_id(id) {
+            return;
+        }
+        self.clear_trailing_output();
+        self.seen_subagents
+            .lock()
+            .expect("liveness seen subagents lock")
+            .insert(id.to_string());
+        self.in_flight_subagents
+            .lock()
+            .expect("liveness subagents lock")
+            .insert(id.to_string());
+    }
+
+    fn observe_subagent_update(&self, info: &crate::protocol::SubagentUpdateInfo) {
+        let id = info.session_id.trim();
+        if id.is_empty() || self.is_parent_session_id(id) {
+            return;
+        }
+        if let Some(state_update) = info.state.as_ref() {
+            if is_active_subagent_state(&state_update.state) {
+                self.clear_trailing_output();
+            }
+            self.record_subagent_state(id, &state_update.state);
+        } else {
+            let newly_seen = self
+                .seen_subagents
+                .lock()
+                .expect("liveness seen subagents lock")
+                .insert(id.to_string());
+            if newly_seen {
+                self.clear_trailing_output();
+                self.in_flight_subagents
+                    .lock()
+                    .expect("liveness subagents lock")
+                    .insert(id.to_string());
+            }
+        }
+    }
+
+    fn observe_subagent_state_update(&self, info: &crate::protocol::SubagentStateUpdateInfo) {
+        let id = info.subagent_session_id.trim();
+        if id.is_empty() || self.is_parent_session_id(id) {
+            return;
+        }
+        if let Some(state_str) = extract_subagent_state_str(&info.state) {
+            if is_active_subagent_state(state_str) {
+                self.clear_trailing_output();
+            }
+            self.record_subagent_state(id, state_str);
+        }
+    }
+
+    fn mark_subagent_active(&self, subagent_session_id: &str) {
+        let id = subagent_session_id.trim();
+        if id.is_empty() || self.is_parent_session_id(id) {
+            return;
+        }
+        self.seen_subagents
+            .lock()
+            .expect("liveness seen subagents lock")
+            .insert(id.to_string());
+        self.in_flight_subagents
+            .lock()
+            .expect("liveness subagents lock")
+            .insert(id.to_string());
     }
 
     pub fn observe_update(&self, update: &SessionUpdate) {
         self.touch();
         match update {
+            SessionUpdate::AgentMessageChunk { content } => {
+                if let Some(text) = content.as_text() {
+                    if !text.trim().is_empty() {
+                        self.trailing_output_since_ms
+                            .store(now_unix_millis(), Ordering::Release);
+                    } else if !text.is_empty() {
+                        // Refresh already-armed trailing output on whitespace streaming chunks,
+                        // but never arm the post-output guard from whitespace-only pre-tool output.
+                        let current = self.trailing_output_since_ms.load(Ordering::Acquire);
+                        if current > 0 {
+                            self.advance_trailing_output_from(current, now_unix_millis());
+                        }
+                    }
+                }
+            }
+            SessionUpdate::AgentThoughtChunk { content } => {
+                if content.as_text().is_some_and(|text| !text.is_empty()) {
+                    self.clear_trailing_output();
+                }
+            }
             SessionUpdate::ToolCall(info) | SessionUpdate::ToolCallUpdate(info) => {
+                self.clear_trailing_output();
                 let id = info.tool_call_id.trim();
                 if id.is_empty() {
                     return;
@@ -97,12 +323,171 @@ impl AcpTurnLiveness {
                     tools.insert(id.to_string());
                 }
             }
+            SessionUpdate::SubagentSpawned(info) => {
+                self.observe_subagent_spawned(info);
+            }
+            SessionUpdate::SubagentUpdate(info) => {
+                self.observe_subagent_update(info);
+            }
+            SessionUpdate::SubagentStateUpdate(info) => {
+                self.observe_subagent_state_update(info);
+            }
+            SessionUpdate::SessionMessage(info) => {
+                self.clear_trailing_output();
+                if let Some(recipient) = info
+                    .recipient_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    && !self.is_parent_session_id(recipient)
+                {
+                    let known_child = self
+                        .seen_subagents
+                        .lock()
+                        .expect("liveness seen subagents lock")
+                        .contains(recipient);
+                    if known_child {
+                        self.in_flight_subagents
+                            .lock()
+                            .expect("liveness subagents lock")
+                            .insert(recipient.to_string());
+                    }
+                }
+            }
+            SessionUpdate::Plan { .. }
+            | SessionUpdate::SessionMessageChunk(_)
+            | SessionUpdate::CompactionUpdate(_) => {
+                self.clear_trailing_output();
+            }
             _ => {}
+        }
+    }
+
+    pub fn observe_child_session_update(&self, child_session_id: &str, update: &SessionUpdate) {
+        self.touch();
+        let id = child_session_id.trim();
+        if id.is_empty() || self.is_parent_session_id(id) {
+            return;
+        }
+        match update {
+            SessionUpdate::StateUpdate(state_update) => {
+                if is_active_subagent_state(&state_update.state) {
+                    self.clear_trailing_output();
+                }
+                self.record_subagent_state(id, &state_update.state);
+            }
+            SessionUpdate::SubagentSpawned(info) => {
+                self.observe_subagent_spawned(info);
+            }
+            SessionUpdate::SubagentUpdate(info) => {
+                self.observe_subagent_update(info);
+            }
+            SessionUpdate::SubagentStateUpdate(info) => {
+                self.observe_subagent_state_update(info);
+            }
+            SessionUpdate::AgentMessageChunk { content }
+            | SessionUpdate::AgentThoughtChunk { content } => {
+                if content.as_text().is_some_and(|text| !text.is_empty()) {
+                    self.clear_trailing_output();
+                    self.mark_subagent_active(id);
+                }
+            }
+            SessionUpdate::ToolCall(_) | SessionUpdate::Plan { .. } => {
+                self.clear_trailing_output();
+                self.mark_subagent_active(id);
+            }
+            SessionUpdate::ToolCallUpdate(info) => {
+                if !is_terminal_tool_call_status(info.status.as_deref()) {
+                    self.clear_trailing_output();
+                    self.mark_subagent_active(id);
+                } else {
+                    let is_active = self
+                        .in_flight_subagents
+                        .lock()
+                        .expect("liveness subagents lock")
+                        .contains(id);
+                    if is_active {
+                        self.clear_trailing_output();
+                    }
+                }
+            }
+            SessionUpdate::SessionMessage(info) => {
+                // Mirror `AcpEventBridge` outbound-direction guards so a completed child's
+                // reply back to the parent session never re-marks that child as in-flight.
+                let recipient = info
+                    .recipient_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let sender = info
+                    .sender_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                self.clear_trailing_output();
+                if let Some(rcpt) = recipient
+                    && rcpt != id
+                {
+                    if !self.is_parent_session_id(rcpt) {
+                        let known_nested = self
+                            .seen_subagents
+                            .lock()
+                            .expect("liveness seen subagents lock")
+                            .contains(rcpt);
+                        if known_nested {
+                            self.mark_subagent_active(rcpt);
+                        }
+                    }
+                    return;
+                }
+                if sender == Some(id) && recipient != Some(id) {
+                    return;
+                }
+                self.mark_subagent_active(id);
+            }
+            SessionUpdate::SessionMessageChunk(_) => {
+                // Direction is not carried on chunks; clear trailing output without reopening
+                // an already-idle child session.
+                self.clear_trailing_output();
+            }
+            _ => {}
+        }
+    }
+
+    fn record_subagent_state(&self, subagent_session_id: &str, raw_state: &str) {
+        let state = raw_state.trim();
+        if state.is_empty() || self.is_parent_session_id(subagent_session_id) {
+            return;
+        }
+        self.seen_subagents
+            .lock()
+            .expect("liveness seen subagents lock")
+            .insert(subagent_session_id.to_string());
+        let transitioned_from_active_to_terminal = {
+            let mut active = self
+                .in_flight_subagents
+                .lock()
+                .expect("liveness subagents lock");
+            if is_terminal_subagent_state(state) {
+                active.remove(subagent_session_id)
+            } else {
+                if is_active_subagent_state(state) {
+                    active.insert(subagent_session_id.to_string());
+                }
+                false
+            }
+        };
+        if transitioned_from_active_to_terminal {
+            // Clear any stale pre-completion interim parent text so the parent gets a fresh
+            // post-output window once the active native subagent finishes, while ignoring
+            // duplicate terminal notifications for already-idle subagents.
+            self.clear_trailing_output();
         }
     }
 
     pub fn enter_permission(self: &Arc<Self>) -> PermissionLivenessGuard {
         self.pending_permissions.fetch_add(1, Ordering::AcqRel);
+        self.clear_trailing_output();
         self.touch();
         PermissionLivenessGuard {
             liveness: Arc::clone(self),
@@ -123,6 +508,13 @@ impl AcpTurnLiveness {
         self.in_flight_tools
             .lock()
             .expect("liveness tools lock")
+            .len()
+    }
+
+    pub fn in_flight_subagent_count(&self) -> usize {
+        self.in_flight_subagents
+            .lock()
+            .expect("liveness subagents lock")
             .len()
     }
 
@@ -149,6 +541,9 @@ pub struct PermissionLivenessGuard {
 
 impl Drop for PermissionLivenessGuard {
     fn drop(&mut self) {
+        // Clear trailing output before releasing the permission pause so any chunk emitted
+        // during a long approval wait cannot immediately trip the post-output guard.
+        self.liveness.clear_trailing_output();
         self.liveness.touch();
         let mut current = self.liveness.pending_permissions.load(Ordering::Acquire);
         while current > 0 {
@@ -175,6 +570,28 @@ fn is_terminal_tool_call_status(status: Option<&str>) -> bool {
     )
 }
 
+fn is_active_subagent_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "running" | "requires_action" | "in_progress"
+    )
+}
+
+fn is_terminal_subagent_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "idle" | "completed" | "failed" | "cancelled" | "canceled" | "unknown" | "done" | "error"
+    )
+}
+
+fn extract_subagent_state_str(value: &Value) -> Option<&str> {
+    match value {
+        Value::String(raw) => Some(raw.as_str()),
+        Value::Object(map) => map.get("state").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
 /// Spawns an activity-aware inactivity watchdog that pauses while the session is attaching,
 /// executing tool calls, or awaiting permission approval, and cancels only after `idle_timeout`
 /// elapses with no ACP wire/stderr activity.
@@ -183,22 +600,117 @@ pub fn spawn_inactivity_watchdog(
     liveness: Arc<AcpTurnLiveness>,
     timed_out: Arc<AtomicBool>,
     cancel_tx: watch::Sender<bool>,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    let poll_interval = (idle_timeout / 4).clamp(Duration::from_millis(25), MAX_WATCHDOG_POLL_INTERVAL);
-    let timeout_ms = i64::try_from(idle_timeout.as_millis()).unwrap_or(i64::MAX);
-    tokio::spawn(async move {
+    spawn_turn_watchdog(
+        Some(idle_timeout),
+        None,
+        liveness,
+        timed_out,
+        cancel_tx,
+        stop_rx,
+    )
+    .unwrap_or_else(|| tokio::spawn(async {}))
+}
+
+/// Spawns a unified ACP turn watchdog supporting both the general inactivity window
+/// (`idle_timeout`) and the shorter post-output silence guard (`post_output_idle_timeout`).
+///
+/// Returns `None` when both timeouts are `None` or zero.
+pub fn spawn_turn_watchdog(
+    idle_timeout: Option<Duration>,
+    post_output_idle_timeout: Option<Duration>,
+    liveness: Arc<AcpTurnLiveness>,
+    timed_out: Arc<AtomicBool>,
+    cancel_tx: watch::Sender<bool>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let idle = idle_timeout.filter(|d| !d.is_zero());
+    let post_output = post_output_idle_timeout.filter(|d| !d.is_zero());
+    let shortest = match (idle, post_output) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let poll_interval = (shortest / 4).clamp(Duration::from_millis(25), MAX_WATCHDOG_POLL_INTERVAL);
+    let idle_ms = idle.map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    let post_output_ms = post_output.map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+
+    Some(tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(poll_interval) => {
-                    if liveness.is_paused() {
+                    if *stop_rx.borrow() || liveness.is_paused() {
                         continue;
                     }
-                    let elapsed = now_unix_millis().saturating_sub(liveness.last_activity_ms());
-                    if elapsed >= timeout_ms {
-                        timed_out.store(true, Ordering::Release);
-                        let _ = cancel_tx.send(true);
-                        return;
+                    let now = now_unix_millis();
+                    if let Some(limit_ms) = idle_ms {
+                        let elapsed = now.saturating_sub(liveness.last_activity_ms());
+                        if elapsed >= limit_ms {
+                            liveness.set_timeout_kind(WatchdogTimeoutKind::Inactivity);
+                            timed_out.store(true, Ordering::Release);
+                            let _ = cancel_tx.send(true);
+                            return;
+                        }
+                    }
+                    if let Some(limit_ms) = post_output_ms
+                        && liveness.in_flight_subagent_count() == 0
+                    {
+                        let trailing_since = liveness.trailing_output_since_ms();
+                        if trailing_since > 0
+                            && now.saturating_sub(trailing_since) >= limit_ms
+                        {
+                            let mut expected_since = trailing_since;
+                            if let Some(check) = liveness.background_subagent_check() {
+                                let bg_state = tokio::task::spawn_blocking(move || check())
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                // Fail closed on transient DB/join errors: defer one poll tick
+                                // rather than risking a false-positive kill.
+                                let Some(bg) = bg_state else {
+                                    continue;
+                                };
+                                let after_check_now = now_unix_millis();
+                                if bg.has_running {
+                                    // Advance the baseline while a background child is still
+                                    // running so the parent receives a full post-output window
+                                    // once the child completes.
+                                    liveness.advance_trailing_output_from(
+                                        trailing_since,
+                                        after_check_now,
+                                    );
+                                    continue;
+                                }
+                                if bg.latest_activity_ms > trailing_since {
+                                    let effective_since = bg.latest_activity_ms.min(after_check_now);
+                                    if effective_since > trailing_since {
+                                        liveness.advance_trailing_output_from(
+                                            trailing_since,
+                                            effective_since,
+                                        );
+                                        expected_since = effective_since;
+                                    }
+                                    if after_check_now.saturating_sub(expected_since) < limit_ms {
+                                        continue;
+                                    }
+                                }
+                            }
+                            // Re-verify liveness after blocking check so concurrent progress
+                            // or turn completion never triggers a spurious cancel.
+                            if *stop_rx.borrow()
+                                || liveness.is_paused()
+                                || liveness.in_flight_subagent_count() > 0
+                                || liveness.trailing_output_since_ms() != expected_since
+                            {
+                                continue;
+                            }
+                            liveness.set_timeout_kind(WatchdogTimeoutKind::PostOutputSilence);
+                            timed_out.store(true, Ordering::Release);
+                            let _ = cancel_tx.send(true);
+                            return;
+                        }
                     }
                 }
                 changed = stop_rx.changed() => {
@@ -208,7 +720,7 @@ pub fn spawn_inactivity_watchdog(
                 }
             }
         }
-    })
+    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,9 +952,13 @@ impl Drop for ActiveTurnGuard<'_> {
             && let Ok(mut guard) = bridge.lock()
         {
             guard.seal_active_assistant_phase(now_unix_millis());
-            guard.finalize_unfinished_subagents(
+            // Keep `background_async` subagents out of in-memory bridge finalization:
+            // `ads-http::ws::finalize_parent_turn_running_subagents` resolves them
+            // authoritatively against SQLite so completed background subagents are not polluted.
+            guard.finalize_unfinished_subagents_with(
                 "cancelled",
                 "Subagent cancelled because parent turn was interrupted.",
+                false,
             );
         }
     }
@@ -1220,7 +1736,7 @@ impl AcpSession {
         let bridge = Arc::new(StdMutex::new(event_bridge));
         let (perm_cancel_tx, _perm_cancel_rx) = watch::channel(false);
         if let Some(liveness) = request.liveness.as_ref() {
-            liveness.mark_prompt_started(self.transport.io_activity_handle());
+            liveness.mark_prompt_started(&session_id, self.transport.io_activity_handle());
         }
         {
             let mut guard = self.state.lock().expect("session state lock");
@@ -1282,7 +1798,9 @@ impl AcpSession {
                 };
                 if let Ok(mut guard) = bridge.lock() {
                     guard.seal_active_assistant_phase(now_unix_millis());
-                    guard.finalize_unfinished_subagents(status, &reason);
+                    // Only finalize synchronous/native subagents from in-memory bridge state;
+                    // `background_async` children are finalized authoritatively against SQLite.
+                    guard.finalize_unfinished_subagents_with(status, &reason, false);
                 }
                 return Err(error);
             }
@@ -1292,9 +1810,10 @@ impl AcpSession {
             Err(error) => {
                 if let Ok(mut guard) = bridge.lock() {
                     guard.seal_active_assistant_phase(now_unix_millis());
-                    guard.finalize_unfinished_subagents(
+                    guard.finalize_unfinished_subagents_with(
                         "failed",
                         &format!("Parent ACP turn returned invalid response: {error}"),
+                        false,
                     );
                 }
                 return Err(AcpError::InvalidResponse {
@@ -1319,11 +1838,10 @@ impl AcpSession {
                     "Subagent did not report a terminal status before parent turn ended.",
                 )
             };
-            guard.finalize_unfinished_subagents_with(
-                fallback_status,
-                fallback_reason,
-                is_cancelled,
-            );
+            // Never finalize `background_async` subagents from stale in-memory bridge state:
+            // `SubagentSyncRegistry` may have already marked them `completed` in SQLite, and
+            // `ads-http::ws::finalize_parent_turn_running_subagents` handles still-running ones.
+            guard.finalize_unfinished_subagents_with(fallback_status, fallback_reason, false);
             let dummy = AcpEventBridge::new("", None);
             std::mem::replace(&mut *guard, dummy).into_parts()
         };
@@ -1539,6 +2057,9 @@ fn handle_session_update(
         )
     };
     if is_child_session {
+        if let Some(liveness) = liveness {
+            liveness.observe_child_session_update(&notification.session_id, &notification.update);
+        }
         if let Some(bridge) = bridge {
             let _ = bridge
                 .lock()
@@ -1577,4 +2098,265 @@ pub fn build_session_update_params(session_id: &str, update: Value) -> Value {
         "sessionId": session_id,
         "update": update,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        ContentBlock, SessionInfoUpdateInfo, SessionMessageInfo, SubagentSpawnedInfo,
+        SubagentStateUpdate, SubagentStateUpdateInfo, SubagentUpdateInfo, ToolCallInfo,
+    };
+
+    #[test]
+    fn liveness_ignores_whitespace_initial_chunks_parent_self_refs_and_child_metadata() {
+        let liveness = AcpTurnLiveness::new();
+        let wire = Arc::new(AtomicI64::new(now_unix_millis()));
+        liveness.mark_prompt_started("parent-sess", wire);
+
+        // Whitespace-only chunk must NOT arm post-output silence from zero.
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text(" \n\t "),
+        });
+        assert_eq!(liveness.trailing_output_since_ms(), 0);
+
+        // Substantive text arms trailing output.
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Final answer"),
+        });
+        assert!(liveness.trailing_output_since_ms() > 0);
+
+        // Self-referential parent session_id in subagent updates must not pollute in_flight_subagents.
+        liveness.observe_update(&SessionUpdate::SubagentSpawned(SubagentSpawnedInfo {
+            subagent_session_id: "parent-sess".to_string(),
+            name: Some("self".to_string()),
+            task: None,
+            capabilities: None,
+            extra: Map::new(),
+        }));
+        liveness.observe_update(&SessionUpdate::SubagentUpdate(SubagentUpdateInfo {
+            session_id: "parent-sess".to_string(),
+            title: None,
+            description: None,
+            capabilities: None,
+            state: Some(SubagentStateUpdate {
+                state: "running".to_string(),
+                ..SubagentStateUpdate::default()
+            }),
+            cwd: None,
+            extra: Map::new(),
+        }));
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+        assert!(liveness.trailing_output_since_ms() > 0);
+
+        // Native child spawn clears trailing output and tracks active child; nested child also tracked.
+        liveness.observe_update(&SessionUpdate::SubagentSpawned(SubagentSpawnedInfo {
+            subagent_session_id: "child-1".to_string(),
+            name: Some("reviewer".to_string()),
+            task: None,
+            capabilities: None,
+            extra: Map::new(),
+        }));
+        assert_eq!(liveness.trailing_output_since_ms(), 0);
+        assert_eq!(liveness.in_flight_subagent_count(), 1);
+
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::SubagentSpawned(SubagentSpawnedInfo {
+                subagent_session_id: "grandchild-1".to_string(),
+                name: Some("nested".to_string()),
+                task: None,
+                capabilities: None,
+                extra: Map::new(),
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 2);
+
+        // Complete both children.
+        liveness.observe_child_session_update(
+            "grandchild-1",
+            &SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "completed".to_string(),
+                ..SubagentStateUpdate::default()
+            }),
+        );
+        liveness.observe_update(&SessionUpdate::SubagentStateUpdate(
+            SubagentStateUpdateInfo {
+                subagent_session_id: "child-1".to_string(),
+                state: json!("idle"),
+                extra: Map::new(),
+            },
+        ));
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+
+        // Parent emits final text; trailing metadata from completed child must NOT clear it or reopen child.
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("All done."),
+        });
+        let armed_ts = liveness.trailing_output_since_ms();
+        assert!(armed_ts > 0);
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::SessionInfoUpdate(SessionInfoUpdateInfo {
+                title: Some("Updated title".to_string()),
+                updated_at: None,
+                extra: Map::new(),
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+        assert_eq!(liveness.trailing_output_since_ms(), armed_ts);
+
+        // Follow-up SessionMessage to known child or active child tool call reopens it and clears trailing output.
+        liveness.observe_update(&SessionUpdate::SessionMessage(SessionMessageInfo {
+            message_id: "m-1".to_string(),
+            sender_session_id: Some("parent-sess".to_string()),
+            recipient_session_id: Some("child-1".to_string()),
+            sender_message_id: None,
+            recipient_message_id: None,
+            content: vec![ContentBlock::text("Check one more file")],
+            extra: Map::new(),
+        }));
+        assert_eq!(liveness.trailing_output_since_ms(), 0);
+        assert_eq!(liveness.in_flight_subagent_count(), 1);
+
+        // Mark idle again, then verify child tool call without prior StateUpdate reopens it.
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "idle".to_string(),
+                ..SubagentStateUpdate::default()
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "tc-child-1".to_string(),
+                title: Some("read_file".to_string()),
+                kind: None,
+                status: Some("in_progress".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 1);
+
+        // Permission guard drop clears any chunk streamed while waiting on approval.
+        let perm = liveness.enter_permission();
+        assert!(liveness.is_paused());
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Waiting on permission"),
+        });
+        assert!(liveness.trailing_output_since_ms() > 0);
+        drop(perm);
+        assert!(!liveness.is_paused());
+        assert_eq!(liveness.trailing_output_since_ms(), 0);
+
+        // Active native child completing after parent emitted interim text clears trailing output,
+        // while a duplicate terminal notification afterwards does NOT clear subsequent final text.
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Waiting on child-1..."),
+        });
+        assert!(liveness.trailing_output_since_ms() > 0);
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "idle".to_string(),
+                ..SubagentStateUpdate::default()
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+        assert_eq!(
+            liveness.trailing_output_since_ms(),
+            0,
+            "active -> idle child transition must clear stale parent interim text"
+        );
+
+        // Outbound child -> parent SessionMessage after child is idle must NOT reopen child in-flight.
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::SessionMessage(SessionMessageInfo {
+                message_id: "m-reply-1".to_string(),
+                sender_session_id: Some("child-1".to_string()),
+                recipient_session_id: Some("parent-sess".to_string()),
+                sender_message_id: None,
+                recipient_message_id: None,
+                content: vec![ContentBlock::text("Here is my review verdict.")],
+                extra: Map::new(),
+            }),
+        );
+        assert_eq!(
+            liveness.in_flight_subagent_count(),
+            0,
+            "outbound child -> parent SessionMessage must not re-add idle child to in_flight_subagents"
+        );
+
+        // Late terminal ToolCallUpdate on an already-idle child must NOT reopen it either.
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "tc-child-1".to_string(),
+                title: Some("read_file".to_string()),
+                kind: None,
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+
+        // Duplicate idle notice on already-idle child must NOT clear newly streamed final parent text.
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Final parent answer."),
+        });
+        let final_armed = liveness.trailing_output_since_ms();
+        assert!(final_armed > 0);
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "idle".to_string(),
+                ..SubagentStateUpdate::default()
+            }),
+        );
+        assert_eq!(liveness.trailing_output_since_ms(), final_armed);
+    }
+
+    #[tokio::test]
+    async fn watchdog_fails_closed_on_background_check_errors() {
+        let liveness = AcpTurnLiveness::new();
+        let wire = Arc::new(AtomicI64::new(now_unix_millis()));
+        liveness.mark_prompt_started("parent-err", wire);
+        liveness.set_active_background_subagent_check(Arc::new(|| None));
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Text before DB hiccup"),
+        });
+
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = spawn_turn_watchdog(
+            Some(Duration::from_secs(30)),
+            Some(Duration::from_millis(80)),
+            Arc::clone(&liveness),
+            Arc::clone(&timed_out),
+            cancel_tx,
+            stop_rx,
+        )
+        .expect("watchdog handle");
+
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(
+            !timed_out.load(Ordering::Acquire) && !*cancel_rx.borrow(),
+            "transient None from background subagent check must fail closed"
+        );
+        let _ = stop_tx.send(true);
+        handle.abort();
+        let _ = handle.await;
+    }
 }

@@ -289,6 +289,16 @@ pub fn upsert_subagent_session_checked(
             transaction.commit()?;
             return Ok((current.clone(), false));
         }
+        // Authoritative completion guard for dual-writer `background_async` rows: once the
+        // background transcript watcher has recorded `completed`, stale parent-bridge frames
+        // (late `running` tool updates, synthetic `cancelled`, or `failed`) must never regress it.
+        if current.background_async
+            && current.status == "completed"
+            && incoming_status != "completed"
+        {
+            transaction.commit()?;
+            return Ok((current.clone(), false));
+        }
     }
 
     let role = opt_trimmed(Some(input.role))
@@ -892,6 +902,73 @@ pub fn fail_interrupted_subagent_sessions(connection: &Connection, now: i64) -> 
     }
     transaction.commit()?;
     Ok(updated)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackgroundSubagentActivity {
+    pub has_running: bool,
+    pub latest_activity_ms: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn background_subagent_activity_for_parent_turn(
+    connection: &Connection,
+    auth_user_id: &str,
+    session_id: &str,
+    parent_logical_history_key: &str,
+    parent_client_message_id: &str,
+) -> StateResult<BackgroundSubagentActivity> {
+    let auth_user_id = auth_user_id.trim();
+    let session_id = session_id.trim();
+    let parent_logical_history_key = parent_logical_history_key.trim();
+    let parent_client_message_id = parent_client_message_id.trim();
+    if auth_user_id.is_empty()
+        || session_id.is_empty()
+        || parent_logical_history_key.is_empty()
+        || parent_client_message_id.is_empty()
+    {
+        return Ok(BackgroundSubagentActivity::default());
+    }
+    let (has_running, latest_activity_ms): (i64, i64) = connection.query_row(
+        "SELECT
+            COALESCE(MAX(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+            COALESCE(MAX(MAX(COALESCE(completed_at, 0), updated_at)), 0)
+         FROM subagent_sessions
+         WHERE auth_user_id = ?1
+           AND session_id = ?2
+           AND parent_logical_history_key = ?3
+           AND parent_client_message_id = ?4
+           AND background_async = 1",
+        params![
+            auth_user_id,
+            session_id,
+            parent_logical_history_key,
+            parent_client_message_id
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(BackgroundSubagentActivity {
+        has_running: has_running != 0,
+        latest_activity_ms,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn has_running_background_subagent_for_parent_turn(
+    connection: &Connection,
+    auth_user_id: &str,
+    session_id: &str,
+    parent_logical_history_key: &str,
+    parent_client_message_id: &str,
+) -> StateResult<bool> {
+    Ok(background_subagent_activity_for_parent_turn(
+        connection,
+        auth_user_id,
+        session_id,
+        parent_logical_history_key,
+        parent_client_message_id,
+    )?
+    .has_running)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1764,5 +1841,159 @@ mod tests {
         assert!(claimed.contains("conv-claimed"));
         let claimed_self = list_all_claimed_upstream_session_ids(&conn, &child_id).expect("self");
         assert!(!claimed_self.contains("conv-claimed"));
+    }
+
+    #[test]
+    fn completed_background_async_subagent_is_not_overwritten_by_cancel_or_fail_and_running_check_tracks_state()
+    {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let conn = db.connect().expect("conn");
+
+        let child_id = subagent_chat_session_id("cm-bg", "sub-bg");
+        let parent_key = logical_history_key("user-1", "proj-1", "acopilot");
+        let child_key = logical_history_key("user-1", "proj-1", &child_id);
+
+        assert!(
+            !has_running_background_subagent_for_parent_turn(
+                &conn,
+                "user-1",
+                "proj-1",
+                &parent_key,
+                "cm-bg"
+            )
+            .expect("empty check")
+        );
+
+        upsert_subagent_session(
+            &conn,
+            &UpsertSubagentSession {
+                child_session_id: &child_id,
+                subagent_id: "sub-bg",
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                parent_namespace: "web-acopilot",
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: &parent_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: "cm-bg",
+                child_history_key: &child_key,
+                role: "research",
+                title: "Clean-Room PR Reviewer",
+                prompt: "Review PR",
+                runtime_id: Some("agy"),
+                model_id: Some("gemini-4"),
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: 1_000,
+                completed_at: None,
+                elapsed_ms: None,
+                upstream_session_id: Some("conv-bg"),
+                parent_upstream_session_id: None,
+                transcript_path: None,
+                background_async: true,
+                ingested_step_count: 1,
+                revision: 2,
+                updated_at: 1_000,
+            },
+        )
+        .expect("insert running bg");
+
+        assert!(
+            has_running_background_subagent_for_parent_turn(
+                &conn,
+                "user-1",
+                "proj-1",
+                &parent_key,
+                "cm-bg"
+            )
+            .expect("running check")
+        );
+
+        let completed = update_synced_subagent_session(
+            &conn,
+            &UpdateSyncedSubagentSession {
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                child_session_id: &child_id,
+                model_id: Some("gemini-4"),
+                reasoning_effort: None,
+                transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "completed",
+                summary: Some("All checks passed"),
+                output: Some("All checks passed"),
+                started_at: 1_000,
+                completed_at: Some(2_000),
+                elapsed_ms: Some(1_000),
+                upstream_session_id: Some("conv-bg"),
+                parent_upstream_session_id: None,
+                transcript_path: None,
+                ingested_step_count: 5,
+                updated_at: 2_000,
+                clear_restart_error_summary: false,
+            },
+        )
+        .expect("complete bg")
+        .expect("saved completed");
+        assert_eq!(completed.status, "completed");
+
+        let activity = background_subagent_activity_for_parent_turn(
+            &conn,
+            "user-1",
+            "proj-1",
+            &parent_key,
+            "cm-bg",
+        )
+        .expect("completed activity");
+        assert!(!activity.has_running);
+        assert_eq!(activity.latest_activity_ms, 2_000);
+
+        // Even a higher-revision stale running/cancel/fail frame must not overwrite a completed background_async row.
+        for bad_status in ["running", "cancelled", "failed"] {
+            let (saved, applied) = upsert_subagent_session_checked(
+                &conn,
+                &UpsertSubagentSession {
+                    child_session_id: &child_id,
+                    subagent_id: "sub-bg",
+                    auth_user_id: "user-1",
+                    session_id: "proj-1",
+                    parent_namespace: "web-acopilot",
+                    parent_chat_session_id: "acopilot",
+                    parent_logical_history_key: &parent_key,
+                    parent_lane_generation: 1,
+                    parent_client_message_id: "cm-bg",
+                    child_history_key: &child_key,
+                    role: "research",
+                    title: "Clean-Room PR Reviewer",
+                    prompt: "Review PR",
+                    runtime_id: Some("agy"),
+                    model_id: Some("gemini-4"),
+                    reasoning_effort: None,
+                    read_only: true,
+                    transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                    status: bad_status,
+                    summary: Some("Subagent cancelled."),
+                    output: Some("Subagent cancelled."),
+                    started_at: 1_000,
+                    completed_at: Some(3_000),
+                    elapsed_ms: Some(2_000),
+                    upstream_session_id: Some("conv-bg"),
+                    parent_upstream_session_id: None,
+                    transcript_path: None,
+                    background_async: true,
+                    ingested_step_count: 0,
+                    revision: completed.revision + 5,
+                    updated_at: 3_000,
+                },
+            )
+            .expect("guarded upsert");
+            assert!(!applied, "{bad_status} must be rejected");
+            assert_eq!(saved.status, "completed");
+            assert_eq!(saved.summary.as_deref(), Some("All checks passed"));
+        }
     }
 }

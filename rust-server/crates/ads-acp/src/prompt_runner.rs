@@ -30,7 +30,8 @@ use crate::bridge::{AcpStreamEvent, AutoApprovePermissionHandler};
 use crate::driver::AcpDriver;
 use crate::protocol::{ConfigOptionsState, ContentBlock, SessionMode, StopReason};
 use crate::session::{
-    AcpPromptRequest, AcpTurnLiveness, DesiredConfigAlignment, spawn_inactivity_watchdog,
+    AcpPromptRequest, AcpTurnLiveness, BackgroundSubagentState, DesiredConfigAlignment,
+    WatchdogTimeoutKind, spawn_turn_watchdog,
 };
 use crate::supervisor::{
     AcpSessionSupervisor, AcpSupervisorConfig, SessionAttachMode, SupervisedSessionRequest,
@@ -40,6 +41,8 @@ use crate::supervisor::{
 pub const ACP_THREAD_NAMESPACE: &str = "web_acp_thread";
 
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const DEFAULT_POST_OUTPUT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const ACP_POST_OUTPUT_IDLE_TIMEOUT_ENV: &str = "ADS_ACP_POST_OUTPUT_IDLE_TIMEOUT_MS";
 const DEFAULT_MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_INJECTED_HISTORY_ENTRIES: usize = 16;
@@ -54,6 +57,7 @@ pub struct AcpPromptRunnerConfig {
     pub default_model: Option<String>,
     pub default_thought_level: Option<String>,
     pub idle_timeout: Option<Duration>,
+    pub post_output_idle_timeout: Option<Duration>,
     pub upstream_retry_count: usize,
     pub retry_backoff_ms: Option<Vec<u64>>,
     pub max_history_entries_per_session: usize,
@@ -71,6 +75,7 @@ impl AcpPromptRunnerConfig {
             default_model: None,
             default_thought_level: None,
             idle_timeout: resolve_acp_idle_timeout(),
+            post_output_idle_timeout: resolve_acp_post_output_idle_timeout(),
             upstream_retry_count: ads_native::resolve_transient_model_retry_count(),
             retry_backoff_ms: None,
             max_history_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
@@ -103,6 +108,11 @@ impl AcpPromptRunnerConfig {
 
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_post_output_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.post_output_idle_timeout = timeout;
         self
     }
 
@@ -673,15 +683,27 @@ impl AcpPromptRunner {
     {
         let attempts = ads_native::max_attempts(self.config.upstream_retry_count);
         let turn_cancel_rx = cancel_rx.clone();
-        let timeout_message = || {
-            let idle_label = self
-                .config
-                .idle_timeout
-                .map(format_idle_duration)
-                .unwrap_or_else(|| "the configured inactivity window".to_string());
-            format!(
-                "ACP agent sent no activity for {idle_label}; stopped the turn and restarted the agent process."
-            )
+        let timeout_message = |kind: WatchdogTimeoutKind| match kind {
+            WatchdogTimeoutKind::PostOutputSilence => {
+                let label = self
+                    .config
+                    .post_output_idle_timeout
+                    .map(format_idle_duration)
+                    .unwrap_or_else(|| "the configured post-output silence window".to_string());
+                format!(
+                    "ACP agent finished streaming output but did not end the turn for {label}; preserved output, stopped the turn, and restarted the agent process."
+                )
+            }
+            WatchdogTimeoutKind::Inactivity | WatchdogTimeoutKind::None => {
+                let idle_label = self
+                    .config
+                    .idle_timeout
+                    .map(format_idle_duration)
+                    .unwrap_or_else(|| "the configured inactivity window".to_string());
+                format!(
+                    "ACP agent sent no activity for {idle_label}; stopped the turn and restarted the agent process."
+                )
+            }
         };
 
         let mut completed_turn = None;
@@ -699,6 +721,28 @@ impl AcpPromptRunner {
             }
 
             let liveness = AcpTurnLiveness::new();
+            {
+                let db = self.db.clone();
+                let auth_user_id = entry.auth_user_id.clone();
+                let session_id = entry.session_id.clone();
+                let parent_logical_history_key = entry.logical_history_key.clone();
+                let parent_client_message_id = entry.client_message_id.clone();
+                liveness.set_active_background_subagent_check(Arc::new(move || {
+                    let conn = db.connect().ok()?;
+                    let activity = ads_state::background_subagent_activity_for_parent_turn(
+                        &conn,
+                        &auth_user_id,
+                        &session_id,
+                        &parent_logical_history_key,
+                        &parent_client_message_id,
+                    )
+                    .ok()?;
+                    Some(BackgroundSubagentState {
+                        has_running: activity.has_running,
+                        latest_activity_ms: activity.latest_activity_ms,
+                    })
+                }));
+            }
             let timed_out = Arc::new(AtomicBool::new(false));
             let unsafe_to_retry = Arc::new(AtomicBool::new(false));
             let emitted_assistant_items = Arc::new(StdMutex::new(HashMap::new()));
@@ -719,19 +763,14 @@ impl AcpPromptRunner {
             );
 
             let (watchdog_stop_tx, watchdog_stop_rx) = watch::channel(false);
-            let watchdog_handle = self
-                .config
-                .idle_timeout
-                .filter(|timeout| !timeout.is_zero())
-                .map(|timeout| {
-                    spawn_inactivity_watchdog(
-                        timeout,
-                        Arc::clone(&liveness),
-                        Arc::clone(&timed_out),
-                        cancel_tx.clone(),
-                        watchdog_stop_rx,
-                    )
-                });
+            let watchdog_handle = spawn_turn_watchdog(
+                self.config.idle_timeout,
+                self.config.post_output_idle_timeout,
+                Arc::clone(&liveness),
+                Arc::clone(&timed_out),
+                cancel_tx.clone(),
+                watchdog_stop_rx,
+            );
 
             let turn_res = supervisor
                 .run_turn_with_prompt(session_req.clone(), |attach_mode| {
@@ -755,9 +794,11 @@ impl AcpPromptRunner {
             let _ = watchdog_stop_tx.send(true);
             if let Some(handle) = watchdog_handle {
                 handle.abort();
+                let _ = handle.await;
             }
 
             let is_timed_out = timed_out.load(Ordering::Acquire);
+            let timeout_kind = liveness.timeout_kind();
             let is_signal_cancelled = !is_timed_out && *turn_cancel_rx.borrow();
 
             if is_timed_out {
@@ -774,7 +815,13 @@ impl AcpPromptRunner {
                         .lock()
                         .expect("emitted assistant items")
                         .clone();
-                    completed_turn = Some((supervised, emitted, is_timed_out, is_signal_cancelled));
+                    completed_turn = Some((
+                        supervised,
+                        emitted,
+                        is_timed_out,
+                        timeout_kind,
+                        is_signal_cancelled,
+                    ));
                     break;
                 }
                 Err(error) => {
@@ -825,7 +872,7 @@ impl AcpPromptRunner {
                     let is_cancelled =
                         !is_timed_out && (error.is_cancelled() || is_signal_cancelled);
                     let message = if is_timed_out {
-                        timeout_message()
+                        timeout_message(timeout_kind)
                     } else if is_cancelled {
                         "已中断，输出可能不完整".to_string()
                     } else {
@@ -856,8 +903,13 @@ impl AcpPromptRunner {
             }
         }
 
-        let Some((supervised, emitted_assistant_items, is_timed_out, is_signal_cancelled)) =
-            completed_turn
+        let Some((
+            supervised,
+            emitted_assistant_items,
+            is_timed_out,
+            timeout_kind,
+            is_signal_cancelled,
+        )) = completed_turn
         else {
             return Ok(Err(self.fail_after_user_persisted(
                 entry,
@@ -913,7 +965,7 @@ impl AcpPromptRunner {
                     entry,
                     context,
                     turn_started_at,
-                    timeout_message(),
+                    timeout_message(timeout_kind),
                     "acp_timeout",
                     false,
                     false,
@@ -1396,6 +1448,17 @@ fn resolve_acp_idle_timeout() -> Option<Duration> {
         .next()
         .and_then(|value| value.parse::<u64>().ok())
         .map_or(Some(DEFAULT_IDLE_TIMEOUT), |milliseconds| {
+            (milliseconds > 0).then(|| Duration::from_millis(milliseconds))
+        })
+}
+
+fn resolve_acp_post_output_idle_timeout() -> Option<Duration> {
+    std::env::var(ACP_POST_OUTPUT_IDLE_TIMEOUT_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(Some(DEFAULT_POST_OUTPUT_IDLE_TIMEOUT), |milliseconds| {
             (milliseconds > 0).then(|| Duration::from_millis(milliseconds))
         })
 }
