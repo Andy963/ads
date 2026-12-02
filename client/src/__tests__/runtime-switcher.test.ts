@@ -646,14 +646,6 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       delete: vi.fn(async () => ({ success: true })),
     };
 
-    const clipboardRead = vi.fn<() => Promise<string>>()
-      .mockResolvedValueOnce("   ")
-      .mockRejectedValueOnce(new Error("denied"));
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { writeText: vi.fn(async () => {}), readText: clipboardRead },
-    });
-
     const replaceMock = vi.fn();
     const focusMock = vi.fn();
     const fakePopup: { opener: unknown; location: { replace: ReturnType<typeof vi.fn> }; focus: ReturnType<typeof vi.fn> } = {

@@ -1,4 +1,5 @@
 import { isTextInputElement } from "./dom";
+import { readViewportMetrics } from "./viewport";
 
 const EDGE_PADDING_PX = 16;
 const FOLLOW_UP_DELAYS_MS = [120, 320];
@@ -9,8 +10,10 @@ export function scrollFocusedFieldIntoView(container: HTMLElement, target: HTMLE
   const targetRect = target.getBoundingClientRect();
   if (containerRect.height <= 0 || targetRect.height <= 0) return;
 
-  const visibleTop = containerRect.top + EDGE_PADDING_PX;
-  const visibleBottom = containerRect.bottom - EDGE_PADDING_PX;
+  const viewport = readViewportMetrics();
+  const visibleTop = Math.max(containerRect.top, viewport.topPx) + EDGE_PADDING_PX;
+  const visibleBottom =
+    Math.min(containerRect.bottom, viewport.topPx + viewport.heightPx) - EDGE_PADDING_PX;
   if (visibleBottom <= visibleTop) return;
 
   let desiredBottom = targetRect.bottom;
@@ -89,7 +92,8 @@ export function installKeyboardScrollIntoView(container: HTMLElement): () => voi
   };
 
   const onFocusOut = (): void => {
-    window.setTimeout(() => {
+    const id = window.setTimeout(() => {
+      timers.delete(id);
       if (isTextInputElement(document.activeElement) && container.contains(document.activeElement)) {
         focusedTarget = document.activeElement as HTMLElement;
         return;
@@ -97,6 +101,7 @@ export function installKeyboardScrollIntoView(container: HTMLElement): () => voi
       focusedTarget = null;
       clearScheduled();
     }, 0);
+    timers.add(id);
   };
 
   const onViewportChange = (): void => {

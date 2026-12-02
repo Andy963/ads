@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { installKeyboardScrollIntoView } from "../lib/keyboardScroll";
 import "./modelSettings.css";
 
@@ -21,7 +21,15 @@ const sheetBodyEl = ref<HTMLElement | null>(null);
 const discard = ref(false);
 let previousFocus: HTMLElement | null = null;
 let backdropPointer = false;
-let stopKeyboardScroll: (() => void) | null = null;
+
+watch(
+  sheetBodyEl,
+  (el, _prev, onCleanup) => {
+    if (!el) return;
+    onCleanup(installKeyboardScrollIntoView(el));
+  },
+  { immediate: true },
+);
 
 function requestClose(): void {
   if (props.busy) return;
@@ -42,15 +50,10 @@ onMounted(async () => {
   if (typeof dialog.value?.showModal === "function") dialog.value.showModal();
   else dialog.value?.setAttribute("open", "");
   await nextTick();
-  if (sheetBodyEl.value) {
-    stopKeyboardScroll = installKeyboardScrollIntoView(sheetBodyEl.value);
-  }
   // Opening an editor should not immediately open the iOS keyboard.
   heading.value?.focus({ preventScroll: true });
 });
 onBeforeUnmount(() => {
-  stopKeyboardScroll?.();
-  stopKeyboardScroll = null;
   dialog.value?.close?.();
   if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
 });

@@ -115,7 +115,7 @@ const emit = defineEmits<{
   flex: 0 0 auto;
   width: auto;
   height: auto;
-  max-width: min(880px, calc(100vw - 44px));
+  max-width: min(878px, calc(100vw - 46px));
   max-height: min(76vh, calc(var(--ads-visual-viewport-height, 100dvh) - 96px));
   object-fit: contain;
   border-radius: 8px;

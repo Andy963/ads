@@ -735,7 +735,7 @@ onBeforeUnmount(() => {
                   <button
                     v-if="hasInlineSignIn(account)"
                     type="button"
-                    class="agyActionBtn primary agyInlineSignInBtn"
+                    class="agyActionBtn agyInlineSignInBtn"
                     :data-testid="`agy-login-start-${account.id}`"
                     :disabled="busy || account.status === 'binary_not_found'"
                     @click="startLogin(account)"
@@ -1264,10 +1264,6 @@ p.settingsNote.agySheetMeta {
   font-size: 13px;
   font-weight: 500;
   line-height: 1.25;
-}
-.agyActionBtn.primary {
-  border-color: var(--settings-tint);
-  color: var(--settings-tint);
 }
 .agyLoginBox {
   display: flex;
