@@ -84,7 +84,9 @@ fn migrates_state_54_to_55_with_subagent_upstream_columns() {
     let connection = Connection::open(&path).expect("connection");
     connection
         .execute_batch(
-            "ALTER TABLE subagent_sessions DROP COLUMN upstream_session_id;
+            "ALTER TABLE subagent_sessions DROP COLUMN reasoning_effort;
+             ALTER TABLE subagent_sessions DROP COLUMN upstream_session_id;
+             ALTER TABLE subagent_sessions DROP COLUMN parent_upstream_session_id;
              ALTER TABLE subagent_sessions DROP COLUMN transcript_path;
              ALTER TABLE subagent_sessions DROP COLUMN background_async;
              ALTER TABLE subagent_sessions DROP COLUMN ingested_step_count;
@@ -104,7 +106,9 @@ fn migrates_state_54_to_55_with_subagent_upstream_columns() {
         .expect("version");
     assert_eq!(version, STATE_SCHEMA_VERSION);
     for col in [
+        "reasoning_effort",
         "upstream_session_id",
+        "parent_upstream_session_id",
         "transcript_path",
         "background_async",
         "ingested_step_count",

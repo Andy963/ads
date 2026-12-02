@@ -106,10 +106,24 @@ describe("SubagentCard click-through entry and legacy fallback", () => {
     // Duplicate role pill must be suppressed when it matches the title
     expect(wrapper.find("[data-testid='subagent-role-badge']").exists()).toBe(false);
     expect(wrapper.text().split("PR #808 Code Reviewer").length - 1).toBe(1);
-    // Card preview must not echo the prompt back to the user
+    // Card preview must not echo the prompt back to the user (even with trailing ellipsis)
     expect(wrapper.find("[data-testid='subagent-preview']").exists()).toBe(false);
     expect(wrapper.text()).not.toContain(prompt);
     wrapper.unmount();
+
+    const ellipsisWrapper = mount(SubagentCard, {
+      props: {
+        subagent: sampleSubagent({
+          status: "completed",
+          prompt,
+          summary: `${prompt.slice(0, 40)}…`,
+          output: undefined,
+          steps: [],
+        }),
+      },
+    });
+    expect(ellipsisWrapper.find("[data-testid='subagent-preview']").exists()).toBe(false);
+    ellipsisWrapper.unmount();
   });
 
   it("shows the active running step while running and cleans markdown verdict lines when done", () => {
@@ -293,6 +307,31 @@ describe("wsMessage subagent streaming and history hydration", () => {
     expect(rt.messages.value).toHaveLength(1);
     expect(rt.messages.value[0]?.streaming).toBe(false);
     expect(rt.messages.value[0]?.subagent?.status).toBe("completed");
+
+    // 2b. Partial metadata-only update (revision 3) omits summary/output/completedAt/elapsedMs
+    //     and must preserve previously received terminal metadata without overwriting with undefined.
+    handler({
+      type: "subagent",
+      revision: 3,
+      metadataOnly: true,
+      ts: 1_700_000_016_000,
+      subagent: {
+        id: "subagent-abc123",
+        childSessionId: "subagent-0123456789abcdef0123",
+        role: "research",
+        title: "Inspect authentication middleware",
+        status: "completed",
+        modelId: "gpt-5.4",
+        reasoningEffort: "xhigh",
+        steps: [],
+      },
+    });
+    expect(rt.messages.value[0]?.subagent?.modelId).toBe("gpt-5.4");
+    expect(rt.messages.value[0]?.subagent?.reasoningEffort).toBe("xhigh");
+    expect(rt.messages.value[0]?.subagent?.summary).toBe(
+      "Validated cookie auth flow and unit test coverage.",
+    );
+    expect(rt.messages.value[0]?.subagent?.elapsedMs).toBe(15_000);
 
     // 3. Stale out-of-order revision 1 is ignored
     handler({

@@ -595,4 +595,92 @@ describe("useSubagentThread and SubagentThreadView", () => {
       vi.useRealTimers();
     }
   });
+
+  it("reconciles final reply when parent terminal beats child WS and reconnects on multi-turn reopen", async () => {
+    let connectCount = 0;
+    const sockets: SubagentSocketLike[] = [];
+    const fetchDetail = vi
+      .fn()
+      .mockResolvedValueOnce(makeDetail())
+      .mockResolvedValueOnce(
+        makeDetail({
+          inFlight: false,
+          latestSeq: 9,
+          session: {
+            ...makeDetail().session,
+            status: "completed",
+            reasoningEffort: "high",
+            revision: 3,
+            completedAt: 1_700_000_010_000,
+            elapsedMs: 10_000,
+          },
+          history: [
+            { role: "user", text: "Review diff for auth regressions.", ts: 1_700_000_000_000 },
+            { role: "ai", text: "Final report hydrated after parent race.", ts: 1_700_000_010_000 },
+          ],
+        }),
+      );
+
+    const controller = useSubagentThread({
+      fetchDetail,
+      createSocket: () => {
+        const sock: SubagentSocketLike = {
+          connect: vi.fn(() => {
+            connectCount += 1;
+          }),
+          close: vi.fn(),
+        };
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    await controller.openSubagent("proj-1", makeCard({ revision: 1 }));
+    sockets[0]!.onOpen?.();
+    // Simulate in-flight streaming thought before parent terminal races ahead of child WS result.
+    sockets[0]!.onMessage?.({
+      type: "thought",
+      seq: 5,
+      delta: "Still reasoning...",
+      ts: 1_700_000_002_000,
+    });
+    expect(controller.messages.value.some((m) => m.streaming)).toBe(true);
+
+    // Parent WS delivers terminal card BEFORE child WS delivers `result`.
+    controller.syncFromParentMessages([
+      {
+        id: "subagent:subagent-11223344556677889900",
+        role: "system",
+        kind: "subagent",
+        content: "Done",
+        subagent: makeCard({ status: "completed", revision: 3 }),
+      },
+    ]);
+    // Flush async reconcileFinalDetail microtasks.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fetchDetail).toHaveBeenCalledTimes(2);
+    expect(controller.busy.value).toBe(false);
+    expect(controller.activeSubagent.value?.reasoningEffort).toBe("high");
+    expect(
+      controller.messages.value.some(
+        (m) => m.role === "assistant" && m.content === "Final report hydrated after parent race.",
+      ),
+    ).toBe(true);
+
+    // Higher-revision parent card reopens child for a follow-up turn: must reconnect child WS!
+    controller.syncFromParentMessages([
+      {
+        id: "subagent:subagent-11223344556677889900",
+        role: "system",
+        kind: "subagent",
+        content: "Running follow-up",
+        subagent: makeCard({ status: "running", revision: 4 }),
+      },
+    ]);
+    expect(controller.busy.value).toBe(true);
+    expect(controller.activeSubagent.value?.status).toBe("running");
+    expect(connectCount).toBe(2);
+  });
 });

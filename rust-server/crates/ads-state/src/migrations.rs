@@ -2320,7 +2320,14 @@ fn migrate_state_54(connection: &Connection) -> StateResult<()> {
 
 fn migrate_state_55(connection: &Connection) -> StateResult<()> {
     crate::ensure_subagent_session_tables(connection)?;
+    add_column_if_missing(connection, "subagent_sessions", "reasoning_effort", "TEXT")?;
     add_column_if_missing(connection, "subagent_sessions", "upstream_session_id", "TEXT")?;
+    add_column_if_missing(
+        connection,
+        "subagent_sessions",
+        "parent_upstream_session_id",
+        "TEXT",
+    )?;
     add_column_if_missing(connection, "subagent_sessions", "transcript_path", "TEXT")?;
     add_column_if_missing(
         connection,

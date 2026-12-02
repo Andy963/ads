@@ -218,6 +218,61 @@ impl HistoryStore {
         Ok(inserted > 0)
     }
 
+    /// Updates the text of an existing user history row identified by its
+    /// `client_message_id` prefix (used when a placeholder fallback prompt is
+    /// replaced with the real user prompt without hitting the unique index).
+    pub fn update_user_text_by_client_message_id(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        client_message_id: &str,
+        new_text: &str,
+    ) -> StateResult<bool> {
+        let session_id = session_id.trim();
+        let client_message_id = client_message_id.trim();
+        let trimmed_text = new_text.trim();
+        if session_id.is_empty() || client_message_id.is_empty() || trimmed_text.is_empty() {
+            return Ok(false);
+        }
+        let text = truncate_utf16(trimmed_text, self.max_text_length);
+        let exact_kind = format!("client_message_id:{client_message_id}");
+        let prefix_like = format!("{exact_kind};%");
+        let updated = connection.execute(
+            "UPDATE history_entries
+             SET text = ?1
+             WHERE namespace = ?2
+               AND session_id = ?3
+               AND role = 'user'
+               AND (kind = ?4 OR kind LIKE ?5)",
+            params![text, &self.namespace, session_id, exact_kind, prefix_like],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Removes matching `status` rows by exact `kind` and exact `text` (for example,
+    /// cleaning up a stale server-restart interruption notice once on-demand backfill
+    /// recovers the completed child transcript).
+    pub fn delete_status_by_kind_and_text(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        kind: &str,
+        text: &str,
+    ) -> StateResult<usize> {
+        let session_id = session_id.trim();
+        let kind = kind.trim();
+        let text = text.trim();
+        if session_id.is_empty() || kind.is_empty() || text.is_empty() {
+            return Ok(0);
+        }
+        let deleted = connection.execute(
+            "DELETE FROM history_entries
+             WHERE namespace = ?1 AND session_id = ?2 AND role = 'status' AND kind = ?3 AND text = ?4",
+            params![&self.namespace, session_id, kind, text],
+        )?;
+        Ok(deleted)
+    }
+
     /// Chronologically insert or update a `status` row keyed by exact `kind`
     /// (such as `subagent:<childSessionId>`) without changing its row `id`
     /// ordering relative to surrounding assistant phases and tool entries.

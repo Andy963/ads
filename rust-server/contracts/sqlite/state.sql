@@ -295,6 +295,7 @@ CREATE TABLE subagent_sessions (
   prompt TEXT NOT NULL DEFAULT '',
   runtime_id TEXT,
   model_id TEXT,
+  reasoning_effort TEXT,
   read_only INTEGER NOT NULL DEFAULT 0 CHECK(read_only IN (0, 1)),
   transcript_mode TEXT NOT NULL DEFAULT 'full_stream'
     CHECK(transcript_mode IN ('full_stream', 'acp_bridged', 'upstream_snapshot')),
@@ -305,6 +306,7 @@ CREATE TABLE subagent_sessions (
   completed_at INTEGER,
   elapsed_ms INTEGER,
   upstream_session_id TEXT,
+  parent_upstream_session_id TEXT,
   transcript_path TEXT,
   background_async INTEGER NOT NULL DEFAULT 0 CHECK(background_async IN (0, 1)),
   ingested_step_count INTEGER NOT NULL DEFAULT 0 CHECK(ingested_step_count >= 0),

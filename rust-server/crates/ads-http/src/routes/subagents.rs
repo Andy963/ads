@@ -142,12 +142,32 @@ pub(super) async fn detail(
         return Err(ApiError::not_found("Subagent session not found"));
     };
 
+    // Resolve project workspace root so AGY fallback discovery stays strictly workspace-scoped.
+    let workspace_root = if raw_session_id == DEFAULT_PROJECT_ID {
+        Some(state.default_workspace_root.as_ref().clone())
+    } else {
+        let db_proj = db.clone();
+        let uid = user_id.clone();
+        let sid = session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = db_proj.connect().ok()?;
+            ads_state::get_web_project(&conn, &uid, &sid)
+                .ok()
+                .flatten()
+                .map(|p| std::path::PathBuf::from(p.workspace_root))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+
     // Idempotent on-demand backfill for AGY subagent transcripts so history & terminal
     // metadata survive restarts seamlessly without fabricating synthetic events.
     let _ = crate::subagent_sync::backfill_subagent_from_disk(
         &db,
         &ws,
         state_dir.as_ref(),
+        workspace_root.as_deref(),
         &initial_record,
     )
     .await;

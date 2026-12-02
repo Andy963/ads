@@ -254,17 +254,17 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
     role,
     title,
     status,
-    prompt,
-    startedAt,
-    completedAt,
-    elapsedMs,
-    runtimeId,
-    modelId,
+    ...(prompt !== undefined ? { prompt } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    ...(runtimeId !== undefined ? { runtimeId } : {}),
+    ...(modelId !== undefined ? { modelId } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(readOnly !== undefined ? { readOnly } : {}),
     ...(transcriptMode ? { transcriptMode } : {}),
-    summary,
-    output,
+    ...(summary !== undefined ? { summary } : {}),
+    ...(output !== undefined ? { output } : {}),
     steps,
     ...(typeof revision === "number" && Number.isFinite(revision) ? { revision } : {}),
   };
@@ -1915,6 +1915,8 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         const refreshedIndex = refreshed.findIndex((m) => m.id === itemId);
         if (refreshedIndex >= 0) {
           const prevSub = refreshed[refreshedIndex]?.subagent;
+          const reopenedToRunning =
+            prevSub !== undefined && prevSub.status !== "running" && subagent.status === "running";
           const mergedSub: SubagentCardData = prevSub
             ? {
                 ...prevSub,
@@ -1925,6 +1927,11 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
                 reasoningEffort: subagent.reasoningEffort ?? prevSub.reasoningEffort,
                 transcriptMode: subagent.transcriptMode ?? prevSub.transcriptMode,
                 readOnly: subagent.readOnly ?? prevSub.readOnly,
+                startedAt: subagent.startedAt ?? prevSub.startedAt,
+                completedAt: reopenedToRunning ? undefined : (subagent.completedAt ?? prevSub.completedAt),
+                elapsedMs: reopenedToRunning ? undefined : (subagent.elapsedMs ?? prevSub.elapsedMs),
+                summary: reopenedToRunning ? subagent.summary : (subagent.summary ?? prevSub.summary),
+                output: reopenedToRunning ? subagent.output : (subagent.output ?? prevSub.output),
                 steps: subagent.steps.length > 0 ? subagent.steps : prevSub.steps,
               }
             : subagent;

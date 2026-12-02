@@ -11,7 +11,7 @@ const MAX_ACP_SUBAGENT_CARD_STEPS: usize = 64;
 use ads_contract::time::now_unix_millis;
 use ads_runtime::{PromptEventEmitter, PromptRunContext};
 use ads_state::{
-    PromptExecutionMetadata, SUBAGENT_TRANSCRIPT_ACP_BRIDGED, SUBAGENT_TRANSCRIPT_FULL_STREAM,
+    PromptExecutionMetadata, SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
     SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, build_client_message_history_kind,
     subagent_chat_session_id,
 };
@@ -404,10 +404,18 @@ struct SubagentTrackState {
     background_async: bool,
     native_acp_protocol: bool,
     emitted_step_states: HashMap<String, u64>,
-    emitted_patch_hashes: HashMap<String, u64>,
+    /// Tracks `(diff_hash, persisted_to_history)` per tool call so streaming `in_progress`
+    /// diffs still persist their `file_change` history row once the tool call completes.
+    emitted_patch_hashes: HashMap<String, (u64, bool)>,
     seen_user_message_ids: HashSet<String>,
+    user_turn_seq: usize,
     last_user_message: Option<String>,
     pending_session_message_chunks: HashMap<String, String>,
+    terminal_status: Option<&'static str>,
+    terminal_completed_at: Option<i64>,
+    terminal_elapsed_ms: Option<i64>,
+    terminal_summary: Option<String>,
+    terminal_output: Option<String>,
     upstream_child_session_id: Option<String>,
     transcript_path: Option<String>,
     bridged_phase_index: usize,
@@ -844,11 +852,6 @@ impl AcpEventBridge {
                     ));
                 }
 
-                state.terminal_emitted = true;
-                state.revision += 1;
-                state.bridged_tool_calls.clear();
-                state.emitted_step_states.clear();
-
                 let final_summary = if status == "completed" && !bridged_text.is_empty() {
                     build_subagent_card_summary(&bridged_text)
                 } else {
@@ -859,6 +862,16 @@ impl AcpEventBridge {
                 } else {
                     Some(fallback_message)
                 };
+                state.terminal_emitted = true;
+                state.terminal_status = Some(status);
+                state.terminal_completed_at = Some(completed_at);
+                state.terminal_elapsed_ms = Some(elapsed_ms);
+                state.terminal_summary = final_summary.clone();
+                state.terminal_output = final_output.map(str::to_string);
+                state.revision += 1;
+                state.bridged_tool_calls.clear();
+                state.emitted_step_states.clear();
+
                 let subagent = build_parent_subagent_payload(
                     self.runtime_id.as_deref(),
                     self.parent_session_id.as_deref(),
@@ -960,7 +973,7 @@ impl AcpEventBridge {
                 steps: Vec::new(),
                 started_at: ts,
                 revision: 0,
-                transcript_mode: SUBAGENT_TRANSCRIPT_FULL_STREAM,
+                transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
                 prompt_emitted: false,
                 prompt_is_fallback: false,
                 terminal_emitted: false,
@@ -970,8 +983,14 @@ impl AcpEventBridge {
                 emitted_step_states: HashMap::new(),
                 emitted_patch_hashes: HashMap::new(),
                 seen_user_message_ids: HashSet::new(),
+                user_turn_seq: 0,
                 last_user_message: None,
                 pending_session_message_chunks: HashMap::new(),
+                terminal_status: None,
+                terminal_completed_at: None,
+                terminal_elapsed_ms: None,
+                terminal_summary: None,
+                terminal_output: None,
                 upstream_child_session_id: Some(upstream_session_id.to_string()),
                 transcript_path: None,
                 bridged_phase_index: 0,
@@ -1013,6 +1032,11 @@ impl AcpEventBridge {
                         return;
                     }
                     state.terminal_emitted = false;
+                    state.terminal_status = None;
+                    state.terminal_completed_at = None;
+                    state.terminal_elapsed_ms = None;
+                    state.terminal_summary = None;
+                    state.terminal_output = None;
                     state.revision += 1;
                     envelopes.push((
                         state.subagent_id.clone(),
@@ -1141,8 +1165,6 @@ impl AcpEventBridge {
                         ));
                     }
 
-                    state.terminal_emitted = true;
-                    state.revision += 1;
                     let summary = if final_status == "completed" && !final_text.is_empty() {
                         build_subagent_card_summary(&final_text)
                     } else if final_status != "completed" {
@@ -1158,6 +1180,13 @@ impl AcpEventBridge {
                     } else {
                         summary.as_deref()
                     };
+                    state.terminal_emitted = true;
+                    state.terminal_status = Some(final_status);
+                    state.terminal_completed_at = Some(completed_at);
+                    state.terminal_elapsed_ms = Some(elapsed_ms);
+                    state.terminal_summary = summary.clone();
+                    state.terminal_output = output_ref.map(str::to_string);
+                    state.revision += 1;
                     let subagent = build_parent_subagent_payload(
                         self.runtime_id.as_deref(),
                         self.parent_session_id.as_deref(),
@@ -1427,7 +1456,7 @@ impl AcpEventBridge {
         info: SessionMessageInfo,
         ts: i64,
     ) -> bool {
-        let text = content_blocks_to_text(&info.content);
+        let mut text = content_blocks_to_text(&info.content);
         let msg_id = info.message_id.trim().to_string();
         let sender_msg_id = info
             .sender_message_id
@@ -1446,6 +1475,17 @@ impl AcpEventBridge {
             let Some(state) = self.subagents.get_mut(subagent_key) else {
                 return false;
             };
+            // Combine any previously buffered `SessionMessageChunk` fragments for this message_id.
+            if !msg_id.is_empty()
+                && let Some(buffered) = state.pending_session_message_chunks.remove(&msg_id)
+            {
+                let buffered_trimmed = buffered.trim();
+                if text.is_empty() {
+                    text = buffered_trimmed.to_string();
+                } else if !buffered_trimmed.is_empty() && !text.contains(buffered_trimmed) {
+                    text = format!("{buffered_trimmed}{text}");
+                }
+            }
             let already_seen = (!msg_id.is_empty() && state.seen_user_message_ids.contains(&msg_id))
                 || sender_msg_id
                     .as_ref()
@@ -1453,6 +1493,11 @@ impl AcpEventBridge {
                 || recipient_msg_id
                     .as_ref()
                     .is_some_and(|id| state.seen_user_message_ids.contains(id));
+            // Do not mark `msg_id` as seen when text is empty so subsequent `SessionMessageChunk`
+            // frames for that message_id can still flush cleanly.
+            if text.is_empty() {
+                return true;
+            }
             if !msg_id.is_empty() {
                 state.seen_user_message_ids.insert(msg_id.clone());
             }
@@ -1462,7 +1507,7 @@ impl AcpEventBridge {
             if let Some(id) = recipient_msg_id {
                 state.seen_user_message_ids.insert(id);
             }
-            if already_seen || text.is_empty() {
+            if already_seen {
                 return true;
             }
             // Deduplicate identical initial prompt if parent/child views arrive without linked IDs.
@@ -1484,10 +1529,23 @@ impl AcpEventBridge {
             let reopened = state.terminal_emitted;
             if reopened {
                 state.terminal_emitted = false;
+                state.terminal_status = None;
+                state.terminal_completed_at = None;
+                state.terminal_elapsed_ms = None;
+                state.terminal_summary = None;
+                state.terminal_output = None;
             }
-            let turn_index = state.seen_user_message_ids.len();
+            state.user_turn_seq += 1;
+            let turn_index = state.user_turn_seq;
+            // Assign a unique client_message_id per follow-up turn so multi-turn user messages
+            // never collide on `idx_history_entries_client_message_id`.
+            let user_cmid = if turn_index == 1 && !state.prompt_emitted {
+                child_cmid.clone()
+            } else {
+                format!("{child_cmid}:turn:{turn_index}")
+            };
             let history_kind = build_client_message_history_kind(
-                &child_cmid,
+                &user_cmid,
                 Some(&PromptExecutionMetadata {
                     model: state.model.clone(),
                     origin: Some("subagent".to_string()),
@@ -1505,7 +1563,7 @@ impl AcpEventBridge {
                 state.child_session_id.clone(),
                 json!({
                     "type": "user",
-                    "clientMessageId": child_cmid,
+                    "clientMessageId": user_cmid,
                     "text": text,
                     "ts": ts,
                     "eventId": event_id,
@@ -1547,16 +1605,55 @@ impl AcpEventBridge {
         true
     }
 
+    fn flush_pending_session_message_chunks(&mut self, subagent_key: &str, ts: i64) {
+        let drained: Vec<(String, String)> = {
+            let Some(state) = self.subagents.get_mut(subagent_key) else {
+                return;
+            };
+            if state.pending_session_message_chunks.is_empty() {
+                return;
+            }
+            let mut items: Vec<(String, String)> = state
+                .pending_session_message_chunks
+                .drain()
+                .filter(|(_, body)| !body.trim().is_empty())
+                .collect();
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            items
+        };
+        for (message_id, body) in drained {
+            let synth = SessionMessageInfo {
+                message_id,
+                sender_session_id: None,
+                recipient_session_id: None,
+                sender_message_id: None,
+                recipient_message_id: None,
+                content: vec![ContentBlock::Text {
+                    text: body,
+                    annotations: None,
+                }],
+                extra: Map::new(),
+            };
+            let _ = self.ingest_child_session_message(subagent_key, synth, ts);
+        }
+    }
+
     fn emit_parent_metadata_frame(&mut self, subagent_key: &str, ts: i64) {
         let frame = {
             let Some(state) = self.subagents.get_mut(subagent_key) else {
                 return;
             };
             state.revision += 1;
-            let status = if state.terminal_emitted {
-                "completed"
+            let (status, completed_at, elapsed_ms, summary, output) = if state.terminal_emitted {
+                (
+                    state.terminal_status.unwrap_or("completed"),
+                    state.terminal_completed_at,
+                    state.terminal_elapsed_ms,
+                    state.terminal_summary.as_deref(),
+                    state.terminal_output.as_deref(),
+                )
             } else {
-                "running"
+                ("running", None, None, None, None)
             };
             let subagent = build_parent_subagent_payload(
                 self.runtime_id.as_deref(),
@@ -1564,10 +1661,10 @@ impl AcpEventBridge {
                 &self.transcript_data_dirs,
                 state,
                 status,
-                None,
-                None,
-                None,
-                None,
+                completed_at,
+                elapsed_ms,
+                summary,
+                output,
             );
             json!({
                 "type": "subagent",
@@ -1621,13 +1718,15 @@ impl AcpEventBridge {
                 return false;
             };
             let allows_reopen = state.native_acp_protocol
-                && matches!(
-                    update,
-                    SessionUpdate::SessionMessage(_)
-                        | SessionUpdate::StateUpdate(_)
-                        | SessionUpdate::SessionInfoUpdate(_)
-                        | SessionUpdate::ConfigOptionUpdate { .. }
-                );
+                && (!state.pending_session_message_chunks.is_empty()
+                    || matches!(
+                        update,
+                        SessionUpdate::SessionMessage(_)
+                            | SessionUpdate::SessionMessageChunk(_)
+                            | SessionUpdate::StateUpdate(_)
+                            | SessionUpdate::SessionInfoUpdate(_)
+                            | SessionUpdate::ConfigOptionUpdate { .. }
+                    ));
             if state.terminal_emitted && !allows_reopen {
                 return false;
             }
@@ -1659,15 +1758,29 @@ impl AcpEventBridge {
         // Handle session-level metadata & state updates that may arrive on child sessions.
         match update {
             SessionUpdate::SessionMessage(info) => {
-                // If this is an outgoing message to a nested child, route to that recipient.
-                if let Some(recipient) = info
+                // Guard outbound direction: if this message was sent FROM this child or addressed
+                // TO another session (e.g. parent), only route it if addressed to a nested child;
+                // never ingest the child's own outgoing reply as an inbound `user` prompt.
+                let recipient = info
                     .recipient_session_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|v| !v.is_empty() && *v != upstream_id)
-                    && let Some(target_key) = self.upstream_child_sessions.get(recipient).cloned()
+                    .filter(|v| !v.is_empty());
+                let sender = info
+                    .sender_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                if let Some(rcpt) = recipient
+                    && rcpt != upstream_id
                 {
-                    return self.ingest_child_session_message(&target_key, info, ts);
+                    if let Some(target_key) = self.upstream_child_sessions.get(rcpt).cloned() {
+                        return self.ingest_child_session_message(&target_key, info, ts);
+                    }
+                    return true;
+                }
+                if sender == Some(upstream_id) && recipient != Some(upstream_id) {
+                    return true;
                 }
                 self.ingest_child_session_message(&subagent_key, info, ts)
             }
@@ -1704,6 +1817,7 @@ impl AcpEventBridge {
                 changed
             }
             SessionUpdate::StateUpdate(state_update) => {
+                self.flush_pending_session_message_chunks(&subagent_key, ts);
                 self.apply_native_subagent_state(&subagent_key, &state_update, ts);
                 true
             }
@@ -1744,6 +1858,7 @@ impl AcpEventBridge {
                 changed
             }
             other => {
+                self.flush_pending_session_message_chunks(&subagent_key, ts);
                 let mut envelopes: Vec<(String, String, Value, Option<Value>)> = Vec::new();
                 let mut promoted_parent_frame: Option<Value> = None;
                 let mut steps_updated = false;
@@ -1828,7 +1943,10 @@ impl AcpEventBridge {
                             if let Some(output) = output.as_deref() {
                                 command.insert("output".to_string(), json!(output));
                             }
-                            let command_value = Value::Object(command);
+                            let command_value =
+                                crate::agy_transcript::bound_command_json_for_history(
+                                    Value::Object(command),
+                                );
                             let is_done = normalized_status != "in_progress";
                             let sig = hash_step_signature(
                                 normalized_status,
@@ -1885,22 +2003,26 @@ impl AcpEventBridge {
                             steps_updated = true;
 
                             // Extract diff content blocks into standalone child `patch` cards.
-                            if let Some(patch_value) = extract_diff_patch_from_tool_call(&merged) {
+                            if let Some(raw_patch) = extract_diff_patch_from_tool_call(&merged) {
+                                let patch_value =
+                                    crate::agy_transcript::bound_patch_json_for_history(raw_patch);
                                 let diff_str = patch_value
                                     .get("diff")
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
                                 let patch_hash =
                                     hash_step_signature(&merged.tool_call_id, diff_str);
-                                let should_emit_patch = state
-                                    .emitted_patch_hashes
-                                    .get(&merged.tool_call_id)
-                                    .is_none_or(|prev| *prev != patch_hash);
-                                if should_emit_patch {
-                                    state
-                                        .emitted_patch_hashes
-                                        .insert(merged.tool_call_id.clone(), patch_hash);
-                                    let persist_patch = is_done.then(|| {
+                                let prev = state.emitted_patch_hashes.get(&merged.tool_call_id).copied();
+                                let hash_changed = prev.is_none_or(|(h, _)| h != patch_hash);
+                                let needs_persist = is_done && prev.is_none_or(|(_, persisted)| !persisted);
+                                if hash_changed || needs_persist {
+                                    let now_persisted =
+                                        is_done || prev.is_some_and(|(_, p)| p && !hash_changed);
+                                    state.emitted_patch_hashes.insert(
+                                        merged.tool_call_id.clone(),
+                                        (patch_hash, now_persisted),
+                                    );
+                                    let persist_patch = needs_persist.then(|| {
                                         json!({
                                             "role": "status",
                                             "text": patch_value.to_string(),
@@ -2138,12 +2260,17 @@ impl AcpEventBridge {
         };
         let is_terminal = status != "running";
 
-        let output = if background_async && raw_status == "completed" {
+        let raw_contains_agy_spawn_path = raw_output_text.as_deref().is_some_and(|t| {
+            t.contains("logAbsoluteUri") || t.contains("Created the following subagent:")
+        });
+        let output = if background_async && (raw_status == "completed" || raw_contains_agy_spawn_path)
+        {
             None
         } else {
             raw_output_text
         };
-        let summary = if background_async && raw_status == "completed" {
+        let summary = if background_async && (raw_status == "completed" || raw_contains_agy_spawn_path)
+        {
             None
         } else {
             tool_call
@@ -2209,8 +2336,14 @@ impl AcpEventBridge {
                     emitted_step_states: HashMap::new(),
                     emitted_patch_hashes: HashMap::new(),
                     seen_user_message_ids: HashSet::new(),
+                    user_turn_seq: 0,
                     last_user_message: None,
                     pending_session_message_chunks: HashMap::new(),
+                    terminal_status: None,
+                    terminal_completed_at: None,
+                    terminal_elapsed_ms: None,
+                    terminal_summary: None,
+                    terminal_output: None,
                     upstream_child_session_id: discovered_upstream_child.clone(),
                     transcript_path: discovered_transcript_path.clone(),
                     bridged_phase_index: 0,
@@ -2337,6 +2470,8 @@ impl AcpEventBridge {
                         "text": actual_prompt,
                         "ts": ts,
                         "kind": history_kind,
+                        "replaceUserPrompt": true,
+                        "clientMessageId": child_cmid,
                     })),
                 ));
                 state.prompt_is_fallback = false;
@@ -2416,7 +2551,8 @@ impl AcpEventBridge {
                         json!(truncate_bridge_chars(out, MAX_ACP_SUBAGENT_OUTPUT_CHARS)),
                     );
                 }
-                let command_value = Value::Object(command);
+                let command_value =
+                    crate::agy_transcript::bound_command_json_for_history(Value::Object(command));
                 let persist_history = (step_status != "in_progress").then(|| {
                     json!({
                         "role": "status",
@@ -2559,6 +2695,11 @@ impl AcpEventBridge {
                     ));
                 }
                 state.terminal_emitted = true;
+                state.terminal_status = Some(status);
+                state.terminal_completed_at = completed_at_opt;
+                state.terminal_elapsed_ms = elapsed_ms_opt;
+                state.terminal_summary = summary.clone();
+                state.terminal_output = output.clone();
                 state.bridged_tool_calls.clear();
                 state.emitted_step_states.clear();
                 became_terminal = true;
@@ -2818,7 +2959,10 @@ fn build_parent_subagent_payload(
         subagent.insert("summary".to_string(), json!(s));
     }
     if let Some(o) = output.map(str::trim).filter(|v| !v.is_empty()) {
-        subagent.insert("output".to_string(), json!(o));
+        // Parent cards only render a concise preview while the full output lives in child
+        // history; bounding card `output` keeps parent card JSON well below HistoryStore's 64 KiB cap.
+        let bounded_output: String = o.chars().take(4_000).collect();
+        subagent.insert("output".to_string(), json!(bounded_output));
     }
     subagent.insert("steps".to_string(), json!(state.steps));
 
@@ -3053,8 +3197,7 @@ fn is_agy_async_invoke_subagent(
     {
         return true;
     }
-    let is_agy_runtime = runtime_id.is_some_and(|rt| rt.eq_ignore_ascii_case("agy"));
-    if !is_agy_runtime {
+    if !crate::agy_transcript::is_agy_runtime_id(runtime_id) {
         return false;
     }
     tool_call
@@ -3941,7 +4084,7 @@ mod tests {
         assert_eq!(terminal_parent["subagent"]["reasoningEffort"], "high");
         assert_eq!(
             terminal_parent["subagent"]["transcriptMode"],
-            SUBAGENT_TRANSCRIPT_FULL_STREAM
+            SUBAGENT_TRANSCRIPT_ACP_BRIDGED
         );
         assert_eq!(terminal_parent["subagent"]["readOnly"], true);
         assert!(
@@ -3949,6 +4092,152 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| s.contains("Verdict: PASS"))
         );
+
+        // 7. Outbound child->parent session_message must NOT be ingested as a user message
+        //    or reopen the completed child!
+        let before_outbound = emitted.lock().expect("emitted").len();
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::SessionMessage(SessionMessageInfo {
+                message_id: "outbound-reply-1".to_string(),
+                sender_session_id: Some(child_upstream.to_string()),
+                recipient_session_id: Some("root-sess".to_string()),
+                sender_message_id: None,
+                recipient_message_id: None,
+                content: vec![ContentBlock::Text {
+                    text: "Child reply sent back to parent".to_string(),
+                    annotations: None,
+                }],
+                extra: Map::new(),
+            }),
+        ));
+        assert_eq!(
+            emitted.lock().expect("emitted").len(),
+            before_outbound,
+            "outbound child->parent session_message must not be ingested as user prompt"
+        );
+
+        // 8. Chunked follow-up message + streaming in_progress diff -> completed diff persistence
+        //    + failed state preserved across trailing ConfigOptionUpdate.
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::SessionMessageChunk(SessionMessageChunkInfo {
+                message_id: "followup-2".to_string(),
+                content: ContentBlock::Text {
+                    text: "Please also check ".to_string(),
+                    annotations: None,
+                },
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::SessionMessageChunk(SessionMessageChunkInfo {
+                message_id: "followup-2".to_string(),
+                content: ContentBlock::Text {
+                    text: "diff persistence.".to_string(),
+                    annotations: None,
+                },
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "child-diff-stream".to_string(),
+                title: Some("Patch auth".to_string()),
+                kind: Some("edit".to_string()),
+                status: Some("in_progress".to_string()),
+                content: vec![json!({
+                    "type": "diff",
+                    "path": "src/ws.rs",
+                    "oldText": "let x = 1;",
+                    "newText": "let x = 2;"
+                })],
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "child-diff-stream".to_string(),
+                title: None,
+                kind: None,
+                status: Some("completed".to_string()),
+                content: vec![json!({
+                    "type": "diff",
+                    "path": "src/ws.rs",
+                    "oldText": "let x = 1;",
+                    "newText": "let x = 2;"
+                })],
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "failed".to_string(),
+                stop_reason: Some("error".to_string()),
+                error: Some(json!({ "message": "Tool loop error" })),
+                usage: None,
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::ConfigOptionUpdate {
+                config_options: vec![ConfigOption {
+                    id: "model".to_string(),
+                    name: "Model".to_string(),
+                    description: None,
+                    category: Some("model".to_string()),
+                    option_type: "select".to_string(),
+                    current_value: "gpt-5.4-mini".to_string(),
+                    options: Vec::new(),
+                    extra: Map::new(),
+                }],
+            },
+        ));
+
+        let all_frames = emitted.lock().expect("emitted").clone();
+        // Verify chunked follow-up was flushed with a distinct clientMessageId.
+        let followup_users: Vec<&Value> = all_frames
+            .iter()
+            .filter(|f| {
+                f["type"] == "subagent_child_event"
+                    && f["event"]["type"] == "user"
+                    && f["event"]["text"] == "Please also check diff persistence."
+            })
+            .collect();
+        assert_eq!(followup_users.len(), 1);
+        assert_ne!(
+            followup_users[0]["event"]["clientMessageId"],
+            user_child_frames[0]["event"]["clientMessageId"],
+            "follow-up turn user message must carry a distinct clientMessageId"
+        );
+        // Verify streaming in_progress diff persisted once completed.
+        assert!(
+            all_frames.iter().any(|f| {
+                f["type"] == "subagent_child_event"
+                    && f["event"]["type"] == "patch"
+                    && f["event"]["eventId"].as_str().is_some_and(|id| id.contains("child-diff-stream"))
+                    && f["persistHistory"]["kind"] == "file_change"
+            }),
+            "in_progress diff must persist file_change history upon completion"
+        );
+        // Verify ConfigOptionUpdate after failed state did NOT overwrite status to completed.
+        let latest_parent = all_frames
+            .iter()
+            .rfind(|f| f["type"] == "subagent")
+            .expect("latest subagent frame");
+        assert_eq!(latest_parent["subagent"]["status"], "failed");
+        assert_eq!(latest_parent["subagent"]["modelId"], "gpt-5.4-mini");
     }
 
     #[test]
@@ -3958,9 +4247,10 @@ mod tests {
         let ctx = PromptRunContext::new(Arc::new(move |payload: Value| {
             sink.lock().expect("emitted").push(payload);
         }));
+        // Use isolated multi-account runtime ID `agy:work` to verify prefix matching!
         let mut bridge = AcpEventBridge::new("msg-agy", Some(ctx))
             .with_parent_session_id("parent-conv-1")
-            .with_runtime_id("agy")
+            .with_runtime_id("agy:work")
             .with_transcript_data_dirs(vec!["/tmp/agy-acp".to_string()]);
 
         bridge.handle_update(SessionUpdate::ToolCall(ToolCallInfo {

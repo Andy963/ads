@@ -172,7 +172,12 @@ function sanitizePreviewText(raw: string): string {
 }
 
 function echoesPrompt(candidate: string): boolean {
-  const normCandidate = candidate.replace(/\s+/g, " ").trim().toLowerCase();
+  const normCandidate = candidate
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/(?:\.{3}|…)+$/, "")
+    .trim()
+    .toLowerCase();
   const normPrompt = promptText.value.replace(/\s+/g, " ").trim().toLowerCase();
   if (!normCandidate || !normPrompt) return false;
   return normCandidate === normPrompt || (normCandidate.length >= 24 && normPrompt.startsWith(normCandidate));

@@ -693,6 +693,7 @@ function mergeSessionIntoCard(
     status: normalizeStatus(record.status),
     runtimeId: record.runtimeId ?? current.runtimeId,
     modelId: record.modelId ?? current.modelId,
+    reasoningEffort: record.reasoningEffort ?? current.reasoningEffort,
     readOnly: record.readOnly,
     transcriptMode: normalizeTranscriptMode(record.transcriptMode) ?? current.transcriptMode,
     summary: record.summary ?? current.summary,
@@ -745,6 +746,7 @@ export function useSubagentThread(options?: {
   let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempts = 0;
+  let sawTerminalChildFrame = false;
 
   function clearTimers(): void {
     if (reconcileTimer !== null) {
@@ -914,6 +916,7 @@ export function useSubagentThread(options?: {
       messages.value = applySubagentChildFrame(messages.value, msg, streamCursor);
 
       if (type === "result") {
+        sawTerminalChildFrame = true;
         busy.value = false;
         if (activeSubagent.value && activeSubagent.value.status === "running") {
           const completedAt = finiteTs(msg.ts) ?? Date.now();
@@ -936,6 +939,7 @@ export function useSubagentThread(options?: {
         const outcome = String(msg.outcome ?? "").trim().toLowerCase();
         const isTerminal = !retryable || aborted || outcome === "failed" || outcome === "stopped";
         if (isTerminal) {
+          sawTerminalChildFrame = true;
           busy.value = false;
           if (activeSubagent.value && activeSubagent.value.status === "running") {
             const completedAt = finiteTs(msg.ts) ?? Date.now();
@@ -955,6 +959,26 @@ export function useSubagentThread(options?: {
     socket.connect();
   }
 
+  async function reconcileFinalDetail(sessionId: string, childSessionId: string, generation: number): Promise<void> {
+    try {
+      const detail = await loadDetail(sessionId, childSessionId);
+      if (generation !== openGeneration) return;
+      if (activeSubagent.value) {
+        activeSubagent.value = mergeSessionIntoCard(activeSubagent.value, detail.session);
+      }
+      latestSeq.value = Math.max(latestSeq.value, detail.latestSeq);
+      streamCursor = createSubagentStreamCursor();
+      messages.value = hydrateSubagentMessages(detail, streamCursor);
+      const stillRunning = detail.inFlight || normalizeStatus(detail.session.status) === "running";
+      busy.value = stillRunning;
+      if (stillRunning) {
+        connectChildSocket(sessionId, childSessionId, detail.latestSeq, generation);
+      }
+    } catch {
+      // Preserve already-rendered messages if background reconciliation fails transiently.
+    }
+  }
+
   async function openSubagent(sessionId: string, card: SubagentCardData): Promise<void> {
     const trimmedSessionId = String(sessionId ?? "").trim();
     const childSessionId = String(card.childSessionId ?? "").trim();
@@ -969,6 +993,7 @@ export function useSubagentThread(options?: {
     teardownSocket();
     streamCursor = createSubagentStreamCursor();
     reconnectAttempts = 0;
+    sawTerminalChildFrame = false;
 
     activeSessionId.value = trimmedSessionId;
     activeSubagent.value = { ...card };
@@ -1032,14 +1057,22 @@ export function useSubagentThread(options?: {
     if (!hasMatchRevision && (!wasRunning || !matchTerminal)) return;
     if (!wasRunning && !matchTerminal && nextRevision <= currentRevision) return;
 
+    const reopenedToRunning = !wasRunning && !matchTerminal;
     const merged: SubagentCardData = {
       ...current,
       ...match,
+      prompt: match.prompt ?? current.prompt,
       runtimeId: match.runtimeId ?? current.runtimeId,
       modelId: match.modelId ?? current.modelId,
       reasoningEffort: match.reasoningEffort ?? current.reasoningEffort,
       transcriptMode: match.transcriptMode ?? current.transcriptMode,
       readOnly: match.readOnly ?? current.readOnly,
+      startedAt: match.startedAt ?? current.startedAt,
+      completedAt: reopenedToRunning ? undefined : (match.completedAt ?? current.completedAt),
+      elapsedMs: reopenedToRunning ? undefined : (match.elapsedMs ?? current.elapsedMs),
+      summary: reopenedToRunning ? match.summary : (match.summary ?? current.summary),
+      output: reopenedToRunning ? match.output : (match.output ?? current.output),
+      steps: match.steps.length > 0 ? match.steps : current.steps,
       revision: Math.max(currentRevision, nextRevision) || undefined,
     };
 
@@ -1063,11 +1096,24 @@ export function useSubagentThread(options?: {
     activeSubagent.value = merged;
     if (wasRunning && matchTerminal) {
       busy.value = false;
-      const wasConnected = connected.value;
+      // Seal any in-flight streaming bubbles immediately so spinners stop cleanly.
+      if (messages.value.some((m) => m.streaming)) {
+        const sealed = messages.value.slice();
+        sealStreamingItems(sealed, ["text", "thought"]);
+        messages.value = sealed;
+      }
       teardownSocket();
-      // Refresh once when transitioning to terminal if socket wasn't connected (e.g. upstream_snapshot).
-      if (!wasConnected && activeSessionId.value) {
-        void openSubagent(activeSessionId.value, activeSubagent.value);
+      // If parent terminal beat the child WS `result`/`error` frame (or child WS wasn't
+      // connected), silently reconcile final persisted history so the final reply is never lost.
+      if (!sawTerminalChildFrame && activeSessionId.value) {
+        void reconcileFinalDetail(activeSessionId.value, childSessionId, openGeneration);
+      }
+    } else if (reopenedToRunning && activeSessionId.value) {
+      // Multi-turn follow-up reopened a previously completed child: reconnect live child WS.
+      sawTerminalChildFrame = false;
+      busy.value = true;
+      if (!activeSocket) {
+        connectChildSocket(activeSessionId.value, childSessionId, latestSeq.value, openGeneration);
       }
     }
   }

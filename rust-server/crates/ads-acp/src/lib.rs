@@ -11,8 +11,10 @@ pub mod transport;
 
 pub use agy_transcript::{
     AgyChildDiscovery, AgyChildEvent, AgyConversationSummary, AgyTranscriptSyncResult,
-    agy_transcript_path_for, derive_acp_dir_and_conv_id, discover_agy_child_transcript,
-    parse_agy_timestamp_ms, query_agy_conversation_summary, sync_agy_transcript,
+    agy_account_id_from_runtime_id, agy_transcript_path_for, bound_command_json_for_history,
+    bound_patch_json_for_history, derive_acp_dir_and_conv_id, discover_agy_child_transcript,
+    is_agy_runtime_id, is_safe_agy_conversation_id, parse_agy_timestamp_ms,
+    query_agy_conversation_summary, sync_agy_transcript,
 };
 
 pub use bridge::{

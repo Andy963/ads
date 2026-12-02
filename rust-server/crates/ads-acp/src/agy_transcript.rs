@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use ads_state::{PromptExecutionMetadata, build_client_message_history_kind};
@@ -13,10 +14,34 @@ use crate::bridge::{
     build_subagent_card_summary, build_unified_diff_section, parse_agy_spawn_json_from_text,
 };
 
-const MAX_AGY_TOOL_OUTPUT_CHARS: usize = 64_000;
-const MAX_AGY_ASSISTANT_TEXT_CHARS: usize = 256_000;
+const MAX_AGY_TOOL_OUTPUT_CHARS: usize = 24_000;
+const MAX_AGY_ASSISTANT_TEXT_CHARS: usize = 60_000;
+const MAX_HISTORY_JSON_UTF16_UNITS: usize = 58_000;
 const MAX_AGY_CARD_STEPS: usize = 64;
 const DISCOVERY_TIMESTAMP_WINDOW_MS: i64 = 120_000;
+const MIN_PREFIX_MATCH_CHARS: usize = 24;
+const MIN_EXACT_MATCH_CHARS: usize = 8;
+
+/// Returns `true` when `runtime_id` identifies an Antigravity ACP runtime, including
+/// both the host default `"agy"` and isolated accounts `"agy:<account_id>"`.
+pub fn is_agy_runtime_id(runtime_id: Option<&str>) -> bool {
+    let Some(trimmed) = runtime_id.map(str::trim).filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    trimmed.eq_ignore_ascii_case("agy")
+        || (trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("agy:"))
+}
+
+/// Extracts `<account_id>` from an isolated Antigravity runtime ID `"agy:<account_id>"`.
+pub fn agy_account_id_from_runtime_id(runtime_id: Option<&str>) -> Option<&str> {
+    let trimmed = runtime_id.map(str::trim)?;
+    if trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("agy:") {
+        let acct = trimmed[4..].trim();
+        (!acct.is_empty()).then_some(acct)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyChildDiscovery {
@@ -32,6 +57,7 @@ pub struct AgyConversationSummary {
     pub status: String,
     pub agent_name: String,
     pub parent_conversation_id: String,
+    pub workspace_uris: String,
     pub not_fully_idle: bool,
     pub killed: bool,
     pub step_count: i64,
@@ -57,6 +83,8 @@ pub struct AgyTranscriptSyncResult {
     pub active_step_summary: Option<String>,
     pub card_steps: Vec<Value>,
     pub terminal_status: Option<&'static str>,
+    pub awaiting_transcript_flush: bool,
+    pub trailing_running_step_key: Option<String>,
     pub summary_row: Option<AgyConversationSummary>,
 }
 
@@ -127,17 +155,69 @@ pub fn derive_acp_dir_and_conv_id(transcript_path: &Path) -> (Option<PathBuf>, O
     (acp_dir, conv_id)
 }
 
-pub fn agy_transcript_path_for(acp_dir: &Path, conversation_id: &str) -> PathBuf {
-    acp_dir
-        .join("brain")
-        .join(conversation_id.trim())
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript.jsonl")
+/// Validates that `conversation_id` is a single normal path segment with no traversal
+/// characters (`/`, `\`, `..`, or NUL).
+pub fn is_safe_agy_conversation_id(conversation_id: &str) -> bool {
+    let trimmed = conversation_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return false;
+    }
+    let mut components = Path::new(trimmed).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-/// Parses RFC3339 or SQLite/Go UTC timestamps (e.g. `2026-12-01T04:43:17Z` or
-/// `2026-12-01 04:45:22.824472884+00:00`) into Unix epoch milliseconds.
+pub fn agy_transcript_path_for(acp_dir: &Path, conversation_id: &str) -> Option<PathBuf> {
+    if !is_safe_agy_conversation_id(conversation_id) {
+        return None;
+    }
+    Some(
+        acp_dir
+            .join("brain")
+            .join(conversation_id.trim())
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    )
+}
+
+fn canonicalize_allowed_roots(data_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(data_dirs.len());
+    for dir in data_dirs {
+        if let Ok(canon) = std::fs::canonicalize(dir)
+            && !roots.contains(&canon)
+        {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+fn validate_transcript_path_in_roots(path: &Path, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    if path.file_name() != Some(OsStr::new("transcript.jsonl")) {
+        return None;
+    }
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    let (_, conv_id) = derive_acp_dir_and_conv_id(&canon);
+    if !conv_id.as_deref().is_some_and(is_safe_agy_conversation_id) {
+        return None;
+    }
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return None;
+    }
+    Some(canon)
+}
+
+/// Parses RFC3339 or SQLite/Go UTC timestamps (e.g. `2026-12-01T04:43:17Z`,
+/// `2026-12-01 04:45:22.824472884+00:00`, or `2026-12-01T12:43:17+0800`) into Unix epoch ms.
 pub fn parse_agy_timestamp_ms(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     if trimmed.len() < 19 {
@@ -190,7 +270,7 @@ pub fn parse_agy_timestamp_ms(raw: &str) -> Option<i64> {
 
     let offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
         0
-    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 {
+    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 5 {
         let sign = if rest.starts_with('+') { 1 } else { -1 };
         let tz_h: i64 = rest.get(1..3)?.parse().ok()?;
         let tz_m: i64 = if rest.as_bytes().get(3) == Some(&b':') {
@@ -219,27 +299,44 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+fn summary_table_has_workspace_uris(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('conversation_summaries') WHERE name = 'workspace_uris'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
 /// Opens `<acp_dir>/conversation_summaries.db` in read-only, non-blocking mode and queries a row.
 pub fn query_agy_conversation_summary(
     acp_dir: &Path,
     conversation_id: &str,
 ) -> Option<AgyConversationSummary> {
+    if !is_safe_agy_conversation_id(conversation_id) {
+        return None;
+    }
     let db_path = acp_dir.join("conversation_summaries.db");
     if !db_path.is_file() {
         return None;
     }
     let conn = open_readonly_sqlite(&db_path)?;
-    conn.query_row(
+    let sql = if summary_table_has_workspace_uris(&conn) {
         "SELECT conversation_id, title, status, agent_name, parent_conversation_id,
-                not_fully_idle, killed, step_count, last_modified_time
+                not_fully_idle, killed, step_count, last_modified_time, workspace_uris
          FROM conversation_summaries
-         WHERE conversation_id = ?1",
-        params![conversation_id.trim()],
-        map_summary_row,
-    )
-    .optional()
-    .ok()
-    .flatten()
+         WHERE conversation_id = ?1"
+    } else {
+        "SELECT conversation_id, title, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time, ''
+         FROM conversation_summaries
+         WHERE conversation_id = ?1"
+    };
+    conn.query_row(sql, params![conversation_id.trim()], map_summary_row)
+        .optional()
+        .ok()
+        .flatten()
 }
 
 fn open_readonly_sqlite(path: &Path) -> Option<Connection> {
@@ -262,6 +359,7 @@ fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgyConversationS
         status: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
         agent_name: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
         parent_conversation_id: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        workspace_uris: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
         not_fully_idle,
         killed,
         step_count: row.get::<_, i64>(7).unwrap_or(0),
@@ -269,53 +367,89 @@ fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgyConversationS
     })
 }
 
+fn summary_matches_workspace(workspace_uris: &str, workspace_root: Option<&Path>) -> bool {
+    let Some(root) = workspace_root else {
+        return true;
+    };
+    let raw_uris = workspace_uris.trim();
+    if raw_uris.is_empty() {
+        return false;
+    }
+    let raw_str = root.to_string_lossy();
+    let canon_str = std::fs::canonicalize(root)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    raw_uris.split([',', '\n', ' ']).any(|token| {
+        let cleaned = token
+            .trim()
+            .trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']'));
+        let decoded = cleaned.strip_prefix("file://").unwrap_or(cleaned);
+        let decoded = decoded.trim_end_matches('/');
+        let raw_trimmed = raw_str.trim_end_matches('/');
+        decoded == raw_trimmed
+            || canon_str
+                .as_deref()
+                .is_some_and(|c| decoded == c.trim_end_matches('/'))
+    })
+}
+
 /// Discovers the on-disk Antigravity ACP child `transcript.jsonl` and upstream conversation ID
 /// using explicit hints, the parent conversation's transcript, or `conversation_summaries.db`.
+/// Every candidate path is canonicalized and verified to stay strictly within `data_dirs`.
 #[allow(clippy::too_many_arguments)]
 pub fn discover_agy_child_transcript(
     explicit_transcript_path: Option<&str>,
     explicit_upstream_id: Option<&str>,
     parent_upstream_session_id: Option<&str>,
+    workspace_root: Option<&Path>,
     prompt: &str,
     role: &str,
     started_at_ms: i64,
     data_dirs: &[PathBuf],
     claimed_upstream_ids: &HashSet<String>,
 ) -> Option<AgyChildDiscovery> {
-    // 1. Explicit transcript path (e.g. from ToolCallUpdate logAbsoluteUri).
+    let allowed_roots = canonicalize_allowed_roots(data_dirs);
+    if allowed_roots.is_empty() {
+        return None;
+    }
+
+    // 1. Explicit transcript path (e.g. from ToolCallUpdate logAbsoluteUri), confined to allowed_roots.
     if let Some(path_str) = explicit_transcript_path
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        let path = PathBuf::from(path_str);
-        if path.is_file() {
-            let (acp_dir, derived_id) = derive_acp_dir_and_conv_id(&path);
+        if let Some(valid_path) =
+            validate_transcript_path_in_roots(Path::new(path_str), &allowed_roots)
+        {
+            let (acp_dir, derived_id) = derive_acp_dir_and_conv_id(&valid_path);
             let conv_id = explicit_upstream_id
                 .map(str::trim)
-                .filter(|v| !v.is_empty())
+                .filter(|v| is_safe_agy_conversation_id(v))
                 .map(str::to_string)
                 .or(derived_id);
             if let (Some(acp_dir), Some(upstream_conversation_id)) = (acp_dir, conv_id) {
                 return Some(AgyChildDiscovery {
                     upstream_conversation_id,
-                    transcript_path: path,
+                    transcript_path: valid_path,
                     acp_dir,
                 });
             }
         }
     }
 
-    // 2. Explicit upstream conversation ID searched across candidate AGY data dirs.
+    // 2. Explicit upstream conversation ID searched strictly inside allowed AGY data dirs.
     if let Some(conv_id) = explicit_upstream_id
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .filter(|v| is_safe_agy_conversation_id(v))
     {
-        for dir in data_dirs {
-            let candidate = agy_transcript_path_for(dir, conv_id);
-            if candidate.is_file() {
+        for dir in &allowed_roots {
+            if let Some(candidate) = agy_transcript_path_for(dir, conv_id)
+                && let Some(valid_path) =
+                    validate_transcript_path_in_roots(&candidate, &allowed_roots)
+            {
                 return Some(AgyChildDiscovery {
                     upstream_conversation_id: conv_id.to_string(),
-                    transcript_path: candidate,
+                    transcript_path: valid_path,
                     acp_dir: dir.clone(),
                 });
             }
@@ -324,19 +458,24 @@ pub fn discover_agy_child_transcript(
 
     let prompt_needle = normalize_prompt_needle(prompt);
 
-    // 3. Parent conversation transcript scan (`invoke_subagent` -> `Created the following subagent`).
+    // 3. Parent conversation transcript scan (`invoke_subagent` -> paired `GENERIC` response).
     if let Some(parent_id) = parent_upstream_session_id
         .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .filter(|v| is_safe_agy_conversation_id(v))
     {
-        for dir in data_dirs {
-            let parent_transcript = agy_transcript_path_for(dir, parent_id);
-            if !parent_transcript.is_file() {
+        for dir in &allowed_roots {
+            let Some(parent_transcript) = agy_transcript_path_for(dir, parent_id) else {
                 continue;
-            }
+            };
+            let Some(valid_parent) =
+                validate_transcript_path_in_roots(&parent_transcript, &allowed_roots)
+            else {
+                continue;
+            };
             if let Some(found) = discover_from_parent_transcript(
                 dir,
-                &parent_transcript,
+                &allowed_roots,
+                &valid_parent,
                 &prompt_needle,
                 role,
                 started_at_ms,
@@ -347,9 +486,13 @@ pub fn discover_agy_child_transcript(
         }
     }
 
-    // 4. `conversation_summaries.db` lookup (strictly matched by prompt + timestamp window).
+    // 4. `conversation_summaries.db` lookup (strictly scoped by parent_id OR workspace_root,
+    // excluding globally claimed upstream IDs and rejecting short ambiguous prefixes).
     let mut matches: Vec<AgyChildDiscovery> = Vec::new();
-    for dir in data_dirs {
+    let has_parent_id = parent_upstream_session_id
+        .map(str::trim)
+        .is_some_and(is_safe_agy_conversation_id);
+    for dir in &allowed_roots {
         let db_path = dir.join("conversation_summaries.db");
         if !db_path.is_file() {
             continue;
@@ -357,18 +500,21 @@ pub fn discover_agy_child_transcript(
         let Some(conn) = open_readonly_sqlite(&db_path) else {
             continue;
         };
+        let has_ws_col = summary_table_has_workspace_uris(&conn);
+        let select_ws = if has_ws_col { "workspace_uris" } else { "''" };
         let rows: Vec<AgyConversationSummary> = if let Some(parent_id) = parent_upstream_session_id
             .map(str::trim)
-            .filter(|v| !v.is_empty())
+            .filter(|v| is_safe_agy_conversation_id(v))
         {
-            let Ok(mut stmt) = conn.prepare(
+            let sql = format!(
                 "SELECT conversation_id, title, status, agent_name, parent_conversation_id,
-                        not_fully_idle, killed, step_count, last_modified_time
+                        not_fully_idle, killed, step_count, last_modified_time, {select_ws}
                  FROM conversation_summaries
                  WHERE parent_conversation_id = ?1
                  ORDER BY last_modified_time DESC
-                 LIMIT 32",
-            ) else {
+                 LIMIT 32"
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
                 continue;
             };
             stmt.query_map(params![parent_id], map_summary_row)
@@ -376,14 +522,20 @@ pub fn discover_agy_child_transcript(
                 .map(|iter| iter.flatten().collect())
                 .unwrap_or_default()
         } else {
-            let Ok(mut stmt) = conn.prepare(
+            // Without parent_upstream_session_id, only search if we can bind to workspace_root
+            // (or match a long exact prompt). Never match arbitrary short prompts across tenants.
+            if workspace_root.is_none() && prompt_needle.chars().count() < MIN_PREFIX_MATCH_CHARS {
+                continue;
+            }
+            let sql = format!(
                 "SELECT conversation_id, title, status, agent_name, parent_conversation_id,
-                        not_fully_idle, killed, step_count, last_modified_time
+                        not_fully_idle, killed, step_count, last_modified_time, {select_ws}
                  FROM conversation_summaries
                  WHERE parent_conversation_id != ''
                  ORDER BY last_modified_time DESC
-                 LIMIT 64",
-            ) else {
+                 LIMIT 64"
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
                 continue;
             };
             stmt.query_map([], map_summary_row)
@@ -393,17 +545,28 @@ pub fn discover_agy_child_transcript(
         };
 
         for row in rows {
-            if claimed_upstream_ids.contains(&row.conversation_id) {
+            if !is_safe_agy_conversation_id(&row.conversation_id)
+                || claimed_upstream_ids.contains(&row.conversation_id)
+            {
                 continue;
             }
-            let transcript = agy_transcript_path_for(dir, &row.conversation_id);
-            if !transcript.is_file() {
-                continue;
+            if !has_parent_id && workspace_root.is_some() {
+                // Enforce workspace isolation when parent conversation ID is unknown.
+                if !summary_matches_workspace(&row.workspace_uris, workspace_root) {
+                    continue;
+                }
             }
-            if matches_child_step0(&transcript, &prompt_needle, started_at_ms) {
+            let Some(transcript) = agy_transcript_path_for(dir, &row.conversation_id) else {
+                continue;
+            };
+            let Some(valid_path) = validate_transcript_path_in_roots(&transcript, &allowed_roots)
+            else {
+                continue;
+            };
+            if matches_child_step0(&valid_path, &prompt_needle, started_at_ms) {
                 matches.push(AgyChildDiscovery {
                     upstream_conversation_id: row.conversation_id,
-                    transcript_path: transcript,
+                    transcript_path: valid_path,
                     acp_dir: dir.clone(),
                 });
             }
@@ -413,7 +576,6 @@ pub fn discover_agy_child_transcript(
     if matches.len() == 1 {
         return matches.into_iter().next();
     }
-    // If multiple matches exist (e.g. identical retry prompt), pick the one closest to started_at_ms.
     matches.into_iter().min_by_key(|cand| {
         read_step0_timestamp_ms(&cand.transcript_path)
             .map(|ts| (ts - started_at_ms).abs())
@@ -423,6 +585,7 @@ pub fn discover_agy_child_transcript(
 
 fn discover_from_parent_transcript(
     acp_dir: &Path,
+    allowed_roots: &[PathBuf],
     parent_transcript: &Path,
     prompt_needle: &str,
     role: &str,
@@ -434,7 +597,9 @@ fn discover_from_parent_transcript(
         return None;
     }
     let mut best: Option<(i64, AgyChildDiscovery)> = None;
-    let mut pending_invoke_calls: VecDeque<(String, String, Option<i64>)> = VecDeque::new();
+    // Track positional pairing: `Some(...)` ONLY for `invoke_subagent` calls, `None` for any
+    // other tool call so malicious file reads containing spawn JSON can never hijack discovery.
+    let mut pending_calls: VecDeque<Option<(String, String, Option<i64>)>> = VecDeque::new();
 
     for (idx, step) in steps.iter().enumerate() {
         let step_type = step.step_type.as_deref().unwrap_or("");
@@ -443,7 +608,7 @@ fn discover_from_parent_transcript(
             .as_deref()
             .and_then(parse_agy_timestamp_ms);
         if step_type == "PLANNER_RESPONSE" {
-            pending_invoke_calls.clear();
+            pending_calls.clear();
             for tc in &step.tool_calls {
                 if tc.name == "invoke_subagent" {
                     let tc_prompt = tc
@@ -459,13 +624,13 @@ fn discover_from_parent_transcript(
                         .or_else(|| tc.args.get("TypeName"))
                         .and_then(unwrap_agy_arg_string)
                         .unwrap_or_default();
-                    pending_invoke_calls.push_back((tc_prompt, tc_role, step_ts));
+                    pending_calls.push_back(Some((tc_prompt, tc_role, step_ts)));
                 } else {
-                    pending_invoke_calls.push_back((String::new(), String::new(), step_ts));
+                    pending_calls.push_back(None);
                 }
             }
         } else if step_type == "GENERIC" {
-            let Some((tc_prompt, tc_role, call_ts)) = pending_invoke_calls.pop_front() else {
+            let Some(Some((tc_prompt, tc_role, call_ts))) = pending_calls.pop_front() else {
                 continue;
             };
             let Some(content) = step.content.as_deref() else {
@@ -475,20 +640,23 @@ fn discover_from_parent_transcript(
                 continue;
             }
             let (conv_id_opt, path_opt) = parse_agy_spawn_json_from_text(content);
-            let Some(conv_id) = conv_id_opt else {
+            let Some(conv_id) = conv_id_opt.filter(|id| is_safe_agy_conversation_id(id)) else {
                 continue;
             };
             if claimed_upstream_ids.contains(&conv_id) {
                 continue;
             }
-            let transcript_path = path_opt
+            let raw_candidate = path_opt
                 .map(PathBuf::from)
-                .unwrap_or_else(|| agy_transcript_path_for(acp_dir, &conv_id));
-            if !transcript_path.is_file() {
+                .or_else(|| agy_transcript_path_for(acp_dir, &conv_id));
+            let Some(transcript_path) = raw_candidate
+                .as_deref()
+                .and_then(|p| validate_transcript_path_in_roots(p, allowed_roots))
+            else {
                 continue;
-            }
-            let prompt_match = !prompt_needle.is_empty()
-                && normalize_prompt_needle(&tc_prompt).starts_with(prompt_needle);
+            };
+            let tc_prompt_norm = normalize_prompt_needle(&tc_prompt);
+            let prompt_match = prompt_strings_match(&tc_prompt_norm, prompt_needle);
             let role_match = !role.trim().is_empty()
                 && !tc_role.trim().is_empty()
                 && tc_role.trim().eq_ignore_ascii_case(role.trim());
@@ -496,11 +664,11 @@ fn discover_from_parent_transcript(
                 .or(step_ts)
                 .map(|ts| (ts - started_at_ms).abs())
                 .unwrap_or(0);
-            if !prompt_match && !(role_match && time_delta <= DISCOVERY_TIMESTAMP_WINDOW_MS) {
-                // Also verify against child's own step 0 in case parent's Prompt arg was truncated.
-                if !matches_child_step0(&transcript_path, prompt_needle, started_at_ms) {
-                    continue;
-                }
+            if !prompt_match
+                && !(role_match && time_delta <= DISCOVERY_TIMESTAMP_WINDOW_MS)
+                && !matches_child_step0(&transcript_path, prompt_needle, started_at_ms)
+            {
+                continue;
             }
             let score = time_delta - if prompt_match { 10_000 } else { 0 } - (idx as i64);
             let (derived_acp_dir, _) = derive_acp_dir_and_conv_id(&transcript_path);
@@ -515,6 +683,17 @@ fn discover_from_parent_transcript(
         }
     }
     best.map(|(_, d)| d)
+}
+
+fn prompt_strings_match(hay: &str, needle: &str) -> bool {
+    if hay.is_empty() || needle.is_empty() {
+        return false;
+    }
+    if hay == needle {
+        return needle.chars().count() >= MIN_EXACT_MATCH_CHARS;
+    }
+    let min_len = hay.chars().count().min(needle.chars().count());
+    min_len >= MIN_PREFIX_MATCH_CHARS && (hay.starts_with(needle) || needle.starts_with(hay))
 }
 
 fn normalize_prompt_needle(prompt: &str) -> String {
@@ -568,10 +747,7 @@ fn matches_child_step0(transcript_path: &Path, prompt_needle: &str, started_at_m
         .map(|msg| msg.content)
         .unwrap_or_else(|| unwrap_user_request(raw_content));
     let hay = normalize_prompt_needle(&extracted);
-    if hay.is_empty() {
-        return false;
-    }
-    hay.starts_with(prompt_needle) || prompt_needle.starts_with(&hay)
+    prompt_strings_match(&hay, prompt_needle)
 }
 
 fn read_raw_steps(path: &Path) -> Vec<RawTranscriptStep> {
@@ -643,6 +819,8 @@ pub fn sync_agy_transcript(
     child_session_id: &str,
     initial_prompt: &str,
     already_ingested_steps: i64,
+    last_running_step_key: Option<&str>,
+    allow_short_step_count_finalize: bool,
 ) -> AgyTranscriptSyncResult {
     let mut result = AgyTranscriptSyncResult {
         new_ingested_step_count: already_ingested_steps.max(0),
@@ -667,9 +845,31 @@ pub fn sync_agy_transcript(
         return result;
     }
 
-    // Hydrate any truncated fields from sibling `transcript_full.jsonl` for steps we need
-    // to emit OR for any `PLANNER_RESPONSE` containing a `send_message` call (so we always
-    // recover the full verdict report for card preview & final result).
+    let summary_is_terminal_idle = summary_row.as_ref().is_some_and(|row| {
+        let upper = row.status.to_ascii_uppercase();
+        (upper == "CASCADE_RUN_STATUS_IDLE" && !row.not_fully_idle)
+            || upper.contains("ERROR")
+            || upper.contains("FAILED")
+            || upper.contains("CANCEL")
+            || row.killed
+    });
+
+    // Also include the last PLANNER_RESPONSE with truncated `content` so terminal output/summary
+    // never reverts to `"truncated..."` on a subsequent tick once `ingested_step_count` advanced.
+    let last_truncated_content_idx: Option<i64> = steps
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(pos, step)| {
+            let is_planner = step.step_type.as_deref().map(str::trim) == Some("PLANNER_RESPONSE");
+            let has_trunc_content = step.truncated_fields.iter().any(|f| f == "content")
+                && step
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty());
+            (is_planner && has_trunc_content).then(|| step.step_index.unwrap_or(pos as i64))
+        });
+
     let needed_full: HashSet<i64> = steps
         .iter()
         .enumerate()
@@ -683,11 +883,16 @@ pub fn sync_agy_transcript(
                 .tool_calls
                 .iter()
                 .any(|tc| tc.name == "send_message");
-            (is_new || has_send_message).then_some(idx)
+            let is_last_content = last_truncated_content_idx == Some(idx);
+            (is_new || has_send_message || is_last_content).then_some(idx)
         })
         .collect();
-    if !needed_full.is_empty() {
-        let full_map = load_full_steps_for(transcript_path, &needed_full);
+    let full_map = if !needed_full.is_empty() {
+        load_full_steps_for(transcript_path, &needed_full)
+    } else {
+        HashMap::new()
+    };
+    if !full_map.is_empty() {
         for (pos, step) in steps.iter_mut().enumerate() {
             let idx = step.step_index.unwrap_or(pos as i64);
             if let Some(full) = full_map.get(&idx) {
@@ -708,21 +913,13 @@ pub fn sync_agy_transcript(
         }
     }
 
-    let summary_is_terminal_idle = summary_row.as_ref().is_some_and(|row| {
-        let upper = row.status.to_ascii_uppercase();
-        (upper == "CASCADE_RUN_STATUS_IDLE" && !row.not_fully_idle)
-            || upper.contains("ERROR")
-            || upper.contains("FAILED")
-            || upper.contains("CANCEL")
-            || row.killed
-    });
-
     let child_cmid = format!("subagent:{subagent_id}");
     let normalized_initial_prompt = normalize_prompt_needle(initial_prompt);
     let mut pending_tools: VecDeque<PendingToolCall> = VecDeque::new();
     let mut latest_send_message_report: Option<String> = None;
     let mut latest_assistant_content: Option<String> = None;
     let mut persisted_until = already_ingested_steps.max(0);
+    let mut deferred_for_full_hydration = false;
     let total_len = steps.len();
 
     for (pos, step) in steps.iter().enumerate() {
@@ -738,6 +935,19 @@ pub fn sync_agy_transcript(
         let is_trailing_running =
             is_last_step && step_status_upper == "RUNNING" && !summary_is_terminal_idle;
 
+        let step_idx_label = step.step_index.unwrap_or(pos_i64);
+        // If `transcript.jsonl` wrote a truncated step before `transcript_full.jsonl` finished
+        // flushing while the child is still running, pause before ingesting it so we do not
+        // permanently persist `"truncated..."` placeholders.
+        if is_new
+            && !summary_is_terminal_idle
+            && !step.truncated_fields.is_empty()
+            && !full_map.contains_key(&step_idx_label)
+        {
+            deferred_for_full_hydration = true;
+            break;
+        }
+
         let step_ts = step
             .created_at
             .as_deref()
@@ -749,7 +959,6 @@ pub fn sync_agy_transcript(
         result.last_step_ts = Some(step_ts);
 
         let step_type = step.step_type.as_deref().unwrap_or("").trim();
-        let step_idx_label = step.step_index.unwrap_or(pos_i64);
 
         match step_type {
             "USER_INPUT" => {
@@ -808,6 +1017,10 @@ pub fn sync_agy_transcript(
                 }
             }
             "PLANNER_RESPONSE" => {
+                // Drop any unmatched tool calls from a previous planner turn so a missing
+                // GENERIC step can never shift subsequent tool outputs out of alignment.
+                pending_tools.clear();
+
                 if let Some(model) = step
                     .model
                     .as_deref()
@@ -910,8 +1123,13 @@ pub fn sync_agy_transcript(
                     }
 
                     let pending = describe_agy_tool_call(&step_id, tool_name, &tc.args);
-                    if is_new {
-                        // Emit running command card immediately when tool call is planned.
+                    let running_key = format!("planner:{}:running", pending.step_id);
+                    if is_trailing_running {
+                        result.trailing_running_step_key = Some(running_key.clone());
+                    }
+                    let skip_dup_running =
+                        is_trailing_running && last_running_step_key == Some(running_key.as_str());
+                    if is_new && !skip_dup_running {
                         let mut cmd = Map::new();
                         cmd.insert("id".to_string(), json!(pending.step_id));
                         cmd.insert("identity".to_string(), json!(pending.step_id));
@@ -1014,7 +1232,18 @@ pub fn sync_agy_transcript(
                         step_status,
                         exit_code,
                     );
-                    if is_new {
+                    let running_key = format!(
+                        "generic:{}:{}:{}",
+                        pending.step_id,
+                        step_status,
+                        cleaned_output.len()
+                    );
+                    if is_trailing_running {
+                        result.trailing_running_step_key = Some(running_key.clone());
+                    }
+                    let skip_dup_running =
+                        is_trailing_running && last_running_step_key == Some(running_key.as_str());
+                    if is_new && !skip_dup_running {
                         let bounded_output = (!cleaned_output.is_empty())
                             .then(|| truncate_agy_chars(&cleaned_output, MAX_AGY_TOOL_OUTPUT_CHARS));
                         let mut cmd = Map::new();
@@ -1033,7 +1262,7 @@ pub fn sync_agy_transcript(
                         if let Some(out) = bounded_output.as_deref() {
                             cmd.insert("output".to_string(), json!(out));
                         }
-                        let command_value = Value::Object(cmd);
+                        let command_value = bound_command_json_for_history(Value::Object(cmd));
                         let persist_history = (!is_trailing_running).then(|| {
                             json!({
                                 "role": "status",
@@ -1057,17 +1286,18 @@ pub fn sync_agy_transcript(
                             && step_status == "completed"
                             && let Some(patch_value) = pending.patch
                         {
+                            let bounded_patch = bound_patch_json_for_history(patch_value);
                             result.new_events.push(AgyChildEvent {
                                 event: json!({
                                     "type": "patch",
                                     "clientMessageId": child_cmid,
                                     "eventId": format!("patch:{subagent_id}:{}", pending.step_id),
                                     "ts": step_ts,
-                                    "patch": patch_value,
+                                    "patch": bounded_patch,
                                 }),
                                 persist_history: Some(json!({
                                     "role": "status",
-                                    "text": patch_value.to_string(),
+                                    "text": bounded_patch.to_string(),
                                     "ts": step_ts,
                                     "kind": "file_change",
                                 })),
@@ -1125,31 +1355,108 @@ pub fn sync_agy_transcript(
     result.final_output = chosen_output;
 
     // Determine terminal status from `conversation_summaries.db`.
-    if let Some(row) = summary_row.as_ref() {
+    if !deferred_for_full_hydration
+        && let Some(row) = summary_row.as_ref()
+    {
         let upper = row.status.trim().to_ascii_uppercase();
-        let all_known_steps_ingested = row.step_count <= 0
-            || result.new_ingested_step_count >= row.step_count.min(result.total_step_count);
-        if upper.contains("ERROR") || upper.contains("FAILED") {
-            result.terminal_status = Some("failed");
-        } else if upper.contains("CANCEL") {
-            result.terminal_status = Some("cancelled");
-        } else if row.killed {
-            if result.final_output.is_some() && all_known_steps_ingested {
-                result.terminal_status = Some("completed");
-            } else {
-                result.terminal_status = Some("cancelled");
-            }
-        } else if upper == "CASCADE_RUN_STATUS_IDLE"
-            && !row.not_fully_idle
-            && (row.step_count > 0 || result.final_output.is_some())
-            && all_known_steps_ingested
+        let transcript_lagging_summary = row.step_count > result.total_step_count;
+        if summary_is_terminal_idle
+            && transcript_lagging_summary
+            && !allow_short_step_count_finalize
         {
-            result.terminal_status = Some("completed");
+            result.awaiting_transcript_flush = true;
+        } else {
+            let all_known_steps_ingested = row.step_count <= 0
+                || result.new_ingested_step_count >= result.total_step_count;
+            if upper.contains("ERROR") || upper.contains("FAILED") {
+                result.terminal_status = Some("failed");
+            } else if upper.contains("CANCEL") {
+                result.terminal_status = Some("cancelled");
+            } else if row.killed {
+                if result.final_output.is_some() && all_known_steps_ingested {
+                    result.terminal_status = Some("completed");
+                } else {
+                    result.terminal_status = Some("cancelled");
+                }
+            } else if upper == "CASCADE_RUN_STATUS_IDLE"
+                && !row.not_fully_idle
+                && (row.step_count > 0 || result.final_output.is_some())
+                && all_known_steps_ingested
+            {
+                result.terminal_status = Some("completed");
+            }
         }
     }
 
     let _ = child_session_id;
     result
+}
+
+/// Ensures serialized JSON for a child `command` history entry stays strictly below
+/// `HistoryStore`'s 64 KiB UTF-16 truncation limit so `JSON.parse` never sees broken JSON.
+pub fn bound_command_json_for_history(mut value: Value) -> Value {
+    if value.to_string().encode_utf16().count() <= MAX_HISTORY_JSON_UTF16_UNITS {
+        return value;
+    }
+    if let Some(obj) = value.as_object_mut() {
+        for field in ["output", "detail"] {
+            for limit in [16_000usize, 8_000, 2_000, 512] {
+                if let Some(text) = obj.get(field).and_then(Value::as_str)
+                    && text.chars().count() > limit
+                {
+                    obj.insert(
+                        field.to_string(),
+                        json!(format!(
+                            "{}\n… [output truncated for storage]",
+                            truncate_agy_chars(text, limit)
+                        )),
+                    );
+                }
+                if Value::Object(obj.clone())
+                    .to_string()
+                    .encode_utf16()
+                    .count()
+                    <= MAX_HISTORY_JSON_UTF16_UNITS
+                {
+                    return Value::Object(obj.clone());
+                }
+            }
+        }
+    }
+    value
+}
+
+/// Ensures serialized JSON for a child `file_change` (`patch`) history entry stays strictly
+/// below `HistoryStore`'s 64 KiB UTF-16 truncation limit without corrupting JSON syntax.
+pub fn bound_patch_json_for_history(mut value: Value) -> Value {
+    if value.to_string().encode_utf16().count() <= MAX_HISTORY_JSON_UTF16_UNITS {
+        return value;
+    }
+    if let Some(obj) = value.as_object_mut() {
+        for limit in [20_000usize, 8_000, 2_000, 512] {
+            if let Some(diff) = obj.get("diff").and_then(Value::as_str)
+                && diff.chars().count() > limit
+            {
+                obj.insert(
+                    "diff".to_string(),
+                    json!(format!(
+                        "{}\n… [diff truncated for storage]",
+                        truncate_agy_chars(diff, limit)
+                    )),
+                );
+                obj.insert("truncated".to_string(), json!(true));
+            }
+            if Value::Object(obj.clone())
+                .to_string()
+                .encode_utf16()
+                .count()
+                <= MAX_HISTORY_JSON_UTF16_UNITS
+            {
+                return Value::Object(obj.clone());
+            }
+        }
+    }
+    value
 }
 
 fn emit_user_step(
@@ -1160,8 +1467,11 @@ fn emit_user_step(
     model: Option<&str>,
     ts: i64,
 ) {
+    // Use a per-step client_message_id so multi-turn follow-up prompts never collide with
+    // `idx_history_entries_client_message_id` and get silently dropped by `INSERT OR IGNORE`.
+    let step_cmid = format!("{child_cmid}:step:{step_idx}");
     let history_kind = build_client_message_history_kind(
-        child_cmid,
+        &step_cmid,
         Some(&PromptExecutionMetadata {
             model: model.map(str::to_string),
             origin: Some("subagent".to_string()),
@@ -1172,7 +1482,7 @@ fn emit_user_step(
     events.push(AgyChildEvent {
         event: json!({
             "type": "user",
-            "clientMessageId": child_cmid,
+            "clientMessageId": step_cmid,
             "text": text,
             "ts": ts,
             "eventId": format!("user:{child_cmid}:step-{step_idx}"),
@@ -1632,6 +1942,7 @@ mod tests {
             None,
             None,
             Some(parent_id),
+            None,
             prompt,
             "research",
             started_ms,
@@ -1640,7 +1951,10 @@ mod tests {
         )
         .expect("discover via summaries db");
         assert_eq!(discovered.upstream_conversation_id, child_id);
-        assert_eq!(discovered.transcript_path, transcript_path);
+        assert_eq!(
+            discovered.transcript_path,
+            fs::canonicalize(&transcript_path).expect("canon transcript")
+        );
 
         let synced = sync_agy_transcript(
             &transcript_path,
@@ -1650,6 +1964,8 @@ mod tests {
             "subagent-797",
             prompt,
             0,
+            None,
+            false,
         );
         assert_eq!(synced.new_ingested_step_count, 5);
         assert_eq!(synced.latest_model.as_deref(), Some("gemini-4-hydrogen-high"));
@@ -1703,8 +2019,85 @@ mod tests {
             "subagent-797",
             prompt,
             5,
+            None,
+            false,
         );
         assert!(resynced.new_events.is_empty());
         assert_eq!(resynced.new_ingested_step_count, 5);
+    }
+
+    #[test]
+    fn enforces_path_confinement_short_prompt_guard_tz5_and_json_size_limits() {
+        // 1. Runtime ID matching for both default and isolated AGY accounts.
+        assert!(is_agy_runtime_id(Some("agy")));
+        assert!(is_agy_runtime_id(Some("AGY:work")));
+        assert!(!is_agy_runtime_id(Some("codex")));
+        assert_eq!(agy_account_id_from_runtime_id(Some("agy:work")), Some("work"));
+        assert_eq!(agy_account_id_from_runtime_id(Some("agy")), None);
+
+        // 2. 5-char compact timezone offset (+0800) matches +08:00.
+        assert_eq!(
+            parse_agy_timestamp_ms("2026-12-01T12:43:17+0800"),
+            parse_agy_timestamp_ms("2026-12-01T04:43:17Z")
+        );
+
+        // 3. Path traversal conversation IDs and out-of-root explicit transcript paths are rejected.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let allowed_root = dir.path().join("allowed-acp");
+        let outside_root = dir.path().join("other-account-acp");
+        fs::create_dir_all(&allowed_root).expect("allowed");
+        let outside_logs = outside_root
+            .join("brain")
+            .join("secret-conv")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&outside_logs).expect("outside logs");
+        let outside_transcript = outside_logs.join("transcript.jsonl");
+        fs::write(&outside_transcript, "{}\n").expect("write outside");
+
+        assert!(agy_transcript_path_for(&allowed_root, "../secret").is_none());
+        assert!(agy_transcript_path_for(&allowed_root, "a/b").is_none());
+        assert!(
+            discover_agy_child_transcript(
+                Some(outside_transcript.to_str().unwrap()),
+                Some("secret-conv"),
+                None,
+                None,
+                "Review PR #797 security boundaries thoroughly.",
+                "research",
+                0,
+                std::slice::from_ref(&allowed_root),
+                &HashSet::new(),
+            )
+            .is_none(),
+            "explicit transcript path outside allowed data_dirs must be rejected"
+        );
+
+        // 4. Short ambiguous prompts cannot match cross-tenant conversations.
+        assert!(!prompt_strings_match("Review PR #797 security", "R"));
+        assert!(!prompt_strings_match("Review PR #797 security", "Review"));
+        assert!(prompt_strings_match(
+            "Review PR #797 security boundaries thoroughly",
+            "Review PR #797 security boundaries"
+        ));
+
+        // 5. Oversized command & patch payloads stay valid JSON strictly under 64 KiB UTF-16.
+        let huge = "x".repeat(120_000);
+        let bounded_cmd = bound_command_json_for_history(json!({
+            "id": "cmd-1",
+            "title": "dump",
+            "output": huge,
+        }));
+        let serialized_cmd = bounded_cmd.to_string();
+        assert!(serialized_cmd.encode_utf16().count() <= MAX_HISTORY_JSON_UTF16_UNITS);
+        assert!(serde_json::from_str::<Value>(&serialized_cmd).is_ok());
+
+        let bounded_patch = bound_patch_json_for_history(json!({
+            "files": [{ "path": "a.rs", "added": 1000, "removed": 0 }],
+            "diff": "y".repeat(120_000),
+        }));
+        let serialized_patch = bounded_patch.to_string();
+        assert!(serialized_patch.encode_utf16().count() <= MAX_HISTORY_JSON_UTF16_UNITS);
+        assert!(serde_json::from_str::<Value>(&serialized_patch).is_ok());
     }
 }

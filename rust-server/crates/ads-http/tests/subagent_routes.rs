@@ -1057,6 +1057,7 @@ async fn subagent_default_workspace_allowlist_multiplex_switch_and_project_delet
             prompt: "Inspect",
             runtime_id: Some("native"),
             model_id: None,
+            reasoning_effort: None,
             read_only: true,
             transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_FULL_STREAM,
             status: "completed",
@@ -1066,6 +1067,7 @@ async fn subagent_default_workspace_allowlist_multiplex_switch_and_project_delet
             completed_at: Some(2_000),
             elapsed_ms: Some(1_000),
             upstream_session_id: None,
+            parent_upstream_session_id: None,
             transcript_path: None,
             background_async: false,
             ingested_step_count: 0,
@@ -1989,12 +1991,9 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
     let workspace = directory.path().join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace");
 
-    // Prepare a completed AGY child transcript + conversation_summaries.db on disk.
-    let acp_dir = state_dir
-        .join("providers")
-        .join("agy")
-        .join("acct-restart")
-        .join("antigravity-acp");
+    // Prepare a completed AGY child transcript + conversation_summaries.db inside the
+    // isolated multi-account profile directory `resolve_agy_profile_dir(&state_dir, "acct-restart")`.
+    let acp_dir = ads_acp::resolve_agy_profile_dir(&state_dir, "acct-restart").join("antigravity-acp");
     let child_conv_id = "conv-restart-809";
     let logs_dir = acp_dir
         .join("brain")
@@ -2026,12 +2025,17 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
         .execute(
             "INSERT INTO conversation_summaries
              (conversation_id, parent_conversation_id, agent_name, status, not_fully_idle, killed, step_count, last_modified_time)
-             VALUES (?1, ?2, ?3, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 3, '2026-12-01 05:02:10.000+00:00')",
+             VALUES (?1, ?2, ?3, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 4, '2026-12-01 05:02:10.000+00:00')",
             rusqlite::params![child_conv_id, "parent-restart-809", "PR Reviewer"],
         )
         .expect("insert summary row");
 
-    let report = "### Backfill Verdict: PASS\n\nRecovered full transcript cleanly after restart.";
+    // Deliberately make the formal report >70 KiB to verify parent card JSON never gets corrupted
+    // by HistoryStore's 64 KiB truncation limit (P1-4).
+    let report = format!(
+        "### Backfill Verdict: PASS\n\nRecovered full transcript cleanly after restart.\n{}",
+        "details ".repeat(9_000)
+    );
     let step0 = json!({
         "step_index": 0,
         "type": "SYSTEM_MESSAGE",
@@ -2039,8 +2043,16 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
         "created_at": "2026-12-01T05:00:00Z",
         "content": "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T05:00:00Z sender=parent-restart-809 content=Inspect restart recovery.\n</SYSTEM_MESSAGE>"
     });
-    let step1_compact = json!({
+    // Second-turn follow-up message from parent (verifies unique client_message_id avoids P1-2 drop).
+    let step1_followup = json!({
         "step_index": 1,
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-01T05:01:00Z",
+        "content": "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T05:01:00Z sender=parent-restart-809 content=Also check generation-2 history key.\n</SYSTEM_MESSAGE>"
+    });
+    let step2_compact = json!({
+        "step_index": 2,
         "type": "PLANNER_RESPONSE",
         "status": "DONE",
         "created_at": "2026-12-01T05:02:05Z",
@@ -2049,8 +2061,8 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
         "tool_calls": [{ "name": "send_message", "args": { "Message": "truncated..." } }],
         "truncated_fields": ["thinking", "tool_calls"]
     });
-    let step1_full = json!({
-        "step_index": 1,
+    let step2_full = json!({
+        "step_index": 2,
         "type": "PLANNER_RESPONSE",
         "status": "DONE",
         "created_at": "2026-12-01T05:02:05Z",
@@ -2058,8 +2070,8 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
         "thinking": "Checked interrupted subagent recovery on disk.",
         "tool_calls": [{ "name": "send_message", "args": { "Message": report, "Recipient": "parent-restart-809" } }]
     });
-    let step2 = json!({
-        "step_index": 2,
+    let step3 = json!({
+        "step_index": 3,
         "type": "GENERIC",
         "status": "DONE",
         "created_at": "2026-12-01T05:02:10Z",
@@ -2067,7 +2079,7 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
     });
     std::fs::write(
         &transcript_path,
-        [&step0, &step1_compact, &step2]
+        [&step0, &step1_followup, &step2_compact, &step3]
             .iter()
             .map(|v| v.to_string())
             .collect::<Vec<_>>()
@@ -2076,7 +2088,7 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
     .expect("write compact transcript");
     std::fs::write(
         &full_path,
-        [&step0, &step1_full, &step2]
+        [&step0, &step1_followup, &step2_full, &step3]
             .iter()
             .map(|v| v.to_string())
             .collect::<Vec<_>>()
@@ -2096,10 +2108,12 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
     )
     .expect("insert user");
 
-    // Seed a subagent record marked failed by restart recovery with 0 ingested steps.
+    // Seed a subagent record on lane_generation = 2 marked failed by restart recovery with 0 ingested steps
+    // and a stale restart error entry in child history.
     let child_session_id = subagent_chat_session_id("cm-restart-809", "call-restart-809");
-    let parent_history_key =
+    let parent_logical_key =
         ads_state::logical_history_key("user-restart", "proj-restart", "acopilot");
+    let parent_gen2_history_key = ads_state::history_key_for_generation(&parent_logical_key, 2);
     let child_history_key =
         ads_state::logical_history_key("user-restart", "proj-restart", &child_session_id);
     let transcript_path_str = transcript_path.to_string_lossy().to_string();
@@ -2114,26 +2128,28 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
                 session_id: "proj-restart",
                 parent_namespace: ads_state::WEB_ACOPILOT_NAMESPACE,
                 parent_chat_session_id: "acopilot",
-                parent_logical_history_key: &parent_history_key,
-                parent_lane_generation: 1,
+                parent_logical_history_key: &parent_logical_key,
+                parent_lane_generation: 2,
                 parent_client_message_id: "cm-restart-809",
                 child_history_key: &child_history_key,
                 role: "research",
                 title: "PR Reviewer",
                 prompt: "Inspect restart recovery.",
-                runtime_id: Some("agy"),
+                runtime_id: Some("agy:acct-restart"),
                 model_id: None,
+                reasoning_effort: None,
                 read_only: true,
                 transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
                 status: "failed",
-                summary: Some("Server restarted while subagent was running."),
-                output: None,
+                summary: Some(ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON),
+                output: Some(ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON),
                 started_at: 1_796_101_200_000,
                 completed_at: Some(1_796_101_210_000),
                 elapsed_ms: Some(10_000),
                 revision: 2,
                 updated_at: 1_796_101_210_000,
                 upstream_session_id: Some(child_conv_id),
+                parent_upstream_session_id: Some("parent-restart-809"),
                 transcript_path: Some(&transcript_path_str),
                 background_async: true,
                 ingested_step_count: 0,
@@ -2141,13 +2157,29 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
         )
         .expect("seed interrupted subagent");
         ads_state::HistoryStore::new(
+            ads_state::WEB_SUBAGENT_NAMESPACE,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        )
+        .add(
+            &conn,
+            &child_history_key,
+            ads_contract::ws::HistoryEntry {
+                role: "status".to_string(),
+                text: ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON.to_string(),
+                ts: 1_796_101_210_000,
+                kind: Some("error".to_string()),
+            },
+        )
+        .expect("seed stale restart error entry");
+        ads_state::HistoryStore::new(
             ads_state::WEB_ACOPILOT_NAMESPACE,
             ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
             ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
         )
         .upsert_status_by_kind(
             &conn,
-            &parent_history_key,
+            &parent_gen2_history_key,
             &format!("subagent:{child_session_id}"),
             &json!({
                 "id": "call-restart-809",
@@ -2157,7 +2189,7 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
                 "status": "failed",
                 "prompt": "Inspect restart recovery.",
                 "startedAt": 1_796_101_200_000i64,
-                "runtimeId": "agy",
+                "runtimeId": "agy:acct-restart",
                 "readOnly": true,
                 "transcriptMode": "upstream_snapshot",
                 "steps": []
@@ -2165,7 +2197,7 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
             .to_string(),
             1_796_101_210_000,
         )
-        .expect("seed parent card");
+        .expect("seed parent card at generation 2");
     }
 
     let auth = Arc::new(AuthService::new(
@@ -2212,6 +2244,7 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
     let detail: Value = serde_json::from_slice(&body_bytes).expect("detail json");
 
     assert!(detail["session"].get("transcriptPath").is_none());
+    assert!(detail["session"].get("parentUpstreamSessionId").is_none());
     assert_eq!(detail["session"]["status"], "completed");
     assert_eq!(detail["session"]["modelId"], "gemini-4-neon-xhigh");
     assert_eq!(
@@ -2219,27 +2252,55 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
         ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED
     );
     let history = detail["history"].as_array().expect("history");
+    // Multi-turn user prompts must both survive without colliding on unique client_message_id.
     assert!(history.iter().any(|h| h["role"] == "user" && h["text"] == "Inspect restart recovery."));
+    assert!(history
+        .iter()
+        .any(|h| h["role"] == "user" && h["text"] == "Also check generation-2 history key."));
+    // Stale server-restart interruption notice must have been cleaned up on recovery to completed.
+    assert!(
+        !history.iter().any(|h| h["kind"] == "error"
+            && h["text"] == ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON),
+        "stale restart error row must be removed after recovery to completed"
+    );
     assert!(history.iter().any(|h| h["kind"] == "thought"
         && h["text"]
             .as_str()
             .is_some_and(|t| t.contains("Checked interrupted subagent recovery"))));
-    assert!(history.iter().any(|h| h["role"] == "ai" && h["text"] == report));
+    assert!(history.iter().any(|h| h["role"] == "ai"
+        && h["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("### Backfill Verdict: PASS"))));
 
-    // Parent card must also have been repaired in-place to completed.
+    // Parent card at lane_generation = 2 must have been repaired in-place to completed with
+    // valid (non-truncated) JSON even though the formal report exceeded 64 KiB!
     let conn = db.connect().expect("conn");
-    let parent_history = ads_state::HistoryStore::new(
+    let parent_history_store = ads_state::HistoryStore::new(
         ads_state::WEB_ACOPILOT_NAMESPACE,
         ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
         ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
-    )
-    .get(&conn, &parent_history_key)
-    .expect("parent history");
+    );
+    assert!(
+        parent_history_store
+            .get(&conn, &parent_logical_key)
+            .expect("gen 1 history")
+            .is_empty(),
+        "generation-2 parent snapshot must NOT write into generation-1 history key"
+    );
+    let parent_history = parent_history_store
+        .get(&conn, &parent_gen2_history_key)
+        .expect("gen 2 parent history");
     let card_row = parent_history
         .iter()
         .find(|e| e.kind.as_deref() == Some(format!("subagent:{child_session_id}").as_str()))
-        .expect("parent card row");
-    let card_json: Value = serde_json::from_str(&card_row.text).expect("card json");
+        .expect("parent card row at generation 2");
+    let card_json: Value = serde_json::from_str(&card_row.text)
+        .expect("parent card JSON must remain valid and under HistoryStore 64 KiB cap");
     assert_eq!(card_json["status"], "completed");
     assert_eq!(card_json["modelId"], "gemini-4-neon-xhigh");
+    assert!(
+        card_json["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("Backfill Verdict: PASS"))
+    );
 }
