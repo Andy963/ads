@@ -128,7 +128,14 @@ function applyUpdatedAccount(updated: AgyAccountView): void {
 
 const accountDialog = ref(false);
 const accountEditor = ref<HTMLFormElement | null>(null);
+const accountActionsTargetId = ref<string | null>(null);
 const deleteTarget = ref<AgyAccountView | null>(null);
+
+const accountActionsTarget = computed<AgyAccountView | null>(() => {
+  const id = accountActionsTargetId.value;
+  if (!id) return null;
+  return accounts.value.find((item) => item.id === id) ?? null;
+});
 
 const accountForm = reactive<{
   authMethod: AgyAuthMethod;
@@ -223,10 +230,50 @@ function accountDisplayName(account: AgyAccountView): string {
   return AUTH_METHOD_LABELS[account.authMethod] || "Antigravity account";
 }
 
-function accountSubtitle(account: AgyAccountView): string {
+function isOAuthAccount(account: AgyAccountView): boolean {
+  return account.authMethod === "oauth-personal" || account.authMethod === "oauth-business";
+}
+
+function hasInlineSignIn(account: AgyAccountView): boolean {
+  return isOAuthAccount(account) && !account.ready && !activeLogins.value[account.id];
+}
+
+function accountErrorDetail(account: AgyAccountView): string {
+  if (account.ready) return "";
+  const detail = account.error?.trim() ?? "";
+  if (!detail || detail === statusLabel(account)) return "";
+  return detail;
+}
+
+function accountSheetMeta(account: AgyAccountView): string {
+  const parts: string[] = [];
   const methodLabel = AUTH_METHOD_LABELS[account.authMethod] || account.authMethod;
-  const title = accountDisplayName(account);
-  return title !== methodLabel ? methodLabel : "";
+  if (methodLabel) parts.push(methodLabel);
+  if (account.isDefault) parts.push("Host default");
+  if (isActiveAgyAccount(account)) parts.push("Active");
+  return parts.join(" · ");
+}
+
+function openAccountActions(account: AgyAccountView): void {
+  accountActionsTargetId.value = account.id;
+}
+
+function closeAccountActions(): void {
+  accountActionsTargetId.value = null;
+}
+
+async function runAccountAction(
+  account: AgyAccountView,
+  work: (target: AgyAccountView) => Promise<void>,
+): Promise<void> {
+  closeAccountActions();
+  await work(account);
+}
+
+function requestDeleteAccount(account: AgyAccountView): void {
+  closeAccountActions();
+  error.value = "";
+  deleteTarget.value = account;
 }
 
 function syncPendingLogins(list: AgyAccountView[]): void {
@@ -648,93 +695,68 @@ onBeforeUnmount(() => {
           :data-testid="`agy-account-row-${account.id}`"
         >
           <div class="settingsRow agyAccountHeader">
-            <span class="agyAccountTitle">
-              <span
-                v-if="account.ready && account.accountEmail"
-                class="agyAccountEmail"
-                :data-testid="`agy-account-email-${account.id}`"
-              >{{ account.accountEmail }}</span>
-              <span v-else class="agyAccountName">{{ accountDisplayName(account) }}</span>
-            </span>
-            <span
-              v-if="account.isDefault || isActiveAgyAccount(account) || (account.ready && account.tier)"
-              class="agyAccountBadges"
-            >
-              <HostDefaultIcon v-if="account.isDefault" />
-              <small
-                v-if="isActiveAgyAccount(account)"
-                class="activeBadge"
-                :data-testid="`agy-account-active-${account.id}`"
-              >Active</small>
+            <div class="agyAccountTopRow">
+              <div class="agyAccountIdentity">
+                <span class="agyAccountTitle" :title="accountDisplayName(account)">
+                  <span
+                    v-if="account.ready && account.accountEmail"
+                    class="agyAccountEmail"
+                    :data-testid="`agy-account-email-${account.id}`"
+                  >{{ account.accountEmail }}</span>
+                  <span v-else class="agyAccountName">{{ accountDisplayName(account) }}</span>
+                </span>
+                <span
+                  v-if="account.isDefault || isActiveAgyAccount(account)"
+                  class="agyAccountInlineBadges"
+                >
+                  <HostDefaultIcon v-if="account.isDefault" />
+                  <small
+                    v-if="isActiveAgyAccount(account)"
+                    class="activeBadge"
+                    :data-testid="`agy-account-active-${account.id}`"
+                  >Active</small>
+                </span>
+              </div>
+              <div class="agyAccountControls">
+                <button
+                  v-if="hasInlineSignIn(account)"
+                  type="button"
+                  class="agyActionBtn primary agyInlineSignInBtn"
+                  :data-testid="`agy-login-start-${account.id}`"
+                  :disabled="busy || account.status === 'binary_not_found'"
+                  @click="startLogin(account)"
+                >
+                  Sign in
+                </button>
+                <button
+                  type="button"
+                  class="settingsIconButton agyAccountMoreBtn"
+                  :aria-label="`Actions for ${accountDisplayName(account)}`"
+                  :data-testid="`agy-account-actions-${account.id}`"
+                  :disabled="busy"
+                  @click="openAccountActions(account)"
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <circle cx="5" cy="12" r="1.6" />
+                    <circle cx="12" cy="12" r="1.6" />
+                    <circle cx="19" cy="12" r="1.6" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div class="agyAccountMetaRow">
               <small
                 v-if="account.ready && account.tier"
                 class="tierBadge"
                 :data-testid="`agy-account-tier-${account.id}`"
               >{{ account.tier }}</small>
-            </span>
-            <span class="runtimeBadge agyAccountStatus" :class="{ ready: account.ready }">{{ statusLabel(account) }}</span>
-            <span
-              v-if="accountSubtitle(account) || (account.error && !account.ready)"
-              class="agyAccountDetails"
-            >
-              <small v-if="accountSubtitle(account)" class="settingsDetail">
-                {{ accountSubtitle(account) }}
-              </small>
-              <small v-if="account.error && !account.ready" class="settingsDetail">{{ account.error }}</small>
-            </span>
-          </div>
-
-          <div class="agyAccountActions">
-            <button
-              v-if="account.authMethod === 'oauth-personal' || account.authMethod === 'oauth-business'"
-              type="button"
-              class="agyActionBtn"
-              :class="{ primary: !account.ready }"
-              :data-testid="`agy-login-start-${account.id}`"
-              :disabled="busy || account.status === 'binary_not_found'"
-              @click="startLogin(account)"
-            >
-              {{ account.ready ? "Re-authenticate" : "Sign in" }}
-            </button>
-            <button
-              v-if="!account.isDefault && account.ready && (account.authMethod === 'oauth-personal' || account.authMethod === 'oauth-business')"
-              type="button"
-              class="agyActionBtn"
-              :data-testid="`agy-logout-${account.id}`"
-              :disabled="busy"
-              @click="logoutAccount(account)"
-            >
-              Sign out
-            </button>
-            <button
-              type="button"
-              class="agyActionBtn"
-              :data-testid="`agy-refresh-${account.id}`"
-              :disabled="busy"
-              @click="refreshAccount(account)"
-            >
-              Refresh models
-            </button>
-            <button
-              type="button"
-              class="agyActionBtn"
-              :data-testid="`agy-usage-query-${account.id}`"
-              :disabled="busy || !isUsageQuotaSupported(account) || account.status === 'binary_not_found'"
-              :title="isUsageQuotaSupported(account) ? 'Query official agy /usage 5h and weekly remaining quota' : usageQuotaUnsupportedReason(account)"
-              @click="queryAccountUsage(account)"
-            >
-              {{ usageQueryingTarget === account.id ? "Querying…" : "Query usage" }}
-            </button>
-            <button
-              v-if="!account.isDefault"
-              type="button"
-              class="agyActionBtn destructive"
-              :data-testid="`agy-delete-${account.id}`"
-              :disabled="busy"
-              @click="deleteTarget = account"
-            >
-              Delete
-            </button>
+              <span class="runtimeBadge agyAccountStatus" :class="{ ready: account.ready }">{{ statusLabel(account) }}</span>
+            </div>
+            <small
+              v-if="accountErrorDetail(account)"
+              class="settingsDetail agyAccountError"
+              :data-testid="`agy-account-error-${account.id}`"
+            >{{ accountErrorDetail(account) }}</small>
           </div>
 
           <div
@@ -786,14 +808,6 @@ onBeforeUnmount(() => {
               Last checked {{ formatQuotaTimestamp(account.usageQuota.queriedAt) }}
             </div>
           </div>
-          <p
-            v-else-if="!isUsageQuotaSupported(account)"
-            class="agyUsageUnsupportedNote"
-            :title="usageQuotaUnsupportedReason(account)"
-            :data-testid="`agy-usage-unsupported-${account.id}`"
-          >
-            {{ usageQuotaUnsupportedShortNote(account) }}
-          </p>
 
           <div
             v-if="activeLogins[account.id]"
@@ -897,10 +911,81 @@ onBeforeUnmount(() => {
           <span aria-hidden="true">＋</span>Add Antigravity account
         </button>
       </div>
-      <p class="settingsNote">
-        Each added account persists its own isolated GEMINI_HOME credentials on the server. Sign in once and switch directly between accounts in chat without re-logging in (re-authentication is only needed if credentials expire or you sign out).
+      <p class="settingsNote" data-testid="agy-accounts-note">
+        Each added account persists its own isolated GEMINI_HOME credentials on the server. Sign in once and switch directly between accounts in chat without re-logging in. Official agy /usage quota is only supported for the Host-default account.
       </p>
     </article>
+
+    <SettingsSheet
+      v-if="accountActionsTarget"
+      :title="accountDisplayName(accountActionsTarget)"
+      test-id="agy-account-actions-sheet"
+      @close="closeAccountActions"
+    >
+      <p class="settingsNote agySheetMeta" data-testid="agy-account-actions-meta">
+        {{ accountSheetMeta(accountActionsTarget) }}
+      </p>
+      <div class="settingsBlock settingsList">
+        <button
+          type="button"
+          class="settingsRow tinted"
+          :data-testid="`agy-usage-query-${accountActionsTarget.id}`"
+          :disabled="busy || !isUsageQuotaSupported(accountActionsTarget) || accountActionsTarget.status === 'binary_not_found'"
+          :title="isUsageQuotaSupported(accountActionsTarget) ? 'Query official agy /usage 5h and weekly remaining quota' : usageQuotaUnsupportedReason(accountActionsTarget)"
+          @click="runAccountAction(accountActionsTarget, queryAccountUsage)"
+        >
+          {{ usageQueryingTarget === accountActionsTarget.id ? "Querying…" : "Query usage" }}
+        </button>
+        <button
+          type="button"
+          class="settingsRow tinted"
+          :data-testid="`agy-refresh-${accountActionsTarget.id}`"
+          :disabled="busy"
+          @click="runAccountAction(accountActionsTarget, refreshAccount)"
+        >
+          Refresh models
+        </button>
+        <button
+          v-if="isOAuthAccount(accountActionsTarget)"
+          type="button"
+          class="settingsRow tinted"
+          :data-testid="hasInlineSignIn(accountActionsTarget) ? `agy-sheet-login-start-${accountActionsTarget.id}` : `agy-login-start-${accountActionsTarget.id}`"
+          :disabled="busy || accountActionsTarget.status === 'binary_not_found'"
+          @click="runAccountAction(accountActionsTarget, startLogin)"
+        >
+          {{ accountActionsTarget.ready ? "Re-authenticate" : "Sign in" }}
+        </button>
+        <button
+          v-if="!accountActionsTarget.isDefault && accountActionsTarget.ready && isOAuthAccount(accountActionsTarget)"
+          type="button"
+          class="settingsRow"
+          :data-testid="`agy-logout-${accountActionsTarget.id}`"
+          :disabled="busy"
+          @click="runAccountAction(accountActionsTarget, logoutAccount)"
+        >
+          Sign out
+        </button>
+      </div>
+      <p
+        v-if="!isUsageQuotaSupported(accountActionsTarget)"
+        class="settingsNote"
+        :title="usageQuotaUnsupportedReason(accountActionsTarget)"
+        :data-testid="`agy-usage-unsupported-${accountActionsTarget.id}`"
+      >
+        {{ usageQuotaUnsupportedShortNote(accountActionsTarget) }}
+      </p>
+      <div v-if="!accountActionsTarget.isDefault" class="settingsBlock settingsList">
+        <button
+          type="button"
+          class="settingsRow destructive"
+          :data-testid="`agy-delete-${accountActionsTarget.id}`"
+          :disabled="busy"
+          @click="requestDeleteAccount(accountActionsTarget)"
+        >
+          Delete account
+        </button>
+      </div>
+    </SettingsSheet>
 
     <SettingsSheet
       v-if="accountDialog"
@@ -1153,48 +1238,90 @@ onBeforeUnmount(() => {
   border-top: 0.5px solid var(--settings-separator);
   padding-top: 6px;
 }
-.agyUsageUnsupportedNote {
-  margin: 0 16px 12px;
-  font-size: 12px;
-  color: var(--settings-secondary);
+.agyAccountTopRow {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+.agyAccountIdentity {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .agyAccountTitle {
   flex: 0 1 auto;
   min-width: 0;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .agyAccountEmail,
 .agyAccountName {
   color: var(--settings-text);
   font-weight: 500;
 }
-.agyAccountBadges {
+.agyAccountInlineBadges {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
 }
-.agyAccountStatus {
+.agyAccountControls {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
   margin-left: auto;
 }
-.agyAccountDetails {
-  flex: 1 0 100%;
+.agyInlineSignInBtn {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.agyAccountControls .agyAccountMoreBtn {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  margin: -5px -6px -5px 0;
+}
+.agyAccountControls .agyAccountMoreBtn svg {
+  width: 20px;
+  height: 20px;
+}
+.agyAccountMetaRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
   min-width: 0;
 }
-.agyAccountDetails .settingsDetail:first-child {
-  margin-top: 0;
+.agyAccountMetaRow .tierBadge + .agyAccountStatus {
+  margin-left: auto;
+}
+.agyAccountHeader .agyAccountError {
+  margin-top: 2px;
+}
+p.settingsNote.agySheetMeta {
+  margin-top: 12px;
 }
 .agyAccountCard + .agyAccountCard,
 .agyAccountCard + .settingsRow {
   border-top: 0.5px solid var(--settings-separator);
 }
 .agyAccountCard .settingsRow.agyAccountHeader {
-  flex-wrap: wrap;
-  align-items: center;
-  column-gap: 8px;
-  row-gap: 4px;
-  padding: 12px 16px 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-height: 0;
+  padding: 11px 16px;
 }
 .agyAccountActions {
   display: flex;
@@ -1219,10 +1346,6 @@ onBeforeUnmount(() => {
 .agyActionBtn.primary {
   border-color: var(--settings-tint);
   color: var(--settings-tint);
-}
-.agyActionBtn.destructive {
-  border-color: rgba(255, 59, 48, 0.35);
-  color: var(--settings-danger);
 }
 .agyCompactBtn {
   min-height: 36px;
@@ -1303,25 +1426,15 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 900px) {
   .agyAccountCard .settingsRow.agyAccountHeader {
-    padding: 12px 12px 8px;
-    row-gap: 6px;
+    padding: 11px 12px;
   }
-  .agyAccountTitle {
-    flex: 1 0 100%;
-  }
-  .agyAccountStatus {
-    margin-left: 0;
-  }
-  .agyAccountBadges + .agyAccountStatus {
-    margin-left: auto;
-  }
-  .agyAccountActions {
+  .agyAccountActions.agyLoginActions {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
-    padding: 0 12px 12px;
+    padding: 4px 0 0;
   }
-  .agyAccountActions .agyActionBtn {
+  .agyAccountActions.agyLoginActions .agyActionBtn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1330,18 +1443,10 @@ onBeforeUnmount(() => {
     padding: 8px 10px;
     text-align: center;
   }
-  .agyAccountActions > .agyActionBtn:only-child,
-  .agyAccountActions > .agyActionBtn.primary:first-child:nth-last-child(3) {
-    grid-column: 1 / -1;
-  }
-  .agyAccountActions.agyLoginActions {
-    padding: 4px 0 0;
-  }
   .agyLoginBox {
     margin: 0 12px 12px;
   }
-  .agyUsageQuotaBox,
-  .agyUsageUnsupportedNote {
+  .agyUsageQuotaBox {
     margin: 0 12px 12px;
   }
   .agyOAuthLink {
