@@ -1855,8 +1855,8 @@ async fn send_bootstrap_frames(
     active_agent_id: &str,
     bootstrap_guard: &mut BootstrapDeliveryGuard,
 ) -> bool {
-    let is_subagent_lane = prompt_queue_lane
-        .is_some_and(|lane| lane.namespace == SUBAGENT_NAMESPACE);
+    let is_subagent_lane =
+        prompt_queue_lane.is_some_and(|lane| lane.namespace == SUBAGENT_NAMESPACE);
     let is_active = bootstrap_in_flight(state, prompt_queue_lane);
     let prompt_queue_entries = match prompt_queue_lane {
         Some(lane) if !is_subagent_lane => Some(load_prompt_queue_entries(state, lane).await),
@@ -2280,13 +2280,20 @@ pub(crate) fn emit_lane_turn_event_with(
         || event_type == "phase_complete"
         || (event_type == "subagent" && !is_metadata_only_subagent)
     {
-        if !is_subagent_lane || ws.delta_snapshot_for(db, &turn.lane_namespace, &turn.history_key).is_some() {
+        if !is_subagent_lane
+            || ws
+                .delta_snapshot_for(db, &turn.lane_namespace, &turn.history_key)
+                .is_some()
+        {
             ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
                 .finish_phase(db);
         }
     } else if event_type == "result" || event_type == "error" {
         if is_subagent_lane {
-            if ws.delta_snapshot_for(db, &turn.lane_namespace, &turn.history_key).is_some() {
+            if ws
+                .delta_snapshot_for(db, &turn.lane_namespace, &turn.history_key)
+                .is_some()
+            {
                 ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
                     .finish(db);
             }
@@ -2607,7 +2614,10 @@ fn finalize_parent_turn_running_subagents(
         }
         parent_card_map.insert("startedAt".to_string(), json!(record.started_at));
         parent_card_map.insert("completedAt".to_string(), json!(completed_at));
-        parent_card_map.insert("elapsedMs".to_string(), json!(record.elapsed_ms.unwrap_or(0)));
+        parent_card_map.insert(
+            "elapsedMs".to_string(),
+            json!(record.elapsed_ms.unwrap_or(0)),
+        );
         if let Some(summary) = record.summary.as_deref() {
             parent_card_map.insert("summary".to_string(), json!(summary));
         }
@@ -2707,8 +2717,7 @@ pub(crate) fn persist_subagent_child_event_on_conn(
         }
     }
 
-    let should_persist_sync =
-        !ads_state::TRANSIENT_SYNC_EVENT_TYPES.contains(&inner_type.as_str());
+    let should_persist_sync = !ads_state::TRANSIENT_SYNC_EVENT_TYPES.contains(&inner_type.as_str());
     if should_persist_sync {
         let explicit_event_id = framed
             .as_object()
@@ -2879,8 +2888,12 @@ fn persist_child_history_entry_on_conn(
             .map(str::trim)
             .filter(|v| !v.is_empty())
     {
-        match store.update_user_text_by_client_message_id(connection, child_history_key, cmid, &text)
-        {
+        match store.update_user_text_by_client_message_id(
+            connection,
+            child_history_key,
+            cmid,
+            &text,
+        ) {
             Ok(true) => return,
             Ok(false) => {}
             Err(error) => {
@@ -3033,19 +3046,28 @@ fn enrich_and_persist_subagent_session(
 
     // Unconditionally strip internal linkage & host filesystem path fields BEFORE any early
     // returns so host paths can never leak over WebSocket or parent history even on malformed frames.
-    let upstream_session_id = subagent
-        .remove("upstreamSessionId")
-        .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
-    let transcript_path = subagent
-        .remove("transcriptPath")
-        .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+    let upstream_session_id = subagent.remove("upstreamSessionId").and_then(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let transcript_path = subagent.remove("transcriptPath").and_then(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
     let background_async = subagent
         .remove("backgroundAsync")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let parent_upstream_session_id = subagent
-        .remove("parentUpstreamSessionId")
-        .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+    let parent_upstream_session_id = subagent.remove("parentUpstreamSessionId").and_then(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
     let explicit_data_dirs: Vec<PathBuf> = subagent
         .remove("agyDataDirs")
         .and_then(|v| v.as_array().cloned())
@@ -3240,9 +3262,7 @@ fn enrich_and_persist_subagent_session(
             }
         }
     }
-    if applied
-        && let Some(root) = framed.as_object_mut()
-    {
+    if applied && let Some(root) = framed.as_object_mut() {
         root.insert("revision".to_string(), json!(effective_revision));
     }
     SubagentEnrichResult {
@@ -3367,16 +3387,21 @@ pub(crate) fn sanitize_subagent_card_for_history(subagent: &Map<String, Value>) 
             json!(truncate_chars_compact(output, output_cap)),
         );
     }
-    if has_child_thread
-        && let Some(steps) = clean.get("steps").and_then(Value::as_array)
-    {
+    if has_child_thread && let Some(steps) = clean.get("steps").and_then(Value::as_array) {
         let compact_steps: Vec<Value> = steps
             .iter()
             .take(64)
             .filter_map(|step| {
                 let obj = step.as_object()?;
                 let mut compact = Map::new();
-                for k in ["id", "kind", "status", "exitCode", "startedAt", "completedAt"] {
+                for k in [
+                    "id",
+                    "kind",
+                    "status",
+                    "exitCode",
+                    "startedAt",
+                    "completedAt",
+                ] {
                     if let Some(v) = obj.get(k) {
                         compact.insert(k.to_string(), v.clone());
                     }
@@ -3977,9 +4002,7 @@ async fn handle_text_frame(
         return send_json(socket, Value::Object(payload)).await;
     }
 
-    if connection.lane.namespace == SUBAGENT_NAMESPACE
-        && !matches!(frame_type, "ping" | "pong")
-    {
+    if connection.lane.namespace == SUBAGENT_NAMESPACE && !matches!(frame_type, "ping" | "pong") {
         return send_json(
             socket,
             json!({
@@ -4345,9 +4368,13 @@ async fn handle_prompt_message(
             if let Err(message) = registry.is_agent_ready(&explicit) {
                 return send_json(socket, json!({ "type": "error", "message": message })).await;
             }
-            explicit
+            registry
+                .resolve_runtime_agent_id(&explicit)
+                .unwrap_or(explicit)
         } else if registry.is_agent_ready(&connection.active_agent_id).is_ok() {
-            connection.active_agent_id.clone()
+            registry
+                .resolve_runtime_agent_id(&connection.active_agent_id)
+                .unwrap_or_else(|| connection.active_agent_id.clone())
         } else {
             let fallback = registry.default_active_agent_id();
             if let Err(message) = registry.is_agent_ready(&fallback) {
@@ -4457,8 +4484,11 @@ async fn handle_set_agent(
             )
             .await;
         }
-        connection.active_agent_id = requested.clone();
-        save_lane_agent_async(registry, &connection.lane.logical_history_key, &requested).await;
+        let canonical = registry
+            .resolve_runtime_agent_id(&requested)
+            .unwrap_or(requested);
+        connection.active_agent_id = canonical.clone();
+        save_lane_agent_async(registry, &connection.lane.logical_history_key, &canonical).await;
         return send_json(
             socket,
             build_agents(connection.state, &connection.active_agent_id),
@@ -7470,8 +7500,10 @@ mod tests {
             ),
             Some("completed")
         );
-        let phase_kind = ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-1", false);
-        let terminal_kind = ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-2", true);
+        let phase_kind =
+            ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-1", false);
+        let terminal_kind =
+            ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-2", true);
         assert_eq!(
             prompt_history_status(
                 &[

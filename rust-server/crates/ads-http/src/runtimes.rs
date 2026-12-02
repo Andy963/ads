@@ -8,11 +8,14 @@ use std::time::{Duration, Instant};
 use ads_acp::{
     AcpDriver, AcpPromptRunner, AcpPromptRunnerConfig, AgyAuthConfig, AgyAuthMethod, AgyDriver,
     AgyDriverConfig, AgyIsolatedProfile, AgyLoginHandle, AgyProbeResult, AgyProbeStatus,
-    AgyProfileMode, AgyUsageQuotaError, AgyUsageQuotaSnapshot, CODEX_ACP_BINARY_ENV, CodexDriver,
+    AgyUsageQuotaError, AgyUsageQuotaSnapshot, CODEX_ACP_BINARY_ENV, CodexDriver,
     CodexDriverConfig, CodexProbeResult, CodexProbeStatus, DEFAULT_CODEX_ACP_BINARY,
-    agy_usage_quota_unsupported_reason, logout_agy_profile, probe_agy_runtime, probe_codex_runtime,
-    query_agy_usage_quota, resolve_acp_probe_timeout, resolve_agy_binary, resolve_agy_profile_dir,
-    resolve_codex_acp_binary, start_agy_login, validate_agy_login_response,
+    agy_usage_quota_unsupported_reason, clear_host_agy_oauth_credentials,
+    has_host_agy_oauth_credentials, import_host_agy_oauth_credentials, logout_agy_profile,
+    probe_agy_runtime, probe_codex_runtime, query_agy_usage_quota, resolve_acp_probe_timeout,
+    resolve_agy_binary, resolve_agy_host_gemini_dir, resolve_agy_profile_dir,
+    resolve_codex_acp_binary, start_agy_login, sync_agy_profile_credentials_to_host,
+    validate_agy_login_response,
 };
 use ads_contract::models::ModelConfig;
 use ads_contract::time::now_unix_millis;
@@ -38,9 +41,12 @@ pub const CODEX_AGENT_ID: &str = "codex";
 pub const AGY_DEFAULT_AGENT_ID: &str = "agy";
 pub const AGY_DEFAULT_ACCOUNT_ID: &str = "default";
 pub const AGY_ACCOUNTS_NAMESPACE: &str = "web_agy_accounts";
+pub const AGY_DEFAULT_ACCOUNT_NAMESPACE: &str = "web_agy_default_account";
 pub const AGY_USAGE_QUOTA_NAMESPACE: &str = "web_agy_usage_quota";
 pub const LANE_AGENT_NAMESPACE: &str = "web_lane_agent";
 
+const AGY_DEFAULT_ACCOUNT_KEY: &str = "account_id";
+const AGY_HOST_IMPORT_DONE_KEY: &str = "host_import_v1";
 const AGY_CREDENTIAL_OWNER: &str = "runtime:agy";
 const AGY_CREDENTIAL_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1";
 const AGY_CREDENTIAL_PROVIDER: &str = "antigravity";
@@ -55,6 +61,8 @@ pub struct RuntimeAgentDescriptor {
     pub name: String,
     pub kind: String,
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +197,8 @@ struct ManagedAgyRuntime {
     gcp_project: Option<String>,
     gcp_location: Option<String>,
     has_api_key: bool,
+    profile_dir: PathBuf,
+    created_at: i64,
     driver_config: AgyDriverConfig,
     runner: Arc<AcpPromptRunner>,
     probe: AgyProbeResult,
@@ -214,6 +224,7 @@ pub struct RuntimeRegistryConfig {
     pub codex_probe_timeout: Duration,
     pub agy_binary: String,
     pub agy_probe_timeout: Duration,
+    pub agy_host_gemini_dir: Option<PathBuf>,
 }
 
 impl RuntimeRegistryConfig {
@@ -247,6 +258,7 @@ impl RuntimeRegistryConfig {
             codex_probe_timeout: probe_timeout,
             agy_binary,
             agy_probe_timeout: probe_timeout,
+            agy_host_gemini_dir: None,
         }
     }
 }
@@ -255,6 +267,7 @@ pub struct RuntimeRegistry {
     db: StateDb,
     credentials: UpstreamCredentialStore,
     state_dir: PathBuf,
+    host_gemini_dir: Option<PathBuf>,
     default_workspace_root: PathBuf,
     preferred_default_agent_id: String,
     native_runner: Option<Arc<dyn PromptQueueRunner>>,
@@ -277,6 +290,10 @@ pub struct RuntimeRegistry {
 impl RuntimeRegistry {
     pub fn new(config: RuntimeRegistryConfig) -> Arc<Self> {
         let credentials = UpstreamCredentialStore::for_state_db(config.db.path());
+        let host_gemini_dir = config
+            .agy_host_gemini_dir
+            .clone()
+            .or_else(|| resolve_agy_host_gemini_dir(None));
         let mut codex_cfg = CodexDriverConfig::default()
             .with_id(CODEX_AGENT_ID)
             .with_binary(&config.codex_acp_binary)
@@ -290,86 +307,137 @@ impl RuntimeRegistry {
         let mut cached_quotas = load_agy_usage_quotas(&config.db).unwrap_or_default();
         let mut generation_seq: u64 = 1;
 
-        // Register host-default `agy` runtime.
-        let mut default_cfg = AgyDriverConfig::default()
-            .with_id(AGY_DEFAULT_AGENT_ID)
-            .with_binary(&config.agy_binary);
-        default_cfg.probe_timeout = config.agy_probe_timeout;
-        let default_probe = initial_agy_probe_state(&default_cfg, true);
-        let default_runner = build_agy_runner(
-            config.db.clone(),
-            default_cfg.clone(),
-            AGY_DEFAULT_AGENT_ID,
-            None,
-        );
-        let default_gen = generation_seq;
-        generation_seq += 1;
-        agy_entries.insert(
-            AGY_DEFAULT_AGENT_ID.to_string(),
-            ManagedAgyRuntime {
-                generation: default_gen,
-                account_id: AGY_DEFAULT_ACCOUNT_ID.to_string(),
-                agent_id: AGY_DEFAULT_AGENT_ID.to_string(),
-                label: "Antigravity".to_string(),
-                is_default: true,
-                auth_method: AgyAuthMethod::OAuthPersonal,
-                gcp_project: None,
-                gcp_location: None,
-                has_api_key: false,
-                driver_config: default_cfg,
-                runner: default_runner,
-                probe: default_probe,
-                usage_quota: cached_quotas.remove(AGY_DEFAULT_ACCOUNT_ID),
-            },
-        );
+        let mut records = load_agy_account_records(&config.db).unwrap_or_default();
+        let mut persisted_default_id = load_default_agy_account_id(&config.db).unwrap_or(None);
+        let host_import_done = is_host_agy_import_done(&config.db).unwrap_or(false);
 
-        // Load persisted isolated `agy` accounts from StateDb.
-        if let Ok(records) = load_agy_account_records(&config.db) {
-            for record in records {
-                let api_key = read_account_api_key(&config.db, &credentials, &record.id);
-                let has_api_key = api_key.is_some();
-                let driver_cfg = build_isolated_agy_driver_config(
-                    &config.agy_binary,
-                    config.agy_probe_timeout,
-                    &record,
-                    api_key,
-                );
-                let agent_id = agy_agent_id(&record.id);
-                let probe = initial_agy_probe_state(&driver_cfg, false);
-                let runner = build_agy_runner(
-                    config.db.clone(),
-                    driver_cfg.clone(),
-                    &agent_id,
-                    Some(&record.id),
-                );
-                let entry_gen = generation_seq;
-                generation_seq += 1;
-                let usage_quota = cached_quotas.remove(&record.id);
-                agy_entries.insert(
-                    agent_id.clone(),
-                    ManagedAgyRuntime {
-                        generation: entry_gen,
-                        account_id: record.id,
-                        agent_id,
-                        label: record.label,
-                        is_default: false,
-                        auth_method: record.auth_method,
-                        gcp_project: record.gcp_project,
-                        gcp_location: record.gcp_location,
-                        has_api_key,
-                        driver_config: driver_cfg,
-                        runner,
-                        probe,
-                        usage_quota,
-                    },
-                );
+        // One-time non-destructive migration: import pre-existing host `~/.gemini/antigravity-cli/`
+        // OAuth credentials into an isolated managed default account without disturbing host state.
+        if !host_import_done {
+            if let Some(host_dir) = host_gemini_dir.as_deref()
+                && has_host_agy_oauth_credentials(host_dir)
+            {
+                let imported_id =
+                    derive_unique_account_id(&config.db, "host").unwrap_or_else(|_| {
+                        format!("host-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+                    });
+                let profile_dir = resolve_agy_profile_dir(&config.state_dir, &imported_id);
+                match import_host_agy_oauth_credentials(host_dir, &profile_dir) {
+                    Ok(true) => {
+                        let now = now_unix_millis();
+                        let imported_record = AgyAccountRecord {
+                            id: imported_id.clone(),
+                            label: String::new(),
+                            auth_method: AgyAuthMethod::OAuthPersonal,
+                            gcp_project: None,
+                            gcp_location: None,
+                            profile_dir: profile_dir.to_string_lossy().to_string(),
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        if let Err(error) = save_agy_account_record(&config.db, &imported_record) {
+                            eprintln!(
+                                "[ads-http] failed to persist imported host agy account: {error}"
+                            );
+                        } else {
+                            if let Some(legacy_quota) = cached_quotas.remove(AGY_DEFAULT_ACCOUNT_ID)
+                            {
+                                let _ =
+                                    save_agy_usage_quota(&config.db, &imported_id, &legacy_quota);
+                                let _ = delete_agy_usage_quota(&config.db, AGY_DEFAULT_ACCOUNT_ID);
+                                cached_quotas.insert(imported_id.clone(), legacy_quota);
+                            }
+                            let _ = save_default_agy_account_id(&config.db, &imported_id);
+                            let _ = mark_host_agy_import_done(&config.db);
+                            persisted_default_id = Some(imported_id);
+                            records.push(imported_record);
+                        }
+                    }
+                    Ok(false) => {
+                        let _ = mark_host_agy_import_done(&config.db);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[ads-http] failed to import host agy OAuth credentials: {error}"
+                        );
+                    }
+                }
+            } else {
+                let _ = mark_host_agy_import_done(&config.db);
             }
+        }
+
+        records.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let effective_default_id = if records.is_empty() {
+            if persisted_default_id.is_some() {
+                let _ = clear_default_agy_account_id(&config.db);
+            }
+            None
+        } else if persisted_default_id
+            .as_deref()
+            .is_some_and(|id| records.iter().any(|record| record.id == id))
+        {
+            persisted_default_id
+        } else {
+            let fallback_id = records[0].id.clone();
+            let _ = save_default_agy_account_id(&config.db, &fallback_id);
+            Some(fallback_id)
+        };
+
+        // Register all managed isolated `agy` accounts uniformly.
+        for record in records {
+            let api_key = read_account_api_key(&config.db, &credentials, &record.id);
+            let has_api_key = api_key.is_some();
+            let driver_cfg = build_isolated_agy_driver_config(
+                &config.agy_binary,
+                config.agy_probe_timeout,
+                &record,
+                api_key,
+            );
+            let agent_id = agy_agent_id(&record.id);
+            let is_default = effective_default_id.as_deref() == Some(record.id.as_str());
+            let probe = initial_agy_probe_state(&driver_cfg, is_default);
+            let runner = build_agy_runner(
+                config.db.clone(),
+                driver_cfg.clone(),
+                &agent_id,
+                Some(&record.id),
+            );
+            let entry_gen = generation_seq;
+            generation_seq += 1;
+            let usage_quota = cached_quotas.remove(&record.id);
+            let profile_dir = PathBuf::from(&record.profile_dir);
+            agy_entries.insert(
+                agent_id.clone(),
+                ManagedAgyRuntime {
+                    generation: entry_gen,
+                    account_id: record.id,
+                    agent_id,
+                    label: record.label,
+                    is_default,
+                    auth_method: record.auth_method,
+                    gcp_project: record.gcp_project,
+                    gcp_location: record.gcp_location,
+                    has_api_key,
+                    profile_dir,
+                    created_at: record.created_at,
+                    driver_config: driver_cfg,
+                    runner,
+                    probe,
+                    usage_quota,
+                },
+            );
         }
 
         Arc::new(Self {
             db: config.db,
             credentials,
             state_dir: config.state_dir,
+            host_gemini_dir,
             default_workspace_root: config.default_workspace_root,
             preferred_default_agent_id: config.preferred_default_agent_id,
             native_runner: config.native_runner,
@@ -476,6 +544,37 @@ impl RuntimeRegistry {
         self.broadcast_agents_snapshot();
     }
 
+    pub fn default_agy_account_id(&self) -> Option<String> {
+        let entries = self.agy_entries.read().expect("agy entries read lock");
+        default_agy_entry(&entries).map(|entry| entry.account_id.clone())
+    }
+
+    /// Resolves a runtime agent ID: maps the legacy/default `"agy"` alias dynamically to the
+    /// current default managed Antigravity account's runtime ID (`"agy:<default_account_id>"`).
+    pub fn resolve_runtime_agent_id(&self, agent_id: &str) -> Option<String> {
+        let trimmed = agent_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case(AGY_DEFAULT_AGENT_ID) {
+            let entries = self.agy_entries.read().expect("agy entries read lock");
+            return default_agy_entry(&entries).map(|entry| entry.agent_id.clone());
+        }
+        Some(trimmed.to_string())
+    }
+
+    fn resolve_target_account_id(&self, raw: &str) -> Result<String, RuntimeApiError> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if is_reserved_account_id(&trimmed) {
+            return self.default_agy_account_id().ok_or_else(|| {
+                RuntimeApiError::NotFound(
+                    "No default Antigravity account is configured.".to_string(),
+                )
+            });
+        }
+        validate_account_id(&trimmed)
+    }
+
     pub fn list_agents(&self) -> Vec<RuntimeAgentDescriptor> {
         let mut agents = Vec::new();
         if self.native_runner.is_some() {
@@ -484,6 +583,7 @@ impl RuntimeRegistry {
                 name: "Native".to_string(),
                 kind: "native".to_string(),
                 ready: true,
+                is_default: None,
                 error: None,
                 account_id: None,
                 auth_method: None,
@@ -500,6 +600,7 @@ impl RuntimeRegistry {
                 name: "Codex".to_string(),
                 kind: "codex".to_string(),
                 ready,
+                is_default: None,
                 error: describe_codex_probe_error(&codex_probe),
                 account_id: None,
                 auth_method: ready.then(|| codex_probe.auth_method.clone()).flatten(),
@@ -510,14 +611,8 @@ impl RuntimeRegistry {
         }
 
         let agy_entries = self.agy_entries.read().expect("agy entries read lock");
-        // Emit host-default `agy` first, followed by isolated `agy:<account_id>` entries.
-        if let Some(default_entry) = agy_entries.get(AGY_DEFAULT_AGENT_ID) {
-            agents.push(entry_to_descriptor(default_entry));
-        }
-        for (agent_id, entry) in agy_entries.iter() {
-            if agent_id == AGY_DEFAULT_AGENT_ID {
-                continue;
-            }
+        // Emit the current default Antigravity account first, followed by remaining isolated accounts.
+        for entry in ordered_agy_entries(&agy_entries) {
             agents.push(entry_to_descriptor(entry));
         }
         agents
@@ -525,23 +620,27 @@ impl RuntimeRegistry {
 
     pub fn default_active_agent_id(&self) -> String {
         let agents = self.list_agents();
+        let preferred = self
+            .resolve_runtime_agent_id(&self.preferred_default_agent_id)
+            .unwrap_or_else(|| self.preferred_default_agent_id.clone());
         if agents
             .iter()
-            .any(|agent| agent.id == self.preferred_default_agent_id && agent.ready)
+            .any(|agent| agent.id == preferred && agent.ready)
         {
-            return self.preferred_default_agent_id.clone();
+            return preferred;
         }
         if let Some(first_ready) = agents.iter().find(|agent| agent.ready) {
             return first_ready.id.clone();
         }
-        self.preferred_default_agent_id.clone()
+        preferred
     }
 
     pub fn resolve_active_agent_for_lane(&self, logical_history_key: &str) -> String {
         if let Ok(Some(saved)) = load_lane_agent(&self.db, logical_history_key)
-            && self.is_agent_ready(&saved).is_ok()
+            && let Some(resolved) = self.resolve_runtime_agent_id(&saved)
+            && self.is_agent_ready(&resolved).is_ok()
         {
-            return saved;
+            return resolved;
         }
         self.default_active_agent_id()
     }
@@ -679,10 +778,13 @@ impl RuntimeRegistry {
         }
 
         if target == AGY_DEFAULT_AGENT_ID || target.starts_with("agy:") {
+            let Some(resolved_target) = self.resolve_runtime_agent_id(target) else {
+                return Ok(None);
+            };
             let first_value = {
                 let entries = self.agy_entries.read().expect("agy entries read lock");
                 entries
-                    .get(target)
+                    .get(&resolved_target)
                     .filter(|entry| entry.probe.status == AgyProbeStatus::Ready)
                     .and_then(|entry| {
                         entry
@@ -695,7 +797,7 @@ impl RuntimeRegistry {
                     })
             };
             if let Some(value) = first_value {
-                return self.resolve_catalog_model_for_agent(connection, target, &value);
+                return self.resolve_catalog_model_for_agent(connection, &resolved_target, &value);
             }
         }
 
@@ -707,8 +809,14 @@ impl RuntimeRegistry {
         if target.is_empty() {
             return Err("Agent ID is required.".to_string());
         }
+        let Some(resolved_target) = self.resolve_runtime_agent_id(target) else {
+            return Err(
+                "No Antigravity account is configured. Add one in Settings -> Runtimes."
+                    .to_string(),
+            );
+        };
         let agents = self.list_agents();
-        let Some(agent) = agents.into_iter().find(|entry| entry.id == target) else {
+        let Some(agent) = agents.into_iter().find(|entry| entry.id == resolved_target) else {
             return Err(format!("Unknown runtime agent '{target}'."));
         };
         if agent.ready {
@@ -816,8 +924,9 @@ impl RuntimeRegistry {
             if stripped.is_empty() {
                 return None;
             }
+            let resolved_target = self.resolve_runtime_agent_id(target)?;
             let entries = self.agy_entries.read().expect("agy entries read lock");
-            let entry = entries.get(target)?;
+            let entry = entries.get(&resolved_target)?;
             if entry.probe.status != AgyProbeStatus::Ready {
                 return None;
             }
@@ -876,8 +985,14 @@ impl RuntimeRegistry {
             self.is_agent_ready(CODEX_AGENT_ID)?;
             return Ok(Arc::clone(&self.codex_runner) as Arc<dyn PromptQueueRunner>);
         }
+        let Some(resolved_target) = self.resolve_runtime_agent_id(target) else {
+            return Err(
+                "No Antigravity account is configured. Add one in Settings -> Runtimes."
+                    .to_string(),
+            );
+        };
         let entries = self.agy_entries.read().expect("agy entries read lock");
-        let Some(entry) = entries.get(target) else {
+        let Some(entry) = entries.get(&resolved_target) else {
             return Err(format!("Unknown runtime agent '{target}'."));
         };
         if entry.probe.status != AgyProbeStatus::Ready {
@@ -894,11 +1009,12 @@ impl RuntimeRegistry {
         if agent_id == CODEX_AGENT_ID {
             return Some(Arc::clone(&self.codex_runner) as Arc<dyn PromptQueueRunner>);
         }
-        if let Some(entry) = self
-            .agy_entries
-            .read()
-            .expect("agy entries read lock")
-            .get(agent_id)
+        if let Some(resolved) = self.resolve_runtime_agent_id(agent_id)
+            && let Some(entry) = self
+                .agy_entries
+                .read()
+                .expect("agy entries read lock")
+                .get(&resolved)
         {
             return Some(Arc::clone(&entry.runner) as Arc<dyn PromptQueueRunner>);
         }
@@ -922,11 +1038,12 @@ impl RuntimeRegistry {
         if target == CODEX_AGENT_ID && self.is_codex_ready() {
             return Some(Arc::clone(&self.codex_runner) as Arc<dyn ScheduleExecutor>);
         }
-        if let Some(entry) = self
-            .agy_entries
-            .read()
-            .expect("agy entries read lock")
-            .get(&target)
+        if let Some(resolved) = self.resolve_runtime_agent_id(&target)
+            && let Some(entry) = self
+                .agy_entries
+                .read()
+                .expect("agy entries read lock")
+                .get(&resolved)
             && entry.probe.status == AgyProbeStatus::Ready
         {
             return Some(Arc::clone(&entry.runner) as Arc<dyn ScheduleExecutor>);
@@ -1018,24 +1135,17 @@ impl RuntimeRegistry {
         }
 
         let entries = self.agy_entries.read().expect("agy entries read lock");
-        let mut ordered_keys: Vec<String> = Vec::new();
-        if entries.contains_key(AGY_DEFAULT_AGENT_ID) {
-            ordered_keys.push(AGY_DEFAULT_AGENT_ID.to_string());
-        }
-        for key in entries.keys() {
-            if key != AGY_DEFAULT_AGENT_ID {
-                ordered_keys.push(key.clone());
-            }
-        }
+        let ordered = ordered_agy_entries(&entries);
 
         let mut model_order: Vec<String> = Vec::new();
         let mut by_model_id: HashMap<String, AggregatedModel> = HashMap::new();
-        for agent_id in ordered_keys {
-            let Some(entry) = entries.get(&agent_id) else {
-                continue;
-            };
+        for entry in ordered {
             if entry.probe.status != AgyProbeStatus::Ready {
                 continue;
+            }
+            let mut agent_tags = vec![entry.agent_id.clone()];
+            if entry.is_default {
+                agent_tags.push(AGY_DEFAULT_AGENT_ID.to_string());
             }
             let agent_efforts: Vec<String> = entry
                 .probe
@@ -1056,8 +1166,10 @@ impl RuntimeRegistry {
                     model.name.trim().to_string()
                 };
                 if let Some(existing) = by_model_id.get_mut(value) {
-                    if !existing.allowed_agents.contains(&agent_id) {
-                        existing.allowed_agents.push(agent_id.clone());
+                    for tag in &agent_tags {
+                        if !existing.allowed_agents.contains(tag) {
+                            existing.allowed_agents.push(tag.clone());
+                        }
                     }
                     for effort in &agent_efforts {
                         existing.efforts.insert(effort.clone());
@@ -1073,7 +1185,7 @@ impl RuntimeRegistry {
                         AggregatedModel {
                             model_id: value.to_string(),
                             display_name,
-                            allowed_agents: vec![agent_id.clone()],
+                            allowed_agents: agent_tags.clone(),
                             efforts,
                         },
                     );
@@ -1129,17 +1241,9 @@ impl RuntimeRegistry {
                 .collect()
         };
         let entries = self.agy_entries.read().expect("agy entries read lock");
-        let mut views = Vec::with_capacity(entries.len());
-        if let Some(default_entry) = entries.get(AGY_DEFAULT_AGENT_ID) {
-            views.push(entry_to_account_view(
-                default_entry,
-                pending_urls.get(AGY_DEFAULT_ACCOUNT_ID).cloned(),
-            ));
-        }
-        for (agent_id, entry) in entries.iter() {
-            if agent_id == AGY_DEFAULT_AGENT_ID {
-                continue;
-            }
+        let ordered = ordered_agy_entries(&entries);
+        let mut views = Vec::with_capacity(ordered.len());
+        for entry in ordered {
             views.push(entry_to_account_view(
                 entry,
                 pending_urls.get(&entry.account_id).cloned(),
@@ -1172,7 +1276,7 @@ impl RuntimeRegistry {
             && is_reserved_account_id(id)
         {
             return Err(RuntimeApiError::BadRequest(format!(
-                "Account ID '{id}' is reserved for the host Antigravity profile."
+                "Account ID '{id}' is reserved."
             )));
         }
 
@@ -1201,12 +1305,13 @@ impl RuntimeRegistry {
             let db = self.db.clone();
             let credentials = self.credentials.clone();
             let state_dir = self.state_dir.clone();
+            let host_gemini_dir = self.host_gemini_dir.clone();
             let label_for_db = label_input.clone();
             let gcp_project_for_db = gcp_project.clone();
             let gcp_location_for_db = gcp_location.clone();
             let submitted_for_db = submitted_api_key.clone();
 
-            let (account_id, record, effective_api_key, auth_changed) =
+            let (account_id, record, effective_api_key, auth_changed, is_default) =
                 tokio::task::spawn_blocking(move || -> Result<_, RuntimeApiError> {
                     let account_id = match requested_id {
                         Some(id) => id,
@@ -1229,6 +1334,13 @@ impl RuntimeRegistry {
                             "Maximum of {MAX_AGY_ACCOUNTS} Antigravity accounts reached."
                         )));
                     }
+
+                    let current_default_id = load_default_agy_account_id(&db)?;
+                    let is_default = if existing.is_some() {
+                        current_default_id.as_deref() == Some(account_id.as_str())
+                    } else {
+                        existing_records.is_empty() || current_default_id.is_none()
+                    };
 
                     let existing_api_key = read_account_api_key(&db, &credentials, &account_id);
                     let effective_api_key = match auth_method {
@@ -1282,6 +1394,15 @@ impl RuntimeRegistry {
                                     Some(&cred_profile),
                                 )?;
                             }
+                            if existing
+                                .as_ref()
+                                .is_some_and(|prev| prev.auth_method.uses_browser())
+                            {
+                                let _ = logout_agy_profile(&profile_dir);
+                                if is_default && let Some(host_dir) = host_gemini_dir.as_deref() {
+                                    let _ = clear_host_agy_oauth_credentials(host_dir);
+                                }
+                            }
                         }
                         AgyAuthMethod::OAuthPersonal | AgyAuthMethod::OAuthBusiness => {
                             let _ = credentials.delete(
@@ -1297,10 +1418,19 @@ impl RuntimeRegistry {
                             || prev.gcp_location != record.gcp_location
                     }) || submitted_for_db.is_some();
                     save_agy_account_record(&db, &record)?;
+                    if is_default && current_default_id.as_deref() != Some(account_id.as_str()) {
+                        save_default_agy_account_id(&db, &account_id)?;
+                    }
                     if auth_changed {
                         delete_agy_usage_quota(&db, &account_id)?;
                     }
-                    Ok((account_id, record, effective_api_key, auth_changed))
+                    Ok((
+                        account_id,
+                        record,
+                        effective_api_key,
+                        auth_changed,
+                        is_default,
+                    ))
                 })
                 .await
                 .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
@@ -1322,7 +1452,7 @@ impl RuntimeRegistry {
                 &agent_id,
                 Some(&account_id),
             );
-            let mut initial = initial_agy_probe_state(&driver_config, false);
+            let mut initial = initial_agy_probe_state(&driver_config, is_default);
             if auth_method.uses_browser() && initial.status != AgyProbeStatus::BinaryNotFound {
                 initial.status = AgyProbeStatus::AuthenticationRequired;
                 initial.message =
@@ -1330,6 +1460,7 @@ impl RuntimeRegistry {
             }
 
             let generation = self.alloc_generation();
+            let profile_dir = PathBuf::from(&record.profile_dir);
             let old_runner = {
                 let mut entries = self.agy_entries.write().expect("agy entries write lock");
                 let preserved_usage_quota = (!auth_changed)
@@ -1339,6 +1470,11 @@ impl RuntimeRegistry {
                             .and_then(|old| old.usage_quota.clone())
                     })
                     .flatten();
+                if is_default {
+                    for existing_entry in entries.values_mut() {
+                        existing_entry.is_default = false;
+                    }
+                }
                 entries
                     .insert(
                         agent_id.clone(),
@@ -1347,11 +1483,13 @@ impl RuntimeRegistry {
                             account_id: account_id.clone(),
                             agent_id: agent_id.clone(),
                             label: record.label.clone(),
-                            is_default: false,
+                            is_default,
                             auth_method: record.auth_method,
                             gcp_project: record.gcp_project.clone(),
                             gcp_location: record.gcp_location.clone(),
                             has_api_key: effective_api_key.is_some(),
+                            profile_dir,
+                            created_at: record.created_at,
                             driver_config: driver_config.clone(),
                             runner,
                             probe: initial,
@@ -1384,13 +1522,67 @@ impl RuntimeRegistry {
         self.account_view_by_id(&account_id).await
     }
 
-    pub async fn delete_agy_account(&self, account_id: &str) -> Result<bool, RuntimeApiError> {
-        let account_id = validate_account_id(account_id)?;
-        if is_reserved_account_id(&account_id) {
-            return Err(RuntimeApiError::BadRequest(
-                "Cannot delete the built-in default Antigravity profile.".to_string(),
-            ));
+    pub async fn set_default_agy_account(
+        &self,
+        account_id: &str,
+    ) -> Result<AgyAccountView, RuntimeApiError> {
+        let account_id = self.resolve_target_account_id(account_id)?;
+        let _mutation = self.mutation_lock.lock().await;
+
+        let (agent_id, profile_dir, auth_method) = {
+            let entries = self.agy_entries.read().expect("agy entries read lock");
+            let entry = find_entry_by_account_id(&entries, &account_id).ok_or_else(|| {
+                RuntimeApiError::NotFound(format!("Unknown Antigravity account '{account_id}'."))
+            })?;
+            (
+                entry.agent_id.clone(),
+                entry.profile_dir.clone(),
+                entry.auth_method,
+            )
+        };
+
+        let db = self.db.clone();
+        let host_gemini_dir = self.host_gemini_dir.clone();
+        let id_for_db = account_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), RuntimeApiError> {
+            if auth_method.uses_browser()
+                && let Some(host_dir) = host_gemini_dir.as_deref()
+            {
+                sync_agy_profile_credentials_to_host(&profile_dir, host_dir)
+                    .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+            }
+            save_default_agy_account_id(&db, &id_for_db)?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
+
+        {
+            let mut entries = self.agy_entries.write().expect("agy entries write lock");
+            if !entries.contains_key(&agent_id) {
+                return Err(RuntimeApiError::NotFound(format!(
+                    "Unknown Antigravity account '{account_id}'."
+                )));
+            }
+            for entry in entries.values_mut() {
+                entry.is_default = entry.account_id == account_id;
+            }
         }
+
+        self.broadcast_agents_snapshot();
+        self.account_view_by_id(&account_id).await
+    }
+
+    pub async fn delete_agy_account(&self, account_id: &str) -> Result<bool, RuntimeApiError> {
+        let trimmed = account_id.trim().to_ascii_lowercase();
+        let account_id = if is_reserved_account_id(&trimmed) {
+            let Some(current_default) = self.default_agy_account_id() else {
+                return Ok(false);
+            };
+            current_default
+        } else {
+            validate_account_id(&trimmed)?
+        };
 
         let _mutation = self.mutation_lock.lock().await;
         if let Some(active) = self.active_logins.lock().await.remove(&account_id) {
@@ -1398,18 +1590,43 @@ impl RuntimeRegistry {
         }
 
         let agent_id = agy_agent_id(&account_id);
-        let removed_entry = self
-            .agy_entries
-            .write()
-            .expect("agy entries write lock")
-            .remove(&agent_id);
-        if let Some(entry) = removed_entry {
-            entry.runner.shutdown().await;
-        }
+        let (removed_entry, promoted) = {
+            let mut entries = self.agy_entries.write().expect("agy entries write lock");
+            let removed = entries.remove(&agent_id);
+            let was_default = removed.as_ref().is_some_and(|entry| entry.is_default);
+            let promoted = if was_default {
+                select_next_default_entry(&entries).map(|entry| {
+                    (
+                        entry.account_id.clone(),
+                        entry.agent_id.clone(),
+                        entry.profile_dir.clone(),
+                        entry.auth_method,
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some((_, ref promoted_agent_id, _, _)) = promoted {
+                for entry in entries.values_mut() {
+                    entry.is_default = entry.agent_id == *promoted_agent_id;
+                }
+            }
+            (removed, promoted)
+        };
+        let (was_default, was_oauth) = match removed_entry {
+            Some(entry) => {
+                let was_default = entry.is_default;
+                let was_oauth = entry.auth_method.uses_browser();
+                entry.runner.shutdown().await;
+                (was_default, was_oauth)
+            }
+            None => (false, false),
+        };
 
         let db = self.db.clone();
         let credentials = self.credentials.clone();
         let state_dir = self.state_dir.clone();
+        let host_gemini_dir = self.host_gemini_dir.clone();
         let id_for_db = account_id.clone();
         let deleted_record =
             tokio::task::spawn_blocking(move || -> Result<bool, RuntimeApiError> {
@@ -1426,6 +1643,35 @@ impl RuntimeRegistry {
                 if profile_dir.starts_with(&providers_root) && profile_dir.exists() {
                     let _ = fs::remove_dir_all(&profile_dir);
                 }
+                if was_default {
+                    match promoted {
+                        Some((promoted_id, _, promoted_profile_dir, promoted_auth)) => {
+                            save_default_agy_account_id(&db, &promoted_id)?;
+                            if let Some(host_dir) = host_gemini_dir.as_deref() {
+                                if promoted_auth.uses_browser() {
+                                    if let Err(error) = sync_agy_profile_credentials_to_host(
+                                        &promoted_profile_dir,
+                                        host_dir,
+                                    ) {
+                                        eprintln!(
+                                            "[ads-http] failed syncing promoted default agy credentials to host: {error}"
+                                        );
+                                    }
+                                } else if was_oauth {
+                                    let _ = clear_host_agy_oauth_credentials(host_dir);
+                                }
+                            }
+                        }
+                        None => {
+                            clear_default_agy_account_id(&db)?;
+                            if was_oauth
+                                && let Some(host_dir) = host_gemini_dir.as_deref()
+                            {
+                                let _ = clear_host_agy_oauth_credentials(host_dir);
+                            }
+                        }
+                    }
+                }
                 Ok(deleted_record)
             })
             .await
@@ -1440,7 +1686,7 @@ impl RuntimeRegistry {
         account_id: &str,
     ) -> Result<AgyLoginStartView, RuntimeApiError> {
         self.sweep_expired_logins().await;
-        let account_id = normalize_target_account_id(account_id)?;
+        let account_id = self.resolve_target_account_id(account_id)?;
         let (agent_id, captured_generation, driver_config, uses_browser) = {
             let entries = self.agy_entries.read().expect("agy entries read lock");
             let entry = find_entry_by_account_id(&entries, &account_id).ok_or_else(|| {
@@ -1518,7 +1764,7 @@ impl RuntimeRegistry {
         code: &str,
     ) -> Result<AgyAccountView, RuntimeApiError> {
         self.sweep_expired_logins().await;
-        let account_id = normalize_target_account_id(account_id)?;
+        let account_id = self.resolve_target_account_id(account_id)?;
         let code = code.trim();
         if code.is_empty() {
             return Err(RuntimeApiError::BadRequest(
@@ -1548,8 +1794,9 @@ impl RuntimeRegistry {
             return Err(RuntimeApiError::BadRequest(error.to_string()));
         }
 
-        // Re-authenticating may bind a different identity; drop any prior cached quota snapshot.
-        self.clear_agy_usage_quota_cache(&account_id).await?;
+        // Re-authenticating may bind a different identity: drop prior cached quota and, if
+        // this account is the current default OAuth account, sync credentials to host CLI.
+        self.finalize_completed_oauth_login(&account_id).await?;
         self.refresh_agy_account(&account_id).await
     }
 
@@ -1558,7 +1805,7 @@ impl RuntimeRegistry {
         account_id: &str,
     ) -> Result<bool, RuntimeApiError> {
         self.sweep_expired_logins().await;
-        let account_id = normalize_target_account_id(account_id)?;
+        let account_id = self.resolve_target_account_id(account_id)?;
         if let Some(active) = self.active_logins.lock().await.remove(&account_id) {
             active.handle.cancel().await;
             return Ok(true);
@@ -1570,14 +1817,14 @@ impl RuntimeRegistry {
         &self,
         account_id: &str,
     ) -> Result<AgyAccountView, RuntimeApiError> {
-        let account_id = normalize_target_account_id(account_id)?;
+        let account_id = self.resolve_target_account_id(account_id)?;
         let _mutation = self.mutation_lock.lock().await;
         if let Some(active) = self.active_logins.lock().await.remove(&account_id) {
             active.handle.cancel().await;
         }
 
         let new_generation = self.alloc_generation();
-        let (agent_id, runner, isolated_dir) = {
+        let (agent_id, runner, profile_dir, was_default) = {
             let mut entries = self.agy_entries.write().expect("agy entries write lock");
             let entry = entries
                 .values_mut()
@@ -1587,37 +1834,36 @@ impl RuntimeRegistry {
                         "Unknown Antigravity account '{account_id}'."
                     ))
                 })?;
-            let isolated_dir = match &entry.driver_config.profile {
-                AgyProfileMode::Isolated(profile) => Some(profile.profile_dir.clone()),
-                AgyProfileMode::HostDefault => None,
-            };
-            if isolated_dir.is_none() {
+            if !entry.auth_method.uses_browser() {
                 return Err(RuntimeApiError::BadRequest(
-                    "Sign-out is supported on isolated Antigravity accounts; use 'agy' CLI to sign out the host default profile."
-                        .to_string(),
+                    "Sign-out is only supported for OAuth Antigravity accounts.".to_string(),
                 ));
             }
             entry.generation = new_generation;
             (
                 entry.agent_id.clone(),
                 Arc::clone(&entry.runner),
-                isolated_dir,
+                entry.profile_dir.clone(),
+                entry.is_default,
             )
         };
 
         runner.shutdown().await;
-        if let Some(profile_dir) = isolated_dir {
-            let db = self.db.clone();
-            let id_for_db = account_id.clone();
-            tokio::task::spawn_blocking(move || -> Result<(), RuntimeApiError> {
-                logout_agy_profile(&profile_dir)
+        let db = self.db.clone();
+        let host_gemini_dir = self.host_gemini_dir.clone();
+        let id_for_db = account_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), RuntimeApiError> {
+            logout_agy_profile(&profile_dir)
+                .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+            delete_agy_usage_quota(&db, &id_for_db)?;
+            if was_default && let Some(host_dir) = host_gemini_dir.as_deref() {
+                clear_host_agy_oauth_credentials(host_dir)
                     .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
-                delete_agy_usage_quota(&db, &id_for_db)?;
-                Ok(())
-            })
-            .await
-            .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
-        }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
 
         {
             let mut entries = self.agy_entries.write().expect("agy entries write lock");
@@ -1646,14 +1892,41 @@ impl RuntimeRegistry {
         self.account_view_by_id(&account_id).await
     }
 
-    async fn clear_agy_usage_quota_cache(&self, account_id: &str) -> Result<(), RuntimeApiError> {
+    async fn finalize_completed_oauth_login(
+        &self,
+        account_id: &str,
+    ) -> Result<(), RuntimeApiError> {
         let _mutation = self.mutation_lock.lock().await;
-        let db = self.db.clone();
-        let id_for_db = account_id.to_string();
-        tokio::task::spawn_blocking(move || delete_agy_usage_quota(&db, &id_for_db))
-            .await
-            .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
         let agent_id = agy_agent_id(account_id);
+        let (is_default, uses_browser, profile_dir) = {
+            let entries = self.agy_entries.read().expect("agy entries read lock");
+            let Some(entry) = entries.get(&agent_id) else {
+                return Err(RuntimeApiError::Conflict(
+                    "Account was removed while completing sign-in.".to_string(),
+                ));
+            };
+            (
+                entry.is_default,
+                entry.auth_method.uses_browser(),
+                entry.profile_dir.clone(),
+            )
+        };
+        let db = self.db.clone();
+        let host_gemini_dir = self.host_gemini_dir.clone();
+        let id_for_db = account_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<(), RuntimeApiError> {
+            delete_agy_usage_quota(&db, &id_for_db)?;
+            if is_default
+                && uses_browser
+                && let Some(host_dir) = host_gemini_dir.as_deref()
+            {
+                sync_agy_profile_credentials_to_host(&profile_dir, host_dir)
+                    .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
         let new_generation = self.alloc_generation();
         let mut entries = self.agy_entries.write().expect("agy entries write lock");
         if let Some(entry) = entries.get_mut(&agent_id) {
@@ -1672,17 +1945,16 @@ impl RuntimeRegistry {
             .filter(|value| !value.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| self.default_active_agent_id());
-        if candidate.eq_ignore_ascii_case(AGY_DEFAULT_AGENT_ID) {
-            return Ok(AGY_DEFAULT_ACCOUNT_ID.to_string());
-        }
         if let Some(rest) = candidate
             .get(..4)
             .filter(|prefix| prefix.eq_ignore_ascii_case("agy:"))
             .and_then(|_| candidate.get(4..))
         {
-            return normalize_target_account_id(rest);
+            return self.resolve_target_account_id(rest);
         }
-        Ok(AGY_DEFAULT_ACCOUNT_ID.to_string())
+        self.default_agy_account_id().ok_or_else(|| {
+            RuntimeApiError::NotFound("No Antigravity account is configured.".to_string())
+        })
     }
 
     pub async fn query_active_agy_usage(
@@ -1697,7 +1969,7 @@ impl RuntimeRegistry {
         &self,
         account_id: &str,
     ) -> Result<AgyAccountView, RuntimeApiError> {
-        let account_id = normalize_target_account_id(account_id)?;
+        let account_id = self.resolve_target_account_id(account_id)?;
         let (agent_id, captured_generation, driver_config) = {
             let entries = self.agy_entries.read().expect("agy entries read lock");
             let entry = find_entry_by_account_id(&entries, &account_id).ok_or_else(|| {
@@ -1804,7 +2076,7 @@ impl RuntimeRegistry {
         &self,
         account_id: &str,
     ) -> Result<AgyAccountView, RuntimeApiError> {
-        let account_id = normalize_target_account_id(account_id)?;
+        let account_id = self.resolve_target_account_id(account_id)?;
         let (agent_id, captured_generation, driver_config) = {
             let entries = self.agy_entries.read().expect("agy entries read lock");
             let entry = find_entry_by_account_id(&entries, &account_id).ok_or_else(|| {
@@ -2110,11 +2382,7 @@ pub fn collect_model_collision_ids(models: &[ModelConfig]) -> HashSet<String> {
 }
 
 fn agy_agent_id(account_id: &str) -> String {
-    if account_id == AGY_DEFAULT_ACCOUNT_ID {
-        AGY_DEFAULT_AGENT_ID.to_string()
-    } else {
-        format!("{AGY_DEFAULT_AGENT_ID}:{account_id}")
-    }
+    format!("{AGY_DEFAULT_AGENT_ID}:{account_id}")
 }
 
 fn agy_credential_profile(account_id: &str) -> String {
@@ -2125,12 +2393,34 @@ fn is_reserved_account_id(account_id: &str) -> bool {
     account_id == AGY_DEFAULT_ACCOUNT_ID || account_id == AGY_DEFAULT_AGENT_ID
 }
 
-fn normalize_target_account_id(raw: &str) -> Result<String, RuntimeApiError> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if is_reserved_account_id(&trimmed) {
-        return Ok(AGY_DEFAULT_ACCOUNT_ID.to_string());
-    }
-    validate_account_id(&trimmed)
+fn default_agy_entry(entries: &BTreeMap<String, ManagedAgyRuntime>) -> Option<&ManagedAgyRuntime> {
+    entries.values().find(|entry| entry.is_default)
+}
+
+fn ordered_agy_entries(entries: &BTreeMap<String, ManagedAgyRuntime>) -> Vec<&ManagedAgyRuntime> {
+    let mut ordered: Vec<&ManagedAgyRuntime> = entries.values().collect();
+    ordered.sort_by(|a, b| {
+        (!a.is_default)
+            .cmp(&(!b.is_default))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.account_id.cmp(&b.account_id))
+    });
+    ordered
+}
+
+fn select_next_default_entry(
+    entries: &BTreeMap<String, ManagedAgyRuntime>,
+) -> Option<&ManagedAgyRuntime> {
+    let mut candidates: Vec<&ManagedAgyRuntime> = entries.values().collect();
+    candidates.sort_by(|a, b| {
+        let a_ready = a.probe.status == AgyProbeStatus::Ready;
+        let b_ready = b.probe.status == AgyProbeStatus::Ready;
+        (!a_ready)
+            .cmp(&(!b_ready))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.account_id.cmp(&b.account_id))
+    });
+    candidates.into_iter().next()
 }
 
 fn validate_account_id(raw: &str) -> Result<String, RuntimeApiError> {
@@ -2398,16 +2688,12 @@ fn resolve_account_display_label(entry: &ManagedAgyRuntime) -> String {
 
 fn entry_to_descriptor(entry: &ManagedAgyRuntime) -> RuntimeAgentDescriptor {
     let ready = entry.probe.status == AgyProbeStatus::Ready;
-    let name = if entry.is_default {
-        "Antigravity".to_string()
-    } else {
-        resolve_account_display_label(entry)
-    };
     RuntimeAgentDescriptor {
         id: entry.agent_id.clone(),
-        name,
+        name: resolve_account_display_label(entry),
         kind: "agy".to_string(),
         ready,
+        is_default: Some(entry.is_default),
         error: describe_agy_probe_error(&entry.probe),
         account_id: Some(entry.account_id.clone()),
         auth_method: Some(entry.auth_method.as_wire_str().to_string()),
@@ -2507,6 +2793,85 @@ fn delete_agy_account_record(db: &StateDb, account_id: &str) -> StateResult<bool
         params![AGY_ACCOUNTS_NAMESPACE, account_id],
     )?;
     Ok(deleted > 0)
+}
+
+pub(crate) fn load_default_agy_account_id_from_conn(
+    connection: &rusqlite::Connection,
+) -> StateResult<Option<String>> {
+    connection
+        .query_row(
+            "SELECT value FROM kv_state WHERE namespace = ?1 AND key = ?2",
+            params![AGY_DEFAULT_ACCOUNT_NAMESPACE, AGY_DEFAULT_ACCOUNT_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map(|opt| {
+            opt.map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .map_err(StateError::from)
+}
+
+fn load_default_agy_account_id(db: &StateDb) -> StateResult<Option<String>> {
+    let connection = db.connect()?;
+    load_default_agy_account_id_from_conn(&connection)
+}
+
+fn save_default_agy_account_id(db: &StateDb, account_id: &str) -> StateResult<()> {
+    let connection = db.connect()?;
+    connection.execute(
+        "INSERT INTO kv_state (namespace, key, value, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(namespace, key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at",
+        params![
+            AGY_DEFAULT_ACCOUNT_NAMESPACE,
+            AGY_DEFAULT_ACCOUNT_KEY,
+            account_id.trim(),
+            now_unix_millis()
+        ],
+    )?;
+    Ok(())
+}
+
+fn clear_default_agy_account_id(db: &StateDb) -> StateResult<()> {
+    let connection = db.connect()?;
+    connection.execute(
+        "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+        params![AGY_DEFAULT_ACCOUNT_NAMESPACE, AGY_DEFAULT_ACCOUNT_KEY],
+    )?;
+    Ok(())
+}
+
+fn is_host_agy_import_done(db: &StateDb) -> StateResult<bool> {
+    let connection = db.connect()?;
+    let value = connection
+        .query_row(
+            "SELECT value FROM kv_state WHERE namespace = ?1 AND key = ?2",
+            params![AGY_DEFAULT_ACCOUNT_NAMESPACE, AGY_HOST_IMPORT_DONE_KEY],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(value.is_some())
+}
+
+fn mark_host_agy_import_done(db: &StateDb) -> StateResult<()> {
+    let connection = db.connect()?;
+    connection.execute(
+        "INSERT INTO kv_state (namespace, key, value, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(namespace, key) DO UPDATE SET
+           value = excluded.value,
+           updated_at = excluded.updated_at",
+        params![
+            AGY_DEFAULT_ACCOUNT_NAMESPACE,
+            AGY_HOST_IMPORT_DONE_KEY,
+            "1",
+            now_unix_millis()
+        ],
+    )?;
+    Ok(())
 }
 
 fn load_agy_usage_quotas(db: &StateDb) -> StateResult<HashMap<String, AgyUsageQuotaSnapshot>> {

@@ -31,6 +31,7 @@ pub const AGY_DRIVER_ID: &str = "agy";
 pub const AGY_BINARY_ENV: &str = "ADS_AGY_BIN";
 pub const DEFAULT_AGY_BINARY: &str = "agy";
 pub const AGY_APP_DATA_DIR_NAME: &str = "antigravity-acp";
+pub const AGY_HOST_CLI_DIR_NAME: &str = "antigravity-cli";
 pub const AGY_AUTH_STDOUT_PREFIX: &str = "Open the following link to authenticate the ACP server: ";
 pub const AGY_NO_BROWSER_PREFIX: &str = "No browser is available here";
 pub const AGY_CODE_REDIRECT_URI: &str = "https://antigravity.google/oauth-callback";
@@ -94,6 +95,7 @@ const PROFILE_TOKEN_FILES: [&str; 7] = [
     "token.json",
 ];
 const MAX_OAUTH_META_FILE_BYTES: u64 = 256 * 1024;
+const MAX_OAUTH_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum AgyAuthMethod {
@@ -409,6 +411,191 @@ pub fn logout_agy_profile(profile_dir: &Path) -> AcpResult<()> {
                 ))
             })?;
         }
+    }
+    Ok(())
+}
+
+/// Resolves the host user's `.gemini` root directory (`~/.gemini` unless explicitly overridden).
+/// Deliberately ignores `GEMINI_HOME` so isolated ACP subprocesses cannot redirect host CLI sync.
+pub fn resolve_agy_host_gemini_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit
+        && !path.as_os_str().is_empty()
+    {
+        return Some(path.to_path_buf());
+    }
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".gemini"))
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> AcpResult<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(AcpError::Transport(format!(
+                "failed to stat agy credential file {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Ok(None);
+    }
+    if meta.len() > max_bytes {
+        return Err(AcpError::InvalidState(format!(
+            "agy credential file {} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    let file = File::open(path).map_err(|error| {
+        AcpError::Transport(format!(
+            "failed to open agy credential file {}: {error}",
+            path.display()
+        ))
+    })?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            AcpError::Transport(format!(
+                "failed to read agy credential file {}: {error}",
+                path.display()
+            ))
+        })?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if (bytes.len() as u64) > max_bytes {
+        return Err(AcpError::InvalidState(format!(
+            "agy credential file {} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+fn read_oauth_token_files_from_dir(dir: &Path) -> AcpResult<Vec<(&'static str, Vec<u8>)>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    for file_name in PROFILE_TOKEN_FILES {
+        if let Some(bytes) =
+            read_bounded_regular_file(&dir.join(file_name), MAX_OAUTH_CREDENTIAL_FILE_BYTES)?
+        {
+            found.push((file_name, bytes));
+        }
+    }
+    Ok(found)
+}
+
+fn remove_file_if_present(path: &Path) -> AcpResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_file() || meta.file_type().is_symlink() {
+                fs::remove_file(path).map_err(|error| {
+                    AcpError::Transport(format!(
+                        "failed to remove stale agy credential file {}: {error}",
+                        path.display()
+                    ))
+                })?;
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(AcpError::Transport(format!(
+            "failed to inspect agy credential file {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Returns `true` when the host `.gemini` directory contains at least one non-empty OAuth
+/// credential file under `antigravity-cli/` (or legacy `antigravity-acp/`).
+pub fn has_host_agy_oauth_credentials(host_gemini_dir: &Path) -> bool {
+    for sub in [AGY_HOST_CLI_DIR_NAME, AGY_APP_DATA_DIR_NAME] {
+        let dir = host_gemini_dir.join(sub);
+        if dir.is_dir()
+            && PROFILE_TOKEN_FILES.iter().any(|name| {
+                matches!(
+                    read_bounded_regular_file(&dir.join(name), MAX_OAUTH_CREDENTIAL_FILE_BYTES),
+                    Ok(Some(_))
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// One-time non-destructive import of OAuth token files from host `~/.gemini/antigravity-cli/`
+/// (falling back to `~/.gemini/antigravity-acp/`) into an isolated profile directory (`0600`).
+/// Leaves all host files, history, and settings completely untouched.
+pub fn import_host_agy_oauth_credentials(
+    host_gemini_dir: &Path,
+    target_profile_dir: &Path,
+) -> AcpResult<bool> {
+    let mut files = read_oauth_token_files_from_dir(&host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME))?;
+    if files.is_empty() {
+        files = read_oauth_token_files_from_dir(&host_gemini_dir.join(AGY_APP_DATA_DIR_NAME))?;
+    }
+    if files.is_empty() {
+        return Ok(false);
+    }
+
+    let target_acp_dir = target_profile_dir.join(AGY_APP_DATA_DIR_NAME);
+    ensure_private_dir(target_profile_dir)?;
+    ensure_private_dir(&target_acp_dir)?;
+    for (file_name, bytes) in files {
+        write_private_file_atomically(&target_acp_dir.join(file_name), &bytes)?;
+    }
+    Ok(true)
+}
+
+/// Atomically syncs OAuth token files from an isolated profile (`<profile_dir>/antigravity-acp/`)
+/// into host `<host_gemini_dir>/antigravity-cli/` (`0600` temp file + rename), removing stale
+/// host token files while preserving `settings.json`, `brain/`, `conversations/`, `log/`, etc.
+pub fn sync_agy_profile_credentials_to_host(
+    profile_dir: &Path,
+    host_gemini_dir: &Path,
+) -> AcpResult<()> {
+    let source_acp_dir = profile_dir.join(AGY_APP_DATA_DIR_NAME);
+    let source_files = read_oauth_token_files_from_dir(&source_acp_dir)?;
+    let host_cli_dir = host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME);
+
+    if source_files.is_empty() {
+        return clear_host_agy_oauth_credentials(host_gemini_dir);
+    }
+
+    if !host_cli_dir.exists() {
+        ensure_private_dir(&host_cli_dir)?;
+    }
+
+    let mut present_names = HashSet::with_capacity(source_files.len());
+    for (file_name, bytes) in source_files {
+        present_names.insert(file_name);
+        write_private_file_atomically(&host_cli_dir.join(file_name), &bytes)?;
+    }
+    for file_name in PROFILE_TOKEN_FILES {
+        if !present_names.contains(file_name) {
+            remove_file_if_present(&host_cli_dir.join(file_name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes synced OAuth token files from host `<host_gemini_dir>/antigravity-cli/` while
+/// preserving `settings.json`, `brain/`, `conversations/`, `log/`, and all other host state.
+pub fn clear_host_agy_oauth_credentials(host_gemini_dir: &Path) -> AcpResult<()> {
+    let host_cli_dir = host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME);
+    if !host_cli_dir.exists() {
+        return Ok(());
+    }
+    for file_name in PROFILE_TOKEN_FILES {
+        remove_file_if_present(&host_cli_dir.join(file_name))?;
     }
     Ok(())
 }
@@ -2512,8 +2699,7 @@ impl std::fmt::Display for AgyUsageQuotaError {
 impl std::error::Error for AgyUsageQuotaError {}
 
 /// Returns `None` when official `agy -p "/usage" --output-format json` can target `profile`,
-/// or `Some(reason)` explaining why querying is unsupported without cross-contaminating the
-/// host-default profile.
+/// or `Some(reason)` explaining why querying is unsupported.
 pub fn agy_usage_quota_unsupported_reason(profile: &AgyProfileMode) -> Option<&'static str> {
     match profile {
         AgyProfileMode::HostDefault => None,
@@ -2521,9 +2707,7 @@ pub fn agy_usage_quota_unsupported_reason(profile: &AgyProfileMode) -> Option<&'
             AgyAuthMethod::GeminiApiKey | AgyAuthMethod::AgentPlatform => {
                 Some("API-key Antigravity accounts do not have 5-hour or weekly quota limits.")
             }
-            AgyAuthMethod::OAuthPersonal | AgyAuthMethod::OAuthBusiness => Some(
-                "Official `agy /usage` only supports the Host-default Antigravity account; isolated ACP profiles store credentials under `antigravity-acp`, which the root `agy` CLI cannot target.",
-            ),
+            AgyAuthMethod::OAuthPersonal | AgyAuthMethod::OAuthBusiness => None,
         },
     }
 }
@@ -2799,8 +2983,59 @@ enum UsageReadOutcome {
     AuthPromptDetected,
 }
 
+struct EphemeralDirGuard {
+    path: PathBuf,
+}
+
+impl Drop for EphemeralDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn prepare_isolated_usage_home(
+    prepared: &PreparedAgyProfile,
+    profile_dir: &Path,
+) -> Result<EphemeralDirGuard, AgyUsageQuotaError> {
+    let ephemeral_home = prepared
+        .temp_dir
+        .join(format!("usage-home-{}", uuid::Uuid::new_v4().simple()));
+    let ephemeral_gemini = ephemeral_home.join(".gemini");
+    let ephemeral_cli = ephemeral_gemini.join(AGY_HOST_CLI_DIR_NAME);
+    ensure_private_dir(&ephemeral_home)
+        .and_then(|_| ensure_private_dir(&ephemeral_gemini))
+        .and_then(|_| ensure_private_dir(&ephemeral_cli))
+        .map_err(|error| {
+            let _ = fs::remove_dir_all(&ephemeral_home);
+            AgyUsageQuotaError::Failed(format!(
+                "Failed to prepare isolated usage directory: {error}"
+            ))
+        })?;
+    let guard = EphemeralDirGuard {
+        path: ephemeral_home,
+    };
+    sync_agy_profile_credentials_to_host(profile_dir, &ephemeral_gemini).map_err(|error| {
+        AgyUsageQuotaError::Failed(format!(
+            "Failed to stage isolated credentials for usage query: {error}"
+        ))
+    })?;
+    if let Ok(Some(settings_bytes)) =
+        read_bounded_regular_file(&prepared.settings_path, MAX_OAUTH_CREDENTIAL_FILE_BYTES)
+    {
+        write_private_file_atomically(&ephemeral_cli.join("settings.json"), &settings_bytes)
+            .map_err(|error| {
+                AgyUsageQuotaError::Failed(format!(
+                    "Failed to stage isolated settings for usage query: {error}"
+                ))
+            })?;
+    }
+    Ok(guard)
+}
+
 /// Runs the official read-only `agy -p "/usage" --output-format json` command on-demand
 /// with a bounded timeout, isolated process-group cleanup, and safe environment construction.
+/// For isolated OAuth profiles, stages the profile's OAuth credentials into an ephemeral
+/// `0700` home directory so each account's quota can be queried without touching host `~/.gemini`.
 pub async fn query_agy_usage_quota(
     config: &AgyDriverConfig,
     workspace_root: &Path,
@@ -2820,7 +3055,35 @@ pub async fn query_agy_usage_quota(
     for (key, value) in &config.extra_env {
         base_env.insert(key.clone(), value.clone());
     }
-    let mut launch_env = build_host_default_env(&base_env);
+
+    let is_isolated = matches!(config.profile, AgyProfileMode::Isolated(_));
+    let auth_required_message = if is_isolated {
+        "This Antigravity account is not signed in. Sign in to this account before querying quota."
+    } else {
+        "Host-default Antigravity CLI is not signed in. Sign in with `agy` on the host before querying quota."
+    };
+
+    let mut _ephemeral_home_guard: Option<EphemeralDirGuard> = None;
+    let mut launch_env = match &config.profile {
+        AgyProfileMode::HostDefault => build_host_default_env(&base_env),
+        AgyProfileMode::Isolated(isolated) => {
+            let prepared = prepare_agy_isolated_profile(isolated, &base_env).map_err(|error| {
+                AgyUsageQuotaError::Failed(format!("Failed to prepare isolated profile: {error}"))
+            })?;
+            let guard = prepare_isolated_usage_home(&prepared, &isolated.profile_dir)?;
+            let ephemeral_home_str = guard.path.to_string_lossy().to_string();
+            let ephemeral_gemini_str = guard.path.join(".gemini").to_string_lossy().to_string();
+            let mut env = build_isolated_env(&base_env, &prepared, &isolated.auth);
+            env.insert("HOME".to_string(), ephemeral_home_str.clone());
+            #[cfg(windows)]
+            {
+                env.insert("USERPROFILE".to_string(), ephemeral_home_str);
+            }
+            env.insert("GEMINI_HOME".to_string(), ephemeral_gemini_str);
+            _ephemeral_home_guard = Some(guard);
+            env
+        }
+    };
     launch_env.remove("DISPLAY");
     launch_env.remove("WAYLAND_DISPLAY");
 
@@ -2957,8 +3220,7 @@ pub async fn query_agy_usage_quota(
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             Err(AgyUsageQuotaError::AuthenticationRequired(
-                "Host-default Antigravity CLI is not signed in. Sign in with `agy` on the host before querying quota."
-                    .to_string(),
+                auth_required_message.to_string(),
             ))
         }
         UsageReadOutcome::Completed {
@@ -2977,7 +3239,16 @@ pub async fn query_agy_usage_quota(
             let stderr_text = String::from_utf8_lossy(&stderr);
             let exit_status = status.expect("completed usage query includes exit status");
             if exit_status.success() {
-                return parse_agy_usage_quota_json(&stdout_text, now_unix_millis());
+                return parse_agy_usage_quota_json(&stdout_text, now_unix_millis()).map_err(
+                    |err| match err {
+                        AgyUsageQuotaError::AuthenticationRequired(_) if is_isolated => {
+                            AgyUsageQuotaError::AuthenticationRequired(
+                                auth_required_message.to_string(),
+                            )
+                        }
+                        other => other,
+                    },
+                );
             }
 
             let envelope_detail = decode_usage_envelope(&stdout_text).and_then(|envelope| {
@@ -2990,8 +3261,7 @@ pub async fn query_agy_usage_quota(
             let combined_for_match = format!("{stderr_text}\n{stdout_text}");
             if looks_like_usage_auth_error_text(&combined_for_match) {
                 return Err(AgyUsageQuotaError::AuthenticationRequired(
-                    "Host-default Antigravity CLI is not signed in. Sign in with `agy` on the host before querying quota."
-                        .to_string(),
+                    auth_required_message.to_string(),
                 ));
             }
             let detail = envelope_detail
@@ -3000,7 +3270,7 @@ pub async fn query_agy_usage_quota(
             if exit_status.code() == Some(2) {
                 if looks_like_usage_api_key_error_text(&combined_for_match) {
                     return Err(AgyUsageQuotaError::Unsupported(
-                        "Host-default Antigravity CLI is using GEMINI_API_KEY authentication, which does not have 5-hour or weekly quota limits."
+                        "Antigravity CLI is using GEMINI_API_KEY authentication, which does not have 5-hour or weekly quota limits."
                             .to_string(),
                     ));
                 }
