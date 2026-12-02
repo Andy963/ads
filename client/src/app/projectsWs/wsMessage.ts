@@ -3280,6 +3280,9 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       clearTransientRetryNotice();
       recoveredBackendActivitySeen = false;
       cancelPendingResume(rt);
+      rt.suppressNextClearHistoryResult = false;
+      rt.ignoreNextHistory = false;
+      rt.ignoreNextHistoryGeneration = undefined;
       rt.inputLocked.value = false;
       rt.busy.value = false;
       rt.turnInFlight = false;

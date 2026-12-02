@@ -477,28 +477,83 @@ describe("local-first reconnect integration", () => {
     expect(state.sockets).toHaveLength(1);
   });
 
-  it("drops authority when clearHistory fails to send and keeps authority on server clear_history error or thread_reset", async () => {
+  it("recovers cleanly from server clear_history error, thread_reset, and failed clearHistory send without watchdog resume loops", async () => {
     const info = await harness("acopilot");
     await bootstrap(info);
 
-    // 1. Server clear_history error (without trailing welcome) must not trap the UI in disconnected state.
+    // 1. Server clear_history error (without trailing welcome) clears one-shot reset flags,
+    // keeps the live lane responsive, and never stalls a subsequent reconnect resume.
+    info.rt.ignoreNextHistory = true;
+    info.rt.ignoreNextHistoryGeneration = 1;
     info.controller.startNewAcopilotSession();
     info.socket.onMessage({ type: "error", message: "Failed to clear history" });
     await flushPromises();
     expect(info.rt.connected.value).toBe(true);
     expect(info.rt.transcriptAuthoritative.value).toBe(true);
+    expect(info.rt.suppressNextClearHistoryResult).toBe(false);
+    expect(info.rt.ignoreNextHistory).toBe(false);
+    expect(info.rt.ignoreNextHistoryGeneration).toBeUndefined();
 
-    // 2. Server-initiated thread_reset without welcome keeps the live lane authoritative.
-    info.socket.onMessage({ type: "thread_reset" });
+    // Continuing to chat after the error advances transcriptCursor; reconnecting must
+    // align sequencer initial cursor with resume afterSeq and publish authority immediately.
+    info.socket.onMessage({ type: "result", seq: 11, ok: true, output: "After error", ts: 5 });
+    await flushPromises();
+    expect(info.rt.transcriptCursor).toBe(11);
+    info.socket.onClose({ code: 1006 });
+    await info.connect("default");
+    const resumedAfterError = latestSocket("acopilot");
+    expect(resumedAfterError.options.resume).toEqual({ afterSeq: 11, laneGeneration: 1 });
+    resumedAfterError.onOpen();
+    resumedAfterError.onMessage({
+      type: "welcome",
+      chatSessionId: "acopilot",
+      historyMode: "resume",
+      bootstrapHistory: false,
+      latestSeq: 11,
+      laneGeneration: 1,
+      inFlight: false,
+    });
+    await flushPromises();
+    expect(info.rt.transcriptAuthoritative.value).toBe(true);
+    expect(info.rt.transcriptReady).toBe(true);
+
+    // 2. Server-initiated thread_reset without welcome keeps the live lane authoritative and ready,
+    // and subsequent sequenced turns resume cleanly on reconnect.
+    resumedAfterError.onMessage({ type: "thread_reset" });
     await flushPromises();
     expect(info.rt.connected.value).toBe(true);
     expect(info.rt.transcriptAuthoritative.value).toBe(true);
+    expect(info.rt.transcriptReady).toBe(true);
 
-    // 3. When clearHistory itself fails to send over the socket, authority drops cleanly.
-    info.socket.clearHistory.mockReturnValueOnce(false);
+    resumedAfterError.onMessage({ type: "result", seq: 12, ok: true, output: "After thread reset", ts: 6 });
+    await flushPromises();
+    resumedAfterError.onClose({ code: 1006 });
+    await info.connect("default");
+    const resumedAfterThreadReset = latestSocket("acopilot");
+    expect(resumedAfterThreadReset.options.resume).toEqual({ afterSeq: 12, laneGeneration: 1 });
+    resumedAfterThreadReset.onOpen();
+    resumedAfterThreadReset.onMessage({
+      type: "welcome",
+      chatSessionId: "acopilot",
+      historyMode: "resume",
+      bootstrapHistory: false,
+      latestSeq: 12,
+      laneGeneration: 1,
+      inFlight: false,
+    });
+    await flushPromises();
+    expect(info.rt.transcriptAuthoritative.value).toBe(true);
+    expect(info.rt.transcriptReady).toBe(true);
+
+    // 3. When clearHistory fails to send over a broken socket, drop connection state,
+    // surface an error status, and close the socket to trigger reconnect recovery.
+    resumedAfterThreadReset.clearHistory.mockReturnValueOnce(false);
     info.controller.startNewAcopilotSession();
     expect(info.rt.transcriptAuthoritative.value).toBe(false);
+    expect(info.rt.connected.value).toBe(false);
     expect(info.rt.suppressNextClearHistoryResult).toBe(false);
     expect(info.rt.ignoreNextHistory).toBe(false);
+    expect(info.rt.laneStatus.value?.kind).toBe("error");
+    expect(resumedAfterThreadReset.close).toHaveBeenCalledTimes(1);
   });
 });

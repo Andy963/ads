@@ -840,11 +840,14 @@ export function createChatActions(ctx: AppContext) {
     );
     const canPreserveAuthoritative =
       wasConnectedAndAuthoritative && (!params.clearBackendHistory || Boolean(rt.ws));
+    const preserveReady =
+      canPreserveAuthoritative &&
+      (params.source === "thread_reset_signal" || params.source === "result_thread_reset");
     rt.transcriptCache?.invalidate({ preserveAuthoritative: canPreserveAuthoritative });
     if (!canPreserveAuthoritative) {
       rt.transcriptAuthoritative.value = false;
     }
-    rt.transcriptReady = false;
+    rt.transcriptReady = preserveReady;
     rt.transcriptCursor = 0;
     rt.threadWarning.value = params.warning ?? null;
     // A local clear may be followed by an empty bootstrap. Keep a one-shot
@@ -858,6 +861,9 @@ export function createChatActions(ctx: AppContext) {
     if (params.resetThreadId) {
       rt.activeThreadId.value = null;
     }
+    if (preserveReady) {
+      rt.transcriptCache?.schedule();
+    }
     if (params.clearBackendHistory) {
       rt.suppressNextClearHistoryResult = true;
       const sendResult = rt.ws?.clearHistory(resolveClearHistoryPayload(rt, params.clearHistoryPayload));
@@ -867,6 +873,18 @@ export function createChatActions(ctx: AppContext) {
         rt.suppressNextClearHistoryResult = false;
         rt.ignoreNextHistory = false;
         rt.ignoreNextHistoryGeneration = undefined;
+        if (rt.connected.value || rt.ws) {
+          rt.connected.value = false;
+          rt.laneStatus.value = {
+            kind: "error",
+            message: "WebSocket 连接异常，正在重新连接…",
+          };
+          try {
+            rt.ws?.close?.();
+          } catch {
+            // ignore
+          }
+        }
       }
     }
     recordChatClear("thread_reset", params.source ?? "unknown");

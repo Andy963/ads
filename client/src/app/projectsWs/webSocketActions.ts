@@ -299,10 +299,13 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
   };
 
   const readSyncCursor = (rt: ProjectRuntime, chatSessionIdOverride?: string): number => {
-    // A detached sessionStorage cursor does not prove that its transcript
-    // survived a reload. Only the in-memory or atomically hydrated pair does.
+    // Match `resumeOptions`: a positive in-memory or atomically hydrated cursor
+    // is valid for resume even while `transcriptReady` is cleared mid-bootstrap,
+    // so the sequencer initial cursor and handshake `afterSeq` never diverge.
     if (chatSessionIdOverride && chatSessionIdOverride !== rt.chatSessionId) return 0;
-    return rt.transcriptReady ? rt.transcriptCursor : 0;
+    return Number.isSafeInteger(rt.transcriptCursor) && rt.transcriptCursor > 0
+      ? rt.transcriptCursor
+      : 0;
   };
 
   const writeSyncCursor = (rt: ProjectRuntime, seq: number, chatSessionIdOverride?: string): void => {
