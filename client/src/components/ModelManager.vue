@@ -13,6 +13,7 @@ import {
   readModelTokenLimit,
 } from "../shared/modelTokenBudget";
 import { clearPendingAgyLoginView, hasPendingAgyLoginView } from "../lib/agyPendingLogin";
+import { installKeyboardScrollIntoView } from "../lib/keyboardScroll";
 import AntigravityAccountsPanel from "./AntigravityAccountsPanel.vue";
 import ModelServicePicker from "./ModelServicePicker.vue";
 import VoiceSettings from "./VoiceSettings.vue";
@@ -55,6 +56,15 @@ const providerBaseline = ref("");
 const modelBaseline = ref("");
 const providerEditor = ref<HTMLFormElement | null>(null);
 const modelEditor = ref<HTMLFormElement | null>(null);
+const settingsBodyEl = ref<HTMLElement | null>(null);
+watch(
+  settingsBodyEl,
+  (el, _prev, onCleanup) => {
+    if (!el) return;
+    onCleanup(installKeyboardScrollIntoView(el));
+  },
+  { immediate: true },
+);
 const providerActions = ref<ModelProvider | null>(null);
 const deleteTarget = ref<{ kind: "provider" | "model"; id: string; name: string } | null>(null);
 const MODEL_ROW_SWIPE_WIDTH_PX = 80;
@@ -320,7 +330,7 @@ onBeforeUnmount(() => {
           <span>{{ tab.label }}</span>
         </button>
       </nav>
-      <div class="settingsBody settingsScrollArea">
+      <div ref="settingsBodyEl" class="settingsBody settingsScrollArea">
         <header class="destinationHeader">
           <h1>{{ sectionTitle }}</h1>
           <button v-if="section === 'providers'" type="button" class="settingsIconButton" aria-label="Add provider" data-testid="provider-add" :disabled="busy" @click="editProvider()">
@@ -436,7 +446,7 @@ onBeforeUnmount(() => {
 .settingsDestinations button { display: flex; align-items: center; justify-content: center; gap: 8px; flex: 1; min-width: 0; min-height: 48px; padding: 4px; border: 0; border-radius: 8px; background: none; font-size: 14px; color: var(--settings-secondary); }
 .settingsDestinations button.active { color: var(--settings-tint); background: #007aff0b; }
 .settingsDestinations svg { width: 22px; height: 22px; flex: 0 0 auto; }
-.settingsBody { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 24px 28px; }
+.settingsBody { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scroll-padding-block: 16px; padding: 16px 24px 28px; }
 .destinationHeader { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .destinationHeader h1 { margin: 0; font-size: 30px; line-height: 1.2; letter-spacing: -.03em; font-weight: 700; }
 .introduction { margin: 10px 0 0; }
@@ -450,12 +460,12 @@ onBeforeUnmount(() => {
 .emptyProviders p { color: var(--settings-secondary); margin-bottom: 24px; }
 .modelAdvanced summary { min-height: 44px; padding: 12px 16px; color: var(--settings-tint); font-size: 15px; cursor: pointer; }
 @media (max-width: 900px) {
-  .settingsBody { padding: 8px 12px 12px; }
+  .settingsBody { padding: 8px 12px 96px; }
   .settingsBody :deep(.settingsBlock) { margin: 12px 0; }
   .settingsBody :deep(.settingsRow) { min-height: 48px; padding: 10px 12px; }
   .introduction { margin-top: 4px; }
   .emptyProviders { padding: 28px 12px; }
-  .settingsDestinations { order: 2; gap: 0; padding: 4px 4px max(5px, env(safe-area-inset-bottom, 0px)); border-top: .5px solid var(--settings-separator); background: #f9f9fbed; }
+  .settingsDestinations { order: 2; gap: 0; padding: 4px 4px max(5px, var(--app-safe-bottom, env(safe-area-inset-bottom, 0px))); border-top: .5px solid var(--settings-separator); background: #f9f9fbed; }
   .settingsDestinations button { flex-direction: column; gap: 3px; min-height: 50px; font-size: 10px; border-radius: 0; }
   .settingsDestinations button.active { background: none; }
   .settingsDestinations svg { width: 24px; height: 24px; }

@@ -323,6 +323,8 @@ describe("MainChat pending image viewer", () => {
     const bodyViewer = document.body.querySelector(".attachmentsViewer");
     expect(bodyViewer).not.toBeNull();
     expect(bodyViewer?.parentElement?.classList.contains("draggableCard")).toBe(true);
+    expect(bodyViewer?.parentElement?.classList.contains("fit")).toBe(true);
+    expect(bodyViewer?.parentElement?.classList.contains("large")).toBe(false);
 
     const closeBtn = document.body.querySelector(".attachmentsViewerClose") as HTMLElement;
     closeBtn.click();

@@ -18,7 +18,7 @@ const emit = defineEmits<{
 
 <template>
   <Teleport to="body">
-    <DraggableModal card-variant="large" @close="emit('close')">
+    <DraggableModal card-variant="fit" @close="emit('close')">
       <div class="attachmentsViewer">
         <div class="attachmentsViewerHeader" data-drag-handle>
           <div class="attachmentsViewerTitle">附件预览</div>
@@ -48,8 +48,10 @@ const emit = defineEmits<{
 .attachmentsViewer {
   display: flex;
   flex-direction: column;
-  width: min(900px, 96vw);
-  max-height: 88vh;
+  width: fit-content;
+  min-width: min(240px, calc(100vw - 24px));
+  max-width: 100%;
+  max-height: min(88vh, calc(var(--ads-visual-viewport-height, 100dvh) - 24px));
   border-radius: 20px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -102,12 +104,19 @@ const emit = defineEmits<{
 .attachmentsViewerImages {
   display: flex;
   gap: 8px;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: center;
+  width: max-content;
+  min-width: 100%;
 }
 
 .attachmentsViewerImg {
-  max-width: 100%;
-  max-height: 62vh;
+  display: block;
+  flex: 0 0 auto;
+  width: auto;
+  height: auto;
+  max-width: min(878px, calc(100vw - 46px));
+  max-height: min(76vh, calc(var(--ads-visual-viewport-height, 100dvh) - 96px));
   object-fit: contain;
   border-radius: 8px;
   border: 1px solid rgba(226, 232, 240, 0.9);

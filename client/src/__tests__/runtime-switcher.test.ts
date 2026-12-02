@@ -453,13 +453,6 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       }),
     };
 
-    const clipboardWrite = vi.fn(async () => {});
-    const clipboardRead = vi.fn(async () => "ok-code");
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { writeText: clipboardWrite, readText: clipboardRead },
-    });
-
     const wrapper = mount(ModelManager, { props: { api: api as any } });
     await flushPromises();
 
@@ -499,18 +492,19 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       "/api/runtimes/agy/accounts",
       { authMethod: "oauth-personal" },
     );
-    expect(wrapper.get('[data-testid="agy-account-row-acct-work1234"]').text()).toContain("Sign in required for this Antigravity account.");
+    // Generic backend sign-in-required error is deduplicated against the status label.
+    const newAccountCard = wrapper.get('[data-testid="agy-account-row-acct-work1234"]');
+    expect(newAccountCard.text()).toContain("Sign in required");
+    expect(newAccountCard.find('[data-testid="agy-account-error-acct-work1234"]').exists()).toBe(false);
     // Adding an account must NOT add a new row under Detected runtimes.
     expect(wrapper.find('[data-testid="runtime-row-agy:acct-work1234"]').exists()).toBe(false);
 
-    // Start OAuth flow, copy link, and verify reopening ModelManager restores Runtimes + login flow.
+    // Start OAuth flow and verify reopening ModelManager restores Runtimes + minimal login card.
     await wrapper.get('[data-testid="agy-login-start-acct-work1234"]').trigger("click");
     await flushPromises();
-    await wrapper.get('[data-testid="agy-login-copy-acct-work1234"]').trigger("click");
-    await flushPromises();
-    expect(clipboardWrite).toHaveBeenCalledWith(
-      "https://accounts.google.com/o/oauth2/auth?response_type=code&state=s1",
-    );
+    expect(wrapper.find('[data-testid="agy-login-copy-acct-work1234"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="agy-login-share-acct-work1234"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="agy-login-paste-acct-work1234"]').exists()).toBe(false);
 
     expect((wrapper.emitted("changed") ?? []).length).toBeGreaterThanOrEqual(1);
     wrapper.unmount();
@@ -523,9 +517,8 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     const codeInput = restoredWrapper.get('[data-testid="agy-login-code-acct-work1234"]');
     expect(codeInput.element.closest(".settingsField")).toBeNull();
 
-    // Paste code via 1-tap Paste button and complete sign-in.
-    await restoredWrapper.get('[data-testid="agy-login-paste-acct-work1234"]').trigger("click");
-    await flushPromises();
+    // Enter code and complete sign-in via Connect row.
+    await codeInput.setValue("ok-code");
     await restoredWrapper.get('[data-testid="agy-login-complete-acct-work1234"]').trigger("click");
     await flushPromises();
     expect(api.post).toHaveBeenCalledWith(
@@ -548,7 +541,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     await restoredWrapper.get('[data-testid="agy-logout-acct-work1234"]').trigger("click");
     await flushPromises();
     expect(restoredWrapper.find('[data-testid="agy-account-actions-sheet"]').exists()).toBe(false);
-    expect(restoredWrapper.get('[data-testid="agy-account-row-acct-work1234"]').text()).toContain("Sign in required");
+    expect(restoredWrapper.get('[data-testid="agy-account-row-acct-work1234"]').text()).toContain("Signed out. Sign in again to use this account.");
     expect(restoredWrapper.find('[data-testid="agy-account-email-acct-work1234"]').exists()).toBe(false);
     expect(restoredWrapper.find('[data-testid="agy-account-tier-acct-work1234"]').exists()).toBe(false);
     // Unready OAuth account exposes 1-tap inline Sign in again.
@@ -570,7 +563,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     restoredWrapper.unmount();
   });
 
-  it("opens desktop sign-in via popup without double-opening, handles clipboard errors, cancels cleanly, and aggregates isolated ready agy runtime", async () => {
+  it("opens desktop sign-in via popup without double-opening, validates empty code, cancels cleanly, and aggregates isolated ready agy runtime", async () => {
     const snapshot: RuntimesSnapshot = {
       activeAgentId: "native",
       agents: [
@@ -653,14 +646,6 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       delete: vi.fn(async () => ({ success: true })),
     };
 
-    const clipboardRead = vi.fn<() => Promise<string>>()
-      .mockResolvedValueOnce("   ")
-      .mockRejectedValueOnce(new Error("denied"));
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { writeText: vi.fn(async () => {}), readText: clipboardRead },
-    });
-
     const replaceMock = vi.fn();
     const focusMock = vi.fn();
     const fakePopup: { opener: unknown; location: { replace: ReturnType<typeof vi.fn> }; focus: ReturnType<typeof vi.fn> } = {
@@ -726,13 +711,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     link.element.dispatchEvent(blockedClick);
     expect(blockedClick.defaultPrevented).toBe(false);
 
-    // Empty clipboard and denied clipboard errors surface clearly.
-    await wrapper.get('[data-testid="agy-login-paste-default"]').trigger("click");
+    // Empty code submission surfaces validation error clearly.
+    await wrapper.get('[data-testid="agy-login-complete-default"]').trigger("click");
     await flushPromises();
-    expect(wrapper.text()).toContain("Clipboard is empty.");
-    await wrapper.get('[data-testid="agy-login-paste-default"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.text()).toContain("Clipboard read permission was denied.");
+    expect(wrapper.text()).toContain("Paste the code from the Antigravity page first.");
 
     // Cancel clears pending login state in localStorage.
     await wrapper.get('[data-testid="agy-login-cancel-default"]').trigger("click");

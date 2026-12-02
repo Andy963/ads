@@ -26,6 +26,9 @@
         position: fixed;
         inset: 0;
       }
+      :root {
+        --app-safe-bottom: max(0px, calc(env(safe-area-inset-bottom, 0px) - var(--app-bottom, 0px)));
+      }
       #app {
         position: fixed;
         overflow: hidden;
@@ -33,7 +36,6 @@
         height: var(--ads-visual-viewport-height, 100dvh);
         left: 0;
         right: 0;
-        --app-safe-bottom: max(0px, calc(env(safe-area-inset-bottom, 0px) - var(--app-bottom, 0px)));
       }
     </style>
   </head>
