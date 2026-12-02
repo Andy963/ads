@@ -91,4 +91,5 @@
 - 0080 - [ADR 0080: Single-Lane Workspace with Inline Read-Only Reviewer Subagent and 2-Level Collapsible Cards](0080-single-lane-workspace-with-inline-reviewer-subagent.md)
 - 0081 - [ADR 0081: First-Class Clickable Subagent Child Threads](0081-first-class-clickable-subagent-child-threads.md)
 - 0082 - [ADR 0082: Full ACP Subagent Conversations and Asynchronous Transcript Synchronization](0082-full-acp-subagent-conversations-and-async-transcript-sync.md)
+- 0083 - [ADR 0083: Uniform Isolated Antigravity Accounts, Switchable Default Account, Host Credential Sync, and Per-Account Usage Quota](0083-uniform-isolated-antigravity-accounts-and-switchable-default.md)
 <!-- ADS:ADR_INDEX_END -->

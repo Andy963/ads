@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { nextTick } from "vue";
 import { config, flushPromises, mount } from "@vue/test-utils";
 import type { AgyAccountView, ModelConfig, RuntimesSnapshot } from "../api/types";
 import {
@@ -118,23 +119,25 @@ describe("MainChatModelSelectors runtime switcher", () => {
         provider: "antigravity",
         isEnabled: true,
         isDefault: true,
-        configJson: { allowedAgents: ["agy"], reasoningEfforts: ["medium", "high"] },
+        configJson: { allowedAgents: ["agy:host", "agy"], reasoningEfforts: ["medium", "high"] },
       },
     ];
     const agents = [
       { id: "native", name: "Native", ready: true },
       { id: "codex", name: "Codex", ready: false, error: "codex CLI not found" },
       {
-        id: "agy",
-        name: "Antigravity",
-        ready: true,
-        accountEmail: "alice@example.com",
-        tier: "Pro",
-      },
-      {
         id: "agy:api-key",
         name: "API Key Agy",
         ready: true,
+        isDefault: false,
+      },
+      {
+        id: "agy:host",
+        name: "alice@example.com",
+        ready: true,
+        isDefault: true,
+        accountEmail: "alice@example.com",
+        tier: "Pro",
       },
     ];
 
@@ -161,29 +164,35 @@ describe("MainChatModelSelectors runtime switcher", () => {
     expect(wrapper.get('[data-testid="agent-picker-runtime-agy"]').text()).toContain("2 of 2 accounts ready");
     expect(wrapper.get('[data-testid="agy-account-picker-section"]').exists()).toBe(true);
 
+    // Default Antigravity account is prioritized first even when passed later in `agents`.
+    const agyPickerButtons = wrapper.findAll('[data-testid="agy-account-picker-section"] button');
+    expect(agyPickerButtons.map((btn) => btn.attributes("data-testid"))).toEqual([
+      "agent-picker-item-agy:host",
+      "agent-picker-item-agy:api-key",
+    ]);
+
     const codexBtn = wrapper.get('[data-testid="agent-picker-item-codex"]');
     expect(codexBtn.attributes("disabled")).toBeDefined();
     expect(codexBtn.text()).toContain("codex CLI not found");
 
-    const agyBtn = wrapper.get('[data-testid="agent-picker-item-agy"]');
+    const agyBtn = wrapper.get('[data-testid="agent-picker-item-agy:host"]');
     expect(agyBtn.find(".settingsRowContent > .agyAccountRowTitle").exists()).toBe(true);
     expect(agyBtn.text()).toContain("alice@example.com");
     expect(agyBtn.text()).not.toContain("Host default");
-    const hostIcon = agyBtn.get('[data-testid="host-default-icon"]');
-    expect(hostIcon.attributes("aria-label")).toBe("Host default");
-    expect(hostIcon.attributes("title")).toBe("Host default");
-    expect(agyBtn.get('[data-testid="agent-picker-tier-agy"]').text()).toBe("Pro");
-    expect(agyBtn.find('[data-testid="agent-picker-detail-agy"]').exists()).toBe(false);
+    expect(agyBtn.get('[data-testid="agent-picker-default-agy:host"]').text()).toBe("Default");
+    expect(agyBtn.get('[data-testid="agent-picker-tier-agy:host"]').text()).toBe("Pro");
+    expect(agyBtn.find('[data-testid="agent-picker-detail-agy:host"]').exists()).toBe(false);
 
     const apiKeyBtn = wrapper.get('[data-testid="agent-picker-item-agy:api-key"]');
     expect(apiKeyBtn.text()).toContain("API Key Agy");
     expect(apiKeyBtn.text()).not.toContain("agy:api-key");
-    expect(apiKeyBtn.find('[data-testid="host-default-icon"]').exists()).toBe(false);
+    expect(apiKeyBtn.find('[data-testid="agent-picker-default-agy:api-key"]').exists()).toBe(false);
     expect(apiKeyBtn.find('[data-testid="agent-picker-tier-agy:api-key"]').exists()).toBe(false);
     expect(apiKeyBtn.find('[data-testid="agent-picker-detail-agy:api-key"]').exists()).toBe(false);
 
-    await agyBtn.trigger("click");
-    expect(wrapper.emitted("switchAgent")).toEqual([["agy"]]);
+    // Clicking the collapsed Antigravity runtime row selects the default ready account.
+    await wrapper.get('[data-testid="agent-picker-runtime-agy"]').trigger("click");
+    expect(wrapper.emitted("switchAgent")).toEqual([["agy:host"]]);
 
     await wrapper.setProps({ activeAgentId: "agy:api-key" });
     await flushPromises();
@@ -239,15 +248,15 @@ describe("MainChatModelSelectors runtime switcher", () => {
     wrapper.unmount();
   });
 
-  it("switches to a ready isolated Antigravity account when host default is unavailable", async () => {
+  it("switches to a ready isolated Antigravity account when the default account is unavailable", async () => {
     const wrapper = mount(MainChatModelSelectors, {
       props: {
         connected: true,
         busy: false,
         agents: [
           { id: "native", name: "Native", ready: true },
-          { id: "agy", name: "Antigravity", ready: false, error: "Sign in required" },
-          { id: "agy:api-key", name: "Gemini API Key", ready: true },
+          { id: "agy:host", name: "Google OAuth (Personal)", ready: false, isDefault: true, error: "Sign in required" },
+          { id: "agy:api-key", name: "Gemini API Key", ready: true, isDefault: false },
         ],
         activeAgentId: "native",
         models: [
@@ -272,11 +281,11 @@ describe("MainChatModelSelectors runtime switcher", () => {
     const agyRuntimeBtn = wrapper.get('[data-testid="agent-picker-runtime-agy"]');
     expect(agyRuntimeBtn.attributes("disabled")).toBeUndefined();
     expect(agyRuntimeBtn.text()).toContain("1 of 2 accounts ready");
-    const hostDefaultAccountBtn = wrapper.get('[data-testid="agy-account-picker-section"] [data-testid="agent-picker-item-agy"]');
-    expect(hostDefaultAccountBtn.text()).toContain("Antigravity");
-    expect(hostDefaultAccountBtn.text()).not.toContain("Host default");
-    expect(hostDefaultAccountBtn.text()).toContain("Sign in required");
-    expect(hostDefaultAccountBtn.get('[data-testid="host-default-icon"]').attributes("aria-label")).toBe("Host default");
+    const defaultAccountBtn = wrapper.get('[data-testid="agy-account-picker-section"] [data-testid="agent-picker-item-agy:host"]');
+    expect(defaultAccountBtn.text()).toContain("Google OAuth (Personal)");
+    expect(defaultAccountBtn.text()).not.toContain("Host default");
+    expect(defaultAccountBtn.text()).toContain("Sign in required");
+    expect(defaultAccountBtn.get('[data-testid="agent-picker-default-agy:host"]').text()).toBe("Default");
     await agyRuntimeBtn.trigger("click");
     expect(wrapper.emitted("switchAgent")).toEqual([["agy:api-key"]]);
 
@@ -499,10 +508,23 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     // Adding an account must NOT add a new row under Detected runtimes.
     expect(wrapper.find('[data-testid="runtime-row-agy:acct-work1234"]').exists()).toBe(false);
 
-    // Start OAuth flow and verify reopening ModelManager restores Runtimes + minimal login card.
+    // Start OAuth flow and verify Copy sign-in link works and reopening ModelManager restores Runtimes + login card.
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
     await wrapper.get('[data-testid="agy-login-start-acct-work1234"]').trigger("click");
     await flushPromises();
-    expect(wrapper.find('[data-testid="agy-login-copy-acct-work1234"]').exists()).toBe(false);
+    const copyBtn = wrapper.get('[data-testid="agy-login-copy-acct-work1234"]');
+    expect(copyBtn.text()).toContain("Copy sign-in link");
+    await copyBtn.trigger("click");
+    await flushPromises();
+    expect(writeTextMock).toHaveBeenCalledWith(
+      "https://accounts.google.com/o/oauth2/auth?response_type=code&state=s1",
+    );
+    expect(copyBtn.text()).toContain("Copied");
+    expect(wrapper.get('[role="status"]').text()).toContain("Sign-in link copied");
     expect(wrapper.find('[data-testid="agy-login-share-acct-work1234"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="agy-login-paste-acct-work1234"]').exists()).toBe(false);
 
@@ -668,17 +690,17 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(agyRuntimeRow.find('[data-testid="runtime-tier-agy"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="runtime-row-agy:acct-iso"]').exists()).toBe(false);
 
-    // Start login on default account via inline 1-tap Sign in; HostDefaultIcon stays on the title row.
+    // Start login on default account via inline 1-tap Sign in; Default badge stays on the title row.
     const unreadyDefaultCard = wrapper.get('[data-testid="agy-account-row-default"]');
     expect(
       unreadyDefaultCard.get(".agyAccountTopRow .agyAccountIdentity .agyAccountTitle .agyAccountName").text(),
-    ).toBe("Google OAuth (Personal)");
+    ).toBe("Antigravity");
     expect(unreadyDefaultCard.text()).not.toContain("Host default");
     expect(
       unreadyDefaultCard
-        .get('.agyAccountTopRow .agyAccountIdentity .agyAccountInlineBadges [data-testid="host-default-icon"]')
-        .attributes("aria-label"),
-    ).toBe("Host default");
+        .get('.agyAccountTopRow .agyAccountIdentity .agyAccountInlineBadges [data-testid="agy-account-default-default"]')
+        .text(),
+    ).toBe("Default");
     expect(unreadyDefaultCard.get(".agyAccountMetaRow .agyAccountStatus").text()).toBe("Sign in required");
     expect(unreadyDefaultCard.find('[data-testid="agy-account-error-default"]').exists()).toBe(false);
     await wrapper.get('[data-testid="agy-login-start-default"]').trigger("click");
@@ -733,25 +755,34 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
 
   it("renders compact two-row account cards with inline host/active badges and routes actions through the overflow sheet", async () => {
     const snapshot: RuntimesSnapshot = {
-      activeAgentId: "agy",
+      activeAgentId: "agy:host",
       agents: [
         { id: "native", name: "Native", kind: "native", ready: true },
         {
-          id: "agy",
-          name: "Antigravity",
+          id: "agy:host",
+          name: "host@example.com",
           kind: "agy",
           ready: true,
+          isDefault: true,
           version: "1.5.18",
           accountEmail: "host@example.com",
           tier: "Plus",
+        },
+        {
+          id: "agy:gcp-acct",
+          name: "my-gcp-project",
+          kind: "agy",
+          ready: true,
+          isDefault: false,
+          version: "1.5.18",
         },
       ],
     };
     const accounts: AgyAccountView[] = [
       {
-        id: "default",
-        agentId: "agy",
-        label: "Antigravity",
+        id: "host",
+        agentId: "agy:host",
+        label: "",
         isDefault: true,
         authMethod: "oauth-personal",
         hasApiKey: false,
@@ -764,6 +795,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
         modelCount: 5,
         loginPending: false,
         authorizationUrl: null,
+        usageQuotaSupported: true,
       },
       {
         id: "gcp-acct",
@@ -782,6 +814,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
         modelCount: 2,
         loginPending: false,
         authorizationUrl: null,
+        usageQuotaSupported: true,
       },
       {
         id: "api-key-acct",
@@ -799,6 +832,9 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
         modelCount: 1,
         loginPending: false,
         authorizationUrl: null,
+        usageQuotaSupported: false,
+        usageQuotaUnsupportedReason:
+          "API-key Antigravity accounts do not have 5-hour or weekly quota limits.",
       },
     ];
 
@@ -809,42 +845,56 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
         return [];
       }),
       post: vi.fn(async (url: string) => {
-        if (url === "/api/runtimes/agy/accounts/default/login/start") {
+        if (url === "/api/runtimes/agy/accounts/host/login/start") {
           return {
-            accountId: "default",
-            agentId: "agy",
+            accountId: "host",
+            agentId: "agy:host",
             flowId: "flow-reauth",
             authorizationUrl: "https://accounts.google.com/o/oauth2/auth?response_type=code&state=reauth",
             redirectUri: "https://antigravity.google/oauth-callback",
             state: "reauth",
           };
         }
+        if (url === "/api/runtimes/agy/accounts/gcp-acct/default") {
+          for (const acc of accounts) {
+            acc.isDefault = acc.id === "gcp-acct";
+          }
+          accounts.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+          return structuredClone(accounts[0]);
+        }
         return {};
       }),
       patch: vi.fn(async () => ({})),
       put: vi.fn(async () => ({})),
-      delete: vi.fn(async () => ({})),
+      delete: vi.fn(async (url: string) => {
+        if (url === "/api/runtimes/agy/accounts/gcp-acct") {
+          const idx = accounts.findIndex((a) => a.id === "gcp-acct");
+          if (idx >= 0) accounts.splice(idx, 1);
+          if (accounts.length > 0) accounts[0].isDefault = true;
+        }
+        return { success: true };
+      }),
     };
 
-    const wrapper = mount(ModelManager, { props: { api: api as any, agent: "agy" } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, agent: "agy:host" } });
     await flushPromises();
     await wrapper.get('[data-testid="runtime-settings-tab"]').trigger("click");
     await flushPromises();
 
-    // Row 1 keeps email, HostDefaultIcon, and Active badge inline together alongside the overflow trigger.
-    const defaultCard = wrapper.get('[data-testid="agy-account-row-default"]');
+    // Row 1 keeps email, Default badge, and Active badge inline together alongside the overflow trigger.
+    const defaultCard = wrapper.get('[data-testid="agy-account-row-host"]');
     const defaultIdentity = defaultCard.get(".agyAccountTopRow .agyAccountIdentity");
     expect(defaultIdentity.get(".agyAccountTitle .agyAccountEmail").text()).toBe("host@example.com");
     expect(defaultIdentity.get(".agyAccountTitle").attributes("title")).toBe("host@example.com");
     expect(defaultCard.text()).not.toContain("Host default");
-    const defaultHostIcon = defaultIdentity.get('.agyAccountInlineBadges [data-testid="host-default-icon"]');
-    expect(defaultHostIcon.attributes("aria-label")).toBe("Host default");
-    expect(defaultHostIcon.attributes("title")).toBe("Host default");
-    expect(defaultIdentity.get('.agyAccountInlineBadges [data-testid="agy-account-active-default"]').text()).toBe("Active");
+    expect(
+      defaultIdentity.get('.agyAccountInlineBadges [data-testid="agy-account-default-host"]').text(),
+    ).toBe("Default");
+    expect(defaultIdentity.get('.agyAccountInlineBadges [data-testid="agy-account-active-host"]').text()).toBe("Active");
     expect(defaultCard.get(".agyAccountMetaRow .tierBadge").text()).toBe("Plus");
     expect(defaultCard.get(".agyAccountMetaRow .agyAccountStatus").text()).toBe("Ready · 5 models");
     expect(defaultCard.findAll(".agyActionBtn")).toHaveLength(0);
-    expect(defaultCard.find('[data-testid="agy-account-actions-default"]').exists()).toBe(true);
+    expect(defaultCard.find('[data-testid="agy-account-actions-host"]').exists()).toBe(true);
 
     const gcpCard = wrapper.get('[data-testid="agy-account-row-gcp-acct"]');
     expect(gcpCard.get(".agyAccountTopRow .agyAccountTitle .agyAccountName").text()).toBe("my-gcp-project");
@@ -862,38 +912,54 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(apiKeyCard.text()).not.toContain("agy:api-key-acct");
     expect(apiKeyCard.get(".agyAccountMetaRow .agyAccountStatus").text()).toBe("Ready · 1 model");
 
-    // Consolidated section note explains Host-default /usage limitation once instead of per card.
-    expect(wrapper.get('[data-testid="agy-accounts-note"]').text()).toContain("Host-default");
+    expect(wrapper.get('[data-testid="agy-accounts-note"]').text()).toContain("default account");
 
-    // Opening the overflow sheet surfaces account metadata and per-account actions.
-    await wrapper.get('[data-testid="agy-account-actions-default"]').trigger("click");
+    // Default account sheet omits Set as default, but allows Sign out and Delete uniformly.
+    await wrapper.get('[data-testid="agy-account-actions-host"]').trigger("click");
     await flushPromises();
     expect(wrapper.get('[data-testid="agy-account-actions-meta"]').text()).toBe(
-      "Google OAuth (Personal) · Host default · Active",
+      "Google OAuth (Personal) · Default · Active",
     );
-    expect(wrapper.find('[data-testid="agy-logout-default"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="agy-delete-default"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="agy-set-default-host"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="agy-logout-host"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="agy-delete-host"]').exists()).toBe(true);
     // Triggering Re-authenticate from the sheet closes it and opens the inline login flow.
-    await wrapper.get('[data-testid="agy-login-start-default"]').trigger("click");
+    await wrapper.get('[data-testid="agy-login-start-host"]').trigger("click");
     await flushPromises();
     expect(wrapper.find('[data-testid="agy-account-actions-sheet"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="agy-login-flow-default"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="agy-login-cancel-default"]').trigger("click");
+    expect(wrapper.get('[data-testid="agy-login-flow-host"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="agy-login-cancel-host"]').trigger("click");
     await flushPromises();
-    expect(wrapper.find('[data-testid="agy-login-flow-default"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="agy-login-flow-host"]').exists()).toBe(false);
 
+    // Non-default account exposes Set as default and promotes it cleanly.
     await wrapper.get('[data-testid="agy-account-actions-gcp-acct"]').trigger("click");
     await flushPromises();
     expect(wrapper.get('[data-testid="agy-account-actions-meta"]').text()).toBe("Gemini Enterprise (GCP)");
-    await wrapper.get('[data-testid="agy-refresh-gcp-acct"]').trigger("click");
+    await wrapper.get('[data-testid="agy-set-default-gcp-acct"]').trigger("click");
     await flushPromises();
-    expect(wrapper.find('[data-testid="agy-account-actions-sheet"]').exists()).toBe(false);
-    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/gcp-acct/refresh", {});
+    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/gcp-acct/default", {});
+    expect(wrapper.find('[data-testid="agy-account-default-gcp-acct"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="agy-account-default-host"]').exists()).toBe(false);
+
+    // Deleting the newly promoted default account shows clear promotion confirmation copy and succeeds.
+    await wrapper.get('[data-testid="agy-account-actions-gcp-acct"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="agy-delete-gcp-acct"]').trigger("click");
+    await flushPromises();
+    const deleteConfirm = wrapper.get('[data-testid="agy-account-delete-confirm"]');
+    expect(deleteConfirm.text()).toContain("promoted to default automatically");
+    await deleteConfirm.get('[data-testid="sheet-done"]').trigger("click");
+    await flushPromises();
+    expect(api.delete).toHaveBeenCalledWith("/api/runtimes/agy/accounts/gcp-acct");
+    expect(wrapper.find('[data-testid="agy-account-row-gcp-acct"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="agy-account-default-host"]').exists()).toBe(true);
 
     // API-key account sheet omits OAuth actions and shows API-key quota limitation note.
     await wrapper.get('[data-testid="agy-account-actions-api-key-acct"]').trigger("click");
     await flushPromises();
     expect(wrapper.get('[data-testid="agy-account-actions-meta"]').text()).toBe("Gemini API Key");
+    expect(wrapper.find('[data-testid="agy-set-default-api-key-acct"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="agy-login-start-api-key-acct"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="agy-sheet-login-start-api-key-acct"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="agy-logout-api-key-acct"]').exists()).toBe(false);
@@ -913,20 +979,20 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     wrapper.unmount();
   });
 
-  it("renders cached 5h and weekly quota immediately, queries active and per-account usage on-demand, and surfaces isolated-account limitations", async () => {
+  it("renders cached 5h and weekly quota immediately and queries active and per-account usage on both default and isolated OAuth accounts", async () => {
     const snapshot: RuntimesSnapshot = {
       activeAgentId: "native",
       agents: [
         { id: "native", name: "Native", kind: "native", ready: true },
-        { id: "agy", name: "Antigravity", kind: "agy", ready: true, version: "1.5.18" },
-        { id: "agy:work", name: "work@example.com", kind: "agy", ready: true, version: "1.5.18" },
+        { id: "agy:host", name: "host@example.com", kind: "agy", ready: true, isDefault: true, version: "1.5.18" },
+        { id: "agy:work", name: "work@example.com", kind: "agy", ready: true, isDefault: false, version: "1.5.18" },
       ],
     };
     const accounts: AgyAccountView[] = [
       {
-        id: "default",
-        agentId: "agy",
-        label: "Antigravity",
+        id: "host",
+        agentId: "agy:host",
+        label: "",
         isDefault: true,
         authMethod: "oauth-personal",
         hasApiKey: false,
@@ -984,9 +1050,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
         modelCount: 2,
         loginPending: false,
         authorizationUrl: null,
-        usageQuotaSupported: false,
-        usageQuotaUnsupportedReason:
-          "Official `agy /usage` only supports the Host-default Antigravity account.",
+        usageQuotaSupported: true,
         usageQuota: null,
       },
     ];
@@ -1000,9 +1064,35 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       post: vi.fn(async (url: string, body?: Record<string, unknown>) => {
         if (url === "/api/runtimes/agy/usage") {
           if (body?.activeAgentId === "agy:work") {
-            throw new Error(
-              "Official `agy /usage` only supports the Host-default Antigravity account.",
-            );
+            const updatedWork = structuredClone(accounts[1]);
+            updatedWork.usageQuota = {
+              queriedAt: 1_795_903_000_000,
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    {
+                      id: "gemini-5h",
+                      name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remainingFraction: 0.77,
+                      remainingPercent: 77,
+                      resetTime: "2026-11-30T05:00:00Z",
+                    },
+                    {
+                      id: "gemini-weekly",
+                      name: "Weekly Limit Remaining",
+                      window: "weekly",
+                      remainingFraction: 0.91,
+                      remainingPercent: 91,
+                      resetTime: "2026-12-06T11:09:12Z",
+                    },
+                  ],
+                },
+              ],
+            };
+            accounts[1] = structuredClone(updatedWork);
+            return updatedWork;
           }
           const updated = structuredClone(accounts[0]);
           updated.usageQuota = {
@@ -1034,7 +1124,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
           accounts[0] = structuredClone(updated);
           return updated;
         }
-        if (url === "/api/runtimes/agy/accounts/default/usage") {
+        if (url === "/api/runtimes/agy/accounts/host/usage") {
           const updated = structuredClone(accounts[0]);
           updated.usageQuota = {
             queriedAt: 1_795_902_000_000,
@@ -1079,7 +1169,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
 
     // Cached 5h and weekly quota render immediately on mount without invoking POST /usage.
     expect(api.post).not.toHaveBeenCalled();
-    const quotaBox = wrapper.get('[data-testid="agy-usage-quota-default"]');
+    const quotaBox = wrapper.get('[data-testid="agy-usage-quota-host"]');
     expect(quotaBox.text()).toContain("Gemini Models");
     expect(quotaBox.text()).toContain("5h remaining");
     expect(quotaBox.text()).toContain("63%");
@@ -1088,19 +1178,17 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(quotaBox.text()).toContain("Last checked");
     expect(quotaBox.text().toLowerCase()).not.toContain("token");
     expect(quotaBox.text()).not.toContain("$");
-    expect(wrapper.get('[data-testid="agy-account-active-default"]').text()).toBe("Active");
+    // Legacy `agent="agy"` matches the current default account cleanly.
+    expect(wrapper.get('[data-testid="agy-account-active-host"]').text()).toBe("Active");
 
-    // Isolated account omits inline unsupported note/buttons on the card face and explains the limitation in its action sheet.
+    // Non-default OAuth account also supports per-account Query usage in its action sheet.
     const isolatedCard = wrapper.get('[data-testid="agy-account-row-work"]');
     expect(isolatedCard.find('[data-testid="agy-usage-query-work"]').exists()).toBe(false);
-    expect(isolatedCard.find('[data-testid="agy-usage-unsupported-work"]').exists()).toBe(false);
     await wrapper.get('[data-testid="agy-account-actions-work"]').trigger("click");
     await flushPromises();
     const isolatedBtn = wrapper.get('[data-testid="agy-usage-query-work"]');
-    expect((isolatedBtn.element as HTMLButtonElement).disabled).toBe(true);
-    expect(wrapper.get('[data-testid="agy-usage-unsupported-work"]').text()).toContain(
-      "Host-default",
-    );
+    expect((isolatedBtn.element as HTMLButtonElement).disabled).toBe(false);
+    expect(wrapper.find('[data-testid="agy-usage-unsupported-work"]').exists()).toBe(false);
     await wrapper.get('[data-testid="agy-account-actions-sheet"] [data-testid="sheet-cancel"]').trigger("click");
     await flushPromises();
 
@@ -1108,21 +1196,21 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     await wrapper.get('[data-testid="agy-usage-query-active"]').trigger("click");
     await flushPromises();
     expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/usage", { activeAgentId: "agy" });
-    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("52%");
-    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("81%");
+    expect(wrapper.get('[data-testid="agy-usage-quota-host"]').text()).toContain("52%");
+    expect(wrapper.get('[data-testid="agy-usage-quota-host"]').text()).toContain("81%");
 
-    // Clicking per-account Query usage inside the Host-default overflow sheet queries POST /api/runtimes/agy/accounts/default/usage.
-    await wrapper.get('[data-testid="agy-account-actions-default"]').trigger("click");
+    // Clicking per-account Query usage inside the default overflow sheet queries POST /api/runtimes/agy/accounts/host/usage.
+    await wrapper.get('[data-testid="agy-account-actions-host"]').trigger("click");
     await flushPromises();
-    await wrapper.get('[data-testid="agy-usage-query-default"]').trigger("click");
+    await wrapper.get('[data-testid="agy-usage-query-host"]').trigger("click");
     await flushPromises();
     expect(wrapper.find('[data-testid="agy-account-actions-sheet"]').exists()).toBe(false);
-    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/default/usage", {});
-    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("41%");
-    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("79%");
+    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/host/usage", {});
+    expect(wrapper.get('[data-testid="agy-usage-quota-host"]').text()).toContain("41%");
+    expect(wrapper.get('[data-testid="agy-usage-quota-host"]').text()).toContain("79%");
     wrapper.unmount();
 
-    // When an isolated account is active, clicking section Query usage sends agy:work and surfaces explicit error.
+    // When a non-default OAuth account is active, clicking section Query usage updates that account's quota cleanly.
     const isoWrapper = mount(ModelManager, {
       props: { api: api as any, agent: "agy:work", initialSection: "runtimes" },
     });
@@ -1133,9 +1221,119 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/usage", {
       activeAgentId: "agy:work",
     });
-    expect(isoWrapper.get('[role="alert"]').text()).toContain(
-      "only supports the Host-default Antigravity account",
-    );
+    expect(isoWrapper.get('[data-testid="agy-usage-quota-work"]').text()).toContain("77%");
+    expect(isoWrapper.get('[data-testid="agy-usage-quota-work"]').text()).toContain("91%");
     isoWrapper.unmount();
+  });
+
+  it("resets Copy sign-in link feedback after 2s and surfaces clipboard errors cleanly", async () => {
+    const authUrl = "https://accounts.google.com/o/oauth2/auth?response_type=code&state=copy-err";
+    const api = {
+      get: vi.fn(async (path: string) => {
+        if (path === "/api/runtimes") {
+          return {
+            activeAgentId: "agy:acct-1",
+            agents: [
+              {
+                id: "agy:acct-1",
+                name: "Antigravity",
+                kind: "agy",
+                ready: false,
+                isDefault: true,
+                accountId: "acct-1",
+                authMethod: "oauth-personal",
+              },
+            ],
+          };
+        }
+        if (path === "/api/runtimes/agy/accounts") {
+          return [
+            {
+              id: "acct-1",
+              agentId: "agy:acct-1",
+              label: "",
+              isDefault: true,
+              authMethod: "oauth-personal",
+              hasApiKey: false,
+              ready: false,
+              status: "authentication_required",
+              modelCount: 0,
+              loginPending: true,
+              authorizationUrl: authUrl,
+              usageQuotaSupported: true,
+            },
+          ];
+        }
+        return [];
+      }),
+      post: vi.fn(async () => ({})),
+      patch: vi.fn(async () => ({})),
+      put: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({})),
+    };
+
+    const writeTextMock = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("clipboard blocked"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+    const originalExecCommand = (document as Document & { execCommand?: unknown }).execCommand;
+    Object.defineProperty(document, "execCommand", {
+      value: vi.fn(() => false),
+      configurable: true,
+      writable: true,
+    });
+
+    const wrapper = mount(ModelManager, {
+      props: { api: api as any, initialSection: "runtimes" },
+    });
+    await flushPromises();
+
+    vi.useFakeTimers();
+    try {
+      const copyBtn = wrapper.get('[data-testid="agy-login-copy-acct-1"]');
+      expect(copyBtn.text()).toContain("Copy sign-in link");
+
+      // 1. Successful copy flips button to "Copied" and reverts after 2000ms.
+      await copyBtn.trigger("click");
+      await Promise.resolve();
+      await nextTick();
+      expect(copyBtn.text()).toContain("Copied");
+      expect(wrapper.get('[role="status"]').text()).toContain("Sign-in link copied");
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await nextTick();
+      expect(copyBtn.text()).toContain("Copy sign-in link");
+      expect(copyBtn.text()).not.toContain("Copied");
+
+      // 2. Copy succeeds (entering "Copied"), then an immediate failed copy clears "Copied" and shows error.
+      await copyBtn.trigger("click");
+      await Promise.resolve();
+      await nextTick();
+      expect(copyBtn.text()).toContain("Copied");
+
+      await copyBtn.trigger("click");
+      await Promise.resolve();
+      await nextTick();
+      expect(copyBtn.text()).toContain("Copy sign-in link");
+      expect(copyBtn.text()).not.toContain("Copied");
+      expect(wrapper.get('[role="alert"]').text()).toContain("Unable to copy sign-in link.");
+    } finally {
+      vi.useRealTimers();
+      if (originalExecCommand === undefined) {
+        delete (document as Document & { execCommand?: unknown }).execCommand;
+      } else {
+        Object.defineProperty(document, "execCommand", {
+          value: originalExecCommand,
+          configurable: true,
+          writable: true,
+        });
+      }
+      wrapper.unmount();
+    }
   });
 });

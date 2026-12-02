@@ -54,6 +54,7 @@ export interface RuntimeAgentDescriptor {
   name: string;
   kind: string;
   ready: boolean;
+  isDefault?: boolean;
   error?: string | null;
   accountId?: string | null;
   authMethod?: string | null;

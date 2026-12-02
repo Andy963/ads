@@ -11,7 +11,7 @@ import type {
   RuntimesSnapshot,
 } from "../api/types";
 import { clearPendingAgyLoginView, markPendingAgyLoginView } from "../lib/agyPendingLogin";
-import HostDefaultIcon from "./HostDefaultIcon.vue";
+import { copyTextToClipboard } from "../lib/clipboard";
 import SettingsSheet from "./SettingsSheet.vue";
 
 const props = defineProps<{ api: ApiClient; activeAgentId?: string | null }>();
@@ -30,18 +30,22 @@ const busy = ref(false);
 const usageQueryingTarget = ref<string | null>(null);
 const error = ref("");
 const notice = ref("");
+const copiedAccountId = ref<string | null>(null);
+let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
 const normalizedActiveAgentId = computed(() => props.activeAgentId?.trim() || "");
 
 function isActiveAgyAccount(account: AgyAccountView): boolean {
-  return normalizedActiveAgentId.value !== "" && account.agentId === normalizedActiveAgentId.value;
+  const active = normalizedActiveAgentId.value;
+  if (!active) return false;
+  return account.agentId === active || (active === "agy" && account.isDefault);
 }
 
 function isUsageQuotaSupported(account: AgyAccountView): boolean {
   if (typeof account.usageQuotaSupported === "boolean") {
     return account.usageQuotaSupported;
   }
-  return account.isDefault;
+  return isOAuthAccount(account);
 }
 
 function usageQuotaUnsupportedReason(account: AgyAccountView): string {
@@ -50,14 +54,14 @@ function usageQuotaUnsupportedReason(account: AgyAccountView): string {
   if (account.authMethod === "gemini-api-key" || account.authMethod === "agent-platform") {
     return "API-key Antigravity accounts do not have 5-hour or weekly quota limits.";
   }
-  return "Official `agy /usage` only supports the Host-default Antigravity account; isolated ACP profiles store credentials under `antigravity-acp`, which the root `agy` CLI cannot target.";
+  return "5-hour and weekly quota is only available for OAuth Antigravity accounts.";
 }
 
 function usageQuotaUnsupportedShortNote(account: AgyAccountView): string {
   if (account.authMethod === "gemini-api-key" || account.authMethod === "agent-platform") {
     return "5h & weekly quota is not available for API-key accounts.";
   }
-  return "Official agy /usage only supports the Host-default account.";
+  return "5h & weekly quota is only available for OAuth accounts.";
 }
 
 function usageBucketsForGroup(group: AgyUsageQuotaGroup): AgyUsageQuotaBucket[] {
@@ -174,7 +178,10 @@ const detectedRuntimes = computed<RuntimeAgentDescriptor[]>(() => {
   if (agyEntries.length === 0) {
     return nonAgy;
   }
-  const defaultEntry = agyEntries.find((entry) => entry.id === "agy") ?? agyEntries[0];
+  const defaultEntry =
+    agyEntries.find((entry) => entry.isDefault) ??
+    agyEntries.find((entry) => entry.id === "agy") ??
+    agyEntries[0];
   const readyEntries = agyEntries.filter((entry) => entry.ready);
   if (readyEntries.length === 0) {
     return [
@@ -210,7 +217,7 @@ function accountDisplayName(account: AgyAccountView): string {
   const project = account.gcpProject?.trim();
   if (project) return project;
   const explicit = account.label?.trim();
-  if (explicit && !account.isDefault) return explicit;
+  if (explicit) return explicit;
   return AUTH_METHOD_LABELS[account.authMethod] || "Antigravity account";
 }
 
@@ -239,7 +246,7 @@ function accountSheetMeta(account: AgyAccountView): string {
   const parts: string[] = [];
   const methodLabel = AUTH_METHOD_LABELS[account.authMethod] || account.authMethod;
   if (methodLabel) parts.push(methodLabel);
-  if (account.isDefault) parts.push("Host default");
+  if (account.isDefault) parts.push("Default");
   if (isActiveAgyAccount(account)) parts.push("Active");
   return parts.join(" · ");
 }
@@ -487,6 +494,35 @@ function openSignInLink(event: MouseEvent, url: string): void {
   }
 }
 
+async function copySignInLink(accountId: string): Promise<void> {
+  const url = activeLogins.value[accountId]?.authorizationUrl?.trim();
+  if (!url) return;
+  error.value = "";
+  const ok = await copyTextToClipboard(url);
+  if (!ok) {
+    clearCopiedState(accountId);
+    notice.value = "";
+    error.value = "Unable to copy sign-in link.";
+    return;
+  }
+  copiedAccountId.value = accountId;
+  if (copiedTimer !== null) clearTimeout(copiedTimer);
+  copiedTimer = setTimeout(() => {
+    copiedAccountId.value = null;
+    copiedTimer = null;
+  }, 2000);
+  notice.value = "Sign-in link copied. Open it in your browser, then paste the code below.";
+}
+
+function clearCopiedState(accountId?: string): void {
+  if (accountId && copiedAccountId.value !== accountId) return;
+  copiedAccountId.value = null;
+  if (copiedTimer !== null) {
+    clearTimeout(copiedTimer);
+    copiedTimer = null;
+  }
+}
+
 async function completeLogin(account: AgyAccountView): Promise<void> {
   const pending = activeLogins.value[account.id];
   const code = pending?.code.trim() ?? "";
@@ -507,6 +543,7 @@ async function completeLogin(account: AgyAccountView): Promise<void> {
     const next = { ...activeLogins.value };
     delete next[account.id];
     activeLogins.value = next;
+    clearCopiedState(account.id);
     if (Object.keys(next).length === 0) {
       clearPendingAgyLoginView();
     }
@@ -526,9 +563,23 @@ async function cancelLogin(account: AgyAccountView): Promise<void> {
     const next = { ...activeLogins.value };
     delete next[account.id];
     activeLogins.value = next;
+    clearCopiedState(account.id);
     if (Object.keys(next).length === 0) {
       clearPendingAgyLoginView();
     }
+  });
+}
+
+async function setDefaultAccount(account: AgyAccountView): Promise<void> {
+  await perform(async () => {
+    await props.api.post<AgyAccountView>(
+      `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/default`,
+      {},
+    );
+    await load();
+    emit("changed");
+    const updated = accounts.value.find((item) => item.id === account.id) ?? account;
+    notice.value = `"${accountDisplayName(updated)}" is now the default Antigravity account.`;
   });
 }
 
@@ -550,6 +601,7 @@ async function confirmDeleteAccount(): Promise<void> {
   await perform(async () => {
     await props.api.delete(`/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}`);
     deleteTarget.value = null;
+    clearCopiedState(target.id);
     await load();
     emit("changed");
     notice.value = `Deleted "${accountDisplayName(target)}".`;
@@ -558,6 +610,7 @@ async function confirmDeleteAccount(): Promise<void> {
 
 onMounted(() => perform(load));
 onBeforeUnmount(() => {
+  clearCopiedState();
   accountForm.apiKey = "";
 });
 </script>
@@ -641,7 +694,11 @@ onBeforeUnmount(() => {
                     v-if="account.isDefault || isActiveAgyAccount(account)"
                     class="agyAccountInlineBadges"
                   >
-                    <HostDefaultIcon v-if="account.isDefault" />
+                    <small
+                      v-if="account.isDefault"
+                      class="defaultBadge"
+                      :data-testid="`agy-account-default-${account.id}`"
+                    >Default</small>
                     <small
                       v-if="isActiveAgyAccount(account)"
                       class="activeBadge"
@@ -704,6 +761,19 @@ onBeforeUnmount(() => {
                 </svg>
                 <span>Open sign-in page</span>
               </a>
+              <button
+                type="button"
+                class="agyLoginActionRow"
+                :data-testid="`agy-login-copy-${account.id}`"
+                :disabled="busy"
+                @click="copySignInLink(account.id)"
+              >
+                <svg class="agyLoginRowIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="11" height="11" rx="2" />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+                <span>{{ copiedAccountId === account.id ? "Copied" : "Copy sign-in link" }}</span>
+              </button>
             </div>
           </div>
 
@@ -723,7 +793,11 @@ onBeforeUnmount(() => {
                     v-if="account.isDefault || isActiveAgyAccount(account)"
                     class="agyAccountInlineBadges"
                   >
-                    <HostDefaultIcon v-if="account.isDefault" />
+                    <small
+                      v-if="account.isDefault"
+                      class="defaultBadge"
+                      :data-testid="`agy-account-default-${account.id}`"
+                    >Default</small>
                     <small
                       v-if="isActiveAgyAccount(account)"
                       class="activeBadge"
@@ -836,7 +910,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="settingsNote" data-testid="agy-accounts-note">
-        Usage quota is only supported for the Host-default account.
+        The default account syncs OAuth credentials with the host CLI and handles legacy Antigravity routing. 5h and weekly quota is supported for OAuth accounts.
       </p>
     </article>
 
@@ -850,6 +924,16 @@ onBeforeUnmount(() => {
         {{ accountSheetMeta(accountActionsTarget) }}
       </p>
       <div class="settingsBlock settingsList">
+        <button
+          v-if="!accountActionsTarget.isDefault"
+          type="button"
+          class="settingsRow tinted"
+          :data-testid="`agy-set-default-${accountActionsTarget.id}`"
+          :disabled="busy"
+          @click="runAccountAction(accountActionsTarget, setDefaultAccount)"
+        >
+          Set as default
+        </button>
         <button
           type="button"
           class="settingsRow tinted"
@@ -880,7 +964,7 @@ onBeforeUnmount(() => {
           {{ accountActionsTarget.ready ? "Re-authenticate" : "Sign in" }}
         </button>
         <button
-          v-if="!accountActionsTarget.isDefault && accountActionsTarget.ready && isOAuthAccount(accountActionsTarget)"
+          v-if="accountActionsTarget.ready && isOAuthAccount(accountActionsTarget)"
           type="button"
           class="settingsRow"
           :data-testid="`agy-logout-${accountActionsTarget.id}`"
@@ -898,7 +982,7 @@ onBeforeUnmount(() => {
       >
         {{ usageQuotaUnsupportedShortNote(accountActionsTarget) }}
       </p>
-      <div v-if="!accountActionsTarget.isDefault" class="settingsBlock settingsList">
+      <div class="settingsBlock settingsList">
         <button
           type="button"
           class="settingsRow destructive"
@@ -997,7 +1081,12 @@ onBeforeUnmount(() => {
       <div class="settingsBlock">
         <p>Delete {{ accountDisplayName(deleteTarget) }}?</p>
         <p class="settingsNote">
-          This removes the isolated Antigravity profile directory and stored credentials on the server.
+          <template v-if="deleteTarget.isDefault">
+            This removes the isolated Antigravity profile directory and stored credentials on the server. Because this is the current default account, another saved account will be promoted to default automatically if one exists.
+          </template>
+          <template v-else>
+            This removes the isolated Antigravity profile directory and stored credentials on the server.
+          </template>
         </p>
         <p v-if="error" class="settingsFeedback" role="alert">{{ error }}</p>
       </div>
@@ -1033,6 +1122,18 @@ onBeforeUnmount(() => {
   font-weight: 600;
   background: rgba(0, 122, 255, 0.12);
   color: var(--settings-tint);
+}
+.defaultBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--settings-secondary);
 }
 .activeBadge {
   display: inline-flex;

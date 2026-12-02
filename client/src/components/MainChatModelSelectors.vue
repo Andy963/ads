@@ -4,7 +4,6 @@ import { computed, ref, watch } from "vue";
 import type { ModelConfig } from "../api/types";
 import { normalizeReasoningEffort } from "../lib/chatPreferences";
 import { supportsAgentModel } from "../lib/model_agent";
-import HostDefaultIcon from "./HostDefaultIcon.vue";
 import SettingsSheet from "./SettingsSheet.vue";
 import ReasoningEffortSlider from "./ReasoningEffortSlider.vue";
 
@@ -12,6 +11,7 @@ type AgentOption = {
   id: string;
   name: string;
   ready: boolean;
+  isDefault?: boolean;
   error?: string;
   accountEmail?: string | null;
   tier?: string | null;
@@ -132,6 +132,11 @@ function isAgyAgentId(agentId: string): boolean {
   return agentId === "agy" || agentId.startsWith("agy:");
 }
 
+function isDefaultAgyAgent(agent: AgentOption): boolean {
+  if (typeof agent.isDefault === "boolean") return agent.isDefault;
+  return agent.id === "agy";
+}
+
 function runtimeBadgeLabel(agent: AgentOption | null): string {
   if (!agent) return "";
   return isAgyAgentId(agent.id) ? "Antigravity" : agent.name;
@@ -156,14 +161,22 @@ function formatReadyAgentDetail(agent: AgentOption): string {
   return email ? `${email} · ${agent.id}` : agent.id;
 }
 
-const agyAgents = computed(() => agentOptions.value.filter((agent) => isAgyAgentId(agent.id)));
+const agyAgents = computed(() => {
+  const items = agentOptions.value.filter((agent) => isAgyAgentId(agent.id));
+  return [...items].sort((a, b) => Number(isDefaultAgyAgent(b)) - Number(isDefaultAgyAgent(a)));
+});
 const nonAgyAgents = computed(() => agentOptions.value.filter((agent) => !isAgyAgentId(agent.id)));
 const hasMultipleAgyAccounts = computed(() => agyAgents.value.length > 1);
 const readyAgyAgents = computed(() => agyAgents.value.filter((agent) => Boolean(agent.ready)));
 const isAgySelected = computed(() => isAgyAgentId(selectedAgentId.value));
 const preferredReadyAgy = computed(() => {
   const active = agyAgents.value.find((agent) => agent.id === selectedAgentId.value && agent.ready);
-  return active ?? readyAgyAgents.value[0] ?? null;
+  if (active) return active;
+  return (
+    readyAgyAgents.value.find((agent) => isDefaultAgyAgent(agent)) ??
+    readyAgyAgents.value[0] ??
+    null
+  );
 });
 const agyRuntimeDetail = computed(() => {
   if (!readyAgyAgents.value.length) {
@@ -517,7 +530,11 @@ defineExpose({
             <span class="settingsRowContent">
               <span class="agyAccountRowTitle">
                 <span>{{ agyAccountTitle(agent) }}</span>
-                <HostDefaultIcon v-if="agent.id === 'agy'" />
+                <small
+                  v-if="isDefaultAgyAgent(agent)"
+                  class="agentDefaultBadge"
+                  :data-testid="`agent-picker-default-${agent.id}`"
+                >Default</small>
                 <small
                   v-if="agent.ready && agent.tier"
                   class="agentTierBadge"
@@ -607,6 +624,15 @@ defineExpose({
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.agentDefaultBadge {
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--settings-secondary, #64748b);
 }
 
 .agentTierBadge {

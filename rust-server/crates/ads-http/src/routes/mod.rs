@@ -258,6 +258,10 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
             delete(runtimes::delete_agy_account),
         )
         .route(
+            "/api/runtimes/agy/accounts/{account_id}/default",
+            post(runtimes::set_default_agy_account),
+        )
+        .route(
             "/api/runtimes/agy/accounts/{account_id}/login/start",
             post(runtimes::start_agy_login),
         )

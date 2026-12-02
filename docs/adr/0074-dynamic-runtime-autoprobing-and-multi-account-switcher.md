@@ -1,9 +1,9 @@
 # ADR 0074: Dynamic Runtime Auto-Probing, Multi-Account Antigravity Support, and Client-Side Runtime Switching (Phase 2B)
 
-- **Status**: Accepted
+- **Status**: Accepted (Antigravity account storage and default-slot split superseded by [ADR 0083](0083-uniform-isolated-antigravity-accounts-and-switchable-default.md))
 - **Date**: 2026-11-27
 - **Issue**: #728
-- **Related**: [ADR 0028](0028-cross-runtime-session-continuation-via-history-injection.md), [ADR 0046](0046-native-runtime-as-default.md), [ADR 0066](0066-runtime-unified-actions-reviewer.md), [ADR 0072](0072-generic-acp-v1-runtime-kernel.md), [ADR 0073](0073-agy-driver-and-acp-prompt-runner.md)
+- **Related**: [ADR 0028](0028-cross-runtime-session-continuation-via-history-injection.md), [ADR 0046](0046-native-runtime-as-default.md), [ADR 0066](0066-runtime-unified-actions-reviewer.md), [ADR 0072](0072-generic-acp-v1-runtime-kernel.md), [ADR 0073](0073-agy-driver-and-acp-prompt-runner.md), [ADR 0083](0083-uniform-isolated-antigravity-accounts-and-switchable-default.md)
 
 ## Context
 

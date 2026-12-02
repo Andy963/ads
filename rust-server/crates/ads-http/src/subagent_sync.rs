@@ -4,9 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ads_acp::{
-    AgyChildEvent, AgyChildDiscovery, AgyTranscriptSyncResult, agy_account_id_from_runtime_id,
-    discover_agy_child_transcript, is_agy_runtime_id, resolve_agy_profile_dir,
-    sync_agy_transcript,
+    AgyChildDiscovery, AgyChildEvent, AgyTranscriptSyncResult, agy_account_id_from_runtime_id,
+    discover_agy_child_transcript, is_agy_runtime_id, resolve_agy_profile_dir, sync_agy_transcript,
 };
 use ads_contract::time::now_unix_millis;
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind};
@@ -51,10 +50,7 @@ impl SubagentSyncRegistry {
     }
 
     fn lock_for(&self, child_history_key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .sync_locks
-            .lock()
-            .expect("subagent sync locks mutex");
+        let mut locks = self.sync_locks.lock().expect("subagent sync locks mutex");
         Arc::clone(
             locks
                 .entry(child_history_key.to_string())
@@ -63,10 +59,7 @@ impl SubagentSyncRegistry {
     }
 
     fn prune_lock_if_uncontended(&self, child_history_key: &str) {
-        let mut locks = self
-            .sync_locks
-            .lock()
-            .expect("subagent sync locks mutex");
+        let mut locks = self.sync_locks.lock().expect("subagent sync locks mutex");
         if let Some(lock) = locks.get(child_history_key)
             && Arc::strong_count(lock) == 1
         {
@@ -78,10 +71,7 @@ impl SubagentSyncRegistry {
         if child_history_keys.is_empty() {
             return;
         }
-        let mut watchers = self
-            .watchers
-            .lock()
-            .expect("subagent sync watchers mutex");
+        let mut watchers = self.watchers.lock().expect("subagent sync watchers mutex");
         for key in child_history_keys {
             if let Some(tx) = watchers.remove(key.trim()) {
                 let _ = tx.send(true);
@@ -91,10 +81,7 @@ impl SubagentSyncRegistry {
 
     pub(crate) fn cancel_all(&self) {
         let senders: Vec<watch::Sender<bool>> = {
-            let mut watchers = self
-                .watchers
-                .lock()
-                .expect("subagent sync watchers mutex");
+            let mut watchers = self.watchers.lock().expect("subagent sync watchers mutex");
             watchers.drain().map(|(_, tx)| tx).collect()
         };
         for tx in senders {
@@ -114,10 +101,7 @@ impl SubagentSyncRegistry {
             return;
         }
         let (tx, mut cancel_rx) = {
-            let mut watchers = self
-                .watchers
-                .lock()
-                .expect("subagent sync watchers mutex");
+            let mut watchers = self.watchers.lock().expect("subagent sync watchers mutex");
             if watchers.contains_key(&key) {
                 return;
             }
@@ -279,7 +263,9 @@ fn is_agy_backfill_candidate(record: &SubagentSessionRecord) -> bool {
 
 enum ReadPhaseResult {
     MissingRecord,
-    NotDiscovered { still_running: bool },
+    NotDiscovered {
+        still_running: bool,
+    },
     Synced {
         discovery: AgyChildDiscovery,
         synced: Box<AgyTranscriptSyncResult>,
@@ -384,12 +370,16 @@ async fn sync_child_once_locked(
         .get(&conn, &record.child_history_key)
         .map(|entries| entries.iter().any(|entry| entry.role == "user"))
         .unwrap_or(false);
+        let default_agy_account_id = crate::runtimes::load_default_agy_account_id_from_conn(&conn)
+            .ok()
+            .flatten();
         drop(conn);
 
-        let data_dirs = collect_candidate_agy_data_dirs(
+        let data_dirs = collect_candidate_agy_data_dirs_with_default(
             &state_dir_owned,
             record.runtime_id.as_deref(),
             &explicit_dirs_owned,
+            default_agy_account_id.as_deref(),
         );
         let effective_parent_upstream = parent_upstream_override
             .as_deref()
@@ -902,10 +892,20 @@ fn synthetic_parent_turn(record: &SubagentSessionRecord) -> LaneTurn {
 ///   sibling accounts or host `~/.gemini`.
 /// - When `runtime_id` is host default (`"agy"` or `None`), uses only the default profile dir
 ///   and host `$GEMINI_HOME` / `~/.gemini`, never scanning isolated sibling accounts.
+#[allow(dead_code)]
 pub(crate) fn collect_candidate_agy_data_dirs(
     state_dir: &Path,
     runtime_id: Option<&str>,
     explicit_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    collect_candidate_agy_data_dirs_with_default(state_dir, runtime_id, explicit_dirs, None)
+}
+
+pub(crate) fn collect_candidate_agy_data_dirs_with_default(
+    state_dir: &Path,
+    runtime_id: Option<&str>,
+    explicit_dirs: &[PathBuf],
+    default_account_id: Option<&str>,
 ) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_if_new = |path: PathBuf| {
@@ -929,8 +929,17 @@ pub(crate) fn collect_candidate_agy_data_dirs(
         return dirs;
     }
 
-    // Host default ("agy") or legacy runtime-less record: check default isolated dir (if any)
-    // and host `$GEMINI_HOME` / `~/.gemini`, never sibling isolated accounts.
+    // Legacy `"agy"` or runtime-less record: check current managed default profile dir (if any),
+    // legacy `"default"` isolated dir, and host `$GEMINI_HOME` / `~/.gemini`.
+    if let Some(account_id) = default_account_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let current_default_profile = resolve_agy_profile_dir(state_dir, account_id);
+        push_if_new(current_default_profile.join("antigravity-acp"));
+        push_if_new(current_default_profile.join("antigravity-cli"));
+        push_if_new(current_default_profile);
+    }
     let default_profile = resolve_agy_profile_dir(state_dir, "default");
     push_if_new(default_profile.join("antigravity-acp"));
     push_if_new(default_profile.join("antigravity-cli"));

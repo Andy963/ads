@@ -15,6 +15,7 @@ type AgentOption = {
   id: string;
   name: string;
   ready: boolean;
+  isDefault?: boolean;
   error?: string;
   accountEmail?: string;
   tier?: string;
