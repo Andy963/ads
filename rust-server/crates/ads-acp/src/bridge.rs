@@ -1037,6 +1037,7 @@ impl AcpEventBridge {
                     state.terminal_elapsed_ms = None;
                     state.terminal_summary = None;
                     state.terminal_output = None;
+                    state.bridged_last_completed_assistant_text.clear();
                     state.revision += 1;
                     envelopes.push((
                         state.subagent_id.clone(),
@@ -1393,11 +1394,15 @@ impl AcpEventBridge {
                 self.parent_session_id.as_deref(),
                 &self.transcript_data_dirs,
                 state,
-                if state.terminal_emitted { "completed" } else { "running" },
-                None,
-                None,
-                None,
-                None,
+                if state.terminal_emitted {
+                    state.terminal_status.unwrap_or("completed")
+                } else {
+                    "running"
+                },
+                state.terminal_completed_at,
+                state.terminal_elapsed_ms,
+                state.terminal_summary.as_deref(),
+                state.terminal_output.as_deref(),
             );
             let frame = json!({
                 "type": "subagent",
@@ -1534,6 +1539,7 @@ impl AcpEventBridge {
                 state.terminal_elapsed_ms = None;
                 state.terminal_summary = None;
                 state.terminal_output = None;
+                state.bridged_last_completed_assistant_text.clear();
             }
             state.user_turn_seq += 1;
             let turn_index = state.user_turn_seq;

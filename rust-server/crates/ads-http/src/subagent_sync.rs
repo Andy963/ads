@@ -633,7 +633,7 @@ async fn sync_child_once_locked(
             let output_text = synced.final_output.clone().or_else(|| summary_text.clone());
             let recovering_restart_failure =
                 record.status == "failed" && final_status == "completed";
-            if let Ok(Some(saved)) = update_synced_subagent_session(
+            match update_synced_subagent_session(
                 &conn,
                 &UpdateSyncedSubagentSession {
                     auth_user_id: &record.auth_user_id,
@@ -656,15 +656,21 @@ async fn sync_child_once_locked(
                     clear_restart_error_summary: recovering_restart_failure,
                 },
             ) {
-                let card = build_public_subagent_card_json(&saved, &synced.card_steps);
-                broadcasts.push(persist_subagent_parent_snapshot_on_conn(
-                    &mut conn,
-                    &parent_turn,
-                    &saved.subagent_id,
-                    saved.revision,
-                    real_completed_at,
-                    card,
-                ));
+                Ok(Some(saved)) => {
+                    let card = build_public_subagent_card_json(&saved, &synced.card_steps);
+                    broadcasts.push(persist_subagent_parent_snapshot_on_conn(
+                        &mut conn,
+                        &parent_turn,
+                        &saved.subagent_id,
+                        saved.revision,
+                        real_completed_at,
+                        card,
+                    ));
+                }
+                Ok(None) => {
+                    broadcasts.clear();
+                }
+                Err(_) => {}
             }
             return (SyncTickOutcome::Done, broadcasts, Some(false), next_fingerprint);
         }
@@ -692,7 +698,7 @@ async fn sync_child_once_locked(
                     .or_else(|| record.model_id.clone());
                 let summary_text = synced.card_summary.clone().or_else(|| record.summary.clone());
                 let output_text = synced.final_output.clone().or_else(|| record.output.clone());
-                if let Ok(Some(saved)) = update_synced_subagent_session(
+                match update_synced_subagent_session(
                     &conn,
                     &UpdateSyncedSubagentSession {
                         auth_user_id: &record.auth_user_id,
@@ -715,15 +721,21 @@ async fn sync_child_once_locked(
                         clear_restart_error_summary: false,
                     },
                 ) {
-                    let card = build_public_subagent_card_json(&saved, &synced.card_steps);
-                    broadcasts.push(persist_subagent_parent_snapshot_on_conn(
-                        &mut conn,
-                        &parent_turn,
-                        &saved.subagent_id,
-                        saved.revision,
-                        now_unix_millis(),
-                        card,
-                    ));
+                    Ok(Some(saved)) => {
+                        let card = build_public_subagent_card_json(&saved, &synced.card_steps);
+                        broadcasts.push(persist_subagent_parent_snapshot_on_conn(
+                            &mut conn,
+                            &parent_turn,
+                            &saved.subagent_id,
+                            saved.revision,
+                            now_unix_millis(),
+                            card,
+                        ));
+                    }
+                    Ok(None) => {
+                        broadcasts.clear();
+                    }
+                    Err(_) => {}
                 }
             }
             return (SyncTickOutcome::Done, broadcasts, None, next_fingerprint);
@@ -751,7 +763,7 @@ async fn sync_child_once_locked(
                 .filter(|t| *t > 0)
                 .map(|t| t.min(record.started_at))
                 .unwrap_or(record.started_at);
-            if let Ok(Some(saved)) = update_synced_subagent_session(
+            match update_synced_subagent_session(
                 &conn,
                 &UpdateSyncedSubagentSession {
                     auth_user_id: &record.auth_user_id,
@@ -774,15 +786,26 @@ async fn sync_child_once_locked(
                     clear_restart_error_summary: false,
                 },
             ) {
-                let card = build_public_subagent_card_json(&saved, &synced.card_steps);
-                broadcasts.push(persist_subagent_parent_snapshot_on_conn(
-                    &mut conn,
-                    &parent_turn,
-                    &saved.subagent_id,
-                    saved.revision,
-                    now_unix_millis(),
-                    card,
-                ));
+                Ok(Some(saved)) => {
+                    let card = build_public_subagent_card_json(&saved, &synced.card_steps);
+                    broadcasts.push(persist_subagent_parent_snapshot_on_conn(
+                        &mut conn,
+                        &parent_turn,
+                        &saved.subagent_id,
+                        saved.revision,
+                        now_unix_millis(),
+                        card,
+                    ));
+                }
+                Ok(None) => {
+                    return (
+                        SyncTickOutcome::Done,
+                        Vec::new(),
+                        Some(false),
+                        next_fingerprint,
+                    );
+                }
+                Err(_) => {}
             }
         }
 

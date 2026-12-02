@@ -28,15 +28,15 @@ pub fn is_agy_runtime_id(runtime_id: Option<&str>) -> bool {
     let Some(trimmed) = runtime_id.map(str::trim).filter(|v| !v.is_empty()) else {
         return false;
     };
-    trimmed.eq_ignore_ascii_case("agy")
-        || (trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("agy:"))
+    trimmed.eq_ignore_ascii_case("agy") || agy_account_id_from_runtime_id(Some(trimmed)).is_some()
 }
 
 /// Extracts `<account_id>` from an isolated Antigravity runtime ID `"agy:<account_id>"`.
 pub fn agy_account_id_from_runtime_id(runtime_id: Option<&str>) -> Option<&str> {
     let trimmed = runtime_id.map(str::trim)?;
-    if trimmed.len() > 4 && trimmed[..4].eq_ignore_ascii_case("agy:") {
-        let acct = trimmed[4..].trim();
+    let prefix = trimmed.get(..4)?;
+    if prefix.eq_ignore_ascii_case("agy:") {
+        let acct = trimmed.get(4..)?.trim();
         (!acct.is_empty()).then_some(acct)
     } else {
         None
@@ -203,7 +203,7 @@ fn validate_transcript_path_in_roots(path: &Path, allowed_roots: &[PathBuf]) -> 
         return None;
     }
     let canon = std::fs::canonicalize(path).ok()?;
-    if !canon.is_file() {
+    if !canon.is_file() || canon.file_name() != Some(OsStr::new("transcript.jsonl")) {
         return None;
     }
     let (_, conv_id) = derive_acp_dir_and_conv_id(&canon);
@@ -2028,12 +2028,18 @@ mod tests {
 
     #[test]
     fn enforces_path_confinement_short_prompt_guard_tz5_and_json_size_limits() {
-        // 1. Runtime ID matching for both default and isolated AGY accounts.
+        // 1. Runtime ID matching for both default and isolated AGY accounts (including non-ASCII safety).
         assert!(is_agy_runtime_id(Some("agy")));
         assert!(is_agy_runtime_id(Some("AGY:work")));
+        assert!(!is_agy_runtime_id(Some("agy:")));
         assert!(!is_agy_runtime_id(Some("codex")));
+        assert!(!is_agy_runtime_id(Some("\u{00E9}\u{00E9}\u{00E9}test")));
         assert_eq!(agy_account_id_from_runtime_id(Some("agy:work")), Some("work"));
         assert_eq!(agy_account_id_from_runtime_id(Some("agy")), None);
+        assert_eq!(
+            agy_account_id_from_runtime_id(Some("\u{2603}\u{2603}runtime")),
+            None
+        );
 
         // 2. 5-char compact timezone offset (+0800) matches +08:00.
         assert_eq!(
@@ -2072,6 +2078,36 @@ mod tests {
             .is_none(),
             "explicit transcript path outside allowed data_dirs must be rejected"
         );
+
+        #[cfg(unix)]
+        {
+            let allowed_logs = allowed_root
+                .join("brain")
+                .join("legit-conv")
+                .join(".system_generated")
+                .join("logs");
+            fs::create_dir_all(&allowed_logs).expect("allowed logs");
+            let non_transcript = allowed_logs.join("secret.json");
+            fs::write(&non_transcript, "{\"secret\":true}\n").expect("write secret");
+            let symlink_transcript = allowed_logs.join("transcript.jsonl");
+            std::os::unix::fs::symlink(&non_transcript, &symlink_transcript)
+                .expect("create symlink");
+            assert!(
+                discover_agy_child_transcript(
+                    Some(symlink_transcript.to_str().unwrap()),
+                    Some("legit-conv"),
+                    None,
+                    None,
+                    "Review PR #797 security boundaries thoroughly.",
+                    "research",
+                    0,
+                    std::slice::from_ref(&allowed_root),
+                    &HashSet::new(),
+                )
+                .is_none(),
+                "symlink pointing to a non-transcript file inside allowed root must be rejected"
+            );
+        }
 
         // 4. Short ambiguous prompts cannot match cross-tenant conversations.
         assert!(!prompt_strings_match("Review PR #797 security", "R"));
