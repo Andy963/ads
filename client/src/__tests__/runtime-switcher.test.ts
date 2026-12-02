@@ -826,7 +826,19 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
         if (url === "/api/runtimes/agy/accounts") return structuredClone(accounts);
         return [];
       }),
-      post: vi.fn(async () => ({})),
+      post: vi.fn(async (url: string) => {
+        if (url === "/api/runtimes/agy/accounts/default/login/start") {
+          return {
+            accountId: "default",
+            agentId: "agy",
+            flowId: "flow-reauth",
+            authorizationUrl: "https://accounts.google.com/o/oauth2/auth?response_type=code&state=reauth",
+            redirectUri: "https://antigravity.google/oauth-callback",
+            state: "reauth",
+          };
+        }
+        return {};
+      }),
       patch: vi.fn(async () => ({})),
       put: vi.fn(async () => ({})),
       delete: vi.fn(async () => ({})),
@@ -879,9 +891,14 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     );
     expect(wrapper.find('[data-testid="agy-logout-default"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="agy-delete-default"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="agy-account-actions-sheet"] [data-testid="sheet-cancel"]').trigger("click");
+    // Triggering Re-authenticate from the sheet closes it and opens the inline login flow.
+    await wrapper.get('[data-testid="agy-login-start-default"]').trigger("click");
     await flushPromises();
     expect(wrapper.find('[data-testid="agy-account-actions-sheet"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="agy-login-flow-default"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="agy-login-cancel-default"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="agy-login-flow-default"]').exists()).toBe(false);
 
     await wrapper.get('[data-testid="agy-account-actions-gcp-acct"]').trigger("click");
     await flushPromises();
@@ -890,6 +907,22 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     await flushPromises();
     expect(wrapper.find('[data-testid="agy-account-actions-sheet"]').exists()).toBe(false);
     expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/gcp-acct/refresh", {});
+
+    // API-key account sheet omits OAuth actions and shows API-key quota limitation note.
+    await wrapper.get('[data-testid="agy-account-actions-api-key-acct"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.get('[data-testid="agy-account-actions-meta"]').text()).toBe("Gemini API Key");
+    expect(wrapper.find('[data-testid="agy-login-start-api-key-acct"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="agy-sheet-login-start-api-key-acct"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="agy-logout-api-key-acct"]').exists()).toBe(false);
+    expect(
+      (wrapper.get('[data-testid="agy-usage-query-api-key-acct"]').element as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(wrapper.get('[data-testid="agy-usage-unsupported-api-key-acct"]').text()).toContain("API-key");
+    expect(wrapper.find('[data-testid="agy-delete-api-key-acct"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="agy-account-actions-sheet"] [data-testid="sheet-cancel"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="agy-account-actions-sheet"]').exists()).toBe(false);
 
     const addButton = wrapper.get('[data-testid="agy-account-add"]');
     expect(addButton.classes()).toContain("settingsRow");

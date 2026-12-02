@@ -684,7 +684,7 @@ onBeforeUnmount(() => {
           :disabled="busy || accounts.length === 0"
           @click="queryActiveUsage"
         >
-          {{ usageQueryingTarget === "active" ? "Querying…" : "Query usage" }}
+          {{ usageQueryingTarget !== null ? "Querying…" : "Query usage" }}
         </button>
       </div>
       <div class="settingsList">
@@ -934,7 +934,7 @@ onBeforeUnmount(() => {
           :title="isUsageQuotaSupported(accountActionsTarget) ? 'Query official agy /usage 5h and weekly remaining quota' : usageQuotaUnsupportedReason(accountActionsTarget)"
           @click="runAccountAction(accountActionsTarget, queryAccountUsage)"
         >
-          {{ usageQueryingTarget === accountActionsTarget.id ? "Querying…" : "Query usage" }}
+          Query usage
         </button>
         <button
           type="button"
@@ -1132,10 +1132,11 @@ onBeforeUnmount(() => {
 .agySectionHeader .settingsBlockTitle {
   margin: 0;
 }
-.agyHeaderActionBtn {
+.agyActionBtn.agyHeaderActionBtn {
   min-height: 28px;
   padding: 4px 10px;
   font-size: 12px;
+  white-space: nowrap;
 }
 .agyActionBtn:disabled {
   opacity: 0.45;
@@ -1281,10 +1282,11 @@ onBeforeUnmount(() => {
   flex: 0 0 auto;
   margin-left: auto;
 }
-.agyInlineSignInBtn {
+.agyActionBtn.agyInlineSignInBtn {
   min-height: 28px;
   padding: 4px 10px;
   font-size: 12px;
+  white-space: nowrap;
 }
 .agyAccountControls .agyAccountMoreBtn {
   width: 34px;
