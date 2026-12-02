@@ -392,13 +392,63 @@ impl AcpTurnLiveness {
                     self.mark_subagent_active(id);
                 }
             }
-            SessionUpdate::ToolCall(_)
-            | SessionUpdate::ToolCallUpdate(_)
-            | SessionUpdate::SessionMessage(_)
-            | SessionUpdate::SessionMessageChunk(_)
-            | SessionUpdate::Plan { .. } => {
+            SessionUpdate::ToolCall(_) | SessionUpdate::Plan { .. } => {
                 self.clear_trailing_output();
                 self.mark_subagent_active(id);
+            }
+            SessionUpdate::ToolCallUpdate(info) => {
+                if !is_terminal_tool_call_status(info.status.as_deref()) {
+                    self.clear_trailing_output();
+                    self.mark_subagent_active(id);
+                } else {
+                    let is_active = self
+                        .in_flight_subagents
+                        .lock()
+                        .expect("liveness subagents lock")
+                        .contains(id);
+                    if is_active {
+                        self.clear_trailing_output();
+                    }
+                }
+            }
+            SessionUpdate::SessionMessage(info) => {
+                // Mirror `AcpEventBridge` outbound-direction guards so a completed child's
+                // reply back to the parent session never re-marks that child as in-flight.
+                let recipient = info
+                    .recipient_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let sender = info
+                    .sender_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                self.clear_trailing_output();
+                if let Some(rcpt) = recipient
+                    && rcpt != id
+                {
+                    if !self.is_parent_session_id(rcpt) {
+                        let known_nested = self
+                            .seen_subagents
+                            .lock()
+                            .expect("liveness seen subagents lock")
+                            .contains(rcpt);
+                        if known_nested {
+                            self.mark_subagent_active(rcpt);
+                        }
+                    }
+                    return;
+                }
+                if sender == Some(id) && recipient != Some(id) {
+                    return;
+                }
+                self.mark_subagent_active(id);
+            }
+            SessionUpdate::SessionMessageChunk(_) => {
+                // Direction is not carried on chunks; clear trailing output without reopening
+                // an already-idle child session.
+                self.clear_trailing_output();
             }
             _ => {}
         }
@@ -413,14 +463,25 @@ impl AcpTurnLiveness {
             .lock()
             .expect("liveness seen subagents lock")
             .insert(subagent_session_id.to_string());
-        let mut active = self
-            .in_flight_subagents
-            .lock()
-            .expect("liveness subagents lock");
-        if is_terminal_subagent_state(state) {
-            active.remove(subagent_session_id);
-        } else if is_active_subagent_state(state) {
-            active.insert(subagent_session_id.to_string());
+        let transitioned_from_active_to_terminal = {
+            let mut active = self
+                .in_flight_subagents
+                .lock()
+                .expect("liveness subagents lock");
+            if is_terminal_subagent_state(state) {
+                active.remove(subagent_session_id)
+            } else {
+                if is_active_subagent_state(state) {
+                    active.insert(subagent_session_id.to_string());
+                }
+                false
+            }
+        };
+        if transitioned_from_active_to_terminal {
+            // Clear any stale pre-completion interim parent text so the parent gets a fresh
+            // post-output window once the active native subagent finishes, while ignoring
+            // duplicate terminal notifications for already-idle subagents.
+            self.clear_trailing_output();
         }
     }
 
@@ -2193,6 +2254,77 @@ mod tests {
         drop(perm);
         assert!(!liveness.is_paused());
         assert_eq!(liveness.trailing_output_since_ms(), 0);
+
+        // Active native child completing after parent emitted interim text clears trailing output,
+        // while a duplicate terminal notification afterwards does NOT clear subsequent final text.
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Waiting on child-1..."),
+        });
+        assert!(liveness.trailing_output_since_ms() > 0);
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "idle".to_string(),
+                ..SubagentStateUpdate::default()
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+        assert_eq!(
+            liveness.trailing_output_since_ms(),
+            0,
+            "active -> idle child transition must clear stale parent interim text"
+        );
+
+        // Outbound child -> parent SessionMessage after child is idle must NOT reopen child in-flight.
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::SessionMessage(SessionMessageInfo {
+                message_id: "m-reply-1".to_string(),
+                sender_session_id: Some("child-1".to_string()),
+                recipient_session_id: Some("parent-sess".to_string()),
+                sender_message_id: None,
+                recipient_message_id: None,
+                content: vec![ContentBlock::text("Here is my review verdict.")],
+                extra: Map::new(),
+            }),
+        );
+        assert_eq!(
+            liveness.in_flight_subagent_count(),
+            0,
+            "outbound child -> parent SessionMessage must not re-add idle child to in_flight_subagents"
+        );
+
+        // Late terminal ToolCallUpdate on an already-idle child must NOT reopen it either.
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "tc-child-1".to_string(),
+                title: Some("read_file".to_string()),
+                kind: None,
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+
+        // Duplicate idle notice on already-idle child must NOT clear newly streamed final parent text.
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Final parent answer."),
+        });
+        let final_armed = liveness.trailing_output_since_ms();
+        assert!(final_armed > 0);
+        liveness.observe_child_session_update(
+            "child-1",
+            &SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "idle".to_string(),
+                ..SubagentStateUpdate::default()
+            }),
+        );
+        assert_eq!(liveness.trailing_output_since_ms(), final_armed);
     }
 
     #[tokio::test]

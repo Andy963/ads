@@ -1790,11 +1790,16 @@ async fn post_output_silence_grants_full_window_after_background_subagent_comple
             .with_post_output_idle_timeout(Some(Duration::from_millis(300))),
     );
 
-    // Transition the background child from `running` to `completed` at ~360ms (> 300ms timeout),
-    // while the parent turn still needs ~160ms of TTFT after completion before sending its summary.
+    // Transition the background child from `running` to `completed` 360ms AFTER the first
+    // interim `delta` arrives (removing subprocess startup latency from the timing budget),
+    // leaving ~160ms (< 300ms timeout) after completion for parent LLM TTFT before final text.
+    let delta_seen = Arc::new(tokio::sync::Notify::new());
+    let delta_notified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let delta_seen_waiter = Arc::clone(&delta_seen);
     let db_completer = db.clone();
     let child_id_completer = child_id.clone();
     let completer = tokio::spawn(async move {
+        delta_seen_waiter.notified().await;
         tokio::time::sleep(Duration::from_millis(360)).await;
         let done_ts = ads_contract::time::now_unix_millis();
         let conn = db_completer.connect().expect("conn");
@@ -1824,6 +1829,8 @@ async fn post_output_silence_grants_full_window_after_background_subagent_comple
         .expect("complete bg subagent");
     });
 
+    let delta_seen_emit = Arc::clone(&delta_seen);
+    let delta_notified_emit = Arc::clone(&delta_notified);
     let out = runner
         .run_lane_turn(
             lane_turn(
@@ -1833,7 +1840,13 @@ async fn post_output_silence_grants_full_window_after_background_subagent_comple
                 &workspace_str,
                 "interim_output_bg_completes_mid_turn",
             ),
-            PromptRunContext::new(Arc::new(|_| {})),
+            PromptRunContext::new(Arc::new(move |ev| {
+                if ev["type"] == "delta"
+                    && !delta_notified_emit.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    delta_seen_emit.notify_one();
+                }
+            })),
         )
         .await
         .expect("run mid-complete turn");
