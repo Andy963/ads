@@ -1256,18 +1256,27 @@ def handle_prompt(req_id, session_id, prompt_text):
             send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
         return
 
+    if active_line == "stall_after_output_ignore_cancel":
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Output before hard hang"},
+        })
+        # Ignore session/cancel completely to exercise cancel_drain_timeout path.
+        time.sleep(10.0)
+        return
+
     if active_line == "interim_output_then_thought":
         send_update(session_id, {
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": "Starting phase 2..."},
         })
-        time.sleep(0.08)
+        time.sleep(0.06)
         send_update(session_id, {
             "sessionUpdate": "agent_thought_chunk",
             "content": {"type": "text", "text": "Deep reasoning in progress"},
         })
-        # Sleep longer than post_output_idle_timeout (200ms), shorter than idle_timeout (5s).
-        time.sleep(0.32)
+        # Sleep longer than post_output_idle_timeout (300ms), shorter than idle_timeout (5s).
+        time.sleep(0.45)
         send_update(session_id, {
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": " Finished phase 2."},
@@ -1280,8 +1289,23 @@ def handle_prompt(req_id, session_id, prompt_text):
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": "Waiting on background subagent..."},
         })
-        # Exceeds post_output_idle_timeout (180ms); must NOT time out while DB reports running bg child.
-        time.sleep(0.35)
+        # Exceeds post_output_idle_timeout (300ms); must NOT time out while DB reports running bg child.
+        time.sleep(0.50)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if active_line == "interim_output_bg_completes_mid_turn":
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Waiting on background subagent to finish..."},
+        })
+        # Wait 520ms (> 300ms timeout); test transitions DB child from running -> completed at ~360ms,
+        # leaving ~160ms (< 300ms) after completion for parent LLM TTFT before emitting final text.
+        time.sleep(0.52)
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": " Subagent finished cleanly."},
+        })
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
         return
 
@@ -1503,6 +1527,23 @@ async fn post_output_silence_watchdog_recovers_after_text_and_stray_usage_preser
             .is_some_and(|s| s.starts_with("Recovered:")),
         "expected fresh recovered output: {next_result:?}"
     );
+    // Verify the stalled subprocess was genuinely recycled (different PID across prompts).
+    let state_lines: Vec<Value> = fs::read_to_string(&state_file)
+        .expect("read state_file")
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("parse state event"))
+        .collect();
+    let prompt_pids: Vec<i64> = state_lines
+        .iter()
+        .filter(|ev| ev["method"] == "session/prompt")
+        .filter_map(|ev| ev["pid"].as_i64())
+        .collect();
+    assert_eq!(prompt_pids.len(), 2, "expected 2 session/prompt records: {state_lines:?}");
+    assert_ne!(
+        prompt_pids[0], prompt_pids[1],
+        "post-output timeout must recycle the stalled subprocess onto a fresh PID"
+    );
     runner.shutdown().await;
 }
 
@@ -1524,7 +1565,7 @@ async fn post_output_silence_resets_on_new_thought_and_pauses_while_background_s
         AcpPromptRunnerConfig::new(driver)
             .with_agent_id("mock-post-output-safe")
             .with_idle_timeout(Some(Duration::from_secs(5)))
-            .with_post_output_idle_timeout(Some(Duration::from_millis(180))),
+            .with_post_output_idle_timeout(Some(Duration::from_millis(300))),
     );
 
     // 1. Interim output followed by a new AgentThoughtChunk resets trailing output state.
@@ -1656,6 +1697,14 @@ async fn cancelling_parent_turn_never_emits_synthetic_cancel_for_background_asyn
 
     let captured = events.lock().expect("evs").clone();
     assert!(
+        captured.iter().any(|ev| {
+            ev["type"] == "subagent"
+                && ev["subagent"]["status"] == json!("running")
+                && ev["subagent"]["backgroundAsync"] == json!(true)
+        }),
+        "expected initial running backgroundAsync=true subagent frame: {captured:?}"
+    );
+    assert!(
         !captured.iter().any(|ev| {
             ev["type"] == "subagent_child_event"
                 && ev["event"]["type"] == "error"
@@ -1670,6 +1719,210 @@ async fn cancelling_parent_turn_never_emits_synthetic_cancel_for_background_asyn
             ev["type"] == "subagent" && ev["subagent"]["status"] == json!("cancelled")
         }),
         "AcpEventBridge must NOT emit synthetic cancelled parent card for background_async subagents: {captured:?}"
+    );
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_output_silence_grants_full_window_after_background_subagent_completes_mid_turn() {
+    let temp = TempDir::new().expect("temp dir");
+    let script = write_post_output_mock(&temp, "mock_post_output_mid_complete.py");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let db = StateDb::open(temp.path().join("state.db")).expect("db");
+
+    let lane_key = "user-1::proj-1::bg-mid-complete";
+    let cmid = "cm-bg-mid-complete";
+    let child_id = ads_state::subagent_chat_session_id(cmid, "sub-bg-mid");
+    let child_key = ads_state::logical_history_key("user-1", "proj-1", &child_id);
+    let start_ts = ads_contract::time::now_unix_millis();
+    {
+        let conn = db.connect().expect("conn");
+        ads_state::upsert_subagent_session(
+            &conn,
+            &ads_state::UpsertSubagentSession {
+                child_session_id: &child_id,
+                subagent_id: "sub-bg-mid",
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                parent_namespace: WEB_ACOPILOT_NAMESPACE,
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: lane_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: cmid,
+                child_history_key: &child_key,
+                role: "research",
+                title: "Mid-Turn Background Reviewer",
+                prompt: "Audit",
+                runtime_id: Some("agy"),
+                model_id: None,
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: start_ts,
+                completed_at: None,
+                elapsed_ms: None,
+                upstream_session_id: Some("conv-bg-mid"),
+                parent_upstream_session_id: None,
+                transcript_path: None,
+                background_async: true,
+                ingested_step_count: 0,
+                revision: 1,
+                updated_at: start_ts,
+            },
+        )
+        .expect("seed running bg subagent");
+    }
+
+    let driver: Arc<dyn AcpDriver> = Arc::new(GenericAcpDriver::new(
+        "mock-post-output-mid",
+        script.to_string_lossy().to_string(),
+    ));
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(driver)
+            .with_agent_id("mock-post-output-mid")
+            .with_idle_timeout(Some(Duration::from_secs(5)))
+            .with_post_output_idle_timeout(Some(Duration::from_millis(300))),
+    );
+
+    // Transition the background child from `running` to `completed` at ~360ms (> 300ms timeout),
+    // while the parent turn still needs ~160ms of TTFT after completion before sending its summary.
+    let db_completer = db.clone();
+    let child_id_completer = child_id.clone();
+    let completer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(360)).await;
+        let done_ts = ads_contract::time::now_unix_millis();
+        let conn = db_completer.connect().expect("conn");
+        ads_state::update_synced_subagent_session(
+            &conn,
+            &ads_state::UpdateSyncedSubagentSession {
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                child_session_id: &child_id_completer,
+                model_id: Some("gemini-4"),
+                reasoning_effort: None,
+                transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "completed",
+                summary: Some("Done"),
+                output: Some("Done"),
+                started_at: start_ts,
+                completed_at: Some(done_ts),
+                elapsed_ms: Some(done_ts.saturating_sub(start_ts)),
+                upstream_session_id: Some("conv-bg-mid"),
+                parent_upstream_session_id: None,
+                transcript_path: None,
+                ingested_step_count: 2,
+                updated_at: done_ts,
+                clear_restart_error_summary: false,
+            },
+        )
+        .expect("complete bg subagent");
+    });
+
+    let out = runner
+        .run_lane_turn(
+            lane_turn(
+                31,
+                cmid,
+                lane_key,
+                &workspace_str,
+                "interim_output_bg_completes_mid_turn",
+            ),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("run mid-complete turn");
+    let _ = completer.await;
+    assert!(
+        out.ok,
+        "parent turn must receive a full post-output window after background subagent completes: {:?}",
+        out.error
+    );
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_output_silence_preserves_output_when_subprocess_ignores_cancel_and_hits_drain_timeout()
+{
+    let temp = TempDir::new().expect("temp dir");
+    let script = write_post_output_mock(&temp, "mock_post_output_hard_hang.py");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let db = StateDb::open(temp.path().join("state.db")).expect("db");
+
+    let driver: Arc<dyn AcpDriver> = Arc::new(GenericAcpDriver::new(
+        "mock-post-output-hard-hang",
+        script.to_string_lossy().to_string(),
+    ));
+    let mut sup_cfg = AcpSupervisorConfig::default();
+    sup_cfg.session.cancel_drain_timeout = Duration::from_millis(150);
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(driver)
+            .with_agent_id("mock-post-output-hard-hang")
+            .with_supervisor_config(sup_cfg)
+            .with_idle_timeout(Some(Duration::from_secs(30)))
+            .with_post_output_idle_timeout(Some(Duration::from_millis(180))),
+    );
+
+    let lane_key = "user-1::proj-1::hard-hang";
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_h = Arc::clone(&events);
+    let out = runner
+        .run_lane_turn(
+            lane_turn(
+                32,
+                "cm-hard-hang",
+                lane_key,
+                &workspace_str,
+                "stall_after_output_ignore_cancel",
+            ),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events_h.lock().expect("evs").push(ev);
+            })),
+        )
+        .await
+        .expect("run hard-hang turn");
+    assert!(!out.ok);
+
+    let captured = events.lock().expect("evs").clone();
+    assert!(
+        captured.iter().any(|ev| {
+            ev["type"] == "assistant_item"
+                && ev["assistantItemText"] == json!("Output before hard hang")
+        }),
+        "streamed text must be preserved even when cancel_drain_timeout expires: {captured:?}"
+    );
+    let err_ev = captured
+        .iter()
+        .find(|ev| ev["type"] == "error")
+        .expect("error event");
+    assert_eq!(err_ev["errorInfo"]["code"], json!("acp_timeout"));
+    assert!(
+        err_ev["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("finished streaming output")),
+        "expected post-output timeout message on drain-timeout exit: {err_ev:?}"
+    );
+    let conn = db.connect().expect("conn");
+    let history = ads_state::HistoryStore::new(
+        WEB_ACOPILOT_NAMESPACE,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    )
+    .get(&conn, lane_key)
+    .expect("history");
+    assert!(
+        history
+            .iter()
+            .any(|h| h.role == "ai" && h.text.contains("Output before hard hang")),
+        "persisted history must retain streamed text on drain-timeout exit: {history:?}"
     );
     runner.shutdown().await;
 }

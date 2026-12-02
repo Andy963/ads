@@ -30,8 +30,8 @@ use crate::bridge::{AcpStreamEvent, AutoApprovePermissionHandler};
 use crate::driver::AcpDriver;
 use crate::protocol::{ConfigOptionsState, ContentBlock, SessionMode, StopReason};
 use crate::session::{
-    AcpPromptRequest, AcpTurnLiveness, DesiredConfigAlignment, WatchdogTimeoutKind,
-    spawn_turn_watchdog,
+    AcpPromptRequest, AcpTurnLiveness, BackgroundSubagentState, DesiredConfigAlignment,
+    WatchdogTimeoutKind, spawn_turn_watchdog,
 };
 use crate::supervisor::{
     AcpSessionSupervisor, AcpSupervisorConfig, SessionAttachMode, SupervisedSessionRequest,
@@ -728,19 +728,19 @@ impl AcpPromptRunner {
                 let parent_logical_history_key = entry.logical_history_key.clone();
                 let parent_client_message_id = entry.client_message_id.clone();
                 liveness.set_active_background_subagent_check(Arc::new(move || {
-                    db.connect()
-                        .ok()
-                        .and_then(|conn| {
-                            ads_state::has_running_background_subagent_for_parent_turn(
-                                &conn,
-                                &auth_user_id,
-                                &session_id,
-                                &parent_logical_history_key,
-                                &parent_client_message_id,
-                            )
-                            .ok()
-                        })
-                        .unwrap_or(false)
+                    let conn = db.connect().ok()?;
+                    let activity = ads_state::background_subagent_activity_for_parent_turn(
+                        &conn,
+                        &auth_user_id,
+                        &session_id,
+                        &parent_logical_history_key,
+                        &parent_client_message_id,
+                    )
+                    .ok()?;
+                    Some(BackgroundSubagentState {
+                        has_running: activity.has_running,
+                        latest_activity_ms: activity.latest_activity_ms,
+                    })
                 }));
             }
             let timed_out = Arc::new(AtomicBool::new(false));
@@ -794,6 +794,7 @@ impl AcpPromptRunner {
             let _ = watchdog_stop_tx.send(true);
             if let Some(handle) = watchdog_handle {
                 handle.abort();
+                let _ = handle.await;
             }
 
             let is_timed_out = timed_out.load(Ordering::Acquire);

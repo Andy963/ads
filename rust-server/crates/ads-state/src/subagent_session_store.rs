@@ -290,11 +290,11 @@ pub fn upsert_subagent_session_checked(
             return Ok((current.clone(), false));
         }
         // Authoritative completion guard for dual-writer `background_async` rows: once the
-        // background transcript watcher has recorded `completed`, a stale parent-bridge
-        // cancel/failure frame must never overwrite the completed status.
+        // background transcript watcher has recorded `completed`, stale parent-bridge frames
+        // (late `running` tool updates, synthetic `cancelled`, or `failed`) must never regress it.
         if current.background_async
             && current.status == "completed"
-            && matches!(incoming_status.as_str(), "cancelled" | "failed")
+            && incoming_status != "completed"
         {
             transaction.commit()?;
             return Ok((current.clone(), false));
@@ -904,14 +904,20 @@ pub fn fail_interrupted_subagent_sessions(connection: &Connection, now: i64) -> 
     Ok(updated)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackgroundSubagentActivity {
+    pub has_running: bool,
+    pub latest_activity_ms: i64,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn has_running_background_subagent_for_parent_turn(
+pub fn background_subagent_activity_for_parent_turn(
     connection: &Connection,
     auth_user_id: &str,
     session_id: &str,
     parent_logical_history_key: &str,
     parent_client_message_id: &str,
-) -> StateResult<bool> {
+) -> StateResult<BackgroundSubagentActivity> {
     let auth_user_id = auth_user_id.trim();
     let session_id = session_id.trim();
     let parent_logical_history_key = parent_logical_history_key.trim();
@@ -921,27 +927,48 @@ pub fn has_running_background_subagent_for_parent_turn(
         || parent_logical_history_key.is_empty()
         || parent_client_message_id.is_empty()
     {
-        return Ok(false);
+        return Ok(BackgroundSubagentActivity::default());
     }
-    let exists: i64 = connection.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM subagent_sessions
-            WHERE auth_user_id = ?1
-              AND session_id = ?2
-              AND parent_logical_history_key = ?3
-              AND parent_client_message_id = ?4
-              AND status = 'running'
-              AND background_async = 1
-        )",
+    let (has_running, latest_activity_ms): (i64, i64) = connection.query_row(
+        "SELECT
+            COALESCE(MAX(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+            COALESCE(MAX(MAX(COALESCE(completed_at, 0), updated_at)), 0)
+         FROM subagent_sessions
+         WHERE auth_user_id = ?1
+           AND session_id = ?2
+           AND parent_logical_history_key = ?3
+           AND parent_client_message_id = ?4
+           AND background_async = 1",
         params![
             auth_user_id,
             session_id,
             parent_logical_history_key,
             parent_client_message_id
         ],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok(exists != 0)
+    Ok(BackgroundSubagentActivity {
+        has_running: has_running != 0,
+        latest_activity_ms,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn has_running_background_subagent_for_parent_turn(
+    connection: &Connection,
+    auth_user_id: &str,
+    session_id: &str,
+    parent_logical_history_key: &str,
+    parent_client_message_id: &str,
+) -> StateResult<bool> {
+    Ok(background_subagent_activity_for_parent_turn(
+        connection,
+        auth_user_id,
+        session_id,
+        parent_logical_history_key,
+        parent_client_message_id,
+    )?
+    .has_running)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1914,19 +1941,19 @@ mod tests {
         .expect("saved completed");
         assert_eq!(completed.status, "completed");
 
-        assert!(
-            !has_running_background_subagent_for_parent_turn(
-                &conn,
-                "user-1",
-                "proj-1",
-                &parent_key,
-                "cm-bg"
-            )
-            .expect("completed check")
-        );
+        let activity = background_subagent_activity_for_parent_turn(
+            &conn,
+            "user-1",
+            "proj-1",
+            &parent_key,
+            "cm-bg",
+        )
+        .expect("completed activity");
+        assert!(!activity.has_running);
+        assert_eq!(activity.latest_activity_ms, 2_000);
 
-        // Even a higher-revision stale cancel or fail frame must not overwrite a completed background_async row.
-        for bad_status in ["cancelled", "failed"] {
+        // Even a higher-revision stale running/cancel/fail frame must not overwrite a completed background_async row.
+        for bad_status in ["running", "cancelled", "failed"] {
             let (saved, applied) = upsert_subagent_session_checked(
                 &conn,
                 &UpsertSubagentSession {

@@ -2307,6 +2307,9 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
 
 struct ParentCancelBgSubagentsRunner {
     db: StateDb,
+    aborted: bool,
+    outcome: &'static str,
+    error_code: &'static str,
 }
 
 impl PromptQueueRunner for ParentCancelBgSubagentsRunner {
@@ -2316,6 +2319,9 @@ impl PromptQueueRunner for ParentCancelBgSubagentsRunner {
         context: PromptRunContext,
     ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
         let db = self.db.clone();
+        let aborted = self.aborted;
+        let outcome = self.outcome;
+        let error_code = self.error_code;
         Box::pin(async move {
             let ts = ads_contract::time::now_unix_millis();
             let cmid = entry.client_message_id.clone();
@@ -2324,10 +2330,15 @@ impl PromptQueueRunner for ParentCancelBgSubagentsRunner {
             let done_child_id = subagent_chat_session_id(&cmid, done_sub_id);
             let run_child_id = subagent_chat_session_id(&cmid, run_sub_id);
 
-            // Spawn both background_async subagents.
-            for (sub_id, child_id, title) in [
-                (done_sub_id, done_child_id.as_str(), "Completed Reviewer"),
-                (run_sub_id, run_child_id.as_str(), "Running Reviewer"),
+            // Spawn both background_async subagents (seed a preview step on the running child).
+            for (sub_id, child_id, title, steps) in [
+                (done_sub_id, done_child_id.as_str(), "Completed Reviewer", json!([])),
+                (
+                    run_sub_id,
+                    run_child_id.as_str(),
+                    "Running Reviewer",
+                    json!([{ "id": "step-1", "kind": "tool", "title": "Inspecting diff", "status": "completed" }]),
+                ),
             ] {
                 context.emit(json!({
                     "type": "subagent",
@@ -2346,13 +2357,13 @@ impl PromptQueueRunner for ParentCancelBgSubagentsRunner {
                         "runtimeId": "agy",
                         "prompt": format!("Task for {title}"),
                         "startedAt": ts,
-                        "steps": [],
+                        "steps": steps,
                         "backgroundAsync": true,
                     }
                 }));
             }
 
-            // Simulate background transcript watcher completing the first child in SQLite before parent cancel.
+            // Simulate background transcript watcher completing the first child in SQLite before parent terminates.
             {
                 let conn = db.connect()?;
                 ads_state::update_synced_subagent_session(
@@ -2370,7 +2381,7 @@ impl PromptQueueRunner for ParentCancelBgSubagentsRunner {
                         started_at: ts,
                         completed_at: Some(ts + 500),
                         elapsed_ms: Some(500),
-                        upstream_session_id: Some("conv-bg-done-814"),
+                        upstream_session_id: Some(&format!("conv-bg-done-{cmid}")),
                         parent_upstream_session_id: None,
                         transcript_path: None,
                         ingested_step_count: 4,
@@ -2406,21 +2417,21 @@ impl PromptQueueRunner for ParentCancelBgSubagentsRunner {
                 }
             }));
 
-            // Parent turn terminates with explicit cancellation (`aborted: true`, `outcome: "stopped"`).
+            // Parent turn terminates with either cancellation or terminal error (`acp_timeout`).
             context.emit(json!({
                 "type": "error",
                 "clientMessageId": cmid,
-                "message": "已中断，输出可能不完整",
-                "aborted": true,
-                "outcome": "stopped",
+                "message": if aborted { "已中断，输出可能不完整" } else { "ACP agent timed out" },
+                "aborted": aborted,
+                "outcome": outcome,
                 "ts": ts + 1_000,
                 "errorInfo": {
-                    "code": "turn_cancelled",
+                    "code": error_code,
                     "retryable": false,
                     "needsReset": false,
                 }
             }));
-            Ok(PromptQueueRunOutcome::failure("cancelled"))
+            Ok(PromptQueueRunOutcome::failure(outcome))
         })
     }
 }
@@ -2454,6 +2465,9 @@ async fn parent_turn_cancel_preserves_completed_background_async_subagent_and_ca
     let origin = "https://allowed.example";
     let runner: Arc<dyn PromptQueueRunner> = Arc::new(ParentCancelBgSubagentsRunner {
         db: db.clone(),
+        aborted: true,
+        outcome: "stopped",
+        error_code: "turn_cancelled",
     });
     let config = RouterConfig::new(
         CookieSecureMode::Never,
@@ -2596,6 +2610,134 @@ async fn parent_turn_cancel_preserves_completed_background_async_subagent_and_ca
         .expect("running child card row in parent history");
     let run_card: Value = serde_json::from_str(&run_card_row.text).expect("parse card");
     assert_eq!(run_card["status"], "cancelled");
+    assert_eq!(
+        run_card["steps"].as_array().map(Vec::len),
+        Some(1),
+        "finalizing a running subagent must preserve existing preview steps: {run_card:?}"
+    );
+
+    drop(parent_ws);
+    server.abort();
+}
+
+#[tokio::test]
+async fn parent_turn_timeout_or_error_fails_running_background_async_subagent_without_touching_completed_one()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-814-err",
+        "alice",
+        &hash_password_scrypt("secret-pass"),
+        1_700_000_000,
+    )
+    .expect("user-814-err");
+    let workspace_db = Arc::new(WorkspaceDb::open(dir.path().join("ws.db")).expect("ws db"));
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let origin = "https://allowed.example";
+    let runner: Arc<dyn PromptQueueRunner> = Arc::new(ParentCancelBgSubagentsRunner {
+        db: db.clone(),
+        aborted: false,
+        outcome: "failed",
+        error_code: "acp_timeout",
+    });
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        HashSet::from([origin.to_string()]),
+        workspace_db,
+        workspace.clone(),
+    )
+    .with_prompt_queue_runner(runner);
+    let router = build_router(auth, config);
+    let cookie = login_cookie_for(&router, "alice", "secret-pass", origin).await;
+    let (ws_url, server) = spawn_router(router.clone()).await;
+
+    let (mut parent_ws, _) = connect_async(ws_request(
+        &ws_url,
+        &cookie,
+        origin,
+        "ads-v1, ads-session.proj-814-err, ads-chat.acopilot",
+    ))
+    .await
+    .expect("parent ws connect");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = parent_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue_snapshot" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("welcome timeout");
+
+    let cmid = "cm-parent-timeout-814";
+    parent_ws
+        .send(Message::Text(
+            json!({
+                "type": "prompt",
+                "client_message_id": cmid,
+                "payload": { "text": "Run two background subagents then time out" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send prompt");
+
+    let done_child_id = subagent_chat_session_id(cmid, "call-bg-done");
+    let run_child_id = subagent_chat_session_id(cmid, "call-bg-still-running");
+    let mut saw_running_failed_card = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = parent_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "subagent"
+                && parsed["subagent"]["childSessionId"] == run_child_id
+                && parsed["subagent"]["status"] == "failed"
+            {
+                saw_running_failed_card = true;
+            }
+            if parsed["type"] == "error" && parsed["clientMessageId"] == cmid {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("parent error timeout");
+    assert!(
+        saw_running_failed_card,
+        "parent WS must receive failed card update for running background subagent on acp_timeout"
+    );
+
+    let conn = db.connect().expect("conn");
+    let done_row =
+        ads_state::get_subagent_session(&conn, "user-814-err", "proj-814-err", &done_child_id)
+            .expect("query done")
+            .expect("done row");
+    assert_eq!(done_row.status, "completed");
+
+    let run_row =
+        ads_state::get_subagent_session(&conn, "user-814-err", "proj-814-err", &run_child_id)
+            .expect("query run")
+            .expect("run row");
+    assert_eq!(
+        run_row.status, "failed",
+        "running background_async child must be finalized as failed when parent turn times out"
+    );
 
     drop(parent_ws);
     server.abort();

@@ -63,9 +63,10 @@ pub use protocol::{
 };
 pub use session::{
     AcpPromptRequest, AcpSession, AcpSessionConfig, AcpSessionLifecycle, AcpTurnLiveness,
-    AcpTurnResult, ActiveSubagentCheck, ConfigAlignmentReport, DEFAULT_CANCEL_DRAIN_TIMEOUT,
-    DesiredConfigAlignment, LoadedSessionResult, PermissionLivenessGuard, WatchdogTimeoutKind,
-    build_session_update_params, spawn_inactivity_watchdog, spawn_turn_watchdog,
+    AcpTurnResult, ActiveSubagentCheck, BackgroundSubagentState, ConfigAlignmentReport,
+    DEFAULT_CANCEL_DRAIN_TIMEOUT, DesiredConfigAlignment, LoadedSessionResult,
+    PermissionLivenessGuard, WatchdogTimeoutKind, build_session_update_params,
+    spawn_inactivity_watchdog, spawn_turn_watchdog,
 };
 pub use supervisor::{
     ACP_SESSION_IDLE_TTL_ENV, AcpSessionSupervisor, AcpSupervisorConfig, DEFAULT_IDLE_TTL,

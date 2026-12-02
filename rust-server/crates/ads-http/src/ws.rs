@@ -2502,6 +2502,7 @@ fn finalize_parent_turn_running_subagents(
     } else {
         "Subagent ended before reporting a terminal status."
     };
+    let include_background_async = is_cancelled || parent_event_type == "error";
     let now = ads_contract::time::now_unix_millis();
     let Ok(mut connection) = db.connect() else {
         return;
@@ -2515,7 +2516,7 @@ fn finalize_parent_turn_running_subagents(
         terminal_status,
         reason,
         now,
-        is_cancelled,
+        include_background_async,
     ) {
         Ok(records) => records,
         Err(error) => {
@@ -2528,6 +2529,29 @@ fn finalize_parent_turn_running_subagents(
         .map(|record| record.child_history_key.clone())
         .collect();
     ws.subagent_sync().cancel_for_keys(&finalized_keys);
+
+    let existing_steps_by_kind: HashMap<String, Value> = if finalized.is_empty() {
+        HashMap::new()
+    } else {
+        HistoryStore::new(
+            &parent_turn.lane_namespace,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        )
+        .get(&connection, &parent_turn.history_key)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| {
+            let kind = entry.kind?;
+            if !kind.starts_with("subagent:") {
+                return None;
+            }
+            let parsed = serde_json::from_str::<Value>(&entry.text).ok()?;
+            let steps = parsed.get("steps")?.as_array()?;
+            Some((kind, Value::Array(steps.clone())))
+        })
+        .collect()
+    };
 
     let mut broadcasts: Vec<PreparedLaneBroadcast> = Vec::with_capacity(finalized.len() * 2);
     for record in finalized {
@@ -2590,7 +2614,12 @@ fn finalize_parent_turn_running_subagents(
         if let Some(output) = record.output.as_deref() {
             parent_card_map.insert("output".to_string(), json!(output));
         }
-        parent_card_map.insert("steps".to_string(), json!([]));
+        let card_kind = format!("subagent:{}", record.child_session_id);
+        let preserved_steps = existing_steps_by_kind
+            .get(&card_kind)
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        parent_card_map.insert("steps".to_string(), preserved_steps);
         let sanitized_card = sanitize_subagent_card_for_history(&parent_card_map);
         broadcasts.push(persist_subagent_parent_snapshot_on_conn(
             &mut connection,
