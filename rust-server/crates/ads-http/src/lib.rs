@@ -8,6 +8,7 @@ mod multipart;
 mod origin;
 mod paths;
 mod static_files;
+mod subagent_sync;
 mod ws;
 
 mod routes;

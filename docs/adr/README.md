@@ -89,4 +89,6 @@
 - 0078 - [ADR 0078: Host-Owned `review_action` Agent Handoff for ACP Runtimes and User-Initiated Actions Turns](0078-host-owned-review-action-handoff-for-acp.md)
 - 0079 - [ADR 0079: Harden Web Authentication Boundary and Require Non-Empty Session Pepper](0079-harden-web-auth-boundary-and-require-session-pepper.md)
 - 0080 - [ADR 0080: Single-Lane Workspace with Inline Read-Only Reviewer Subagent and 2-Level Collapsible Cards](0080-single-lane-workspace-with-inline-reviewer-subagent.md)
+- 0081 - [ADR 0081: First-Class Clickable Subagent Child Threads](0081-first-class-clickable-subagent-child-threads.md)
+- 0082 - [ADR 0082: Full ACP Subagent Conversations and Asynchronous Transcript Synchronization](0082-full-acp-subagent-conversations-and-async-transcript-sync.md)
 <!-- ADS:ADR_INDEX_END -->

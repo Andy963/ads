@@ -131,7 +131,18 @@ describe("MainChatMessageList subagentView mode", () => {
     { id: "a-1", role: "assistant", kind: "text", content: "Found one failing assertion.", ts: 1_700_000_005_000 },
   ];
 
-  it("renders thought, all tool cards with output, standalone patch, and assistant text when subagentView=true", async () => {
+  it("collapses completed thoughts by default, keeps streaming thoughts open, and expands tools and patches when subagentView=true", async () => {
+    const messagesWithStreamingThought: ChatItem[] = [
+      ...sampleMessages,
+      {
+        id: "t-live",
+        role: "assistant",
+        kind: "thought",
+        content: "Streaming live reasoning trace...",
+        streaming: true,
+        ts: 1_700_000_006_000,
+      },
+    ];
     const wrapper = mount(MainChatMessageList, {
       global: {
         stubs: {
@@ -142,7 +153,7 @@ describe("MainChatMessageList subagentView mode", () => {
         },
       },
       props: {
-        messages: sampleMessages,
+        messages: messagesWithStreamingThought,
         subagentView: true,
         copiedMessageId: null,
         formatMessageTs: () => "15:00",
@@ -156,8 +167,23 @@ describe("MainChatMessageList subagentView mode", () => {
     });
 
     await nextTick();
-    expect(wrapper.find("[data-testid='subagent-thought-block']").exists()).toBe(true);
-    expect(wrapper.find("[data-testid='subagent-thought-body-t-1']").text()).toContain("Checking migration schema.");
+    expect(wrapper.findAll("[data-testid='subagent-thought-block']")).toHaveLength(2);
+    // Completed thought defaults to collapsed with 1-line preview and expands on click
+    expect(wrapper.find("[data-testid='subagent-thought-body-t-1']").exists()).toBe(false);
+    expect(wrapper.find("[data-testid='subagent-thought-toggle-t-1']").text()).toContain(
+      "Checking migration schema.",
+    );
+    await wrapper.find("[data-testid='subagent-thought-toggle-t-1']").trigger("click");
+    expect(wrapper.find("[data-testid='subagent-thought-body-t-1']").text()).toContain(
+      "Checking migration schema.",
+    );
+    // Streaming thought starts expanded and can be manually collapsed
+    expect(wrapper.find("[data-testid='subagent-thought-body-t-live']").text()).toContain(
+      "Streaming live reasoning trace...",
+    );
+    await wrapper.find("[data-testid='subagent-thought-toggle-t-live']").trigger("click");
+    expect(wrapper.find("[data-testid='subagent-thought-body-t-live']").exists()).toBe(false);
+
     expect(wrapper.findAll("[data-testid='subagent-tool-card']")).toHaveLength(2);
     // Failed tool card auto-expands its error output
     expect(wrapper.find("[data-testid='subagent-tool-body-step-0-1']").text()).toContain("assertion failed: expected 200");
@@ -289,7 +315,7 @@ describe("useSubagentThread and SubagentThreadView", () => {
     expect(parentRuntime.messages.value).toHaveLength(1);
   });
 
-  it("renders breadcrumb navigation, upstream_snapshot notice, and emits back", async () => {
+  it("renders deduplicated breadcrumb navigation without upstream_snapshot banner and emits back", async () => {
     const wrapper = mount(SubagentThreadView, {
       global: {
         stubs: {
@@ -301,13 +327,18 @@ describe("useSubagentThread and SubagentThreadView", () => {
       },
       props: {
         subagent: makeCard({
+          role: "PR #808 Code Reviewer",
+          title: "PR #808 Code Reviewer",
+          runtimeId: "codex",
+          modelId: "gpt-5.3-codex",
+          reasoningEffort: "high",
           status: "completed",
           transcriptMode: "upstream_snapshot",
           elapsedMs: 4200,
         }),
         messages: [
-          { id: "u-1", role: "user", kind: "text", content: "Inspect upstream ACP snapshot" },
-          { id: "a-1", role: "assistant", kind: "text", content: "Captured summary from upstream tool call." },
+          { id: "u-1", role: "user", kind: "text", content: "Inspect upstream ACP conversation" },
+          { id: "a-1", role: "assistant", kind: "text", content: "Captured full report from child agent." },
         ],
         busy: false,
         connected: false,
@@ -315,9 +346,15 @@ describe("useSubagentThread and SubagentThreadView", () => {
     });
 
     await nextTick();
-    expect(wrapper.find("[data-testid='subagent-thread-header']").exists()).toBe(true);
-    expect(wrapper.find("[data-testid='subagent-thread-mode']").text()).toBe("上游快照");
-    expect(wrapper.find("[data-testid='subagent-upstream-snapshot-notice']").exists()).toBe(true);
+    const header = wrapper.find("[data-testid='subagent-thread-header']");
+    expect(header.exists()).toBe(true);
+    // Duplicate role badge must be hidden when role matches title
+    expect(wrapper.find("[data-testid='subagent-thread-role']").exists()).toBe(false);
+    expect(header.text().split("PR #808 Code Reviewer").length - 1).toBe(1);
+    expect(header.text()).toContain("codex · gpt-5.3-codex · high");
+    // Excuse banner and snapshot pill must be gone
+    expect(wrapper.find("[data-testid='subagent-thread-mode']").exists()).toBe(false);
+    expect(wrapper.find("[data-testid='subagent-upstream-snapshot-notice']").exists()).toBe(false);
     expect(wrapper.find("[data-testid='subagent-readonly-footer']").exists()).toBe(true);
     // Read-only MainChat must not render the composer panel
     expect(wrapper.find("textarea").exists()).toBe(false);
@@ -325,6 +362,41 @@ describe("useSubagentThread and SubagentThreadView", () => {
     await wrapper.find("[data-testid='subagent-back-button']").trigger("click");
     expect(wrapper.emitted("back")).toHaveLength(1);
     wrapper.unmount();
+  });
+
+  it("preserves multi-turn follow-up user frames while deduplicating consecutive repeats", async () => {
+    let capturedSocket: SubagentSocketLike | null = null;
+    const controller = useSubagentThread({
+      fetchDetail: vi.fn(async () => makeDetail()),
+      createSocket: () => {
+        capturedSocket = { connect: vi.fn(), close: vi.fn() };
+        return capturedSocket;
+      },
+    });
+
+    await controller.openSubagent("proj-1", makeCard());
+    // Consecutive duplicate of opening prompt is ignored
+    capturedSocket!.onMessage?.({
+      type: "user",
+      seq: 5,
+      text: "Review diff for auth regressions.",
+      ts: 1_700_000_001_000,
+    });
+    // Genuine second-turn follow-up message from parent is appended
+    capturedSocket!.onMessage?.({
+      type: "user",
+      seq: 6,
+      text: "Also verify WebSocket reconnect ordering.",
+      ts: 1_700_000_002_000,
+    });
+
+    const userTexts = controller.messages.value
+      .filter((m) => m.role === "user" && m.kind === "text")
+      .map((m) => m.content);
+    expect(userTexts).toEqual([
+      "Review diff for auth regressions.",
+      "Also verify WebSocket reconnect ordering.",
+    ]);
   });
 
   it("hydrates in-flight thoughts and deduplicates overlapping delta_snapshot + WS delta offsets", async () => {
@@ -522,5 +594,93 @@ describe("useSubagentThread and SubagentThreadView", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("reconciles final reply when parent terminal beats child WS and reconnects on multi-turn reopen", async () => {
+    let connectCount = 0;
+    const sockets: SubagentSocketLike[] = [];
+    const fetchDetail = vi
+      .fn()
+      .mockResolvedValueOnce(makeDetail())
+      .mockResolvedValueOnce(
+        makeDetail({
+          inFlight: false,
+          latestSeq: 9,
+          session: {
+            ...makeDetail().session,
+            status: "completed",
+            reasoningEffort: "high",
+            revision: 3,
+            completedAt: 1_700_000_010_000,
+            elapsedMs: 10_000,
+          },
+          history: [
+            { role: "user", text: "Review diff for auth regressions.", ts: 1_700_000_000_000 },
+            { role: "ai", text: "Final report hydrated after parent race.", ts: 1_700_000_010_000 },
+          ],
+        }),
+      );
+
+    const controller = useSubagentThread({
+      fetchDetail,
+      createSocket: () => {
+        const sock: SubagentSocketLike = {
+          connect: vi.fn(() => {
+            connectCount += 1;
+          }),
+          close: vi.fn(),
+        };
+        sockets.push(sock);
+        return sock;
+      },
+    });
+
+    await controller.openSubagent("proj-1", makeCard({ revision: 1 }));
+    sockets[0]!.onOpen?.();
+    // Simulate in-flight streaming thought before parent terminal races ahead of child WS result.
+    sockets[0]!.onMessage?.({
+      type: "thought",
+      seq: 5,
+      delta: "Still reasoning...",
+      ts: 1_700_000_002_000,
+    });
+    expect(controller.messages.value.some((m) => m.streaming)).toBe(true);
+
+    // Parent WS delivers terminal card BEFORE child WS delivers `result`.
+    controller.syncFromParentMessages([
+      {
+        id: "subagent:subagent-11223344556677889900",
+        role: "system",
+        kind: "subagent",
+        content: "Done",
+        subagent: makeCard({ status: "completed", revision: 3 }),
+      },
+    ]);
+    // Flush async reconcileFinalDetail microtasks.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fetchDetail).toHaveBeenCalledTimes(2);
+    expect(controller.busy.value).toBe(false);
+    expect(controller.activeSubagent.value?.reasoningEffort).toBe("high");
+    expect(
+      controller.messages.value.some(
+        (m) => m.role === "assistant" && m.content === "Final report hydrated after parent race.",
+      ),
+    ).toBe(true);
+
+    // Higher-revision parent card reopens child for a follow-up turn: must reconnect child WS!
+    controller.syncFromParentMessages([
+      {
+        id: "subagent:subagent-11223344556677889900",
+        role: "system",
+        kind: "subagent",
+        content: "Running follow-up",
+        subagent: makeCard({ status: "running", revision: 4 }),
+      },
+    ]);
+    expect(controller.busy.value).toBe(true);
+    expect(controller.activeSubagent.value?.status).toBe("running");
+    expect(connectCount).toBe(2);
   });
 });

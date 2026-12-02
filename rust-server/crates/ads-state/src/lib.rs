@@ -115,12 +115,15 @@ pub use schedule_store::{
     StoredScheduleRun, UpdateSchedule, UpdateScheduleRun,
 };
 pub use subagent_session_store::{
-    SUBAGENT_TRANSCRIPT_ACP_BRIDGED, SUBAGENT_TRANSCRIPT_FULL_STREAM,
-    SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, SubagentSessionRecord, UpsertSubagentSession,
+    SUBAGENT_RESTART_INTERRUPTED_REASON, SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+    SUBAGENT_TRANSCRIPT_FULL_STREAM, SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, SubagentSessionRecord,
+    UpdateSyncedSubagentSession, UpsertSubagentSession, advance_subagent_ingested_steps,
     delete_subagent_sessions_for_parent, delete_subagent_sessions_for_project,
     ensure_subagent_session_tables, fail_interrupted_subagent_sessions,
     finalize_running_subagent_sessions_for_parent_turn, get_subagent_session,
-    list_subagent_sessions_for_parent, normalize_transcript_mode, upsert_subagent_session,
+    list_all_claimed_upstream_session_ids, list_subagent_sessions_for_parent,
+    normalize_transcript_mode, update_synced_subagent_session, upsert_subagent_session,
+    upsert_subagent_session_checked,
 };
 pub use sync_event_store::{
     AppendSyncEvent, DELTA_SNAPSHOT_EVENT_TYPE, EPHEMERAL_SYNC_EVENT_TYPES, SyncEventStore,
@@ -199,7 +202,7 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 );
 "#;
 
-pub const STATE_SCHEMA_VERSION: i64 = 54;
+pub const STATE_SCHEMA_VERSION: i64 = 55;
 pub const WORKSPACE_SCHEMA_VERSION: i64 = 29;
 pub const SESSION_BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 

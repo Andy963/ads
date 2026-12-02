@@ -53,7 +53,12 @@ function sampleSubagent(overrides: Partial<SubagentCardData> = {}): SubagentCard
 
 describe("SubagentCard click-through entry and legacy fallback", () => {
   it("renders a clickable preview card for first-class child threads and emits openSubagent", async () => {
-    const subagent = sampleSubagent({ transcriptMode: "upstream_snapshot" });
+    const subagent = sampleSubagent({
+      transcriptMode: "acp_bridged",
+      runtimeId: "codex",
+      modelId: "gpt-5.3-codex",
+      reasoningEffort: "high",
+    });
     const wrapper = mount(SubagentCard, {
       props: { subagent },
     });
@@ -65,17 +70,101 @@ describe("SubagentCard click-through entry and legacy fallback", () => {
     expect(wrapper.find("[data-testid='subagent-card-open']").exists()).toBe(true);
     expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("Done");
     expect(wrapper.find("[data-testid='subagent-readonly-badge']").text()).toBe("只读");
-    expect(wrapper.find("[data-testid='subagent-snapshot-badge']").text()).toBe("上游快照");
+    expect(wrapper.find("[data-testid='subagent-snapshot-badge']").exists()).toBe(false);
+    expect(wrapper.find("[data-testid='subagent-role-badge']").text()).toBe("Research");
     expect(wrapper.find("[data-testid='subagent-open-cta']").text()).toContain("查看子会话");
-    expect(wrapper.text()).toContain("Subagent · Research");
     expect(wrapper.text()).toContain("Inspect authentication middleware");
+    expect(wrapper.text()).toContain("codex · gpt-5.3-codex · high");
     expect(wrapper.text()).toContain("2 步");
+    expect(wrapper.find("[data-testid='subagent-preview']").text()).toContain(
+      "Validated cookie auth flow and unit test coverage.",
+    );
 
     await wrapper.find("[data-testid='subagent-card-open']").trigger("click");
     const emitted = wrapper.emitted("openSubagent");
     expect(emitted).toHaveLength(1);
     expect(emitted?.[0]?.[0]).toEqual(subagent);
     wrapper.unmount();
+  });
+
+  it("deduplicates identical role and title labels and never echoes the user prompt in card preview", () => {
+    const prompt = "Review PR #808 thoroughly for WebSocket leak regressions across lanes.";
+    const wrapper = mount(SubagentCard, {
+      props: {
+        subagent: sampleSubagent({
+          role: "PR #808 Code Reviewer",
+          title: "PR #808 Code Reviewer",
+          status: "completed",
+          prompt,
+          summary: prompt,
+          output: undefined,
+          steps: [],
+        }),
+      },
+    });
+
+    // Duplicate role pill must be suppressed when it matches the title
+    expect(wrapper.find("[data-testid='subagent-role-badge']").exists()).toBe(false);
+    expect(wrapper.text().split("PR #808 Code Reviewer").length - 1).toBe(1);
+    // Card preview must not echo the prompt back to the user (even with trailing ellipsis)
+    expect(wrapper.find("[data-testid='subagent-preview']").exists()).toBe(false);
+    expect(wrapper.text()).not.toContain(prompt);
+    wrapper.unmount();
+
+    const ellipsisWrapper = mount(SubagentCard, {
+      props: {
+        subagent: sampleSubagent({
+          status: "completed",
+          prompt,
+          summary: `${prompt.slice(0, 40)}…`,
+          output: undefined,
+          steps: [],
+        }),
+      },
+    });
+    expect(ellipsisWrapper.find("[data-testid='subagent-preview']").exists()).toBe(false);
+    ellipsisWrapper.unmount();
+  });
+
+  it("shows the active running step while running and cleans markdown verdict lines when done", () => {
+    const runningWrapper = mount(SubagentCard, {
+      props: {
+        subagent: sampleSubagent({
+          status: "running",
+          summary: undefined,
+          output: undefined,
+          completedAt: undefined,
+          elapsedMs: undefined,
+          steps: [
+            {
+              id: "step-run",
+              kind: "command",
+              title: "cargo test -p ads-http",
+              status: "running",
+            },
+          ],
+        }),
+      },
+    });
+    expect(runningWrapper.find("[data-testid='subagent-preview']").text()).toBe(
+      "cargo test -p ads-http",
+    );
+    runningWrapper.unmount();
+
+    const completedWrapper = mount(SubagentCard, {
+      props: {
+        subagent: sampleSubagent({
+          status: "completed",
+          summary: undefined,
+          output: "## Verdict: **PASS**\n\n- Zero leaks detected\n- Auth checks intact",
+        }),
+      },
+    });
+    const preview = completedWrapper.find("[data-testid='subagent-preview']").text();
+    expect(preview).toContain("Verdict: PASS");
+    expect(preview).toContain("Zero leaks detected");
+    expect(preview).toContain("Auth checks intact");
+    completedWrapper.unmount();
   });
 
   it("retains graceful expandable fallback for legacy cards persisted without childSessionId", async () => {
@@ -218,6 +307,31 @@ describe("wsMessage subagent streaming and history hydration", () => {
     expect(rt.messages.value).toHaveLength(1);
     expect(rt.messages.value[0]?.streaming).toBe(false);
     expect(rt.messages.value[0]?.subagent?.status).toBe("completed");
+
+    // 2b. Partial metadata-only update (revision 3) omits summary/output/completedAt/elapsedMs
+    //     and must preserve previously received terminal metadata without overwriting with undefined.
+    handler({
+      type: "subagent",
+      revision: 3,
+      metadataOnly: true,
+      ts: 1_700_000_016_000,
+      subagent: {
+        id: "subagent-abc123",
+        childSessionId: "subagent-0123456789abcdef0123",
+        role: "research",
+        title: "Inspect authentication middleware",
+        status: "completed",
+        modelId: "gpt-5.4",
+        reasoningEffort: "xhigh",
+        steps: [],
+      },
+    });
+    expect(rt.messages.value[0]?.subagent?.modelId).toBe("gpt-5.4");
+    expect(rt.messages.value[0]?.subagent?.reasoningEffort).toBe("xhigh");
+    expect(rt.messages.value[0]?.subagent?.summary).toBe(
+      "Validated cookie auth flow and unit test coverage.",
+    );
+    expect(rt.messages.value[0]?.subagent?.elapsedMs).toBe(15_000);
 
     // 3. Stale out-of-order revision 1 is ignored
     handler({

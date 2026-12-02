@@ -77,6 +77,54 @@ fn migrates_state_53_to_54_with_subagent_sessions() {
 }
 
 #[test]
+fn migrates_state_54_to_55_with_subagent_upstream_columns() {
+    let directory = tempdir().expect("temp dir");
+    let path = directory.path().join("state.db");
+    StateDb::open(&path).expect("state db");
+    let connection = Connection::open(&path).expect("connection");
+    connection
+        .execute_batch(
+            "ALTER TABLE subagent_sessions DROP COLUMN reasoning_effort;
+             ALTER TABLE subagent_sessions DROP COLUMN upstream_session_id;
+             ALTER TABLE subagent_sessions DROP COLUMN parent_upstream_session_id;
+             ALTER TABLE subagent_sessions DROP COLUMN transcript_path;
+             ALTER TABLE subagent_sessions DROP COLUMN background_async;
+             ALTER TABLE subagent_sessions DROP COLUMN ingested_step_count;
+             UPDATE schema_version SET version = 54 WHERE id = 1;",
+        )
+        .expect("version 54 fixture");
+    drop(connection);
+
+    let db = StateDb::open(&path).expect("migrated state db");
+    let connection = db.connect().expect("connection");
+    let version: i64 = connection
+        .query_row(
+            "SELECT version FROM schema_version WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("version");
+    assert_eq!(version, STATE_SCHEMA_VERSION);
+    for col in [
+        "reasoning_effort",
+        "upstream_session_id",
+        "parent_upstream_session_id",
+        "transcript_path",
+        "background_async",
+        "ingested_step_count",
+    ] {
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('subagent_sessions') WHERE name = ?1",
+                params![col],
+                |row| row.get(0),
+            )
+            .expect("column check");
+        assert_eq!(count, 1, "missing migrated column {col}");
+    }
+}
+
+#[test]
 fn migrates_state_48_to_51_with_rework_lineage_columns() {
     let directory = tempdir().expect("temp dir");
     let path = directory.path().join("state.db");
@@ -481,7 +529,7 @@ fn checked_in_state_contract_matches_the_runtime_version() {
         STATE_SCHEMA_VERSION
     );
     assert!(
-        manifest.contains("\"rust_state_contract_migration_count\": 12"),
+        manifest.contains("\"rust_state_contract_migration_count\": 13"),
         "checked-in manifest must record the Rust-only state contract migrations"
     );
     assert!(contract_sql.contains("rework_declaration_json TEXT"));

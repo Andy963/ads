@@ -16,6 +16,7 @@ export type SubagentSessionRecord = {
   prompt: string;
   runtimeId?: string;
   modelId?: string;
+  reasoningEffort?: string;
   readOnly: boolean;
   transcriptMode: SubagentTranscriptMode;
   status: string;

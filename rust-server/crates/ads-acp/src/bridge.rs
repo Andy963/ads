@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_ACP_SUBAGENT_OUTPUT_CHARS: usize = 64_000;
+const MAX_ACP_SUBAGENT_PATCH_DIFF_CHARS: usize = 128_000;
+const MAX_ACP_SUBAGENT_CARD_STEPS: usize = 64;
 
 use ads_contract::time::now_unix_millis;
 use ads_runtime::{PromptEventEmitter, PromptRunContext};
@@ -18,8 +20,11 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{oneshot, watch};
 
 use crate::protocol::{
-    AvailableCommand, CompactionUpdateInfo, ConfigOption, PermissionOption, PermissionOptionKind,
-    PermissionOutcome, PlanEntry, SessionUpdate, ToolCallInfo, UsageUpdateInfo,
+    AvailableCommand, CompactionUpdateInfo, ConfigOption, ConfigOptionsState, ContentBlock,
+    PermissionOption, PermissionOptionKind, PermissionOutcome, PlanEntry, SessionInfoUpdateInfo,
+    SessionMessageChunkInfo, SessionMessageInfo, SessionUpdate, SubagentSpawnedInfo,
+    SubagentStateUpdate, SubagentStateUpdateInfo, SubagentUpdateInfo, ToolCallInfo,
+    UsageUpdateInfo,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +392,7 @@ struct SubagentTrackState {
     prompt: Option<String>,
     read_only: bool,
     model: Option<String>,
+    reasoning_effort: Option<String>,
     steps: Vec<Value>,
     started_at: i64,
     revision: i64,
@@ -395,11 +401,27 @@ struct SubagentTrackState {
     prompt_is_fallback: bool,
     terminal_emitted: bool,
     ambiguous_concurrent: bool,
+    background_async: bool,
+    native_acp_protocol: bool,
     emitted_step_states: HashMap<String, u64>,
+    /// Tracks `(diff_hash, persisted_to_history)` per tool call so streaming `in_progress`
+    /// diffs still persist their `file_change` history row once the tool call completes.
+    emitted_patch_hashes: HashMap<String, (u64, bool)>,
+    seen_user_message_ids: HashSet<String>,
+    user_turn_seq: usize,
+    last_user_message: Option<String>,
+    pending_session_message_chunks: HashMap<String, String>,
+    terminal_status: Option<&'static str>,
+    terminal_completed_at: Option<i64>,
+    terminal_elapsed_ms: Option<i64>,
+    terminal_summary: Option<String>,
+    terminal_output: Option<String>,
     upstream_child_session_id: Option<String>,
+    transcript_path: Option<String>,
     bridged_phase_index: usize,
     bridged_in_assistant: bool,
     bridged_assistant_text: String,
+    bridged_last_completed_assistant_text: String,
     bridged_thought_text: String,
     bridged_tool_calls: HashMap<String, ToolCallInfo>,
 }
@@ -409,6 +431,8 @@ struct SubagentTrackState {
 pub struct AcpEventBridge {
     client_message_id: String,
     parent_session_id: Option<String>,
+    runtime_id: Option<String>,
+    transcript_data_dirs: Vec<String>,
     context: Option<PromptRunContext>,
     retry_fence: Option<Arc<AtomicBool>>,
     phase_index: usize,
@@ -428,6 +452,8 @@ impl AcpEventBridge {
         Self {
             client_message_id: client_message_id.into(),
             parent_session_id: None,
+            runtime_id: None,
+            transcript_data_dirs: Vec::new(),
             context,
             retry_fence: None,
             phase_index: 0,
@@ -446,6 +472,21 @@ impl AcpEventBridge {
     pub fn with_parent_session_id(mut self, session_id: impl Into<String>) -> Self {
         let trimmed = session_id.into().trim().to_string();
         self.parent_session_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn with_runtime_id(mut self, runtime_id: impl Into<String>) -> Self {
+        let trimmed = runtime_id.into().trim().to_string();
+        self.runtime_id = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    pub fn with_transcript_data_dirs(mut self, dirs: Vec<String>) -> Self {
+        self.transcript_data_dirs = dirs
+            .into_iter()
+            .map(|dir| dir.trim().to_string())
+            .filter(|dir| !dir.is_empty())
+            .collect();
         self
     }
 
@@ -652,6 +693,25 @@ impl AcpEventBridge {
             SessionUpdate::UserMessageChunk { .. } => {
                 // Replayed user prompt chunks during `session/load`; no assistant delta emitted.
             }
+            SessionUpdate::SubagentUpdate(info) => {
+                self.mark_retry_unsafe();
+                self.handle_native_subagent_update(info, ts);
+            }
+            SessionUpdate::SubagentSpawned(info) => {
+                self.mark_retry_unsafe();
+                self.handle_v1_subagent_spawned(info, ts);
+            }
+            SessionUpdate::SubagentStateUpdate(info) => {
+                self.mark_retry_unsafe();
+                self.handle_v1_subagent_state_update(info, ts);
+            }
+            SessionUpdate::SessionMessage(info) => {
+                self.mark_retry_unsafe();
+                self.handle_parent_session_message(info, ts);
+            }
+            SessionUpdate::SessionMessageChunk(_)
+            | SessionUpdate::SessionInfoUpdate(_)
+            | SessionUpdate::StateUpdate(_) => {}
             SessionUpdate::Unknown(payload) => {
                 self.events.push(AcpStreamEvent::RawUpdate { payload, ts });
             }
@@ -684,6 +744,15 @@ impl AcpEventBridge {
     }
 
     pub fn finalize_unfinished_subagents(&mut self, terminal_status: &str, message: &str) {
+        self.finalize_unfinished_subagents_with(terminal_status, message, true);
+    }
+
+    pub fn finalize_unfinished_subagents_with(
+        &mut self,
+        terminal_status: &str,
+        message: &str,
+        include_background_async: bool,
+    ) {
         let status = match terminal_status.trim() {
             "cancelled" | "canceled" => "cancelled",
             "completed" => "completed",
@@ -702,7 +771,9 @@ impl AcpEventBridge {
         let keys: Vec<String> = self
             .subagents
             .iter()
-            .filter(|(_, state)| !state.terminal_emitted)
+            .filter(|(_, state)| {
+                !state.terminal_emitted && (include_background_async || !state.background_async)
+            })
             .map(|(key, _)| key.clone())
             .collect();
         if keys.is_empty() {
@@ -722,9 +793,9 @@ impl AcpEventBridge {
                 let child_cmid = format!("subagent:{}", state.subagent_id);
                 let mut envelopes: Vec<(String, String, Value, Option<Value>)> = Vec::new();
                 flush_bridged_thought(state, &child_cmid, completed_at, &mut envelopes);
-                let bridged_text = state.bridged_assistant_text.trim().to_string();
                 let flushed_item_id =
                     flush_bridged_assistant(state, &child_cmid, completed_at, &mut envelopes);
+                let bridged_text = state.bridged_last_completed_assistant_text.trim().to_string();
 
                 if status == "completed" {
                     let assistant_items = if let Some(item_id) = flushed_item_id.as_ref() {
@@ -781,64 +852,837 @@ impl AcpEventBridge {
                     ));
                 }
 
+                let final_summary = if status == "completed" && !bridged_text.is_empty() {
+                    build_subagent_card_summary(&bridged_text)
+                } else {
+                    Some(fallback_message.to_string())
+                };
+                let final_output = if status == "completed" {
+                    (!bridged_text.is_empty()).then_some(bridged_text.as_str())
+                } else {
+                    Some(fallback_message)
+                };
                 state.terminal_emitted = true;
+                state.terminal_status = Some(status);
+                state.terminal_completed_at = Some(completed_at);
+                state.terminal_elapsed_ms = Some(elapsed_ms);
+                state.terminal_summary = final_summary.clone();
+                state.terminal_output = final_output.map(str::to_string);
                 state.revision += 1;
                 state.bridged_tool_calls.clear();
                 state.emitted_step_states.clear();
 
-                let mut subagent = Map::new();
-                subagent.insert("id".to_string(), json!(state.subagent_id));
-                subagent.insert("childSessionId".to_string(), json!(state.child_session_id));
-                subagent.insert("role".to_string(), json!(state.role));
-                subagent.insert("title".to_string(), json!(state.title));
-                subagent.insert("status".to_string(), json!(status));
-                subagent.insert("readOnly".to_string(), json!(state.read_only));
-                subagent.insert("transcriptMode".to_string(), json!(state.transcript_mode));
-                if let Some(prompt) = state.prompt.as_ref() {
-                    subagent.insert("prompt".to_string(), json!(prompt));
-                }
-                subagent.insert("startedAt".to_string(), json!(state.started_at));
-                subagent.insert("completedAt".to_string(), json!(completed_at));
-                subagent.insert("elapsedMs".to_string(), json!(elapsed_ms));
-                if let Some(model) = state.model.as_ref() {
-                    subagent.insert("modelId".to_string(), json!(model));
-                }
-                let final_summary = if status == "completed" && !bridged_text.is_empty() {
-                    truncate_bridge_chars(
-                        bridged_text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(&bridged_text),
-                        200,
-                    )
-                } else {
-                    fallback_message.to_string()
-                };
-                subagent.insert("summary".to_string(), json!(final_summary));
-                if status == "completed" {
-                    if !bridged_text.is_empty() {
-                        subagent.insert("output".to_string(), json!(bridged_text));
-                    }
-                } else {
-                    subagent.insert("output".to_string(), json!(fallback_message));
-                }
-                subagent.insert("steps".to_string(), json!(state.steps));
+                let subagent = build_parent_subagent_payload(
+                    self.runtime_id.as_deref(),
+                    self.parent_session_id.as_deref(),
+                    &self.transcript_data_dirs,
+                    state,
+                    status,
+                    Some(completed_at),
+                    Some(elapsed_ms),
+                    final_summary.as_deref(),
+                    final_output,
+                );
 
                 let parent_frame = json!({
                     "type": "subagent",
                     "clientMessageId": self.client_message_id,
                     "eventId": format!("subagent:{}", state.subagent_id),
                     "revision": state.revision,
+                    "metadataOnly": true,
                     "ts": completed_at,
-                    "subagent": Value::Object(subagent),
+                    "subagent": subagent,
                 });
                 (envelopes, parent_frame)
             };
 
-            self.upstream_child_sessions
-                .retain(|_, mapped| mapped != &key);
+            if !self
+                .subagents
+                .get(&key)
+                .is_some_and(|state| state.native_acp_protocol)
+            {
+                self.upstream_child_sessions
+                    .retain(|_, mapped| mapped != &key);
+            }
             for (sid, csid, event, persist_history) in child_envelopes {
                 self.emit_subagent_child(&sid, &csid, event, persist_history);
             }
             self.emit_ads(parent_frame);
         }
+    }
+
+    fn ensure_native_subagent(
+        &mut self,
+        upstream_session_id: &str,
+        title: Option<&str>,
+        role: Option<&str>,
+        prompt: Option<&str>,
+        ts: i64,
+    ) -> (String, bool) {
+        if let Some(existing_key) = self.upstream_child_sessions.get(upstream_session_id).cloned() {
+            if let Some(state) = self.subagents.get_mut(&existing_key) {
+                if let Some(t) = title.map(str::trim).filter(|v| !v.is_empty()) {
+                    state.title = t.to_string();
+                }
+                if let Some(r) = role.map(str::trim).filter(|v| !v.is_empty()) {
+                    state.role = r.to_string();
+                    if r.eq_ignore_ascii_case("research") || r.eq_ignore_ascii_case("explorer") {
+                        state.read_only = true;
+                    }
+                }
+                if let Some(p) = prompt.map(str::trim).filter(|v| !v.is_empty())
+                    && state.prompt.as_deref().is_none_or(|v| v.trim().is_empty())
+                {
+                    state.prompt = Some(p.to_string());
+                }
+                return (existing_key, false);
+            }
+        }
+
+        let subagent_id = upstream_session_id.to_string();
+        let child_session_id = subagent_chat_session_id(&self.client_message_id, &subagent_id);
+        let clean_role = role
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("subagent")
+            .to_string();
+        let clean_title = title
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| role.map(str::trim).filter(|v| !v.is_empty()))
+            .unwrap_or("Subagent")
+            .to_string();
+        let clean_prompt = prompt
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let read_only = clean_role.eq_ignore_ascii_case("research")
+            || clean_role.eq_ignore_ascii_case("explorer");
+
+        self.subagents.insert(
+            subagent_id.clone(),
+            SubagentTrackState {
+                subagent_id: subagent_id.clone(),
+                child_session_id,
+                role: clean_role,
+                title: clean_title,
+                prompt: clean_prompt,
+                read_only,
+                model: None,
+                reasoning_effort: None,
+                steps: Vec::new(),
+                started_at: ts,
+                revision: 0,
+                transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                prompt_emitted: false,
+                prompt_is_fallback: false,
+                terminal_emitted: false,
+                ambiguous_concurrent: false,
+                background_async: false,
+                native_acp_protocol: true,
+                emitted_step_states: HashMap::new(),
+                emitted_patch_hashes: HashMap::new(),
+                seen_user_message_ids: HashSet::new(),
+                user_turn_seq: 0,
+                last_user_message: None,
+                pending_session_message_chunks: HashMap::new(),
+                terminal_status: None,
+                terminal_completed_at: None,
+                terminal_elapsed_ms: None,
+                terminal_summary: None,
+                terminal_output: None,
+                upstream_child_session_id: Some(upstream_session_id.to_string()),
+                transcript_path: None,
+                bridged_phase_index: 0,
+                bridged_in_assistant: false,
+                bridged_assistant_text: String::new(),
+                bridged_last_completed_assistant_text: String::new(),
+                bridged_thought_text: String::new(),
+                bridged_tool_calls: HashMap::new(),
+            },
+        );
+        self.upstream_child_sessions
+            .insert(upstream_session_id.to_string(), subagent_id.clone());
+        (subagent_id, true)
+    }
+
+    fn apply_native_subagent_state(
+        &mut self,
+        subagent_key: &str,
+        state_update: &SubagentStateUpdate,
+        ts: i64,
+    ) {
+        let normalized_state = state_update.state.trim().to_ascii_lowercase();
+        let stop_reason = state_update
+            .stop_reason
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+        let error_message = extract_state_error_message(state_update.error.as_ref());
+
+        let (child_envelopes, parent_frame, is_terminal) = {
+            let Some(state) = self.subagents.get_mut(subagent_key) else {
+                return;
+            };
+            let child_cmid = format!("subagent:{}", state.subagent_id);
+            let mut envelopes: Vec<(String, String, Value, Option<Value>)> = Vec::new();
+            match normalized_state.as_str() {
+                "running" | "requires_action" | "in_progress" => {
+                    if !state.terminal_emitted {
+                        return;
+                    }
+                    state.terminal_emitted = false;
+                    state.terminal_status = None;
+                    state.terminal_completed_at = None;
+                    state.terminal_elapsed_ms = None;
+                    state.terminal_summary = None;
+                    state.terminal_output = None;
+                    state.bridged_last_completed_assistant_text.clear();
+                    state.revision += 1;
+                    envelopes.push((
+                        state.subagent_id.clone(),
+                        state.child_session_id.clone(),
+                        json!({
+                            "type": "in_flight",
+                            "inFlight": true,
+                            "clientMessageId": child_cmid,
+                            "startedAt": state.started_at,
+                            "ts": ts,
+                        }),
+                        None,
+                    ));
+                    let subagent = build_parent_subagent_payload(
+                        self.runtime_id.as_deref(),
+                        self.parent_session_id.as_deref(),
+                        &self.transcript_data_dirs,
+                        state,
+                        "running",
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    let frame = json!({
+                        "type": "subagent",
+                        "clientMessageId": self.client_message_id,
+                        "eventId": format!("subagent:{}", state.subagent_id),
+                        "revision": state.revision,
+                        "metadataOnly": true,
+                        "ts": ts,
+                        "subagent": subagent,
+                    });
+                    (envelopes, Some(frame), false)
+                }
+                "idle" | "completed" | "failed" | "cancelled" | "canceled" | "unknown" => {
+                    if state.terminal_emitted {
+                        return;
+                    }
+                    let final_status = if normalized_state == "cancelled"
+                        || normalized_state == "canceled"
+                        || matches!(stop_reason.as_deref(), Some("cancelled" | "canceled"))
+                    {
+                        "cancelled"
+                    } else if normalized_state == "failed"
+                        || matches!(stop_reason.as_deref(), Some("error" | "refusal"))
+                        || error_message.is_some()
+                        || (normalized_state == "unknown"
+                            && state.bridged_assistant_text.trim().is_empty()
+                            && state.bridged_last_completed_assistant_text.trim().is_empty())
+                    {
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+
+                    let completed_at = ts.max(state.started_at);
+                    let elapsed_ms = completed_at.saturating_sub(state.started_at);
+                    flush_bridged_thought(state, &child_cmid, completed_at, &mut envelopes);
+                    let flushed_item_id =
+                        flush_bridged_assistant(state, &child_cmid, completed_at, &mut envelopes);
+                    let final_text = state.bridged_last_completed_assistant_text.trim().to_string();
+
+                    if final_status == "completed" {
+                        let assistant_items = if let Some(item_id) = flushed_item_id.as_ref() {
+                            json!([{ "id": item_id, "text": final_text }])
+                        } else {
+                            json!([])
+                        };
+                        envelopes.push((
+                            state.subagent_id.clone(),
+                            state.child_session_id.clone(),
+                            json!({
+                                "type": "result",
+                                "ok": true,
+                                "clientMessageId": child_cmid,
+                                "output": final_text,
+                                "assistantItems": assistant_items,
+                                "threadId": state.child_session_id,
+                                "effectiveModel": state.model,
+                                "contextMode": "fresh",
+                                "outcome": "completed",
+                                "startedAt": state.started_at,
+                                "completedAt": completed_at,
+                                "elapsedMs": elapsed_ms,
+                                "ts": completed_at,
+                            }),
+                            None,
+                        ));
+                    } else {
+                        let is_cancelled = final_status == "cancelled";
+                        let err_msg = error_message.unwrap_or_else(|| {
+                            if is_cancelled {
+                                "Subagent cancelled.".to_string()
+                            } else if normalized_state == "unknown" {
+                                "Subagent session closed.".to_string()
+                            } else {
+                                "Subagent failed.".to_string()
+                            }
+                        });
+                        envelopes.push((
+                            state.subagent_id.clone(),
+                            state.child_session_id.clone(),
+                            json!({
+                                "type": "error",
+                                "clientMessageId": child_cmid,
+                                "message": err_msg,
+                                "aborted": is_cancelled,
+                                "outcome": if is_cancelled { "stopped" } else { "failed" },
+                                "startedAt": state.started_at,
+                                "completedAt": completed_at,
+                                "elapsedMs": elapsed_ms,
+                                "ts": completed_at,
+                                "errorInfo": {
+                                    "code": if is_cancelled { "turn_cancelled" } else { "acp_subagent_error" },
+                                    "retryable": false,
+                                    "needsReset": false,
+                                }
+                            }),
+                            Some(json!({
+                                "role": "status",
+                                "text": err_msg,
+                                "ts": completed_at,
+                                "kind": "error",
+                            })),
+                        ));
+                    }
+
+                    let summary = if final_status == "completed" && !final_text.is_empty() {
+                        build_subagent_card_summary(&final_text)
+                    } else if final_status != "completed" {
+                        envelopes
+                            .last()
+                            .and_then(|(_, _, ev, _)| ev.get("message").and_then(Value::as_str))
+                            .map(str::to_string)
+                    } else {
+                        None
+                    };
+                    let output_ref = if final_status == "completed" {
+                        (!final_text.is_empty()).then_some(final_text.as_str())
+                    } else {
+                        summary.as_deref()
+                    };
+                    state.terminal_emitted = true;
+                    state.terminal_status = Some(final_status);
+                    state.terminal_completed_at = Some(completed_at);
+                    state.terminal_elapsed_ms = Some(elapsed_ms);
+                    state.terminal_summary = summary.clone();
+                    state.terminal_output = output_ref.map(str::to_string);
+                    state.revision += 1;
+                    let subagent = build_parent_subagent_payload(
+                        self.runtime_id.as_deref(),
+                        self.parent_session_id.as_deref(),
+                        &self.transcript_data_dirs,
+                        state,
+                        final_status,
+                        Some(completed_at),
+                        Some(elapsed_ms),
+                        summary.as_deref(),
+                        output_ref,
+                    );
+                    let frame = json!({
+                        "type": "subagent",
+                        "clientMessageId": self.client_message_id,
+                        "eventId": format!("subagent:{}", state.subagent_id),
+                        "revision": state.revision,
+                        "metadataOnly": true,
+                        "ts": completed_at,
+                        "subagent": subagent,
+                    });
+                    (envelopes, Some(frame), true)
+                }
+                _ => return,
+            }
+        };
+
+        if is_terminal {
+            for (sid, csid, event, persist_history) in child_envelopes {
+                self.emit_subagent_child(&sid, &csid, event, persist_history);
+            }
+            if let Some(frame) = parent_frame {
+                self.emit_ads(frame);
+            }
+        } else {
+            if let Some(frame) = parent_frame {
+                self.emit_ads(frame);
+            }
+            for (sid, csid, event, persist_history) in child_envelopes {
+                self.emit_subagent_child(&sid, &csid, event, persist_history);
+            }
+        }
+    }
+
+    fn handle_native_subagent_update(&mut self, info: SubagentUpdateInfo, ts: i64) {
+        let upstream_id = info.session_id.trim().to_string();
+        if upstream_id.is_empty()
+            || self
+                .parent_session_id
+                .as_deref()
+                .is_some_and(|parent| parent == upstream_id)
+        {
+            return;
+        }
+        let is_new = !self.upstream_child_sessions.contains_key(&upstream_id);
+        if is_new {
+            self.seal_active_assistant_phase(ts);
+        }
+        let (key, created) = self.ensure_native_subagent(
+            &upstream_id,
+            info.title.as_deref(),
+            info.description.as_deref(),
+            None,
+            ts,
+        );
+        let metadata_changed = !created
+            && (info.title.as_deref().is_some_and(|v| !v.trim().is_empty())
+                || info
+                    .description
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty()));
+
+        if created {
+            let (parent_frame, in_flight_env) = {
+                let Some(state) = self.subagents.get_mut(&key) else {
+                    return;
+                };
+                state.revision += 1;
+                let subagent = build_parent_subagent_payload(
+                    self.runtime_id.as_deref(),
+                    self.parent_session_id.as_deref(),
+                    &self.transcript_data_dirs,
+                    state,
+                    "running",
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let frame = json!({
+                    "type": "subagent",
+                    "clientMessageId": self.client_message_id,
+                    "eventId": format!("subagent:{}", state.subagent_id),
+                    "revision": state.revision,
+                    "ts": ts,
+                    "subagent": subagent,
+                });
+                let child_cmid = format!("subagent:{}", state.subagent_id);
+                let in_flight = (
+                    state.subagent_id.clone(),
+                    state.child_session_id.clone(),
+                    json!({
+                        "type": "in_flight",
+                        "inFlight": true,
+                        "clientMessageId": child_cmid,
+                        "startedAt": state.started_at,
+                        "ts": ts,
+                    }),
+                    None,
+                );
+                (frame, in_flight)
+            };
+            self.emit_ads(parent_frame);
+            self.emit_subagent_child(&in_flight_env.0, &in_flight_env.1, in_flight_env.2, in_flight_env.3);
+        } else if metadata_changed && info.state.is_none() {
+            self.emit_parent_metadata_frame(&key, ts);
+        }
+
+        if let Some(state_update) = info.state.as_ref() {
+            self.apply_native_subagent_state(&key, state_update, ts);
+        }
+    }
+
+    fn handle_v1_subagent_spawned(&mut self, info: SubagentSpawnedInfo, ts: i64) {
+        let upstream_id = info.subagent_session_id.trim().to_string();
+        if upstream_id.is_empty()
+            || self
+                .parent_session_id
+                .as_deref()
+                .is_some_and(|parent| parent == upstream_id)
+        {
+            return;
+        }
+        let is_new = !self.upstream_child_sessions.contains_key(&upstream_id);
+        if is_new {
+            self.seal_active_assistant_phase(ts);
+        }
+        let (key, created) = self.ensure_native_subagent(
+            &upstream_id,
+            info.name.as_deref(),
+            None,
+            info.task.as_deref(),
+            ts,
+        );
+        let (parent_frame, child_envelopes) = {
+            let Some(state) = self.subagents.get_mut(&key) else {
+                return;
+            };
+            state.revision += 1;
+            let mut envelopes = Vec::new();
+            let child_cmid = format!("subagent:{}", state.subagent_id);
+            if let Some(task_text) = info
+                .task
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                && !state.prompt_emitted
+            {
+                let history_kind = build_client_message_history_kind(
+                    &child_cmid,
+                    Some(&PromptExecutionMetadata {
+                        model: state.model.clone(),
+                        origin: Some("subagent".to_string()),
+                        turn_started_at: Some(state.started_at),
+                        ..PromptExecutionMetadata::default()
+                    }),
+                );
+                envelopes.push((
+                    state.subagent_id.clone(),
+                    state.child_session_id.clone(),
+                    json!({
+                        "type": "user",
+                        "clientMessageId": child_cmid,
+                        "text": task_text,
+                        "ts": state.started_at,
+                        "eventId": format!("user:{child_cmid}"),
+                        "kind": history_kind,
+                    }),
+                    Some(json!({
+                        "role": "user",
+                        "text": task_text,
+                        "ts": state.started_at,
+                        "kind": history_kind,
+                    })),
+                ));
+                state.prompt_emitted = true;
+                state.last_user_message = Some(task_text.to_string());
+            }
+            if created {
+                envelopes.push((
+                    state.subagent_id.clone(),
+                    state.child_session_id.clone(),
+                    json!({
+                        "type": "in_flight",
+                        "inFlight": true,
+                        "clientMessageId": child_cmid,
+                        "startedAt": state.started_at,
+                        "ts": ts,
+                    }),
+                    None,
+                ));
+            }
+            let subagent = build_parent_subagent_payload(
+                self.runtime_id.as_deref(),
+                self.parent_session_id.as_deref(),
+                &self.transcript_data_dirs,
+                state,
+                if state.terminal_emitted {
+                    state.terminal_status.unwrap_or("completed")
+                } else {
+                    "running"
+                },
+                state.terminal_completed_at,
+                state.terminal_elapsed_ms,
+                state.terminal_summary.as_deref(),
+                state.terminal_output.as_deref(),
+            );
+            let frame = json!({
+                "type": "subagent",
+                "clientMessageId": self.client_message_id,
+                "eventId": format!("subagent:{}", state.subagent_id),
+                "revision": state.revision,
+                "metadataOnly": !created,
+                "ts": ts,
+                "subagent": subagent,
+            });
+            (frame, envelopes)
+        };
+        self.emit_ads(parent_frame);
+        for (sid, csid, event, persist_history) in child_envelopes {
+            self.emit_subagent_child(&sid, &csid, event, persist_history);
+        }
+    }
+
+    fn handle_v1_subagent_state_update(&mut self, info: SubagentStateUpdateInfo, ts: i64) {
+        let upstream_id = info.subagent_session_id.trim();
+        let Some(key) = self.upstream_child_sessions.get(upstream_id).cloned() else {
+            return;
+        };
+        let state_update = match info.state {
+            Value::String(raw) => SubagentStateUpdate {
+                state: raw,
+                ..SubagentStateUpdate::default()
+            },
+            Value::Object(_) => serde_json::from_value::<SubagentStateUpdate>(info.state)
+                .unwrap_or_default(),
+            _ => return,
+        };
+        if !state_update.state.trim().is_empty() {
+            self.apply_native_subagent_state(&key, &state_update, ts);
+        }
+    }
+
+    fn handle_parent_session_message(&mut self, info: SessionMessageInfo, ts: i64) {
+        let Some(recipient_id) = info
+            .recipient_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            return;
+        };
+        let Some(key) = self.upstream_child_sessions.get(recipient_id).cloned() else {
+            return;
+        };
+        self.ingest_child_session_message(&key, info, ts);
+    }
+
+    fn ingest_child_session_message(
+        &mut self,
+        subagent_key: &str,
+        info: SessionMessageInfo,
+        ts: i64,
+    ) -> bool {
+        let mut text = content_blocks_to_text(&info.content);
+        let msg_id = info.message_id.trim().to_string();
+        let sender_msg_id = info
+            .sender_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let recipient_msg_id = info
+            .recipient_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+
+        let (child_envelopes, update_parent_meta) = {
+            let Some(state) = self.subagents.get_mut(subagent_key) else {
+                return false;
+            };
+            // Combine any previously buffered `SessionMessageChunk` fragments for this message_id.
+            if !msg_id.is_empty()
+                && let Some(buffered) = state.pending_session_message_chunks.remove(&msg_id)
+            {
+                let buffered_trimmed = buffered.trim();
+                if text.is_empty() {
+                    text = buffered_trimmed.to_string();
+                } else if !buffered_trimmed.is_empty() && !text.contains(buffered_trimmed) {
+                    text = format!("{buffered_trimmed}{text}");
+                }
+            }
+            let already_seen = (!msg_id.is_empty() && state.seen_user_message_ids.contains(&msg_id))
+                || sender_msg_id
+                    .as_ref()
+                    .is_some_and(|id| state.seen_user_message_ids.contains(id))
+                || recipient_msg_id
+                    .as_ref()
+                    .is_some_and(|id| state.seen_user_message_ids.contains(id));
+            // Do not mark `msg_id` as seen when text is empty so subsequent `SessionMessageChunk`
+            // frames for that message_id can still flush cleanly.
+            if text.is_empty() {
+                return true;
+            }
+            if !msg_id.is_empty() {
+                state.seen_user_message_ids.insert(msg_id.clone());
+            }
+            if let Some(id) = sender_msg_id {
+                state.seen_user_message_ids.insert(id);
+            }
+            if let Some(id) = recipient_msg_id {
+                state.seen_user_message_ids.insert(id);
+            }
+            if already_seen {
+                return true;
+            }
+            // Deduplicate identical initial prompt if parent/child views arrive without linked IDs.
+            if state.last_user_message.as_deref() == Some(text.as_str())
+                && !state.bridged_in_assistant
+                && state.bridged_phase_index == 0
+                && state.bridged_tool_calls.is_empty()
+            {
+                return true;
+            }
+
+            let mut envelopes = Vec::new();
+            let child_cmid = format!("subagent:{}", state.subagent_id);
+            let mut prompt_updated = false;
+            if state.prompt.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                state.prompt = Some(text.clone());
+                prompt_updated = true;
+            }
+            let reopened = state.terminal_emitted;
+            if reopened {
+                state.terminal_emitted = false;
+                state.terminal_status = None;
+                state.terminal_completed_at = None;
+                state.terminal_elapsed_ms = None;
+                state.terminal_summary = None;
+                state.terminal_output = None;
+                state.bridged_last_completed_assistant_text.clear();
+            }
+            state.user_turn_seq += 1;
+            let turn_index = state.user_turn_seq;
+            // Assign a unique client_message_id per follow-up turn so multi-turn user messages
+            // never collide on `idx_history_entries_client_message_id`.
+            let user_cmid = if turn_index == 1 && !state.prompt_emitted {
+                child_cmid.clone()
+            } else {
+                format!("{child_cmid}:turn:{turn_index}")
+            };
+            let history_kind = build_client_message_history_kind(
+                &user_cmid,
+                Some(&PromptExecutionMetadata {
+                    model: state.model.clone(),
+                    origin: Some("subagent".to_string()),
+                    turn_started_at: Some(ts),
+                    ..PromptExecutionMetadata::default()
+                }),
+            );
+            let event_id = if !msg_id.is_empty() {
+                format!("user:{child_cmid}:{msg_id}")
+            } else {
+                format!("user:{child_cmid}:{turn_index}")
+            };
+            envelopes.push((
+                state.subagent_id.clone(),
+                state.child_session_id.clone(),
+                json!({
+                    "type": "user",
+                    "clientMessageId": user_cmid,
+                    "text": text,
+                    "ts": ts,
+                    "eventId": event_id,
+                    "kind": history_kind,
+                }),
+                Some(json!({
+                    "role": "user",
+                    "text": text,
+                    "ts": ts,
+                    "kind": history_kind,
+                })),
+            ));
+            if reopened {
+                envelopes.push((
+                    state.subagent_id.clone(),
+                    state.child_session_id.clone(),
+                    json!({
+                        "type": "in_flight",
+                        "inFlight": true,
+                        "clientMessageId": child_cmid,
+                        "startedAt": state.started_at,
+                        "ts": ts,
+                    }),
+                    None,
+                ));
+            }
+            state.prompt_emitted = true;
+            state.prompt_is_fallback = false;
+            state.last_user_message = Some(text);
+            (envelopes, prompt_updated || reopened)
+        };
+
+        for (sid, csid, event, persist_history) in child_envelopes {
+            self.emit_subagent_child(&sid, &csid, event, persist_history);
+        }
+        if update_parent_meta {
+            self.emit_parent_metadata_frame(subagent_key, ts);
+        }
+        true
+    }
+
+    fn flush_pending_session_message_chunks(&mut self, subagent_key: &str, ts: i64) {
+        let drained: Vec<(String, String)> = {
+            let Some(state) = self.subagents.get_mut(subagent_key) else {
+                return;
+            };
+            if state.pending_session_message_chunks.is_empty() {
+                return;
+            }
+            let mut items: Vec<(String, String)> = state
+                .pending_session_message_chunks
+                .drain()
+                .filter(|(_, body)| !body.trim().is_empty())
+                .collect();
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            items
+        };
+        for (message_id, body) in drained {
+            let synth = SessionMessageInfo {
+                message_id,
+                sender_session_id: None,
+                recipient_session_id: None,
+                sender_message_id: None,
+                recipient_message_id: None,
+                content: vec![ContentBlock::Text {
+                    text: body,
+                    annotations: None,
+                }],
+                extra: Map::new(),
+            };
+            let _ = self.ingest_child_session_message(subagent_key, synth, ts);
+        }
+    }
+
+    fn emit_parent_metadata_frame(&mut self, subagent_key: &str, ts: i64) {
+        let frame = {
+            let Some(state) = self.subagents.get_mut(subagent_key) else {
+                return;
+            };
+            state.revision += 1;
+            let (status, completed_at, elapsed_ms, summary, output) = if state.terminal_emitted {
+                (
+                    state.terminal_status.unwrap_or("completed"),
+                    state.terminal_completed_at,
+                    state.terminal_elapsed_ms,
+                    state.terminal_summary.as_deref(),
+                    state.terminal_output.as_deref(),
+                )
+            } else {
+                ("running", None, None, None, None)
+            };
+            let subagent = build_parent_subagent_payload(
+                self.runtime_id.as_deref(),
+                self.parent_session_id.as_deref(),
+                &self.transcript_data_dirs,
+                state,
+                status,
+                completed_at,
+                elapsed_ms,
+                summary,
+                output,
+            );
+            json!({
+                "type": "subagent",
+                "clientMessageId": self.client_message_id,
+                "eventId": format!("subagent:{}", state.subagent_id),
+                "revision": state.revision,
+                "metadataOnly": true,
+                "ts": ts,
+                "subagent": subagent,
+            })
+        };
+        self.emit_ads(frame);
     }
 
     pub fn handle_child_session_update(
@@ -855,13 +1699,41 @@ impl AcpEventBridge {
         {
             return false;
         }
+        let ts = now_unix_millis();
+
+        // Nested subagent announcements emitted on a child session are routed directly.
+        match update {
+            SessionUpdate::SubagentUpdate(info) => {
+                self.handle_native_subagent_update(info, ts);
+                return true;
+            }
+            SessionUpdate::SubagentSpawned(info) => {
+                self.handle_v1_subagent_spawned(info, ts);
+                return true;
+            }
+            SessionUpdate::SubagentStateUpdate(info) => {
+                self.handle_v1_subagent_state_update(info, ts);
+                return true;
+            }
+            _ => {}
+        }
+
         let subagent_key = if let Some(mapped) = self.upstream_child_sessions.get(upstream_id) {
             let mapped = mapped.clone();
-            if self
-                .subagents
-                .get(&mapped)
-                .is_none_or(|state| state.terminal_emitted)
-            {
+            let Some(state) = self.subagents.get(&mapped) else {
+                return false;
+            };
+            let allows_reopen = state.native_acp_protocol
+                && (!state.pending_session_message_chunks.is_empty()
+                    || matches!(
+                        update,
+                        SessionUpdate::SessionMessage(_)
+                            | SessionUpdate::SessionMessageChunk(_)
+                            | SessionUpdate::StateUpdate(_)
+                            | SessionUpdate::SessionInfoUpdate(_)
+                            | SessionUpdate::ConfigOptionUpdate { .. }
+                    ));
+            if state.terminal_emitted && !allows_reopen {
                 return false;
             }
             Some(mapped)
@@ -889,182 +1761,364 @@ impl AcpEventBridge {
             return false;
         };
 
-        let ts = now_unix_millis();
-        let mut envelopes: Vec<(String, String, Value, Option<Value>)> = Vec::new();
-        let mut promoted_parent_frame: Option<Value> = None;
-        {
-            let Some(state) = self.subagents.get_mut(&subagent_key) else {
-                return false;
-            };
-            if state.terminal_emitted {
-                return false;
+        // Handle session-level metadata & state updates that may arrive on child sessions.
+        match update {
+            SessionUpdate::SessionMessage(info) => {
+                // Guard outbound direction: if this message was sent FROM this child or addressed
+                // TO another session (e.g. parent), only route it if addressed to a nested child;
+                // never ingest the child's own outgoing reply as an inbound `user` prompt.
+                let recipient = info
+                    .recipient_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                let sender = info
+                    .sender_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                if let Some(rcpt) = recipient
+                    && rcpt != upstream_id
+                {
+                    if let Some(target_key) = self.upstream_child_sessions.get(rcpt).cloned() {
+                        return self.ingest_child_session_message(&target_key, info, ts);
+                    }
+                    return true;
+                }
+                if sender == Some(upstream_id) && recipient != Some(upstream_id) {
+                    return true;
+                }
+                self.ingest_child_session_message(&subagent_key, info, ts)
             }
-            let child_cmid = format!("subagent:{}", state.subagent_id);
-            let sid = state.subagent_id.clone();
-            let csid = state.child_session_id.clone();
-
-            match update {
-                SessionUpdate::AgentMessageChunk { content } => {
-                    if let Some(text) = content.as_text().filter(|value| !value.is_empty()) {
-                        flush_bridged_thought(state, &child_cmid, ts, &mut envelopes);
-                        if !state.bridged_in_assistant {
-                            state.bridged_phase_index += 1;
-                            state.bridged_in_assistant = true;
-                        }
-                        let item_id = format!("{child_cmid}-assistant-{}", state.bridged_phase_index);
-                        state.bridged_assistant_text.push_str(text);
-                        envelopes.push((
-                            sid,
-                            csid,
-                            json!({
-                                "type": "delta",
-                                "clientMessageId": child_cmid,
-                                "delta": text,
-                                "assistantItemId": item_id,
-                                "ts": ts,
-                            }),
-                            None,
-                        ));
-                    }
+            SessionUpdate::SessionMessageChunk(SessionMessageChunkInfo {
+                message_id,
+                content,
+                ..
+            }) => {
+                if let Some(text) = content.as_text().filter(|v| !v.is_empty())
+                    && let Some(state) = self.subagents.get_mut(&subagent_key)
+                {
+                    state
+                        .pending_session_message_chunks
+                        .entry(message_id)
+                        .or_default()
+                        .push_str(text);
+                    return true;
                 }
-                SessionUpdate::AgentThoughtChunk { content } => {
-                    if let Some(text) = content.as_text().filter(|value| !value.is_empty()) {
-                        flush_bridged_assistant(state, &child_cmid, ts, &mut envelopes);
-                        state.bridged_thought_text.push_str(text);
-                        envelopes.push((
-                            sid,
-                            csid,
-                            json!({
-                                "type": "thought",
-                                "clientMessageId": child_cmid,
-                                "delta": text,
-                                "ts": ts,
-                            }),
-                            None,
-                        ));
-                    }
+                false
+            }
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdateInfo { title, .. }) => {
+                let changed = if let Some(new_title) = title.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                    && let Some(state) = self.subagents.get_mut(&subagent_key)
+                    && state.title != new_title
+                {
+                    state.title = new_title.to_string();
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    self.emit_parent_metadata_frame(&subagent_key, ts);
                 }
-                SessionUpdate::ToolCall(info) | SessionUpdate::ToolCallUpdate(info) => {
-                    flush_bridged_thought(state, &child_cmid, ts, &mut envelopes);
-                    flush_bridged_assistant(state, &child_cmid, ts, &mut envelopes);
-                    let merged = merge_tool_call_into(&mut state.bridged_tool_calls, info);
-                    let status = merged.status.as_deref().unwrap_or("in_progress");
-                    let normalized_status = match status.trim().to_ascii_lowercase().as_str() {
-                        "completed" | "done" | "ok" | "succeeded" | "success" => "completed",
-                        "failed" | "error" => "failed",
-                        "cancelled" | "canceled" => "cancelled",
-                        _ => "in_progress",
+                changed
+            }
+            SessionUpdate::StateUpdate(state_update) => {
+                self.flush_pending_session_message_chunks(&subagent_key, ts);
+                self.apply_native_subagent_state(&subagent_key, &state_update, ts);
+                true
+            }
+            SessionUpdate::ConfigOptionUpdate { config_options } => {
+                if config_options.is_empty() {
+                    return false;
+                }
+                let cfg = ConfigOptionsState::from_vec(config_options);
+                let next_model = cfg
+                    .resolve_model()
+                    .map(|opt| opt.current_value.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                let next_effort = cfg
+                    .resolve_thought_level()
+                    .map(|opt| opt.current_value.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                let changed = if let Some(state) = self.subagents.get_mut(&subagent_key) {
+                    let mut dirty = false;
+                    if let Some(m) = next_model
+                        && state.model.as_deref() != Some(m.as_str())
+                    {
+                        state.model = Some(m);
+                        dirty = true;
+                    }
+                    if let Some(e) = next_effort
+                        && state.reasoning_effort.as_deref() != Some(e.as_str())
+                    {
+                        state.reasoning_effort = Some(e);
+                        dirty = true;
+                    }
+                    dirty
+                } else {
+                    false
+                };
+                if changed {
+                    self.emit_parent_metadata_frame(&subagent_key, ts);
+                }
+                changed
+            }
+            other => {
+                self.flush_pending_session_message_chunks(&subagent_key, ts);
+                let mut envelopes: Vec<(String, String, Value, Option<Value>)> = Vec::new();
+                let mut promoted_parent_frame: Option<Value> = None;
+                let mut steps_updated = false;
+                {
+                    let Some(state) = self.subagents.get_mut(&subagent_key) else {
+                        return false;
                     };
-                    let title = merged
-                        .title
-                        .as_deref()
-                        .filter(|v| !v.trim().is_empty())
-                        .or(merged.kind.as_deref())
-                        .unwrap_or("tool");
-                    let output = extract_subagent_output(&merged);
-                    let exit_code = extract_tool_exit_code(&merged);
-                    let mut command = Map::new();
-                    command.insert("id".to_string(), json!(merged.tool_call_id));
-                    command.insert("identity".to_string(), json!(merged.tool_call_id));
-                    command.insert("command".to_string(), json!(title));
-                    command.insert("title".to_string(), json!(title));
-                    command.insert(
-                        "kind".to_string(),
-                        json!(merged.kind.as_deref().unwrap_or("tool")),
-                    );
-                    command.insert("status".to_string(), json!(normalized_status));
-                    if let Some(code) = exit_code {
-                        command.insert("exit_code".to_string(), json!(code));
+                    if state.terminal_emitted {
+                        return false;
                     }
-                    if let Some(output) = output.as_deref() {
-                        command.insert("output".to_string(), json!(output));
+                    let child_cmid = format!("subagent:{}", state.subagent_id);
+                    let sid = state.subagent_id.clone();
+                    let csid = state.child_session_id.clone();
+
+                    match other {
+                        SessionUpdate::AgentMessageChunk { content } => {
+                            if let Some(text) = content.as_text().filter(|value| !value.is_empty()) {
+                                flush_bridged_thought(state, &child_cmid, ts, &mut envelopes);
+                                if !state.bridged_in_assistant {
+                                    state.bridged_phase_index += 1;
+                                    state.bridged_in_assistant = true;
+                                }
+                                let item_id =
+                                    format!("{child_cmid}-assistant-{}", state.bridged_phase_index);
+                                state.bridged_assistant_text.push_str(text);
+                                envelopes.push((
+                                    sid,
+                                    csid,
+                                    json!({
+                                        "type": "delta",
+                                        "clientMessageId": child_cmid,
+                                        "delta": text,
+                                        "assistantItemId": item_id,
+                                        "ts": ts,
+                                    }),
+                                    None,
+                                ));
+                            }
+                        }
+                        SessionUpdate::AgentThoughtChunk { content } => {
+                            if let Some(text) = content.as_text().filter(|value| !value.is_empty()) {
+                                flush_bridged_assistant(state, &child_cmid, ts, &mut envelopes);
+                                state.bridged_thought_text.push_str(text);
+                                envelopes.push((
+                                    sid,
+                                    csid,
+                                    json!({
+                                        "type": "thought",
+                                        "clientMessageId": child_cmid,
+                                        "delta": text,
+                                        "ts": ts,
+                                    }),
+                                    None,
+                                ));
+                            }
+                        }
+                        SessionUpdate::ToolCall(info) | SessionUpdate::ToolCallUpdate(info) => {
+                            flush_bridged_thought(state, &child_cmid, ts, &mut envelopes);
+                            flush_bridged_assistant(state, &child_cmid, ts, &mut envelopes);
+                            let merged = merge_tool_call_into(&mut state.bridged_tool_calls, info);
+                            let status = merged.status.as_deref().unwrap_or("in_progress");
+                            let normalized_status = normalize_acp_step_status(status);
+                            let title = merged
+                                .title
+                                .as_deref()
+                                .filter(|v| !v.trim().is_empty())
+                                .or(merged.kind.as_deref())
+                                .unwrap_or("tool");
+                            let kind = merged.kind.as_deref().unwrap_or("tool");
+                            let output = extract_subagent_output(&merged);
+                            let exit_code = extract_tool_exit_code(&merged);
+                            let mut command = Map::new();
+                            command.insert("id".to_string(), json!(merged.tool_call_id));
+                            command.insert("identity".to_string(), json!(merged.tool_call_id));
+                            command.insert("command".to_string(), json!(title));
+                            command.insert("title".to_string(), json!(title));
+                            command.insert("kind".to_string(), json!(kind));
+                            command.insert("status".to_string(), json!(normalized_status));
+                            if let Some(code) = exit_code {
+                                command.insert("exit_code".to_string(), json!(code));
+                            }
+                            if let Some(output) = output.as_deref() {
+                                command.insert("output".to_string(), json!(output));
+                            }
+                            let command_value =
+                                crate::agy_transcript::bound_command_json_for_history(
+                                    Value::Object(command),
+                                );
+                            let is_done = normalized_status != "in_progress";
+                            let sig = hash_step_signature(
+                                normalized_status,
+                                output.as_deref().unwrap_or(""),
+                            );
+                            let should_persist = is_done
+                                && state
+                                    .emitted_step_states
+                                    .get(&merged.tool_call_id)
+                                    .is_none_or(|prev| *prev != sig);
+                            if should_persist {
+                                state
+                                    .emitted_step_states
+                                    .insert(merged.tool_call_id.clone(), sig);
+                            }
+                            let persist_history = should_persist.then(|| {
+                                json!({
+                                    "role": "status",
+                                    "text": command_value.to_string(),
+                                    "ts": ts,
+                                    "kind": "command",
+                                })
+                            });
+                            envelopes.push((
+                                sid.clone(),
+                                csid.clone(),
+                                json!({
+                                    "type": "command",
+                                    "clientMessageId": child_cmid,
+                                    "eventId": format!(
+                                        "command:{}:{}:{}",
+                                        state.subagent_id, merged.tool_call_id, normalized_status
+                                    ),
+                                    "ts": ts,
+                                    "command": command_value,
+                                }),
+                                persist_history,
+                            ));
+
+                            // Mirror compact step summary onto parent card for live step preview.
+                            let step_card_status = if normalized_status == "in_progress" {
+                                "running"
+                            } else {
+                                normalized_status
+                            };
+                            upsert_card_step(
+                                &mut state.steps,
+                                &merged.tool_call_id,
+                                kind,
+                                title,
+                                step_card_status,
+                                exit_code,
+                            );
+                            steps_updated = true;
+
+                            // Extract diff content blocks into standalone child `patch` cards.
+                            if let Some(raw_patch) = extract_diff_patch_from_tool_call(&merged) {
+                                let patch_value =
+                                    crate::agy_transcript::bound_patch_json_for_history(raw_patch);
+                                let diff_str = patch_value
+                                    .get("diff")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let patch_hash =
+                                    hash_step_signature(&merged.tool_call_id, diff_str);
+                                let prev = state.emitted_patch_hashes.get(&merged.tool_call_id).copied();
+                                let hash_changed = prev.is_none_or(|(h, _)| h != patch_hash);
+                                let needs_persist = is_done && prev.is_none_or(|(_, persisted)| !persisted);
+                                if hash_changed || needs_persist {
+                                    let now_persisted =
+                                        is_done || prev.is_some_and(|(_, p)| p && !hash_changed);
+                                    state.emitted_patch_hashes.insert(
+                                        merged.tool_call_id.clone(),
+                                        (patch_hash, now_persisted),
+                                    );
+                                    let persist_patch = needs_persist.then(|| {
+                                        json!({
+                                            "role": "status",
+                                            "text": patch_value.to_string(),
+                                            "ts": ts,
+                                            "kind": "file_change",
+                                        })
+                                    });
+                                    envelopes.push((
+                                        sid,
+                                        csid,
+                                        json!({
+                                            "type": "patch",
+                                            "clientMessageId": child_cmid,
+                                            "eventId": format!(
+                                                "patch:{}:{}",
+                                                state.subagent_id, merged.tool_call_id
+                                            ),
+                                            "ts": ts,
+                                            "patch": patch_value,
+                                        }),
+                                        persist_patch,
+                                    ));
+                                }
+                            }
+                        }
+                        SessionUpdate::Plan { entries } if !entries.is_empty() => {
+                            envelopes.push((
+                                sid,
+                                csid,
+                                json!({
+                                    "type": "plan",
+                                    "clientMessageId": child_cmid,
+                                    "entries": entries,
+                                    "ts": ts,
+                                }),
+                                None,
+                            ));
+                        }
+                        _ => {}
                     }
-                    let command_value = Value::Object(command);
-                    let is_done = normalized_status != "in_progress";
-                    let sig = hash_step_signature(normalized_status, output.as_deref().unwrap_or(""));
-                    let should_persist = is_done
-                        && state
-                            .emitted_step_states
-                            .get(&merged.tool_call_id)
-                            .is_none_or(|prev| *prev != sig);
-                    if should_persist {
-                        state
-                            .emitted_step_states
-                            .insert(merged.tool_call_id.clone(), sig);
+
+                    if envelopes.is_empty() {
+                        return false;
                     }
-                    let persist_history = should_persist.then(|| {
-                        json!({
-                            "role": "status",
-                            "text": command_value.to_string(),
+
+                    if state.upstream_child_session_id.is_none() {
+                        state.upstream_child_session_id = Some(upstream_id.to_string());
+                    }
+                    let promoted = state.transcript_mode == SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT;
+                    if promoted {
+                        state.transcript_mode = SUBAGENT_TRANSCRIPT_ACP_BRIDGED;
+                    }
+                    if promoted || steps_updated {
+                        state.revision += 1;
+                        let subagent = build_parent_subagent_payload(
+                            self.runtime_id.as_deref(),
+                            self.parent_session_id.as_deref(),
+                            &self.transcript_data_dirs,
+                            state,
+                            "running",
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        promoted_parent_frame = Some(json!({
+                            "type": "subagent",
+                            "clientMessageId": self.client_message_id,
+                            "eventId": format!("subagent:{}", state.subagent_id),
+                            "revision": state.revision,
+                            "metadataOnly": true,
                             "ts": ts,
-                            "kind": "command",
-                        })
-                    });
-                    envelopes.push((
-                        sid,
-                        csid,
-                        json!({
-                            "type": "command",
-                            "clientMessageId": child_cmid,
-                            "eventId": format!("command:{}:{}:{}", state.subagent_id, merged.tool_call_id, normalized_status),
-                            "ts": ts,
-                            "command": command_value,
-                        }),
-                        persist_history,
-                    ));
+                            "subagent": subagent,
+                        }));
+                    }
                 }
-                _ => {}
-            }
 
-            if envelopes.is_empty() {
-                return false;
-            }
+                self.upstream_child_sessions
+                    .entry(upstream_id.to_string())
+                    .or_insert_with(|| subagent_key.clone());
 
-            if state.upstream_child_session_id.is_none() {
-                state.upstream_child_session_id = Some(upstream_id.to_string());
-            }
-            if state.transcript_mode != SUBAGENT_TRANSCRIPT_ACP_BRIDGED {
-                state.transcript_mode = SUBAGENT_TRANSCRIPT_ACP_BRIDGED;
-                state.revision += 1;
-                let mut subagent = Map::new();
-                subagent.insert("id".to_string(), json!(state.subagent_id));
-                subagent.insert("childSessionId".to_string(), json!(state.child_session_id));
-                subagent.insert("role".to_string(), json!(state.role));
-                subagent.insert("title".to_string(), json!(state.title));
-                subagent.insert("status".to_string(), json!("running"));
-                subagent.insert("readOnly".to_string(), json!(state.read_only));
-                subagent.insert("transcriptMode".to_string(), json!(state.transcript_mode));
-                if let Some(prompt) = state.prompt.as_ref() {
-                    subagent.insert("prompt".to_string(), json!(prompt));
+                if let Some(parent_frame) = promoted_parent_frame {
+                    self.emit_ads(parent_frame);
                 }
-                subagent.insert("startedAt".to_string(), json!(state.started_at));
-                if let Some(model) = state.model.as_ref() {
-                    subagent.insert("modelId".to_string(), json!(model));
+                for (sid, csid, event, persist_history) in envelopes {
+                    self.emit_subagent_child(&sid, &csid, event, persist_history);
                 }
-                subagent.insert("steps".to_string(), json!(state.steps));
-                promoted_parent_frame = Some(json!({
-                    "type": "subagent",
-                    "clientMessageId": self.client_message_id,
-                    "eventId": format!("subagent:{}", state.subagent_id),
-                    "revision": state.revision,
-                    "metadataOnly": true,
-                    "ts": ts,
-                    "subagent": Value::Object(subagent),
-                }));
+                true
             }
         }
-
-        self.upstream_child_sessions
-            .entry(upstream_id.to_string())
-            .or_insert_with(|| subagent_key.clone());
-
-        if let Some(parent_frame) = promoted_parent_frame {
-            self.emit_ads(parent_frame);
-        }
-        for (sid, csid, event, persist_history) in envelopes {
-            self.emit_subagent_child(&sid, &csid, event, persist_history);
-        }
-        true
     }
 
     fn merge_tool_call(&mut self, incoming: ToolCallInfo) -> ToolCallInfo {
@@ -1130,65 +2184,109 @@ impl AcpEventBridge {
     fn emit_subagent_frame(&mut self, tool_call: &ToolCallInfo, ts: i64) {
         let child_session_id =
             subagent_chat_session_id(&self.client_message_id, &tool_call.tool_call_id);
-        let discovered_upstream_child =
-            extract_upstream_child_session_id(tool_call, self.parent_session_id.as_deref());
+        let (discovered_upstream_child, discovered_transcript_path) =
+            extract_agy_spawn_metadata(tool_call, self.parent_session_id.as_deref());
 
         let input_obj = tool_call.raw_input.as_ref().and_then(Value::as_object);
-        let role = input_obj
-            .and_then(|obj| {
-                first_non_empty_str(
-                    obj,
-                    &[
-                        "role",
-                        "Role",
-                        "subagent_type",
-                        "typeName",
-                        "TypeName",
-                        "agent_type",
-                    ],
+        let explicit_type = input_obj.and_then(|obj| {
+            first_non_empty_str(obj, &["subagent_type", "typeName", "TypeName", "agent_type"])
+        });
+        let explicit_role = input_obj.and_then(|obj| first_non_empty_str(obj, &["role", "Role"]));
+        let explicit_title =
+            input_obj.and_then(|obj| first_non_empty_str(obj, &["title", "description"]));
+
+        let (role, title) = match (explicit_type, explicit_role, explicit_title) {
+            (Some(kind), Some(role_title), None) => (kind.to_string(), role_title.to_string()),
+            (kind, role_val, Some(t)) => (
+                role_val.or(kind).unwrap_or("subagent").to_string(),
+                t.to_string(),
+            ),
+            (kind, Some(role_val), None) => {
+                if role_val.contains(char::is_whitespace) {
+                    (kind.unwrap_or("subagent").to_string(), role_val.to_string())
+                } else {
+                    let fallback_title = tool_call
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(role_val);
+                    (role_val.to_string(), fallback_title.to_string())
+                }
+            }
+            (kind, None, None) => {
+                let fallback_title = tool_call
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("Subagent");
+                (
+                    kind.unwrap_or("subagent").to_string(),
+                    fallback_title.to_string(),
                 )
-            })
-            .unwrap_or("subagent")
-            .to_string();
+            }
+        };
+
         let prompt = input_obj
             .and_then(|obj| first_non_empty_str(obj, &["prompt", "Prompt", "task", "instruction"]))
             .map(str::to_string);
         let read_only = input_obj
             .and_then(|obj| obj.get("read_only").or_else(|| obj.get("readOnly")))
             .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let title = input_obj
-            .and_then(|obj| first_non_empty_str(obj, &["title", "description", "Role"]))
-            .map(str::to_string)
-            .or_else(|| {
-                tool_call
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| "Subagent".to_string());
+            .unwrap_or(false)
+            || role.eq_ignore_ascii_case("research")
+            || role.eq_ignore_ascii_case("explorer");
         let model = input_obj
             .and_then(|obj| first_non_empty_str(obj, &["model", "Model"]))
+            .filter(|m| !m.eq_ignore_ascii_case("inherit"))
             .map(str::to_string);
 
-        let status = normalize_acp_subagent_status(tool_call.status.as_deref());
+        let raw_output_text = extract_subagent_output(tool_call);
+        let existing_background_async = self
+            .subagents
+            .get(&tool_call.tool_call_id)
+            .is_some_and(|s| s.background_async);
+        let background_async = existing_background_async
+            || is_agy_async_invoke_subagent(
+                self.runtime_id.as_deref(),
+                tool_call,
+                raw_output_text.as_deref(),
+                discovered_transcript_path.as_deref(),
+            );
+
+        let raw_status = normalize_acp_subagent_status(tool_call.status.as_deref());
+        // AGY `invoke_subagent` returns ToolCallUpdate(status="completed") in ~2-3s as soon as
+        // the background child conversation is spawned; keep the subagent `running` so the live
+        // transcript synchronizer streams its full execution and settles its real status/duration.
+        let status = if background_async && raw_status == "completed" {
+            "running"
+        } else {
+            raw_status
+        };
         let is_terminal = status != "running";
 
-        let output = extract_subagent_output(tool_call);
-        let summary = tool_call
-            .raw_output
-            .as_ref()
-            .and_then(Value::as_object)
-            .and_then(|obj| first_non_empty_str(obj, &["summary"]))
-            .map(str::to_string)
-            .or_else(|| {
-                output
-                    .as_deref()
-                    .and_then(|text| text.lines().map(str::trim).find(|l| !l.is_empty()))
-                    .map(|line| truncate_bridge_chars(line, 200))
-            });
+        let raw_contains_agy_spawn_path = raw_output_text.as_deref().is_some_and(|t| {
+            t.contains("logAbsoluteUri") || t.contains("Created the following subagent:")
+        });
+        let output = if background_async && (raw_status == "completed" || raw_contains_agy_spawn_path)
+        {
+            None
+        } else {
+            raw_output_text
+        };
+        let summary = if background_async && (raw_status == "completed" || raw_contains_agy_spawn_path)
+        {
+            None
+        } else {
+            tool_call
+                .raw_output
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|obj| first_non_empty_str(obj, &["summary"]))
+                .map(str::to_string)
+                .or_else(|| output.as_deref().and_then(build_subagent_card_summary))
+        };
         let steps = extract_subagent_steps(tool_call);
 
         let is_new_entry = !self.subagents.contains_key(&tool_call.tool_call_id);
@@ -1207,7 +2305,14 @@ impl AcpEventBridge {
             }
         }
 
-        let (started_at, revision, transcript_mode, should_bind_upstream, became_terminal, child_envelopes) = {
+        let (
+            started_at,
+            revision,
+            should_bind_upstream,
+            became_terminal,
+            child_envelopes,
+            subagent_payload,
+        ) = {
             let state = self
                 .subagents
                 .entry(tool_call.tool_call_id.clone())
@@ -1219,19 +2324,38 @@ impl AcpEventBridge {
                     prompt: prompt.clone(),
                     read_only,
                     model: model.clone(),
+                    reasoning_effort: None,
                     steps: steps.clone(),
                     started_at: ts,
                     revision: 0,
-                    transcript_mode: SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                    transcript_mode: if background_async && discovered_transcript_path.is_some() {
+                        SUBAGENT_TRANSCRIPT_ACP_BRIDGED
+                    } else {
+                        SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT
+                    },
                     prompt_emitted: false,
                     prompt_is_fallback: false,
                     terminal_emitted: false,
                     ambiguous_concurrent: mark_ambiguous,
+                    background_async,
+                    native_acp_protocol: false,
                     emitted_step_states: HashMap::new(),
+                    emitted_patch_hashes: HashMap::new(),
+                    seen_user_message_ids: HashSet::new(),
+                    user_turn_seq: 0,
+                    last_user_message: None,
+                    pending_session_message_chunks: HashMap::new(),
+                    terminal_status: None,
+                    terminal_completed_at: None,
+                    terminal_elapsed_ms: None,
+                    terminal_summary: None,
+                    terminal_output: None,
                     upstream_child_session_id: discovered_upstream_child.clone(),
+                    transcript_path: discovered_transcript_path.clone(),
                     bridged_phase_index: 0,
                     bridged_in_assistant: false,
                     bridged_assistant_text: String::new(),
+                    bridged_last_completed_assistant_text: String::new(),
                     bridged_thought_text: String::new(),
                     bridged_tool_calls: HashMap::new(),
                 });
@@ -1245,11 +2369,18 @@ impl AcpEventBridge {
                 state.prompt = Some(p.clone());
             }
             state.read_only = state.read_only || read_only;
+            state.background_async = state.background_async || background_async;
             if model.is_some() {
                 state.model = model.clone();
             }
             if !steps.is_empty() {
                 state.steps = steps.clone();
+            }
+            if state.transcript_path.is_none() && discovered_transcript_path.is_some() {
+                state.transcript_path = discovered_transcript_path.clone();
+                if state.transcript_mode == SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT {
+                    state.transcript_mode = SUBAGENT_TRANSCRIPT_ACP_BRIDGED;
+                }
             }
             let should_bind_upstream = if !state.terminal_emitted
                 && state.upstream_child_session_id.is_none()
@@ -1263,7 +2394,6 @@ impl AcpEventBridge {
             state.revision += 1;
             let started_at = state.started_at;
             let revision = state.revision;
-            let transcript_mode = state.transcript_mode;
             let child_cmid = format!("subagent:{}", state.subagent_id);
             let mut envelopes: Vec<(String, String, Value, Option<Value>)> = Vec::new();
 
@@ -1276,7 +2406,7 @@ impl AcpEventBridge {
                 let history_kind = build_client_message_history_kind(
                     &child_cmid,
                     Some(&PromptExecutionMetadata {
-                        model: model.clone(),
+                        model: state.model.clone(),
                         origin: Some("subagent".to_string()),
                         turn_started_at: Some(started_at),
                         ..PromptExecutionMetadata::default()
@@ -1316,6 +2446,7 @@ impl AcpEventBridge {
                 }
                 state.prompt_emitted = true;
                 state.prompt_is_fallback = real_prompt.is_none();
+                state.last_user_message = Some(prompt_text.to_string());
             } else if state.prompt_is_fallback
                 && let Some(actual_prompt) = real_prompt
                 && actual_prompt != state.title
@@ -1323,7 +2454,7 @@ impl AcpEventBridge {
                 let history_kind = build_client_message_history_kind(
                     &child_cmid,
                     Some(&PromptExecutionMetadata {
-                        model: model.clone(),
+                        model: state.model.clone(),
                         origin: Some("subagent".to_string()),
                         turn_started_at: Some(started_at),
                         ..PromptExecutionMetadata::default()
@@ -1345,9 +2476,12 @@ impl AcpEventBridge {
                         "text": actual_prompt,
                         "ts": ts,
                         "kind": history_kind,
+                        "replaceUserPrompt": true,
+                        "clientMessageId": child_cmid,
                     })),
                 ));
                 state.prompt_is_fallback = false;
+                state.last_user_message = Some(actual_prompt.to_string());
             }
 
             // Mirror any real captured steps exposed by upstream ACP into child command entries.
@@ -1423,7 +2557,8 @@ impl AcpEventBridge {
                         json!(truncate_bridge_chars(out, MAX_ACP_SUBAGENT_OUTPUT_CHARS)),
                     );
                 }
-                let command_value = Value::Object(command);
+                let command_value =
+                    crate::agy_transcript::bound_command_json_for_history(Value::Object(command));
                 let persist_history = (step_status != "in_progress").then(|| {
                     json!({
                         "role": "status",
@@ -1447,13 +2582,17 @@ impl AcpEventBridge {
             }
 
             let mut became_terminal = false;
+            let mut completed_at_opt = None;
+            let mut elapsed_ms_opt = None;
             if is_terminal && !state.terminal_emitted {
                 let completed_at = ts.max(started_at);
                 let elapsed_ms = completed_at.saturating_sub(started_at);
+                completed_at_opt = Some(completed_at);
+                elapsed_ms_opt = Some(elapsed_ms);
                 flush_bridged_thought(state, &child_cmid, completed_at, &mut envelopes);
-                let bridged_text = state.bridged_assistant_text.trim().to_string();
                 let flushed_item_id =
                     flush_bridged_assistant(state, &child_cmid, completed_at, &mut envelopes);
+                let bridged_text = state.bridged_last_completed_assistant_text.trim().to_string();
                 let already_flushed_assistant = flushed_item_id.is_some();
 
                 if status == "completed" {
@@ -1512,7 +2651,7 @@ impl AcpEventBridge {
                             "output": final_text,
                             "assistantItems": assistant_items,
                             "threadId": state.child_session_id,
-                            "effectiveModel": model,
+                            "effectiveModel": state.model,
                             "contextMode": "fresh",
                             "outcome": "completed",
                             "startedAt": started_at,
@@ -1562,14 +2701,39 @@ impl AcpEventBridge {
                     ));
                 }
                 state.terminal_emitted = true;
+                state.terminal_status = Some(status);
+                state.terminal_completed_at = completed_at_opt;
+                state.terminal_elapsed_ms = elapsed_ms_opt;
+                state.terminal_summary = summary.clone();
+                state.terminal_output = output.clone();
                 state.bridged_tool_calls.clear();
                 state.emitted_step_states.clear();
                 became_terminal = true;
             }
 
-            (started_at, revision, transcript_mode, should_bind_upstream, became_terminal, envelopes)
+            let subagent_payload = build_parent_subagent_payload(
+                self.runtime_id.as_deref(),
+                self.parent_session_id.as_deref(),
+                &self.transcript_data_dirs,
+                state,
+                status,
+                completed_at_opt,
+                elapsed_ms_opt,
+                summary.as_deref(),
+                output.as_deref(),
+            );
+
+            (
+                started_at,
+                revision,
+                should_bind_upstream,
+                became_terminal,
+                envelopes,
+                subagent_payload,
+            )
         };
 
+        let _ = started_at;
         if should_bind_upstream
             && let Some(upstream_id) = discovered_upstream_child.as_ref()
         {
@@ -1581,45 +2745,20 @@ impl AcpEventBridge {
                 .retain(|_, mapped| mapped != &tool_call.tool_call_id);
         }
 
-        let mut subagent = Map::new();
-        subagent.insert("id".to_string(), json!(tool_call.tool_call_id));
-        subagent.insert("childSessionId".to_string(), json!(child_session_id));
-        subagent.insert("role".to_string(), json!(role));
-        subagent.insert("title".to_string(), json!(title));
-        subagent.insert("status".to_string(), json!(status));
-        subagent.insert("readOnly".to_string(), json!(read_only));
-        subagent.insert("transcriptMode".to_string(), json!(transcript_mode));
-        if let Some(prompt) = prompt {
-            subagent.insert("prompt".to_string(), json!(prompt));
-        }
-        subagent.insert("startedAt".to_string(), json!(started_at));
-        if is_terminal {
-            let completed_at = ts.max(started_at);
-            subagent.insert("completedAt".to_string(), json!(completed_at));
-            subagent.insert(
-                "elapsedMs".to_string(),
-                json!(completed_at.saturating_sub(started_at)),
-            );
-        }
-        if let Some(model) = model {
-            subagent.insert("modelId".to_string(), json!(model));
-        }
-        if let Some(summary) = summary {
-            subagent.insert("summary".to_string(), json!(summary));
-        }
-        if let Some(output) = output {
-            subagent.insert("output".to_string(), json!(output));
-        }
-        subagent.insert("steps".to_string(), json!(steps));
-
-        let parent_frame = json!({
+        let is_metadata_only = !is_new_entry && background_async && !is_terminal;
+        let mut parent_frame = json!({
             "type": "subagent",
             "clientMessageId": self.client_message_id,
             "eventId": format!("subagent:{}", tool_call.tool_call_id),
             "revision": revision,
             "ts": ts,
-            "subagent": Value::Object(subagent),
+            "subagent": subagent_payload,
         });
+        if is_metadata_only
+            && let Some(obj) = parent_frame.as_object_mut()
+        {
+            obj.insert("metadataOnly".to_string(), json!(true));
+        }
 
         if is_terminal {
             // Persist/emit child terminal envelopes BEFORE notifying parent of terminal completion
@@ -1748,6 +2887,7 @@ fn flush_bridged_assistant(
     if text.is_empty() {
         return None;
     }
+    state.bridged_last_completed_assistant_text = text.clone();
     let item_id = format!("{child_cmid}-assistant-{}", state.bridged_phase_index.max(1));
     envelopes.push((
         state.subagent_id.clone(),
@@ -1776,6 +2916,389 @@ fn flush_bridged_assistant(
         None,
     ));
     Some(item_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_parent_subagent_payload(
+    runtime_id: Option<&str>,
+    parent_session_id: Option<&str>,
+    transcript_data_dirs: &[String],
+    state: &SubagentTrackState,
+    status: &str,
+    completed_at: Option<i64>,
+    elapsed_ms: Option<i64>,
+    summary: Option<&str>,
+    output: Option<&str>,
+) -> Value {
+    let mut subagent = Map::new();
+    subagent.insert("id".to_string(), json!(state.subagent_id));
+    subagent.insert("childSessionId".to_string(), json!(state.child_session_id));
+    subagent.insert("role".to_string(), json!(state.role));
+    subagent.insert("title".to_string(), json!(state.title));
+    subagent.insert("status".to_string(), json!(status));
+    subagent.insert("readOnly".to_string(), json!(state.read_only));
+    subagent.insert("transcriptMode".to_string(), json!(state.transcript_mode));
+    if let Some(rt) = runtime_id.map(str::trim).filter(|v| !v.is_empty()) {
+        subagent.insert("runtimeId".to_string(), json!(rt));
+    }
+    if let Some(prompt) = state.prompt.as_ref().filter(|v| !v.trim().is_empty()) {
+        subagent.insert("prompt".to_string(), json!(prompt));
+    }
+    subagent.insert("startedAt".to_string(), json!(state.started_at));
+    if let Some(done_at) = completed_at {
+        subagent.insert("completedAt".to_string(), json!(done_at));
+    }
+    if let Some(elapsed) = elapsed_ms {
+        subagent.insert("elapsedMs".to_string(), json!(elapsed));
+    }
+    if let Some(model) = state.model.as_ref().filter(|v| !v.trim().is_empty()) {
+        subagent.insert("modelId".to_string(), json!(model));
+    }
+    if let Some(effort) = state
+        .reasoning_effort
+        .as_ref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        subagent.insert("reasoningEffort".to_string(), json!(effort));
+    }
+    if let Some(s) = summary.map(str::trim).filter(|v| !v.is_empty()) {
+        subagent.insert("summary".to_string(), json!(s));
+    }
+    if let Some(o) = output.map(str::trim).filter(|v| !v.is_empty()) {
+        // Parent cards only render a concise preview while the full output lives in child
+        // history; bounding card `output` keeps parent card JSON well below HistoryStore's 64 KiB cap.
+        let bounded_output: String = o.chars().take(4_000).collect();
+        subagent.insert("output".to_string(), json!(bounded_output));
+    }
+    subagent.insert("steps".to_string(), json!(state.steps));
+
+    // Internal linkage metadata consumed by `ads-http` persistence & background transcript sync
+    // (local paths / internal dirs are stripped by `ads-http` before WS broadcast).
+    if let Some(upstream_id) = state
+        .upstream_child_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        subagent.insert("upstreamSessionId".to_string(), json!(upstream_id));
+    }
+    if let Some(path) = state
+        .transcript_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        subagent.insert("transcriptPath".to_string(), json!(path));
+    }
+    if state.background_async {
+        subagent.insert("backgroundAsync".to_string(), json!(true));
+    }
+    if let Some(parent_id) = parent_session_id.map(str::trim).filter(|v| !v.is_empty()) {
+        subagent.insert("parentUpstreamSessionId".to_string(), json!(parent_id));
+    }
+    if !transcript_data_dirs.is_empty() {
+        subagent.insert("agyDataDirs".to_string(), json!(transcript_data_dirs));
+    }
+    Value::Object(subagent)
+}
+
+/// Extracts a concise 2-3 line plain-text conclusion/verdict preview suitable for
+/// rendering on parent `SubagentCard` previews without markdown clutter.
+pub fn build_subagent_card_summary(text: &str) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().all(|ch| matches!(ch, '-' | '=' | '*' | '_' | '`'))
+            || trimmed.starts_with("```")
+        {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches(['-', '*', '•'])
+            .trim()
+            .replace("**", "")
+            .replace("__", "");
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        lines.push(truncate_bridge_chars(cleaned, 140));
+        if lines.len() >= 3 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(truncate_bridge_chars(&lines.join("\n"), 320))
+}
+
+fn content_blocks_to_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn extract_state_error_message(error: Option<&Value>) -> Option<String> {
+    let value = error?;
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Object(obj) => first_non_empty_str(obj, &["message", "error", "detail", "reason"])
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn upsert_card_step(
+    steps: &mut Vec<Value>,
+    step_id: &str,
+    kind: &str,
+    title: &str,
+    status: &str,
+    exit_code: Option<i64>,
+) {
+    let mut entry = Map::new();
+    entry.insert("id".to_string(), json!(step_id));
+    entry.insert("kind".to_string(), json!(kind));
+    entry.insert("title".to_string(), json!(truncate_bridge_chars(title, 160)));
+    entry.insert("status".to_string(), json!(status));
+    if let Some(code) = exit_code {
+        entry.insert("exitCode".to_string(), json!(code));
+    }
+    let val = Value::Object(entry);
+    if let Some(existing) = steps
+        .iter_mut()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(step_id))
+    {
+        *existing = val;
+        return;
+    }
+    steps.push(val);
+    if steps.len() > MAX_ACP_SUBAGENT_CARD_STEPS {
+        let excess = steps.len() - MAX_ACP_SUBAGENT_CARD_STEPS;
+        steps.drain(0..excess);
+    }
+}
+
+fn extract_diff_patch_from_tool_call(tool_call: &ToolCallInfo) -> Option<Value> {
+    let mut files: Vec<Value> = Vec::new();
+    let mut diffs: Vec<String> = Vec::new();
+    for block in &tool_call.content {
+        let Some(obj) = block.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("diff") {
+            continue;
+        }
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("file");
+        let kind = obj
+            .get("_meta")
+            .and_then(|m| m.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("update");
+        let explicit_git_patch = obj
+            .get("patch")
+            .and_then(|p| p.get("text").or(Some(p)))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                obj.get("_meta")
+                    .and_then(|m| m.get("diff_git_patch"))
+                    .and_then(|p| p.get("text").or(Some(p)))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+
+        let section = if let Some(patch_text) = explicit_git_patch {
+            patch_text
+        } else {
+            let old_text = obj.get("oldText").and_then(Value::as_str).unwrap_or("");
+            let new_text = obj.get("newText").and_then(Value::as_str).unwrap_or("");
+            build_unified_diff_section(path, old_text, new_text)
+        };
+        if !section.trim().is_empty() {
+            diffs.push(section);
+        }
+        if !files
+            .iter()
+            .any(|f| f.get("path").and_then(Value::as_str) == Some(path))
+        {
+            files.push(json!({ "path": path, "kind": kind }));
+        }
+    }
+    if files.is_empty() && diffs.is_empty() {
+        return None;
+    }
+    let full_diff = diffs.join("\n");
+    let truncated = full_diff.chars().count() > MAX_ACP_SUBAGENT_PATCH_DIFF_CHARS;
+    let bounded_diff = truncate_bridge_chars(&full_diff, MAX_ACP_SUBAGENT_PATCH_DIFF_CHARS);
+    Some(json!({
+        "files": files,
+        "diff": bounded_diff,
+        "truncated": truncated,
+    }))
+}
+
+pub fn build_unified_diff_section(path: &str, old_text: &str, new_text: &str) -> String {
+    if old_text == new_text {
+        return String::new();
+    }
+    let old_lines: Vec<&str> = if old_text.is_empty() {
+        Vec::new()
+    } else {
+        old_text.lines().collect()
+    };
+    let new_lines: Vec<&str> = if new_text.is_empty() {
+        Vec::new()
+    } else {
+        new_text.lines().collect()
+    };
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,{} +1,{} @@\n",
+        old_lines.len(),
+        new_lines.len()
+    );
+    for line in old_lines {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in new_lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn is_agy_async_invoke_subagent(
+    runtime_id: Option<&str>,
+    tool_call: &ToolCallInfo,
+    raw_output_text: Option<&str>,
+    discovered_transcript_path: Option<&str>,
+) -> bool {
+    if let Some(text) = raw_output_text
+        && (text.contains("Created the following subagent:")
+            || text.contains("The subagent will send you a message when it has completed"))
+    {
+        return true;
+    }
+    if discovered_transcript_path
+        .is_some_and(|p| p.contains(".system_generated/logs/transcript"))
+    {
+        return true;
+    }
+    if !crate::agy_transcript::is_agy_runtime_id(runtime_id) {
+        return false;
+    }
+    tool_call
+        .title
+        .as_deref()
+        .is_some_and(|t| t.to_ascii_lowercase().contains("invoke_subagent"))
+        || tool_call
+            .kind
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case("invoke_subagent"))
+        || tool_call
+            .extra
+            .get("toolName")
+            .or_else(|| tool_call.extra.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.eq_ignore_ascii_case("invoke_subagent"))
+        || tool_call
+            .raw_input
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|obj| {
+                first_non_empty_str(obj, &["TypeName", "typeName"]).is_some()
+                    && first_non_empty_str(obj, &["Prompt", "prompt"]).is_some()
+            })
+}
+
+pub fn file_uri_to_path_string(uri_or_path: &str) -> Option<String> {
+    let trimmed = uri_or_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.to_file_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn parse_agy_spawn_json_from_text(text: &str) -> (Option<String>, Option<String>) {
+    let Some(start) = text.find('{') else {
+        return (None, None);
+    };
+    let Some(end) = text.rfind('}') else {
+        return (None, None);
+    };
+    if end <= start {
+        return (None, None);
+    }
+    let slice = &text[start..=end];
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(slice) else {
+        return (None, None);
+    };
+    let conv_id = first_non_empty_str(&obj, &["conversationId", "conversation_id"])
+        .map(str::to_string);
+    let transcript_path = first_non_empty_str(&obj, &["logAbsoluteUri", "transcriptPath", "transcript_path"])
+        .and_then(file_uri_to_path_string);
+    (conv_id, transcript_path)
+}
+
+fn extract_agy_spawn_metadata(
+    tool_call: &ToolCallInfo,
+    parent_session_id: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let mut upstream_id = extract_upstream_child_session_id(tool_call, parent_session_id);
+    let mut transcript_path = tool_call
+        .raw_output
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|obj| {
+            first_non_empty_str(obj, &["logAbsoluteUri", "transcriptPath", "transcript_path"])
+        })
+        .or_else(|| {
+            first_non_empty_str(
+                &tool_call.extra,
+                &["logAbsoluteUri", "transcriptPath", "transcript_path"],
+            )
+        })
+        .and_then(file_uri_to_path_string);
+
+    if upstream_id.is_none() || transcript_path.is_none() {
+        if let Some(text) = extract_subagent_output(tool_call) {
+            let (parsed_id, parsed_path) = parse_agy_spawn_json_from_text(&text);
+            if upstream_id.is_none() {
+                upstream_id = parsed_id
+                    .filter(|id| parent_session_id.is_none_or(|parent| parent != id.as_str()));
+            }
+            if transcript_path.is_none() {
+                transcript_path = parsed_path;
+            }
+        }
+    }
+    (upstream_id, transcript_path)
 }
 
 fn hash_step_signature(status: &str, output: &str) -> u64 {
@@ -2415,5 +3938,392 @@ mod tests {
             phase2_sealed.is_some(),
             "partial phase 2 must seal with persistHistory=true on interruption"
         );
+    }
+
+    #[test]
+    fn bridges_codex_native_subagent_updates_messages_config_diffs_and_completion() {
+        let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        let ctx = PromptRunContext::new(Arc::new(move |payload: Value| {
+            sink.lock().expect("emitted").push(payload);
+        }));
+        let mut bridge = AcpEventBridge::new("msg-codex", Some(ctx))
+            .with_parent_session_id("root-sess")
+            .with_runtime_id("codex");
+
+        let child_upstream = "root-sess:subagent:thread-1";
+        bridge.handle_update(SessionUpdate::SubagentUpdate(SubagentUpdateInfo {
+            session_id: child_upstream.to_string(),
+            title: Some("Auth Reviewer".to_string()),
+            description: Some("explorer".to_string()),
+            capabilities: Some(json!({})),
+            state: None,
+            cwd: Some("/tmp/repo".to_string()),
+            extra: Map::new(),
+        }));
+
+        // Both parent outgoing and child incoming views of the same prompt must deduplicate.
+        bridge.handle_update(SessionUpdate::SessionMessage(SessionMessageInfo {
+            message_id: "call-1:to:thread-1".to_string(),
+            sender_session_id: Some("root-sess".to_string()),
+            recipient_session_id: Some(child_upstream.to_string()),
+            sender_message_id: None,
+            recipient_message_id: None,
+            content: vec![ContentBlock::text("Audit auth boundary")],
+            extra: Map::new(),
+        }));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::SessionMessage(SessionMessageInfo {
+                message_id: "user-item-1".to_string(),
+                sender_session_id: Some("root-sess".to_string()),
+                recipient_session_id: Some(child_upstream.to_string()),
+                sender_message_id: Some("call-1:to:thread-1".to_string()),
+                recipient_message_id: None,
+                content: vec![ContentBlock::text("Audit auth boundary")],
+                extra: Map::new(),
+            }),
+        ));
+
+        // Child model & reasoning effort config update.
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::ConfigOptionUpdate {
+                config_options: vec![
+                    ConfigOption {
+                        id: "model".to_string(),
+                        name: "Model".to_string(),
+                        description: None,
+                        category: Some("model".to_string()),
+                        option_type: "select".to_string(),
+                        current_value: "gpt-5.4".to_string(),
+                        options: Vec::new(),
+                        extra: Map::new(),
+                    },
+                    ConfigOption {
+                        id: "reasoning_effort".to_string(),
+                        name: "Reasoning".to_string(),
+                        description: None,
+                        category: Some("thought_level".to_string()),
+                        option_type: "select".to_string(),
+                        current_value: "high".to_string(),
+                        options: Vec::new(),
+                        extra: Map::new(),
+                    },
+                ],
+            },
+        ));
+
+        // Child thought, tool call with diff patch, and assistant reply.
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::AgentThoughtChunk {
+                content: ContentBlock::text("Inspecting cookies.rs"),
+            },
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "tc-patch".to_string(),
+                title: Some("apply_patch".to_string()),
+                kind: Some("edit".to_string()),
+                status: Some("completed".to_string()),
+                content: vec![json!({
+                    "type": "diff",
+                    "path": "src/auth.rs",
+                    "oldText": "let ok = true;",
+                    "newText": "let ok = verify();",
+                    "_meta": { "kind": "update" }
+                })],
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::AgentMessageChunk {
+                content: ContentBlock::text("## Verdict: PASS\nAll checks verified."),
+            },
+        ));
+
+        // Completion via `subagent_update` idle(end_turn).
+        bridge.handle_update(SessionUpdate::SubagentUpdate(SubagentUpdateInfo {
+            session_id: child_upstream.to_string(),
+            title: None,
+            description: None,
+            capabilities: None,
+            state: Some(SubagentStateUpdate {
+                state: "idle".to_string(),
+                stop_reason: Some("end_turn".to_string()),
+                error: None,
+                usage: None,
+                extra: Map::new(),
+            }),
+            cwd: None,
+            extra: Map::new(),
+        }));
+
+        let frames = emitted.lock().expect("emitted").clone();
+        let user_child_frames: Vec<&Value> = frames
+            .iter()
+            .filter(|f| f["type"] == "subagent_child_event" && f["event"]["type"] == "user")
+            .collect();
+        assert_eq!(user_child_frames.len(), 1, "mirrored prompt must deduplicate");
+        assert_eq!(user_child_frames[0]["event"]["text"], "Audit auth boundary");
+
+        let patch_frames: Vec<&Value> = frames
+            .iter()
+            .filter(|f| f["type"] == "subagent_child_event" && f["event"]["type"] == "patch")
+            .collect();
+        assert_eq!(patch_frames.len(), 1);
+        assert_eq!(patch_frames[0]["event"]["patch"]["files"][0]["path"], "src/auth.rs");
+
+        let terminal_parent = frames
+            .iter()
+            .rfind(|f| f["type"] == "subagent")
+            .expect("terminal subagent frame");
+        assert_eq!(terminal_parent["subagent"]["status"], "completed");
+        assert_eq!(terminal_parent["subagent"]["runtimeId"], "codex");
+        assert_eq!(terminal_parent["subagent"]["modelId"], "gpt-5.4");
+        assert_eq!(terminal_parent["subagent"]["reasoningEffort"], "high");
+        assert_eq!(
+            terminal_parent["subagent"]["transcriptMode"],
+            SUBAGENT_TRANSCRIPT_ACP_BRIDGED
+        );
+        assert_eq!(terminal_parent["subagent"]["readOnly"], true);
+        assert!(
+            terminal_parent["subagent"]["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("Verdict: PASS"))
+        );
+
+        // 7. Outbound child->parent session_message must NOT be ingested as a user message
+        //    or reopen the completed child!
+        let before_outbound = emitted.lock().expect("emitted").len();
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::SessionMessage(SessionMessageInfo {
+                message_id: "outbound-reply-1".to_string(),
+                sender_session_id: Some(child_upstream.to_string()),
+                recipient_session_id: Some("root-sess".to_string()),
+                sender_message_id: None,
+                recipient_message_id: None,
+                content: vec![ContentBlock::Text {
+                    text: "Child reply sent back to parent".to_string(),
+                    annotations: None,
+                }],
+                extra: Map::new(),
+            }),
+        ));
+        assert_eq!(
+            emitted.lock().expect("emitted").len(),
+            before_outbound,
+            "outbound child->parent session_message must not be ingested as user prompt"
+        );
+
+        // 8. Chunked follow-up message + streaming in_progress diff -> completed diff persistence
+        //    + failed state preserved across trailing ConfigOptionUpdate.
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::SessionMessageChunk(SessionMessageChunkInfo {
+                message_id: "followup-2".to_string(),
+                content: ContentBlock::Text {
+                    text: "Please also check ".to_string(),
+                    annotations: None,
+                },
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::SessionMessageChunk(SessionMessageChunkInfo {
+                message_id: "followup-2".to_string(),
+                content: ContentBlock::Text {
+                    text: "diff persistence.".to_string(),
+                    annotations: None,
+                },
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "child-diff-stream".to_string(),
+                title: Some("Patch auth".to_string()),
+                kind: Some("edit".to_string()),
+                status: Some("in_progress".to_string()),
+                content: vec![json!({
+                    "type": "diff",
+                    "path": "src/ws.rs",
+                    "oldText": "let x = 1;",
+                    "newText": "let x = 2;"
+                })],
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "child-diff-stream".to_string(),
+                title: None,
+                kind: None,
+                status: Some("completed".to_string()),
+                content: vec![json!({
+                    "type": "diff",
+                    "path": "src/ws.rs",
+                    "oldText": "let x = 1;",
+                    "newText": "let x = 2;"
+                })],
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "failed".to_string(),
+                stop_reason: Some("error".to_string()),
+                error: Some(json!({ "message": "Tool loop error" })),
+                usage: None,
+                extra: Map::new(),
+            }),
+        ));
+        assert!(bridge.handle_child_session_update(
+            child_upstream,
+            SessionUpdate::ConfigOptionUpdate {
+                config_options: vec![ConfigOption {
+                    id: "model".to_string(),
+                    name: "Model".to_string(),
+                    description: None,
+                    category: Some("model".to_string()),
+                    option_type: "select".to_string(),
+                    current_value: "gpt-5.4-mini".to_string(),
+                    options: Vec::new(),
+                    extra: Map::new(),
+                }],
+            },
+        ));
+
+        let all_frames = emitted.lock().expect("emitted").clone();
+        // Verify chunked follow-up was flushed with a distinct clientMessageId.
+        let followup_users: Vec<&Value> = all_frames
+            .iter()
+            .filter(|f| {
+                f["type"] == "subagent_child_event"
+                    && f["event"]["type"] == "user"
+                    && f["event"]["text"] == "Please also check diff persistence."
+            })
+            .collect();
+        assert_eq!(followup_users.len(), 1);
+        assert_ne!(
+            followup_users[0]["event"]["clientMessageId"],
+            user_child_frames[0]["event"]["clientMessageId"],
+            "follow-up turn user message must carry a distinct clientMessageId"
+        );
+        // Verify streaming in_progress diff persisted once completed.
+        assert!(
+            all_frames.iter().any(|f| {
+                f["type"] == "subagent_child_event"
+                    && f["event"]["type"] == "patch"
+                    && f["event"]["eventId"].as_str().is_some_and(|id| id.contains("child-diff-stream"))
+                    && f["persistHistory"]["kind"] == "file_change"
+            }),
+            "in_progress diff must persist file_change history upon completion"
+        );
+        // Verify ConfigOptionUpdate after failed state did NOT overwrite status to completed.
+        let latest_parent = all_frames
+            .iter()
+            .rfind(|f| f["type"] == "subagent")
+            .expect("latest subagent frame");
+        assert_eq!(latest_parent["subagent"]["status"], "failed");
+        assert_eq!(latest_parent["subagent"]["modelId"], "gpt-5.4-mini");
+    }
+
+    #[test]
+    fn keeps_agy_async_invoke_subagent_running_past_spawn_and_parent_turn_end() {
+        let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        let ctx = PromptRunContext::new(Arc::new(move |payload: Value| {
+            sink.lock().expect("emitted").push(payload);
+        }));
+        // Use isolated multi-account runtime ID `agy:work` to verify prefix matching!
+        let mut bridge = AcpEventBridge::new("msg-agy", Some(ctx))
+            .with_parent_session_id("parent-conv-1")
+            .with_runtime_id("agy:work")
+            .with_transcript_data_dirs(vec!["/tmp/agy-acp".to_string()]);
+
+        bridge.handle_update(SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "call-agy-1".to_string(),
+            title: Some("Run invoke_subagent".to_string()),
+            kind: Some("other".to_string()),
+            status: Some("in_progress".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: Some(json!({
+                "TypeName": "research",
+                "Role": "WS Disconnect PR Reviewer",
+                "Model": "inherit",
+                "Prompt": "Review PR #808 thoroughly."
+            })),
+            raw_output: None,
+            extra: Map::new(),
+        }));
+
+        // ~2.9s later, AGY finishes the invoke_subagent launcher tool call.
+        bridge.handle_update(SessionUpdate::ToolCallUpdate(ToolCallInfo {
+            tool_call_id: "call-agy-1".to_string(),
+            title: None,
+            kind: None,
+            status: Some("completed".to_string()),
+            content: vec![json!({
+                "type": "text",
+                "text": "Created the following subagent:\n{\n  \"conversationId\": \"child-conv-808\",\n  \"logAbsoluteUri\": \"file:///tmp/agy-acp/brain/child-conv-808/.system_generated/logs/transcript.jsonl\"\n}\nThe subagent will send you a message when it has completed its task."
+            })],
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: Map::new(),
+        }));
+
+        // Clean parent turn end MUST NOT prematurely fail the async AGY subagent.
+        bridge.finalize_unfinished_subagents_with("failed", "Parent turn ended", false);
+
+        let frames = emitted.lock().expect("emitted").clone();
+        let subagent_frames: Vec<&Value> = frames
+            .iter()
+            .filter(|f| f["type"] == "subagent")
+            .collect();
+        assert_eq!(subagent_frames.len(), 2);
+
+        // Role and Title must be separated (no duplicate "WS Disconnect PR Reviewer" in both).
+        assert_eq!(subagent_frames[0]["subagent"]["role"], "research");
+        assert_eq!(
+            subagent_frames[0]["subagent"]["title"],
+            "WS Disconnect PR Reviewer"
+        );
+        assert_eq!(subagent_frames[0]["subagent"]["readOnly"], true);
+        assert!(subagent_frames[0]["subagent"].get("modelId").is_none());
+
+        // After spawn tool completion, status stays "running" with extracted upstream metadata.
+        let after_spawn = subagent_frames[1];
+        assert_eq!(after_spawn["subagent"]["status"], "running");
+        assert_eq!(after_spawn["subagent"]["backgroundAsync"], true);
+        assert_eq!(
+            after_spawn["subagent"]["upstreamSessionId"],
+            "child-conv-808"
+        );
+        assert_eq!(
+            after_spawn["subagent"]["transcriptPath"],
+            "/tmp/agy-acp/brain/child-conv-808/.system_generated/logs/transcript.jsonl"
+        );
+        assert!(after_spawn["subagent"].get("output").is_none());
+        assert!(after_spawn["subagent"].get("completedAt").is_none());
     }
 }

@@ -1202,9 +1202,17 @@ impl AcpSession {
             return Err(AcpError::Cancelled);
         }
 
+        let transcript_data_dirs = self
+            .driver
+            .transcript_data_dirs()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>();
         let mut event_bridge =
             AcpEventBridge::new(request.client_message_id.clone(), request.context.clone())
                 .with_parent_session_id(session_id.clone())
+                .with_runtime_id(self.driver.id())
+                .with_transcript_data_dirs(transcript_data_dirs)
                 .with_phase_index_offset(request.phase_index_offset);
         if let Some(retry_fence) = request.retry_fence.clone() {
             event_bridge = event_bridge.with_retry_fence(retry_fence);
@@ -1298,10 +1306,11 @@ impl AcpSession {
 
         let (response_text, thought_text, usage, events) = {
             let mut guard = bridge.lock().expect("turn bridge lock");
-            let (fallback_status, fallback_reason) = if matches!(
+            let is_cancelled = matches!(
                 response.stop_reason,
                 crate::protocol::StopReason::Cancelled
-            ) {
+            );
+            let (fallback_status, fallback_reason) = if is_cancelled {
                 guard.seal_active_assistant_phase(now_unix_millis());
                 ("cancelled", "Subagent cancelled.")
             } else {
@@ -1310,7 +1319,11 @@ impl AcpSession {
                     "Subagent did not report a terminal status before parent turn ended.",
                 )
             };
-            guard.finalize_unfinished_subagents(fallback_status, fallback_reason);
+            guard.finalize_unfinished_subagents_with(
+                fallback_status,
+                fallback_reason,
+                is_cancelled,
+            );
             let dummy = AcpEventBridge::new("", None);
             std::mem::replace(&mut *guard, dummy).into_parts()
         };

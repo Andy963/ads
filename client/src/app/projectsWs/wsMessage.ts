@@ -221,6 +221,9 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
   const elapsedMs = typeof obj.elapsedMs === "number" && Number.isFinite(obj.elapsedMs) ? obj.elapsedMs : undefined;
   const runtimeId = typeof obj.runtimeId === "string" && obj.runtimeId.trim() ? obj.runtimeId.trim() : undefined;
   const modelId = typeof obj.modelId === "string" && obj.modelId.trim() ? obj.modelId.trim() : undefined;
+  const reasoningEffort = typeof obj.reasoningEffort === "string" && obj.reasoningEffort.trim()
+    ? obj.reasoningEffort.trim()
+    : undefined;
   const readOnly = typeof obj.readOnly === "boolean" ? obj.readOnly : undefined;
   const transcriptMode = normalizeSubagentTranscriptMode(obj.transcriptMode);
   const summary = typeof obj.summary === "string" && obj.summary.trim() ? obj.summary.trim() : undefined;
@@ -251,16 +254,17 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
     role,
     title,
     status,
-    prompt,
-    startedAt,
-    completedAt,
-    elapsedMs,
-    runtimeId,
-    modelId,
+    ...(prompt !== undefined ? { prompt } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    ...(runtimeId !== undefined ? { runtimeId } : {}),
+    ...(modelId !== undefined ? { modelId } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(readOnly !== undefined ? { readOnly } : {}),
     ...(transcriptMode ? { transcriptMode } : {}),
-    summary,
-    output,
+    ...(summary !== undefined ? { summary } : {}),
+    ...(output !== undefined ? { output } : {}),
     steps,
     ...(typeof revision === "number" && Number.isFinite(revision) ? { revision } : {}),
   };
@@ -277,7 +281,7 @@ function subagentCardFromHistory(kind: string, text: string, ts?: number): ChatI
       role: "system",
       kind: "subagent",
       content: subagent.summary ?? subagent.title,
-      streaming: false,
+      streaming: subagent.status === "running",
       subagent,
       ts: ts ?? subagent.completedAt ?? subagent.startedAt,
     };
@@ -1910,8 +1914,34 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         const refreshed = rt.messages.value;
         const refreshedIndex = refreshed.findIndex((m) => m.id === itemId);
         if (refreshedIndex >= 0) {
+          const prevSub = refreshed[refreshedIndex]?.subagent;
+          const reopenedToRunning =
+            prevSub !== undefined && prevSub.status !== "running" && subagent.status === "running";
+          const mergedSub: SubagentCardData = prevSub
+            ? {
+                ...prevSub,
+                ...subagent,
+                prompt: subagent.prompt ?? prevSub.prompt,
+                runtimeId: subagent.runtimeId ?? prevSub.runtimeId,
+                modelId: subagent.modelId ?? prevSub.modelId,
+                reasoningEffort: subagent.reasoningEffort ?? prevSub.reasoningEffort,
+                transcriptMode: subagent.transcriptMode ?? prevSub.transcriptMode,
+                readOnly: subagent.readOnly ?? prevSub.readOnly,
+                startedAt: subagent.startedAt ?? prevSub.startedAt,
+                completedAt: reopenedToRunning ? undefined : (subagent.completedAt ?? prevSub.completedAt),
+                elapsedMs: reopenedToRunning ? undefined : (subagent.elapsedMs ?? prevSub.elapsedMs),
+                summary: reopenedToRunning ? subagent.summary : (subagent.summary ?? prevSub.summary),
+                output: reopenedToRunning ? subagent.output : (subagent.output ?? prevSub.output),
+                steps: subagent.steps.length > 0 ? subagent.steps : prevSub.steps,
+              }
+            : subagent;
           const next = refreshed.slice();
-          next[refreshedIndex] = { ...refreshed[refreshedIndex]!, ...card };
+          next[refreshedIndex] = {
+            ...refreshed[refreshedIndex]!,
+            ...card,
+            content: mergedSub.summary ?? mergedSub.title,
+            subagent: mergedSub,
+          };
           rt.messages.value = next;
         }
       } else {

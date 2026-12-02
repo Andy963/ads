@@ -54,6 +54,8 @@ pub struct ClientCapabilities {
     pub fs: Option<FileSystemCapabilities>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -841,6 +843,101 @@ pub struct CompactionUpdateInfo {
     pub extra: Map<String, Value>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentStateUpdate {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentUpdateInfo {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SubagentStateUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSpawnedInfo {
+    pub subagent_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentStateUpdateInfo {
+    pub subagent_session_id: String,
+    #[serde(default)]
+    pub state: Value,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMessageInfo {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_message_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub content: Vec<ContentBlock>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMessageChunkInfo {
+    pub message_id: String,
+    pub content: ContentBlock,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfoUpdateInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionUpdate {
     AgentMessageChunk {
@@ -868,6 +965,13 @@ pub enum SessionUpdate {
     },
     UsageUpdate(UsageUpdateInfo),
     CompactionUpdate(CompactionUpdateInfo),
+    SubagentUpdate(SubagentUpdateInfo),
+    SubagentSpawned(SubagentSpawnedInfo),
+    SubagentStateUpdate(SubagentStateUpdateInfo),
+    SessionMessage(SessionMessageInfo),
+    SessionMessageChunk(SessionMessageChunkInfo),
+    SessionInfoUpdate(SessionInfoUpdateInfo),
+    StateUpdate(SubagentStateUpdate),
     Unknown(Value),
 }
 
@@ -951,6 +1055,27 @@ impl SessionUpdate {
             "compaction_update" | "context_compaction" => serde_json::from_value(value)
                 .map(Self::CompactionUpdate)
                 .map_err(|error| format!("invalid compaction_update: {error}")),
+            "subagent_update" => serde_json::from_value(value)
+                .map(Self::SubagentUpdate)
+                .map_err(|error| format!("invalid subagent_update: {error}")),
+            "subagent_spawned" => serde_json::from_value(value)
+                .map(Self::SubagentSpawned)
+                .map_err(|error| format!("invalid subagent_spawned: {error}")),
+            "subagent_state_update" => serde_json::from_value(value)
+                .map(Self::SubagentStateUpdate)
+                .map_err(|error| format!("invalid subagent_state_update: {error}")),
+            "session_message" => serde_json::from_value(value)
+                .map(Self::SessionMessage)
+                .map_err(|error| format!("invalid session_message: {error}")),
+            "session_message_chunk" => serde_json::from_value(value)
+                .map(Self::SessionMessageChunk)
+                .map_err(|error| format!("invalid session_message_chunk: {error}")),
+            "session_info_update" => serde_json::from_value(value)
+                .map(Self::SessionInfoUpdate)
+                .map_err(|error| format!("invalid session_info_update: {error}")),
+            "state_update" => serde_json::from_value(value)
+                .map(Self::StateUpdate)
+                .map_err(|error| format!("invalid state_update: {error}")),
             _ => Ok(Self::Unknown(value)),
         }
     }
@@ -1164,6 +1289,90 @@ mod tests {
             SessionUpdate::AgentMessageChunk {
                 content: ContentBlock::Audio { .. }
             }
+        ));
+
+        let subagent_upd = SessionUpdateNotification::from_params(json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "subagent_update",
+                "sessionId": "sess-1:subagent:child-1",
+                "title": "Explorer",
+                "description": "explorer",
+                "state": {
+                    "state": "idle",
+                    "stopReason": "end_turn"
+                }
+            }
+        }))
+        .expect("parse subagent_update");
+        assert!(matches!(
+            subagent_upd.update,
+            SessionUpdate::SubagentUpdate(ref info)
+                if info.session_id == "sess-1:subagent:child-1"
+                    && info.title.as_deref() == Some("Explorer")
+                    && info.description.as_deref() == Some("explorer")
+                    && info.state.as_ref().map(|s| s.state.as_str()) == Some("idle")
+                    && info.state.as_ref().and_then(|s| s.stop_reason.as_deref()) == Some("end_turn")
+        ));
+
+        let session_msg = SessionUpdateNotification::from_params(json!({
+            "sessionId": "sess-1:subagent:child-1",
+            "update": {
+                "sessionUpdate": "session_message",
+                "messageId": "m-1",
+                "senderSessionId": "sess-1",
+                "recipientSessionId": "sess-1:subagent:child-1",
+                "content": [{ "type": "text", "text": "Audit cookies.rs" }]
+            }
+        }))
+        .expect("parse session_message");
+        assert!(matches!(
+            session_msg.update,
+            SessionUpdate::SessionMessage(ref info)
+                if info.message_id == "m-1" && info.content.len() == 1
+        ));
+
+        let v1_spawn = SessionUpdateNotification::from_params(json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "subagent_spawned",
+                "subagentSessionId": "child-v1",
+                "name": "Reviewer",
+                "task": "Check PR"
+            }
+        }))
+        .expect("parse subagent_spawned");
+        assert!(matches!(
+            v1_spawn.update,
+            SessionUpdate::SubagentSpawned(ref info) if info.subagent_session_id == "child-v1"
+        ));
+
+        let v1_state = SessionUpdateNotification::from_params(json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "subagent_state_update",
+                "subagentSessionId": "child-v1",
+                "state": "completed"
+            }
+        }))
+        .expect("parse subagent_state_update");
+        assert!(matches!(
+            v1_state.update,
+            SessionUpdate::SubagentStateUpdate(ref info)
+                if info.subagent_session_id == "child-v1" && info.state == json!("completed")
+        ));
+
+        let info_update = SessionUpdateNotification::from_params(json!({
+            "sessionId": "sess-1:subagent:child-1",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "title": "Renamed Child"
+            }
+        }))
+        .expect("parse session_info_update");
+        assert!(matches!(
+            info_update.update,
+            SessionUpdate::SessionInfoUpdate(ref info) if info.title.as_deref() == Some("Renamed Child")
         ));
     }
 }

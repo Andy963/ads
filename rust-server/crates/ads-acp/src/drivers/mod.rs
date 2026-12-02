@@ -12,7 +12,8 @@ pub use agy::{
     extract_agy_tier_from_session_extra, logout_agy_profile, normalize_agy_tier,
     parse_agy_authorization_url, parse_agy_usage_quota_json, prepare_agy_isolated_profile,
     probe_agy_runtime, query_agy_usage_quota, read_agy_profile_email, resolve_acp_probe_timeout,
-    resolve_agy_binary, resolve_agy_profile_dir, start_agy_login, validate_agy_login_response,
+    resolve_agy_binary, resolve_agy_data_dirs, resolve_agy_profile_dir, start_agy_login,
+    validate_agy_login_response,
 };
 pub use codex::{
     CODEX_ACP_BINARY_ENV, CODEX_DRIVER_ID, CodexDriver, CodexDriverConfig, CodexProbeCache,

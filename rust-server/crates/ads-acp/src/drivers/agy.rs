@@ -1338,6 +1338,52 @@ impl AgyDriver {
     }
 }
 
+pub fn resolve_agy_data_dirs(config: &AgyDriverConfig) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    match &config.profile {
+        AgyProfileMode::Isolated(profile) => {
+            if !profile.profile_dir.as_os_str().is_empty() {
+                dirs.push(profile.profile_dir.join(AGY_APP_DATA_DIR_NAME));
+            }
+        }
+        AgyProfileMode::HostDefault => {
+            let mut candidates = Vec::new();
+            if let Some(gemini_home) = config
+                .extra_env
+                .get("GEMINI_HOME")
+                .cloned()
+                .or_else(|| env::var("GEMINI_HOME").ok())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                let base = PathBuf::from(gemini_home);
+                candidates.push(base.join(AGY_APP_DATA_DIR_NAME));
+                candidates.push(base.join("antigravity-cli"));
+            }
+            if let Some(home) = config
+                .extra_env
+                .get("HOME")
+                .or_else(|| config.extra_env.get("USERPROFILE"))
+                .cloned()
+                .or_else(|| env::var("HOME").ok())
+                .or_else(|| env::var("USERPROFILE").ok())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                let base = PathBuf::from(home).join(".gemini");
+                candidates.push(base.join(AGY_APP_DATA_DIR_NAME));
+                candidates.push(base.join("antigravity-cli"));
+            }
+            for candidate in candidates {
+                if !dirs.iter().any(|existing| existing == &candidate) {
+                    dirs.push(candidate);
+                }
+            }
+        }
+    }
+    dirs
+}
+
 impl AcpDriver for AgyDriver {
     fn id(&self) -> &str {
         &self.config.id
@@ -1345,6 +1391,10 @@ impl AcpDriver for AgyDriver {
 
     fn launch_spec(&self, context: &AcpLaunchContext) -> AcpResult<AcpLaunchSpec> {
         build_agy_launch_spec(&self.config, context)
+    }
+
+    fn transcript_data_dirs(&self) -> Vec<PathBuf> {
+        resolve_agy_data_dirs(&self.config)
     }
 
     fn client_capabilities(&self, mut default: ClientCapabilities) -> ClientCapabilities {

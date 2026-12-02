@@ -218,6 +218,126 @@ impl HistoryStore {
         Ok(inserted > 0)
     }
 
+    /// Updates the text of an existing user history row identified by its
+    /// `client_message_id` prefix (used when a placeholder fallback prompt is
+    /// replaced with the real user prompt without hitting the unique index).
+    pub fn update_user_text_by_client_message_id(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        client_message_id: &str,
+        new_text: &str,
+    ) -> StateResult<bool> {
+        let session_id = session_id.trim();
+        let client_message_id = client_message_id.trim();
+        let trimmed_text = new_text.trim();
+        if session_id.is_empty() || client_message_id.is_empty() || trimmed_text.is_empty() {
+            return Ok(false);
+        }
+        let text = truncate_utf16(trimmed_text, self.max_text_length);
+        let exact_kind = format!("client_message_id:{client_message_id}");
+        let prefix_like = format!("{exact_kind};%");
+        let updated = connection.execute(
+            "UPDATE history_entries
+             SET text = ?1
+             WHERE namespace = ?2
+               AND session_id = ?3
+               AND role = 'user'
+               AND (kind = ?4 OR kind LIKE ?5)",
+            params![text, &self.namespace, session_id, exact_kind, prefix_like],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Removes matching `status` rows by exact `kind` and exact `text` (for example,
+    /// cleaning up a stale server-restart interruption notice once on-demand backfill
+    /// recovers the completed child transcript).
+    pub fn delete_status_by_kind_and_text(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        kind: &str,
+        text: &str,
+    ) -> StateResult<usize> {
+        let session_id = session_id.trim();
+        let kind = kind.trim();
+        let text = text.trim();
+        if session_id.is_empty() || kind.is_empty() || text.is_empty() {
+            return Ok(0);
+        }
+        let deleted = connection.execute(
+            "DELETE FROM history_entries
+             WHERE namespace = ?1 AND session_id = ?2 AND role = 'status' AND kind = ?3 AND text = ?4",
+            params![&self.namespace, session_id, kind, text],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Chronologically insert or update a `status` row keyed by exact `kind`
+    /// (such as `subagent:<childSessionId>`) without changing its row `id`
+    /// ordering relative to surrounding assistant phases and tool entries.
+    pub fn upsert_status_by_kind(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        kind: &str,
+        text: &str,
+        ts: i64,
+    ) -> StateResult<bool> {
+        let session_id = session_id.trim();
+        let kind = kind.trim();
+        if session_id.is_empty() || kind.is_empty() {
+            return Ok(false);
+        }
+        let Some(entry) = self.normalize(HistoryEntry {
+            role: "status".to_string(),
+            text: text.to_string(),
+            ts,
+            kind: Some(kind.to_string()),
+        }) else {
+            return Ok(false);
+        };
+
+        let transaction = write_transaction(connection)?;
+        let existing_id: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM history_entries
+                 WHERE namespace = ?1 AND session_id = ?2 AND role = 'status' AND kind = ?3
+                 ORDER BY id ASC LIMIT 1",
+                params![&self.namespace, session_id, kind],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(row_id) = existing_id {
+            transaction.execute(
+                "UPDATE history_entries SET text = ?1, ts = ?2 WHERE id = ?3",
+                params![entry.text, entry.ts, row_id],
+            )?;
+            transaction.commit()?;
+            return Ok(true);
+        }
+
+        let inserted = transaction.execute(
+            "INSERT INTO history_entries
+               (namespace, session_id, role, text, ts, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &self.namespace,
+                session_id,
+                entry.role,
+                entry.text,
+                entry.ts,
+                entry.kind
+            ],
+        )?;
+        if inserted > 0 {
+            self.trim_sqlite(&transaction, session_id)?;
+        }
+        transaction.commit()?;
+        Ok(inserted > 0)
+    }
+
     pub fn replace_entries(
         &self,
         connection: &Connection,

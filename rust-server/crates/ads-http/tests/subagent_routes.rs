@@ -1057,6 +1057,7 @@ async fn subagent_default_workspace_allowlist_multiplex_switch_and_project_delet
             prompt: "Inspect",
             runtime_id: Some("native"),
             model_id: None,
+            reasoning_effort: None,
             read_only: true,
             transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_FULL_STREAM,
             status: "completed",
@@ -1065,6 +1066,11 @@ async fn subagent_default_workspace_allowlist_multiplex_switch_and_project_delet
             started_at: 1_000,
             completed_at: Some(2_000),
             elapsed_ms: Some(1_000),
+            upstream_session_id: None,
+            parent_upstream_session_id: None,
+            transcript_path: None,
+            background_async: false,
+            ingested_step_count: 0,
             revision: 1,
             updated_at: 2_000,
         },
@@ -1515,4 +1521,786 @@ async fn multi_phase_assistant_persistence_thought_sync_hygiene_and_metadata_onl
     drop(mid_ws);
     drop(parent_ws);
     server.abort();
+}
+
+struct AgyAsyncSubagentRunner {
+    acp_dir: std::path::PathBuf,
+    child_conv_id: String,
+    transcript_path: std::path::PathBuf,
+}
+
+impl PromptQueueRunner for AgyAsyncSubagentRunner {
+    fn run_lane_turn<'a>(
+        &'a self,
+        entry: LaneTurn,
+        context: PromptRunContext,
+    ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
+        let cmid = entry.client_message_id.clone();
+        let acp_dir = self.acp_dir.clone();
+        let child_conv_id = self.child_conv_id.clone();
+        let transcript_path = self.transcript_path.clone();
+        Box::pin(async move {
+            let subagent_id = "call-agy-809";
+            let child_session_id = subagent_chat_session_id(&cmid, subagent_id);
+            let ts = ads_contract::time::now_unix_millis();
+
+            // Simulate AGY async invoke_subagent: stays `running` with backgroundAsync=true.
+            context.emit(json!({
+                "type": "subagent",
+                "clientMessageId": cmid,
+                "eventId": format!("subagent:{subagent_id}"),
+                "revision": 1,
+                "ts": ts,
+                "subagent": {
+                    "id": subagent_id,
+                    "childSessionId": child_session_id,
+                    "role": "research",
+                    "title": "WS Disconnect PR Reviewer",
+                    "status": "running",
+                    "readOnly": true,
+                    "transcriptMode": ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                    "runtimeId": "agy",
+                    "prompt": "Audit PR #808 thoroughly.",
+                    "startedAt": ts,
+                    "steps": [],
+                    "upstreamSessionId": child_conv_id,
+                    "transcriptPath": transcript_path.to_string_lossy(),
+                    "backgroundAsync": true,
+                    "parentUpstreamSessionId": "parent-agy-809",
+                    "agyDataDirs": [acp_dir.to_string_lossy()],
+                }
+            }));
+            context.emit(json!({
+                "type": "subagent_child_event",
+                "subagentId": subagent_id,
+                "childSessionId": child_session_id,
+                "event": {
+                    "type": "user",
+                    "clientMessageId": format!("subagent:{subagent_id}"),
+                    "text": "Audit PR #808 thoroughly.",
+                    "ts": ts,
+                },
+                "persistHistory": {
+                    "role": "user",
+                    "text": "Audit PR #808 thoroughly.",
+                    "ts": ts,
+                }
+            }));
+            context.emit(json!({
+                "type": "subagent_child_event",
+                "subagentId": subagent_id,
+                "childSessionId": child_session_id,
+                "event": {
+                    "type": "in_flight",
+                    "inFlight": true,
+                    "clientMessageId": format!("subagent:{subagent_id}"),
+                    "startedAt": ts,
+                    "ts": ts,
+                }
+            }));
+
+            // Parent turn completes cleanly WHILE the AGY subagent continues in the background!
+            context.emit(json!({
+                "type": "result",
+                "ok": true,
+                "clientMessageId": cmid,
+                "output": "Delegated review to background subagent.",
+                "assistantItems": [{ "id": format!("{cmid}-1"), "text": "Delegated review to background subagent." }],
+                "outcome": "completed",
+                "ts": ts + 100,
+            }));
+            Ok(PromptQueueRunOutcome::success())
+        })
+    }
+}
+
+#[tokio::test]
+async fn agy_async_subagent_survives_parent_turn_syncs_transcript_and_backfills_on_detail() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    let acp_dir = state_dir
+        .join("providers")
+        .join("agy")
+        .join("test-profile")
+        .join("antigravity-acp");
+    let child_conv_id = "agy-child-809";
+    let logs_dir = acp_dir
+        .join("brain")
+        .join(child_conv_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs_dir).expect("logs dir");
+
+    // Seed AGY conversation_summaries.db (initially RUNNING).
+    let summary_conn =
+        rusqlite::Connection::open(acp_dir.join("conversation_summaries.db")).expect("agy db");
+    summary_conn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT '',
+                preview text NOT NULL DEFAULT '',
+                step_count integer NOT NULL DEFAULT 0,
+                last_modified_time datetime NOT NULL,
+                workspace_uris text NOT NULL DEFAULT '',
+                status text NOT NULL DEFAULT '',
+                source text NOT NULL DEFAULT '',
+                project_id text NOT NULL DEFAULT '',
+                agent_name text NOT NULL DEFAULT '',
+                parent_conversation_id text NOT NULL DEFAULT '',
+                nesting_depth integer NOT NULL DEFAULT 0,
+                battle_id text NOT NULL DEFAULT '',
+                winning_conversation_id text NOT NULL DEFAULT '',
+                not_fully_idle numeric NOT NULL DEFAULT false,
+                killed numeric NOT NULL DEFAULT false,
+                last_user_input_time datetime NOT NULL DEFAULT '',
+                last_user_input_step_index integer NOT NULL DEFAULT -1,
+                app_data_dir text NOT NULL DEFAULT '',
+                raw_summary blob,
+                group_id text NOT NULL DEFAULT ''
+            );",
+        )
+        .expect("agy schema");
+    summary_conn
+        .execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time
+             ) VALUES (?1, 'CASCADE_RUN_STATUS_RUNNING', 'research', 'parent-agy-809', 0, 0, 1, '2026-12-01 04:43:18.000+00:00')",
+            rusqlite::params![child_conv_id],
+        )
+        .expect("seed running summary");
+
+    let transcript_path = logs_dir.join("transcript.jsonl");
+    let full_path = logs_dir.join("transcript_full.jsonl");
+    let step0 = json!({
+        "step_index": 0,
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-01T04:43:17Z",
+        "content": "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:43:17Z sender=parent-agy-809 priority=MESSAGE_PRIORITY_HIGH content=Audit PR #808 thoroughly.\n</SYSTEM_MESSAGE>"
+    });
+    std::fs::write(&transcript_path, format!("{step0}\n")).expect("write step0");
+
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-agy",
+        "alice",
+        &hash_password_scrypt("secret-pass"),
+        1_700_000_000,
+    )
+    .expect("user-agy");
+    let workspace_db = Arc::new(WorkspaceDb::open(dir.path().join("ws.db")).expect("ws db"));
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let ws_hub = Arc::new(ads_http::WebSocketHub::new(ads_http::WebSocketConfig::default()));
+
+    let runner: Arc<dyn PromptQueueRunner> = Arc::new(AgyAsyncSubagentRunner {
+        acp_dir: acp_dir.clone(),
+        child_conv_id: child_conv_id.to_string(),
+        transcript_path: transcript_path.clone(),
+    });
+    let origin = "https://allowed.example";
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        HashSet::from([origin.to_string()]),
+        workspace_db,
+        workspace.clone(),
+    )
+    .with_workspace_state_dir(state_dir.clone())
+    .with_websocket_hub(Arc::clone(&ws_hub))
+    .with_prompt_queue_runner(runner);
+    let router = build_router(Arc::clone(&auth), config);
+    let cookie = login_cookie_for(&router, "alice", "secret-pass", origin).await;
+    let (ws_url, server) = spawn_router(router.clone()).await;
+
+    let (mut parent_ws, _) = connect_async(ws_request(
+        &ws_url,
+        &cookie,
+        origin,
+        "ads-v1, ads-session.proj-agy, ads-chat.acopilot",
+    ))
+    .await
+    .expect("parent ws connect");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = parent_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue_snapshot" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("welcome timeout");
+
+    let cmid = "cm-agy-809";
+    let expected_child_id = subagent_chat_session_id(cmid, "call-agy-809");
+    parent_ws
+        .send(Message::Text(
+            json!({
+                "type": "prompt",
+                "client_message_id": cmid,
+                "payload": { "text": "Delegate async review" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send prompt");
+
+    // Wait for parent turn to complete cleanly (`result`), verifying initial WS subagent frame stripped `transcriptPath`.
+    let mut saw_initial_subagent = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = parent_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "subagent" {
+                saw_initial_subagent = true;
+                assert!(
+                    parsed["subagent"].get("transcriptPath").is_none(),
+                    "transcriptPath must never leak over WebSocket"
+                );
+                assert!(
+                    parsed["subagent"].get("agyDataDirs").is_none(),
+                    "agyDataDirs must never leak over WebSocket"
+                );
+            }
+            if parsed["type"] == "result" && parsed["clientMessageId"] == cmid {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("parent result timeout");
+    assert!(saw_initial_subagent);
+
+    // Crucial check: after parent turn completed cleanly, the AGY background_async subagent MUST still be `running`!
+    {
+        let conn = db.connect().expect("conn");
+        let rec =
+            ads_state::get_subagent_session(&conn, "user-agy", "proj-agy", &expected_child_id)
+                .expect("get subagent")
+                .expect("subagent row");
+        assert_eq!(rec.status, "running");
+        assert!(rec.background_async);
+    }
+
+    // Now simulate the AGY child doing real thinking, running a tool, sending the formal report via `send_message`, and becoming IDLE.
+    let full_report = "## Review Verdict: **PASS**\n\nWebSocket lifecycle is clean and leak-free.";
+    let step1 = json!({
+        "step_index": 1,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T04:43:20Z",
+        "model": "gemini-4-neon-xhigh",
+        "thinking": "Inspecting reconnect sequence in ws.rs.",
+        "tool_calls": [{
+            "name": "run_command",
+            "args": { "CommandLine": "\"cargo test -p ads-http\"", "toolSummary": "\"Run HTTP tests\"" }
+        }]
+    });
+    let step2 = json!({
+        "step_index": 2,
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-01T04:43:25Z",
+        "content": "Created At: ...\nCommand exited with code 0.\n\nCommand output:\ntest result: ok."
+    });
+    let step3_compact = json!({
+        "step_index": 3,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T04:47:57Z",
+        "model": "gemini-4-neon-xhigh",
+        "thinking": "truncated...",
+        "tool_calls": [{ "name": "send_message", "args": { "Message": "truncated..." } }],
+        "truncated_fields": ["thinking", "tool_calls"]
+    });
+    let step3_full = json!({
+        "step_index": 3,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T04:47:57Z",
+        "model": "gemini-4-neon-xhigh",
+        "thinking": "Verified all WebSocket close paths and auth boundaries.",
+        "tool_calls": [{ "name": "send_message", "args": { "Message": full_report, "Recipient": "parent-agy-809" } }]
+    });
+    let step4 = json!({
+        "step_index": 4,
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-01T04:47:58Z",
+        "content": "Created At: ...\nMessage sent to \"parent-agy-809\"."
+    });
+    std::fs::write(
+        &transcript_path,
+        [&step0, &step1, &step2, &step3_compact, &step4]
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write compact transcript");
+    std::fs::write(
+        &full_path,
+        [&step0, &step1, &step2, &step3_full, &step4]
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write full transcript");
+    summary_conn
+        .execute(
+            "UPDATE conversation_summaries
+             SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, step_count = 5,
+                 last_modified_time = '2026-12-01 04:47:58.000+00:00'
+             WHERE conversation_id = ?1",
+            rusqlite::params![child_conv_id],
+        )
+        .expect("mark idle");
+
+    // Background watcher should push the terminal parent `subagent` card frame automatically!
+    let completed_parent_frame = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = parent_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "subagent"
+                && parsed["subagent"]["childSessionId"] == expected_child_id
+                && parsed["subagent"]["status"] == "completed"
+            {
+                return parsed;
+            }
+        }
+        panic!("parent ws closed before background subagent completed");
+    })
+    .await
+    .expect("background subagent completion timeout");
+
+    assert_eq!(
+        completed_parent_frame["subagent"]["modelId"],
+        "gemini-4-neon-xhigh"
+    );
+    assert!(
+        completed_parent_frame["subagent"]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("Review Verdict: PASS"))
+    );
+    assert!(
+        completed_parent_frame["subagent"]["elapsedMs"]
+            .as_i64()
+            .is_some_and(|ms| ms >= 280_000),
+        "expected real ~4m41s duration, got {:?}",
+        completed_parent_frame["subagent"]["elapsedMs"]
+    );
+
+    // Fetch GET /api/subagents/{childSessionId} and verify full real conversation + no host path leak.
+    let detail_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/subagents/{expected_child_id}?sessionId=proj-agy"
+                ))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("detail req"),
+        )
+        .await
+        .expect("detail resp");
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(detail_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let detail: Value = serde_json::from_slice(&body_bytes).expect("detail json");
+
+    assert!(
+        detail["session"].get("transcriptPath").is_none(),
+        "HTTP detail response must never leak host transcriptPath"
+    );
+    assert_eq!(detail["session"]["status"], "completed");
+    assert_eq!(detail["session"]["modelId"], "gemini-4-neon-xhigh");
+    assert_eq!(
+        detail["session"]["transcriptMode"],
+        ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED
+    );
+
+    let history = detail["history"].as_array().expect("history array");
+    assert!(history.iter().any(|h| h["role"] == "user" && h["text"] == "Audit PR #808 thoroughly."));
+    assert!(
+        history
+            .iter()
+            .any(|h| h["kind"] == "thought"
+                && h["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Verified all WebSocket close paths")))
+    );
+    assert!(
+        history
+            .iter()
+            .any(|h| h["kind"] == "command"
+                && h["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Run HTTP tests") && t.contains("test result: ok.")))
+    );
+    assert!(
+        history
+            .iter()
+            .any(|h| h["role"] == "ai" && h["text"] == full_report)
+    );
+
+    // Verify parent HistoryStore card was updated in-place to completed with final verdict & model.
+    let conn = db.connect().expect("conn");
+    let parent_key = ads_state::logical_history_key("user-agy", "proj-agy", "acopilot");
+    let parent_history = ads_state::HistoryStore::new(
+        ads_state::WEB_ACOPILOT_NAMESPACE,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    )
+    .get(&conn, &parent_key)
+    .expect("parent history");
+    let card_row = parent_history
+        .iter()
+        .find(|e| e.kind.as_deref() == Some(format!("subagent:{expected_child_id}").as_str()))
+        .expect("persisted parent subagent card");
+    let card_json: Value = serde_json::from_str(&card_row.text).expect("card json");
+    assert_eq!(card_json["status"], "completed");
+    assert_eq!(card_json["modelId"], "gemini-4-neon-xhigh");
+
+    ws_hub.cancel_subagent_watchers();
+    drop(parent_ws);
+    server.abort();
+}
+
+#[tokio::test]
+async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let state_dir = directory.path().join("state");
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+
+    // Prepare a completed AGY child transcript + conversation_summaries.db inside the
+    // isolated multi-account profile directory `resolve_agy_profile_dir(&state_dir, "acct-restart")`.
+    let acp_dir = ads_acp::resolve_agy_profile_dir(&state_dir, "acct-restart").join("antigravity-acp");
+    let child_conv_id = "conv-restart-809";
+    let logs_dir = acp_dir
+        .join("brain")
+        .join(child_conv_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs_dir).expect("logs dir");
+    let transcript_path = logs_dir.join("transcript.jsonl");
+    let full_path = logs_dir.join("transcript_full.jsonl");
+
+    let summary_conn =
+        rusqlite::Connection::open(acp_dir.join("conversation_summaries.db")).expect("summary db");
+    summary_conn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT,
+                agent_name TEXT,
+                status TEXT,
+                not_fully_idle INTEGER,
+                killed INTEGER,
+                step_count INTEGER,
+                last_modified_time TEXT
+            );",
+        )
+        .expect("create summary table");
+    summary_conn
+        .execute(
+            "INSERT INTO conversation_summaries
+             (conversation_id, parent_conversation_id, agent_name, status, not_fully_idle, killed, step_count, last_modified_time)
+             VALUES (?1, ?2, ?3, 'CASCADE_RUN_STATUS_IDLE', 0, 0, 4, '2026-12-01 05:02:10.000+00:00')",
+            rusqlite::params![child_conv_id, "parent-restart-809", "PR Reviewer"],
+        )
+        .expect("insert summary row");
+
+    // Deliberately make the formal report >70 KiB to verify parent card JSON never gets corrupted
+    // by HistoryStore's 64 KiB truncation limit (P1-4).
+    let report = format!(
+        "### Backfill Verdict: PASS\n\nRecovered full transcript cleanly after restart.\n{}",
+        "details ".repeat(9_000)
+    );
+    let step0 = json!({
+        "step_index": 0,
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-01T05:00:00Z",
+        "content": "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T05:00:00Z sender=parent-restart-809 content=Inspect restart recovery.\n</SYSTEM_MESSAGE>"
+    });
+    // Second-turn follow-up message from parent (verifies unique client_message_id avoids P1-2 drop).
+    let step1_followup = json!({
+        "step_index": 1,
+        "type": "SYSTEM_MESSAGE",
+        "status": "DONE",
+        "created_at": "2026-12-01T05:01:00Z",
+        "content": "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T05:01:00Z sender=parent-restart-809 content=Also check generation-2 history key.\n</SYSTEM_MESSAGE>"
+    });
+    let step2_compact = json!({
+        "step_index": 2,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T05:02:05Z",
+        "model": "gemini-4-neon-xhigh",
+        "thinking": "truncated...",
+        "tool_calls": [{ "name": "send_message", "args": { "Message": "truncated..." } }],
+        "truncated_fields": ["thinking", "tool_calls"]
+    });
+    let step2_full = json!({
+        "step_index": 2,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": "2026-12-01T05:02:05Z",
+        "model": "gemini-4-neon-xhigh",
+        "thinking": "Checked interrupted subagent recovery on disk.",
+        "tool_calls": [{ "name": "send_message", "args": { "Message": report, "Recipient": "parent-restart-809" } }]
+    });
+    let step3 = json!({
+        "step_index": 3,
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-01T05:02:10Z",
+        "content": "Created At: ...\nMessage sent to \"parent-restart-809\"."
+    });
+    std::fs::write(
+        &transcript_path,
+        [&step0, &step1_followup, &step2_compact, &step3]
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write compact transcript");
+    std::fs::write(
+        &full_path,
+        [&step0, &step1_followup, &step2_full, &step3]
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write full transcript");
+
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces"));
+    insert_user(
+        &db,
+        "user-restart",
+        "alice",
+        &hash_password_scrypt("secret-pass"),
+        1_700_000_000,
+    )
+    .expect("insert user");
+
+    // Seed a subagent record on lane_generation = 2 marked failed by restart recovery with 0 ingested steps
+    // and a stale restart error entry in child history.
+    let child_session_id = subagent_chat_session_id("cm-restart-809", "call-restart-809");
+    let parent_logical_key =
+        ads_state::logical_history_key("user-restart", "proj-restart", "acopilot");
+    let parent_gen2_history_key = ads_state::history_key_for_generation(&parent_logical_key, 2);
+    let child_history_key =
+        ads_state::logical_history_key("user-restart", "proj-restart", &child_session_id);
+    let transcript_path_str = transcript_path.to_string_lossy().to_string();
+    {
+        let conn = db.connect().expect("conn");
+        ads_state::upsert_subagent_session(
+            &conn,
+            &ads_state::UpsertSubagentSession {
+                child_session_id: &child_session_id,
+                subagent_id: "call-restart-809",
+                auth_user_id: "user-restart",
+                session_id: "proj-restart",
+                parent_namespace: ads_state::WEB_ACOPILOT_NAMESPACE,
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: &parent_logical_key,
+                parent_lane_generation: 2,
+                parent_client_message_id: "cm-restart-809",
+                child_history_key: &child_history_key,
+                role: "research",
+                title: "PR Reviewer",
+                prompt: "Inspect restart recovery.",
+                runtime_id: Some("agy:acct-restart"),
+                model_id: None,
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                status: "failed",
+                summary: Some(ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON),
+                output: Some(ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON),
+                started_at: 1_796_101_200_000,
+                completed_at: Some(1_796_101_210_000),
+                elapsed_ms: Some(10_000),
+                revision: 2,
+                updated_at: 1_796_101_210_000,
+                upstream_session_id: Some(child_conv_id),
+                parent_upstream_session_id: Some("parent-restart-809"),
+                transcript_path: Some(&transcript_path_str),
+                background_async: true,
+                ingested_step_count: 0,
+            },
+        )
+        .expect("seed interrupted subagent");
+        ads_state::HistoryStore::new(
+            ads_state::WEB_SUBAGENT_NAMESPACE,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        )
+        .add(
+            &conn,
+            &child_history_key,
+            ads_contract::ws::HistoryEntry {
+                role: "status".to_string(),
+                text: ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON.to_string(),
+                ts: 1_796_101_210_000,
+                kind: Some("error".to_string()),
+            },
+        )
+        .expect("seed stale restart error entry");
+        ads_state::HistoryStore::new(
+            ads_state::WEB_ACOPILOT_NAMESPACE,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        )
+        .upsert_status_by_kind(
+            &conn,
+            &parent_gen2_history_key,
+            &format!("subagent:{child_session_id}"),
+            &json!({
+                "id": "call-restart-809",
+                "childSessionId": child_session_id,
+                "role": "research",
+                "title": "PR Reviewer",
+                "status": "failed",
+                "prompt": "Inspect restart recovery.",
+                "startedAt": 1_796_101_200_000i64,
+                "runtimeId": "agy:acct-restart",
+                "readOnly": true,
+                "transcriptMode": "upstream_snapshot",
+                "steps": []
+            })
+            .to_string(),
+            1_796_101_210_000,
+        )
+        .expect("seed parent card at generation 2");
+    }
+
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let origin = "https://allowed.example";
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        HashSet::from([origin.to_string()]),
+        workspace_db,
+        workspace.clone(),
+    )
+    .with_workspace_state_dir(state_dir);
+    let router = build_router(auth, config);
+    let cookie = login_cookie_for(&router, "alice", "secret-pass", origin).await;
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/subagents/{child_session_id}?sessionId=proj-restart"
+                ))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("detail req"),
+        )
+        .await
+        .expect("detail resp");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let detail: Value = serde_json::from_slice(&body_bytes).expect("detail json");
+
+    assert!(detail["session"].get("transcriptPath").is_none());
+    assert!(detail["session"].get("parentUpstreamSessionId").is_none());
+    assert_eq!(detail["session"]["status"], "completed");
+    assert_eq!(detail["session"]["modelId"], "gemini-4-neon-xhigh");
+    assert_eq!(
+        detail["session"]["transcriptMode"],
+        ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED
+    );
+    let history = detail["history"].as_array().expect("history");
+    // Multi-turn user prompts must both survive without colliding on unique client_message_id.
+    assert!(history.iter().any(|h| h["role"] == "user" && h["text"] == "Inspect restart recovery."));
+    assert!(history
+        .iter()
+        .any(|h| h["role"] == "user" && h["text"] == "Also check generation-2 history key."));
+    // Stale server-restart interruption notice must have been cleaned up on recovery to completed.
+    assert!(
+        !history.iter().any(|h| h["kind"] == "error"
+            && h["text"] == ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON),
+        "stale restart error row must be removed after recovery to completed"
+    );
+    assert!(history.iter().any(|h| h["kind"] == "thought"
+        && h["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("Checked interrupted subagent recovery"))));
+    assert!(history.iter().any(|h| h["role"] == "ai"
+        && h["text"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("### Backfill Verdict: PASS"))));
+
+    // Parent card at lane_generation = 2 must have been repaired in-place to completed with
+    // valid (non-truncated) JSON even though the formal report exceeded 64 KiB!
+    let conn = db.connect().expect("conn");
+    let parent_history_store = ads_state::HistoryStore::new(
+        ads_state::WEB_ACOPILOT_NAMESPACE,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    );
+    assert!(
+        parent_history_store
+            .get(&conn, &parent_logical_key)
+            .expect("gen 1 history")
+            .is_empty(),
+        "generation-2 parent snapshot must NOT write into generation-1 history key"
+    );
+    let parent_history = parent_history_store
+        .get(&conn, &parent_gen2_history_key)
+        .expect("gen 2 parent history");
+    let card_row = parent_history
+        .iter()
+        .find(|e| e.kind.as_deref() == Some(format!("subagent:{child_session_id}").as_str()))
+        .expect("parent card row at generation 2");
+    let card_json: Value = serde_json::from_str(&card_row.text)
+        .expect("parent card JSON must remain valid and under HistoryStore 64 KiB cap");
+    assert_eq!(card_json["status"], "completed");
+    assert_eq!(card_json["modelId"], "gemini-4-neon-xhigh");
+    assert!(
+        card_json["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("Backfill Verdict: PASS"))
+    );
 }

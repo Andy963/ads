@@ -59,9 +59,10 @@ ADS (Agent Dispatch & Orchestration System) 采用本地优先（Local-first）�
 - **ACP Runtimes（`ads-acp`：`codex-acp` / `agy acp`）**：
   - 基于统一 ACP stdio JSON-RPC 内核运行 `codex-acp` 与 `agy acp`（支持宿主机默认账号及多账号隔离 profile），自动发现模型目录与推理强度。
   - 具备活动感知看门狗（`ADS_ACP_IDLE_TIMEOUT_MS`）、空闲进程 TTL 回收（`ADS_ACP_SESSION_IDLE_TTL_MS`）与独立进程组清理保护（见 [ADR 0072](adr/0072-generic-acp-v1-runtime-kernel.md)、[ADR 0077](adr/0077-activity-aware-liveness-and-resilient-timeouts.md)）。
-- **通用 Subagent 与一等可点进子会话（[ADR 0080](adr/0080-single-lane-workspace-with-inline-reviewer-subagent.md)、[ADR 0081](adr/0081-first-class-clickable-subagent-child-threads.md)）**：
+- **通用 Subagent 与一等可点进子会话（[ADR 0080](adr/0080-single-lane-workspace-with-inline-reviewer-subagent.md)、[ADR 0081](adr/0081-first-class-clickable-subagent-child-threads.md)、[ADR 0082](adr/0082-full-acp-subagent-conversations-and-async-transcript-sync.md)）**：
   - Native 通过内置 `invoke_subagent` 在当前 turn 内启动严格隔离上下文的流式子完成循环（支持 `read_only` 模式），为每次调用分配持久化 `childSessionId`，并在 `WEB_SUBAGENT_NAMESPACE` 下独立持久化完整 `user`、`thought`、`command`、`file_change`/`patch`、`ai` 与 `error` 记录。
-  - ACP 运行时通过 `AcpEventBridge` 桥接子代理调用：上游暴露子 session 更新流时桥接为 `acp_bridged` 实时子会话；仅暴露黑盒 `ToolCall` 时如实持久化为 `upstream_snapshot` 快照，绝不伪造内部思考链。
+  - ACP 运行时统一产出完整持久化的 `acp_bridged` 子会话：`codex-acp` 在初始化阶段声明 `clientCapabilities.subagents: {}` 并通过 `AcpEventBridge` 实时桥接原生 `subagent_update`、`session_message`、子会话 `config_option_update`、`thought`、工具输出与统一 diff；`agy acp` 识别异步 `invoke_subagent` 生命周期，在后台持续增量同步 `conversation_summaries.db` 与 `transcript.jsonl`/`transcript_full.jsonl`，并在 `GET /api/subagents/:childSessionId` 提供幂等按需回填（服务端严格剥离宿主机本地转录路径，不向 HTTP/WS 泄露）。
+  - SQLite v55 在 `subagent_sessions` 中记录 `upstream_session_id`、`transcript_path`、`background_async` 与 `ingested_step_count`，并通过 `HistoryStore::upsert_status_by_kind` 原位刷新父对话 `subagent:<childSessionId>` 卡片状态、模型、真实耗时与结论摘要。
   - 父对话通过聚合 `type: "subagent"` 帧渲染可点击的 `SubagentCard`，点击后在 `Acopilot` 内钻取进入独立只读子会话视图（复用 `MainChat.vue` / `MainChatMessageList.vue`），通过 `/api/subagents/:childSessionId` 与只读子 WebSocket 实时查看完整过程，返回父会话零干扰。
 - **上游重试与安全守卫**：
   - 统一有界瞬态重试策略（`ADS_UPSTREAM_RETRY_COUNT`），自动识别 408/425/429/5xx/520–524 及断流，仅在未产生工具副作用前指数退避重试（[ADR 0076](adr/0076-unified-bounded-transient-retry-for-native-and-acp.md)）。

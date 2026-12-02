@@ -58,9 +58,28 @@ onBeforeUnmount(() => {
   }
 });
 
+const displayTitle = computed(() => {
+  const title = String(props.subagent.title ?? "").trim();
+  if (title) return title;
+  const role = String(props.subagent.role ?? "").trim();
+  if (role && role.toLowerCase() !== "subagent") return role;
+  return "Subagent";
+});
+
+function normalizeCompareLabel(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^subagent\s*[·:|-]\s*/i, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
 const roleLabel = computed(() => {
   const role = String(props.subagent.role ?? "").trim();
-  if (!role || role.toLowerCase() === "subagent") return "Subagent";
+  if (!role || role.toLowerCase() === "subagent") return "";
+  if (normalizeCompareLabel(role) === normalizeCompareLabel(displayTitle.value)) {
+    return "";
+  }
   return role.charAt(0).toUpperCase() + role.slice(1);
 });
 
@@ -108,23 +127,18 @@ const durationLabel = computed(() => {
 const modelBadge = computed(() => {
   const runtime = String(props.subagent.runtimeId ?? "").trim();
   const model = String(props.subagent.modelId ?? "").trim();
-  if (runtime && model && !model.startsWith(`${runtime}:`)) {
-    return `${runtime} · ${model}`;
+  const effort = String(props.subagent.reasoningEffort ?? "").trim();
+  const parts: string[] = [];
+  if (runtime && (!model || !model.toLowerCase().startsWith(`${runtime.toLowerCase()}:`))) {
+    parts.push(runtime);
   }
-  return model || runtime || "";
-});
-
-const transcriptModeLabel = computed(() => {
-  switch (props.subagent.transcriptMode) {
-    case "acp_bridged":
-      return "ACP 实时桥接";
-    case "upstream_snapshot":
-      return "上游快照";
-    case "full_stream":
-      return "完整实时流";
-    default:
-      return "";
+  if (model) {
+    parts.push(model);
   }
+  if (effort && (!model || !model.toLowerCase().endsWith(`-${effort.toLowerCase()}`))) {
+    parts.push(effort);
+  }
+  return parts.join(" · ");
 });
 </script>
 
@@ -145,8 +159,8 @@ const transcriptModeLabel = computed(() => {
 
       <div class="subagentBreadcrumb">
         <span class="subagentBreadcrumbSep" aria-hidden="true">/</span>
-        <span class="subagentRoleBadge">{{ roleLabel }}</span>
-        <span class="subagentThreadTitle" :title="subagent.title">{{ subagent.title }}</span>
+        <span v-if="roleLabel" class="subagentRoleBadge" data-testid="subagent-thread-role">{{ roleLabel }}</span>
+        <span class="subagentThreadTitle" :title="displayTitle">{{ displayTitle }}</span>
       </div>
 
       <div class="subagentHeaderBadges">
@@ -157,12 +171,6 @@ const transcriptModeLabel = computed(() => {
           title="子代理以只读工具沙箱模式运行"
           data-testid="subagent-thread-readonly"
         >只读沙箱</span>
-        <span
-          v-if="transcriptModeLabel"
-          class="subagentHeaderPill"
-          :class="{ 'subagentHeaderPill--snapshot': subagent.transcriptMode === 'upstream_snapshot' }"
-          data-testid="subagent-thread-mode"
-        >{{ transcriptModeLabel }}</span>
         <span v-if="durationLabel" class="subagentHeaderDuration" data-testid="subagent-thread-duration">{{ durationLabel }}</span>
         <span
           class="subagentHeaderStatus"
@@ -174,14 +182,6 @@ const transcriptModeLabel = computed(() => {
         </span>
       </div>
     </header>
-
-    <div
-      v-if="subagent.transcriptMode === 'upstream_snapshot'"
-      class="subagentBanner subagentBanner--snapshot"
-      data-testid="subagent-upstream-snapshot-notice"
-    >
-      上游 ACP 驱动未暴露该子代理的内部思考链与逐 token 流；此处如实展示上游捕获到的任务指令、工具步骤与返回结果快照。
-    </div>
 
     <div v-if="loadError" class="subagentBanner subagentBanner--error" data-testid="subagent-load-error">
       <span>加载子会话失败：{{ loadError }}</span>

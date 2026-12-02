@@ -77,6 +77,12 @@ pub trait AcpDriver: Send + Sync {
         default
     }
 
+    /// Optional local directories containing upstream agent transcripts and
+    /// conversation metadata (for example Antigravity ACP `antigravity-acp` dirs).
+    fn transcript_data_dirs(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     fn extra_session_new_params(
         &self,
         _context: &AcpSessionContext,
