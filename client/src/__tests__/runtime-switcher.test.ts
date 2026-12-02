@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { nextTick } from "vue";
 import { config, flushPromises, mount } from "@vue/test-utils";
 import type { AgyAccountView, ModelConfig, RuntimesSnapshot } from "../api/types";
 import {
@@ -1223,5 +1224,116 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(isoWrapper.get('[data-testid="agy-usage-quota-work"]').text()).toContain("77%");
     expect(isoWrapper.get('[data-testid="agy-usage-quota-work"]').text()).toContain("91%");
     isoWrapper.unmount();
+  });
+
+  it("resets Copy sign-in link feedback after 2s and surfaces clipboard errors cleanly", async () => {
+    const authUrl = "https://accounts.google.com/o/oauth2/auth?response_type=code&state=copy-err";
+    const api = {
+      get: vi.fn(async (path: string) => {
+        if (path === "/api/runtimes") {
+          return {
+            activeAgentId: "agy:acct-1",
+            agents: [
+              {
+                id: "agy:acct-1",
+                name: "Antigravity",
+                kind: "agy",
+                ready: false,
+                isDefault: true,
+                accountId: "acct-1",
+                authMethod: "oauth-personal",
+              },
+            ],
+          };
+        }
+        if (path === "/api/runtimes/agy/accounts") {
+          return [
+            {
+              id: "acct-1",
+              agentId: "agy:acct-1",
+              label: "",
+              isDefault: true,
+              authMethod: "oauth-personal",
+              hasApiKey: false,
+              ready: false,
+              status: "authentication_required",
+              modelCount: 0,
+              loginPending: true,
+              authorizationUrl: authUrl,
+              usageQuotaSupported: true,
+            },
+          ];
+        }
+        return [];
+      }),
+      post: vi.fn(async () => ({})),
+      patch: vi.fn(async () => ({})),
+      put: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({})),
+    };
+
+    const writeTextMock = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("clipboard blocked"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+    const originalExecCommand = (document as Document & { execCommand?: unknown }).execCommand;
+    Object.defineProperty(document, "execCommand", {
+      value: vi.fn(() => false),
+      configurable: true,
+      writable: true,
+    });
+
+    const wrapper = mount(ModelManager, {
+      props: { api: api as any, initialSection: "runtimes" },
+    });
+    await flushPromises();
+
+    vi.useFakeTimers();
+    try {
+      const copyBtn = wrapper.get('[data-testid="agy-login-copy-acct-1"]');
+      expect(copyBtn.text()).toContain("Copy sign-in link");
+
+      // 1. Successful copy flips button to "Copied" and reverts after 2000ms.
+      await copyBtn.trigger("click");
+      await Promise.resolve();
+      await nextTick();
+      expect(copyBtn.text()).toContain("Copied");
+      expect(wrapper.get('[role="status"]').text()).toContain("Sign-in link copied");
+
+      await vi.advanceTimersByTimeAsync(2000);
+      await nextTick();
+      expect(copyBtn.text()).toContain("Copy sign-in link");
+      expect(copyBtn.text()).not.toContain("Copied");
+
+      // 2. Copy succeeds (entering "Copied"), then an immediate failed copy clears "Copied" and shows error.
+      await copyBtn.trigger("click");
+      await Promise.resolve();
+      await nextTick();
+      expect(copyBtn.text()).toContain("Copied");
+
+      await copyBtn.trigger("click");
+      await Promise.resolve();
+      await nextTick();
+      expect(copyBtn.text()).toContain("Copy sign-in link");
+      expect(copyBtn.text()).not.toContain("Copied");
+      expect(wrapper.get('[role="alert"]').text()).toContain("Unable to copy sign-in link.");
+    } finally {
+      vi.useRealTimers();
+      if (originalExecCommand === undefined) {
+        delete (document as Document & { execCommand?: unknown }).execCommand;
+      } else {
+        Object.defineProperty(document, "execCommand", {
+          value: originalExecCommand,
+          configurable: true,
+          writable: true,
+        });
+      }
+      wrapper.unmount();
+    }
   });
 });

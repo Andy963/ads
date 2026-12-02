@@ -313,10 +313,8 @@ impl RuntimeRegistry {
 
         // One-time non-destructive migration: import pre-existing host `~/.gemini/antigravity-cli/`
         // OAuth credentials into an isolated managed default account without disturbing host state.
-        if !host_import_done {
-            if let Some(host_dir) = host_gemini_dir.as_deref()
-                && has_host_agy_oauth_credentials(host_dir)
-            {
+        if !host_import_done && let Some(host_dir) = host_gemini_dir.as_deref() {
+            if has_host_agy_oauth_credentials(host_dir) {
                 let imported_id =
                     derive_unique_account_id(&config.db, "host").unwrap_or_else(|_| {
                         format!("host-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
@@ -1526,11 +1524,13 @@ impl RuntimeRegistry {
         &self,
         account_id: &str,
     ) -> Result<AgyAccountView, RuntimeApiError> {
-        let account_id = self.resolve_target_account_id(account_id)?;
         let _mutation = self.mutation_lock.lock().await;
+        let account_id = self.resolve_target_account_id(account_id)?;
 
-        let (agent_id, profile_dir, auth_method) = {
+        let (agent_id, profile_dir, auth_method, previous_default_was_oauth) = {
             let entries = self.agy_entries.read().expect("agy entries read lock");
+            let previous_default_was_oauth =
+                default_agy_entry(&entries).is_some_and(|entry| entry.auth_method.uses_browser());
             let entry = find_entry_by_account_id(&entries, &account_id).ok_or_else(|| {
                 RuntimeApiError::NotFound(format!("Unknown Antigravity account '{account_id}'."))
             })?;
@@ -1538,6 +1538,7 @@ impl RuntimeRegistry {
                 entry.agent_id.clone(),
                 entry.profile_dir.clone(),
                 entry.auth_method,
+                previous_default_was_oauth,
             )
         };
 
@@ -1545,11 +1546,14 @@ impl RuntimeRegistry {
         let host_gemini_dir = self.host_gemini_dir.clone();
         let id_for_db = account_id.clone();
         tokio::task::spawn_blocking(move || -> Result<(), RuntimeApiError> {
-            if auth_method.uses_browser()
-                && let Some(host_dir) = host_gemini_dir.as_deref()
-            {
-                sync_agy_profile_credentials_to_host(&profile_dir, host_dir)
-                    .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+            if let Some(host_dir) = host_gemini_dir.as_deref() {
+                if auth_method.uses_browser() {
+                    sync_agy_profile_credentials_to_host(&profile_dir, host_dir)
+                        .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+                } else if previous_default_was_oauth {
+                    clear_host_agy_oauth_credentials(host_dir)
+                        .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+                }
             }
             save_default_agy_account_id(&db, &id_for_db)?;
             Ok(())
@@ -1575,16 +1579,22 @@ impl RuntimeRegistry {
 
     pub async fn delete_agy_account(&self, account_id: &str) -> Result<bool, RuntimeApiError> {
         let trimmed = account_id.trim().to_ascii_lowercase();
-        let account_id = if is_reserved_account_id(&trimmed) {
-            let Some(current_default) = self.default_agy_account_id() else {
-                return Ok(false);
-            };
-            current_default
+        let validated_non_reserved = if is_reserved_account_id(&trimmed) {
+            None
         } else {
-            validate_account_id(&trimmed)?
+            Some(validate_account_id(&trimmed)?)
         };
 
         let _mutation = self.mutation_lock.lock().await;
+        let account_id = match validated_non_reserved {
+            Some(id) => id,
+            None => {
+                let Some(current_default) = self.default_agy_account_id() else {
+                    return Ok(false);
+                };
+                current_default
+            }
+        };
         if let Some(active) = self.active_logins.lock().await.remove(&account_id) {
             active.handle.cancel().await;
         }
@@ -1817,8 +1827,8 @@ impl RuntimeRegistry {
         &self,
         account_id: &str,
     ) -> Result<AgyAccountView, RuntimeApiError> {
-        let account_id = self.resolve_target_account_id(account_id)?;
         let _mutation = self.mutation_lock.lock().await;
+        let account_id = self.resolve_target_account_id(account_id)?;
         if let Some(active) = self.active_logins.lock().await.remove(&account_id) {
             active.handle.cancel().await;
         }
@@ -1898,7 +1908,7 @@ impl RuntimeRegistry {
     ) -> Result<(), RuntimeApiError> {
         let _mutation = self.mutation_lock.lock().await;
         let agent_id = agy_agent_id(account_id);
-        let (is_default, uses_browser, profile_dir) = {
+        let (is_default, uses_browser, profile_dir, runner) = {
             let entries = self.agy_entries.read().expect("agy entries read lock");
             let Some(entry) = entries.get(&agent_id) else {
                 return Err(RuntimeApiError::Conflict(
@@ -1909,8 +1919,10 @@ impl RuntimeRegistry {
                 entry.is_default,
                 entry.auth_method.uses_browser(),
                 entry.profile_dir.clone(),
+                Arc::clone(&entry.runner),
             )
         };
+        runner.shutdown().await;
         let db = self.db.clone();
         let host_gemini_dir = self.host_gemini_dir.clone();
         let id_for_db = account_id.to_string();

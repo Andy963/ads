@@ -449,12 +449,28 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> AcpResult<Option<Ve
             path.display()
         )));
     }
-    let file = File::open(path).map_err(|error| {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).map_err(|error| {
         AcpError::Transport(format!(
             "failed to open agy credential file {}: {error}",
             path.display()
         ))
     })?;
+    let opened_meta = file.metadata().map_err(|error| {
+        AcpError::Transport(format!(
+            "failed to inspect opened agy credential file {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Ok(None);
+    }
     let mut bytes = Vec::new();
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
@@ -896,7 +912,7 @@ fn write_private_file_atomically(path: &Path, bytes: &[u8]) -> AcpResult<()> {
     if let Err(error) = write_res {
         let _ = fs::remove_file(&temp_path);
         return Err(AcpError::Transport(format!(
-            "failed to write temp agy settings {}: {error}",
+            "failed to write temp agy file {}: {error}",
             temp_path.display()
         )));
     }
@@ -916,7 +932,7 @@ fn write_private_file_atomically(path: &Path, bytes: &[u8]) -> AcpResult<()> {
     fs::rename(&temp_path, path).map_err(|error| {
         let _ = fs::remove_file(&temp_path);
         AcpError::Transport(format!(
-            "failed to finalize agy settings {}: {error}",
+            "failed to finalize agy file {}: {error}",
             path.display()
         ))
     })

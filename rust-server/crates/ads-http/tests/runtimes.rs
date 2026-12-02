@@ -3220,3 +3220,141 @@ async fn uniform_isolated_agy_migration_switchable_default_host_sync_and_lifecyc
     restarted.shutdown_all().await;
     fixture.registry.shutdown_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn switching_default_from_oauth_to_api_key_clears_host_credentials_and_preserves_state() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = build_runtime_fixture();
+    fixture.registry.probe_all().await;
+    let cookie = login_cookie(&fixture.app).await;
+
+    let host_cli = fixture.host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME);
+    let host_token_path = host_cli.join("antigravity-oauth-token");
+    let host_settings_path = host_cli.join("settings.json");
+    let host_brain_file = host_cli
+        .join("brain")
+        .join("host-conv-1")
+        .join("transcript.jsonl");
+    assert!(
+        host_token_path.exists(),
+        "precondition: host OAuth token exists for imported OAuth default"
+    );
+
+    let (status, initial_accounts) = authed_request(
+        &fixture.app,
+        "GET",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let imported_id = initial_accounts.as_array().expect("accounts")[0]["id"]
+        .as_str()
+        .expect("imported id")
+        .to_string();
+
+    // 1. Create an API-key account (`apikey`) and switch default from OAuth -> API-key.
+    let (status, api_key_acct) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts",
+        &cookie,
+        Some(json!({
+            "id": "apikey",
+            "authMethod": "gemini-api-key",
+            "apiKey": "AIza-default-switch-secret"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{api_key_acct}");
+    assert_eq!(api_key_acct["isDefault"], json!(false));
+
+    let (status, switched) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/apikey/default",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{switched}");
+    assert_eq!(switched["id"], json!("apikey"));
+    assert_eq!(switched["isDefault"], json!(true));
+    assert_eq!(
+        fixture
+            .registry
+            .resolve_runtime_agent_id(AGY_DEFAULT_AGENT_ID),
+        Some("agy:apikey".to_string())
+    );
+    assert!(
+        !host_token_path.exists(),
+        "switching default from OAuth to API-key must clear host synced OAuth token"
+    );
+    assert_eq!(
+        fs::read_to_string(&host_settings_path).expect("host settings preserved"),
+        r#"{"theme":"dark"}"#
+    );
+    assert!(
+        host_brain_file.exists(),
+        "host brain transcripts must be preserved when clearing synced OAuth tokens"
+    );
+
+    // 2. Switch default back to the isolated OAuth account -> host OAuth token is re-synced (0600).
+    let (status, restored) = authed_request(
+        &fixture.app,
+        "POST",
+        &format!("/api/runtimes/agy/accounts/{imported_id}/default"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["isDefault"], json!(true));
+    assert!(
+        fs::read_to_string(&host_token_path)
+            .expect("host token restored")
+            .contains("host.user@example.com")
+    );
+    assert_eq!(
+        fs::metadata(&host_token_path)
+            .expect("host token meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // 3. Reserved alias `"default"` resolves to current default under mutation lock on logout/delete.
+    let (status, logged_out) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/logout",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{logged_out}");
+    assert_eq!(logged_out["id"], json!(imported_id));
+    assert_eq!(logged_out["ready"], json!(false));
+    assert!(!host_token_path.exists());
+
+    let (status, deleted) = authed_request(
+        &fixture.app,
+        "DELETE",
+        "/api/runtimes/agy/accounts/default",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(deleted["success"], json!(true));
+    assert_eq!(
+        fixture.registry.default_agy_account_id().as_deref(),
+        Some("apikey")
+    );
+
+    fixture.registry.shutdown_all().await;
+}

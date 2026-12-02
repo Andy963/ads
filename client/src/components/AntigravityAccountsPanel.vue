@@ -500,6 +500,7 @@ async function copySignInLink(accountId: string): Promise<void> {
   error.value = "";
   const ok = await copyTextToClipboard(url);
   if (!ok) {
+    clearCopiedState(accountId);
     notice.value = "";
     error.value = "Unable to copy sign-in link.";
     return;
