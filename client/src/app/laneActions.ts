@@ -339,9 +339,10 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
 
   const clearActiveChat = (): void => {
     const rt = activeRuntime.value;
+    const hadSocket = Boolean(rt.ws);
     rt.queuedPrompts.value = [];
     clearPendingPromptReplayState(rt);
-    threadReset(rt, {
+    const accepted = threadReset(rt, {
       notice: "",
       warning: null,
       keepLatestTurn: false,
@@ -350,14 +351,18 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
       resetThreadId: true,
       source: "user_clear_active_context",
     });
+    if (!accepted && hadSocket) {
+      void deps.connectWs(activeProjectId.value).catch(() => {});
+    }
   };
 
   const clearAcopilotChat = (): void => {
     const rt = activeAcopilotRuntime.value;
+    const hadSocket = Boolean(rt.ws);
     rt.queuedPrompts.value = [];
     if (rt.pendingAgentHandoffs) rt.pendingAgentHandoffs.value = [];
     clearPendingPromptReplayState(rt);
-    threadReset(rt, {
+    const accepted = threadReset(rt, {
       notice: "",
       warning: null,
       keepLatestTurn: false,
@@ -368,14 +373,18 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
     });
     rt.ignoreNextHistory = false;
     rt.ignoreNextHistoryGeneration = undefined;
+    if (!accepted && hadSocket) {
+      void deps.connectAcopilotWs(activeProjectId.value).catch(() => {});
+    }
   };
 
   const startNewAcopilotSession = (): void => {
     const rt = activeAcopilotRuntime.value;
+    const hadSocket = Boolean(rt.ws);
     rt.queuedPrompts.value = [];
     if (rt.pendingAgentHandoffs) rt.pendingAgentHandoffs.value = [];
     clearPendingPromptReplayState(rt);
-    threadReset(rt, {
+    const accepted = threadReset(rt, {
       notice: "",
       warning: null,
       keepLatestTurn: false,
@@ -389,6 +398,9 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
     });
     rt.ignoreNextHistory = false;
     rt.ignoreNextHistoryGeneration = undefined;
+    if (!accepted && hadSocket) {
+      void deps.connectAcopilotWs(activeProjectId.value).catch(() => {});
+    }
   };
 
   const resumeTaskThread = async (

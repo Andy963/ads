@@ -546,14 +546,32 @@ describe("local-first reconnect integration", () => {
     expect(info.rt.transcriptReady).toBe(true);
 
     // 3. When clearHistory fails to send over a broken socket, drop connection state,
-    // surface an error status, and close the socket to trigger reconnect recovery.
+    // surface a reconnecting status, explicitly reconnect via connectAcopilotWs,
+    // and clear the status once the replacement socket bootstraps.
     resumedAfterThreadReset.clearHistory.mockReturnValueOnce(false);
     info.controller.startNewAcopilotSession();
     expect(info.rt.transcriptAuthoritative.value).toBe(false);
     expect(info.rt.connected.value).toBe(false);
     expect(info.rt.suppressNextClearHistoryResult).toBe(false);
     expect(info.rt.ignoreNextHistory).toBe(false);
-    expect(info.rt.laneStatus.value?.kind).toBe("error");
+    expect(info.rt.laneStatus.value?.kind).toBe("progress");
+    await flushPromises();
     expect(resumedAfterThreadReset.close).toHaveBeenCalledTimes(1);
+    const replacementSocket = latestSocket("acopilot");
+    expect(replacementSocket).not.toBe(resumedAfterThreadReset);
+    replacementSocket.onOpen();
+    replacementSocket.onMessage({
+      type: "welcome",
+      chatSessionId: "acopilot",
+      historyMode: "snapshot",
+      bootstrapHistory: false,
+      latestSeq: 0,
+      laneGeneration: 1,
+      inFlight: false,
+    });
+    await flushPromises();
+    expect(info.rt.connected.value).toBe(true);
+    expect(info.rt.transcriptAuthoritative.value).toBe(true);
+    expect(info.rt.laneStatus.value).toBeNull();
   });
 });

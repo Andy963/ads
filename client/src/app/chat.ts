@@ -834,7 +834,7 @@ export function createChatActions(ctx: AppContext) {
       resetThreadId?: boolean;
       source?: string;
     },
-  ): void => {
+  ): boolean => {
     const wasConnectedAndAuthoritative = Boolean(
       rt.connected.value && rt.transcriptAuthoritative.value,
     );
@@ -864,11 +864,12 @@ export function createChatActions(ctx: AppContext) {
     if (preserveReady) {
       rt.transcriptCache?.schedule();
     }
+    let backendResetAccepted = true;
     if (params.clearBackendHistory) {
       rt.suppressNextClearHistoryResult = true;
       const sendResult = rt.ws?.clearHistory(resolveClearHistoryPayload(rt, params.clearHistoryPayload));
-      const accepted = Boolean(rt.ws) && sendResult !== false;
-      if (!accepted) {
+      backendResetAccepted = Boolean(rt.ws) && sendResult !== false;
+      if (!backendResetAccepted) {
         rt.transcriptAuthoritative.value = false;
         rt.suppressNextClearHistoryResult = false;
         rt.ignoreNextHistory = false;
@@ -876,18 +877,14 @@ export function createChatActions(ctx: AppContext) {
         if (rt.connected.value || rt.ws) {
           rt.connected.value = false;
           rt.laneStatus.value = {
-            kind: "error",
+            kind: "progress",
             message: "WebSocket 连接异常，正在重新连接…",
           };
-          try {
-            rt.ws?.close?.();
-          } catch {
-            // ignore
-          }
         }
       }
     }
     recordChatClear("thread_reset", params.source ?? "unknown");
+    return backendResetAccepted;
   };
 
   const clearConversationForResume = (rt: ProjectRuntime): void => {
