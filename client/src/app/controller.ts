@@ -525,6 +525,7 @@ export function createAppController() {
       window.clearTimeout(rt.liveActivityTtlTimer);
       rt.liveActivityTtlTimer = null;
     }
+    ws.dispose();
     ws.closeAllConnections();
     ctx.transcriptCache.flush();
     ctx.transcriptCache.dispose();

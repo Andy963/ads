@@ -834,9 +834,20 @@ export function createChatActions(ctx: AppContext) {
       resetThreadId?: boolean;
       source?: string;
     },
-  ): void => {
-    rt.transcriptCache?.invalidate();
-    rt.transcriptReady = false;
+  ): boolean => {
+    const wasConnectedAndAuthoritative = Boolean(
+      rt.connected.value && rt.transcriptAuthoritative.value,
+    );
+    const canPreserveAuthoritative =
+      wasConnectedAndAuthoritative && (!params.clearBackendHistory || Boolean(rt.ws));
+    const preserveReady =
+      canPreserveAuthoritative &&
+      (params.source === "thread_reset_signal" || params.source === "result_thread_reset");
+    rt.transcriptCache?.invalidate({ preserveAuthoritative: canPreserveAuthoritative });
+    if (!canPreserveAuthoritative) {
+      rt.transcriptAuthoritative.value = false;
+    }
+    rt.transcriptReady = preserveReady;
     rt.transcriptCursor = 0;
     rt.threadWarning.value = params.warning ?? null;
     // A local clear may be followed by an empty bootstrap. Keep a one-shot
@@ -850,11 +861,30 @@ export function createChatActions(ctx: AppContext) {
     if (params.resetThreadId) {
       rt.activeThreadId.value = null;
     }
+    if (preserveReady) {
+      rt.transcriptCache?.schedule();
+    }
+    let backendResetAccepted = true;
     if (params.clearBackendHistory) {
       rt.suppressNextClearHistoryResult = true;
-      rt.ws?.clearHistory(resolveClearHistoryPayload(rt, params.clearHistoryPayload));
+      const sendResult = rt.ws?.clearHistory(resolveClearHistoryPayload(rt, params.clearHistoryPayload));
+      backendResetAccepted = Boolean(rt.ws) && sendResult !== false;
+      if (!backendResetAccepted) {
+        rt.transcriptAuthoritative.value = false;
+        rt.suppressNextClearHistoryResult = false;
+        rt.ignoreNextHistory = false;
+        rt.ignoreNextHistoryGeneration = undefined;
+        if (rt.connected.value || rt.ws) {
+          rt.connected.value = false;
+          rt.laneStatus.value = {
+            kind: "progress",
+            message: "WebSocket 连接异常，正在重新连接…",
+          };
+        }
+      }
     }
     recordChatClear("thread_reset", params.source ?? "unknown");
+    return backendResetAccepted;
   };
 
   const clearConversationForResume = (rt: ProjectRuntime): void => {

@@ -299,10 +299,13 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
   };
 
   const readSyncCursor = (rt: ProjectRuntime, chatSessionIdOverride?: string): number => {
-    // A detached sessionStorage cursor does not prove that its transcript
-    // survived a reload. Only the in-memory or atomically hydrated pair does.
+    // Match `resumeOptions`: a positive in-memory or atomically hydrated cursor
+    // is valid for resume even while `transcriptReady` is cleared mid-bootstrap,
+    // so the sequencer initial cursor and handshake `afterSeq` never diverge.
     if (chatSessionIdOverride && chatSessionIdOverride !== rt.chatSessionId) return 0;
-    return rt.transcriptReady ? rt.transcriptCursor : 0;
+    return Number.isSafeInteger(rt.transcriptCursor) && rt.transcriptCursor > 0
+      ? rt.transcriptCursor
+      : 0;
   };
 
   const writeSyncCursor = (rt: ProjectRuntime, seq: number, chatSessionIdOverride?: string): void => {
@@ -831,13 +834,21 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       return true;
     };
 
-    const resetChatSyncForGeneration = (options?: { invalidateConnection?: boolean; preserveViewport?: boolean }): void => {
+    const resetChatSyncForGeneration = (options?: {
+      invalidateConnection?: boolean;
+      preserveViewport?: boolean;
+      preserveAuthoritative?: boolean;
+    }): void => {
       syncLaneEpoch += 1;
       bootstrapHistoryApplyScheduled = false;
       clearSyncRetryTimer();
       syncRetryAttempts = 0;
-      if (!options?.preserveViewport) rt.transcriptCache?.invalidate();
-      rt.transcriptAuthoritative.value = false;
+      if (!options?.preserveViewport) {
+        rt.transcriptCache?.invalidate({ preserveAuthoritative: options?.preserveAuthoritative });
+      }
+      if (!options?.preserveAuthoritative) {
+        rt.transcriptAuthoritative.value = false;
+      }
       rt.transcriptReady = false;
       snapshotBootstrapPending = false;
       resumeBootstrapPending = false;
@@ -909,7 +920,8 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
 
       clearOutboxForGenerationChange(rt);
       rt.transcriptResetSeq.value += 1;
-      resetChatSyncForGeneration({ invalidateConnection: true });
+      const preserveAuthoritative = Boolean(rt.connected.value && rt.transcriptAuthoritative.value);
+      resetChatSyncForGeneration({ invalidateConnection: true, preserveAuthoritative });
       return true;
     };
 
@@ -1588,7 +1600,18 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
             // A snapshot is a new sync transaction even for A -> B -> A. Fence
             // old HTTP operations before releasing the selection gate; a
             // normal resume must keep its cached cursor and current epoch.
-            resetChatSyncForGeneration({ preserveViewport: !generationChanged });
+            const preserveAuthoritative = Boolean(
+              !sessionChanged &&
+              !awaitingSessionSelection &&
+              rt.connected.value &&
+              rt.transcriptAuthoritative.value &&
+              rec.historyMode === "snapshot" &&
+              rec.bootstrapHistory !== true,
+            );
+            resetChatSyncForGeneration({
+              preserveViewport: !generationChanged,
+              preserveAuthoritative,
+            });
           }
           if (generationChanged) {
             rt.lastConsumedResetGeneration = Math.floor(serverLaneGeneration);
@@ -1694,12 +1717,18 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       const pid = activeProjectId.value;
       const rt = getRuntime(pid);
       const acopilotRt = getAcopilotRuntime(pid);
-      if (!rt.ws || !rt.connected.value || !rt.transcriptAuthoritative.value) {
+      if (rt.ws && (!rt.connected.value || !rt.transcriptAuthoritative.value)) {
         void connectWs(pid);
       }
       if (!acopilotRt.ws || !acopilotRt.connected.value || !acopilotRt.transcriptAuthoritative.value) {
         void connectAcopilotWs(pid);
       }
+    }
+  };
+
+  const dispose = (): void => {
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     }
   };
 
@@ -1714,5 +1743,6 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
     connectWs,
     connectAcopilotWs,
     handleVisibilityChange,
+    dispose,
   };
 }

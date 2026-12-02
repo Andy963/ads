@@ -579,3 +579,134 @@ async fn websocket_live_result_carries_seq_and_reconnect_during_completion_recei
     drop(post_ws);
     server.abort();
 }
+
+#[tokio::test]
+async fn multiplexed_acopilot_clear_history_resets_in_band_without_closing_socket() {
+    let (app, _dir) = test_app(&["https://allowed.example"]);
+    let cookie = login_cookie(&app, "https://allowed.example").await;
+    let (url, server) = spawn_router(app).await;
+
+    let (mut ws, _) = connect_async(websocket_request_with_protocol(
+        &url,
+        Some(&cookie),
+        Some("https://allowed.example"),
+        "ads-v1, ads-session.default, ads-chat.main, ads-chat.acopilot",
+    ))
+    .await
+    .expect("multiplexed ws");
+
+    let mut initial_acopilot_welcome = None;
+    let mut initial_main_welcome = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "welcome" {
+                if parsed["lane"] == "acopilot" {
+                    initial_acopilot_welcome = Some(parsed);
+                } else if parsed["lane"] == "actions" {
+                    initial_main_welcome = Some(parsed);
+                }
+                if initial_acopilot_welcome.is_some() && initial_main_welcome.is_some() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("initial multiplexed welcome timeout");
+
+    let init_welcome = initial_acopilot_welcome.expect("initial acopilot welcome");
+    assert_eq!(init_welcome["laneGeneration"], 1);
+    assert!(
+        init_welcome["workspace"].get("branch").is_some(),
+        "initial connect should include full workspace git state"
+    );
+
+    ws.send(Message::Text(
+        json!({
+            "type": "clear_history",
+            "lane": "acopilot",
+            "chatSessionId": "acopilot",
+            "payload": {
+                "scope": "lane",
+                "sourceChatSessionId": "acopilot",
+                "mode": "new_session"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send clear_history");
+
+    let mut session_reset = None;
+    let mut reset_welcome = None;
+    let mut clear_result = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["lane"] != "acopilot" {
+                continue;
+            }
+            match parsed["type"].as_str() {
+                Some("session_reset") => session_reset = Some(parsed),
+                Some("welcome") => reset_welcome = Some(parsed),
+                Some("result") if parsed["kind"] == "clear_history" => {
+                    clear_result = Some(parsed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("in-band clear_history frames timeout");
+
+    let reset_frame = session_reset.expect("session_reset frame");
+    assert_eq!(reset_frame["scope"], "lane");
+    assert_eq!(reset_frame["sourceChatSessionId"], "acopilot");
+    assert_eq!(reset_frame["laneGeneration"], 2);
+
+    let post_welcome = reset_welcome.expect("reset welcome frame");
+    assert_eq!(post_welcome["laneGeneration"], 2);
+    assert_eq!(post_welcome["historyMode"], "snapshot");
+    assert_eq!(post_welcome["bootstrapHistory"], false);
+    assert!(
+        post_welcome["workspace"]
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some(),
+        "reset welcome should keep workspace path"
+    );
+    assert!(
+        post_welcome["workspace"].get("branch").is_none(),
+        "in-band reset bootstrap should skip synchronous git probes"
+    );
+
+    let result_frame = clear_result.expect("clear_history result frame");
+    assert_eq!(result_frame["ok"], true);
+
+    // Subsequent frames must continue working on the exact same physical socket.
+    ws.send(Message::Text(
+        json!({ "type": "ping", "payload": { "ts": 1 } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send ping");
+    let pong = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "pong" {
+                return parsed;
+            }
+        }
+        panic!("socket closed before pong after clear_history");
+    })
+    .await
+    .expect("pong timeout");
+    assert_eq!(pong["type"], "pong");
+
+    drop(ws);
+    server.abort();
+}

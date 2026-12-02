@@ -1441,6 +1441,7 @@ async fn serve(
                 history_config,
                 &cwd_for_bootstrap,
                 resume,
+                BootstrapWorkspaceMode::FullGit,
             )
         })
         .await;
@@ -1714,6 +1715,12 @@ struct Bootstrap {
     workspace: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootstrapWorkspaceMode {
+    FullGit,
+    PathOnly,
+}
+
 fn load_bootstrap_for_lane(
     connection: &mut rusqlite::Connection,
     registry: Option<&crate::runtimes::RuntimeRegistry>,
@@ -1721,6 +1728,7 @@ fn load_bootstrap_for_lane(
     history_config: HistoryConfig,
     workspace_root: &Path,
     resume: Option<(i64, i64)>,
+    workspace_mode: BootstrapWorkspaceMode,
 ) -> Result<Bootstrap, StateError> {
     let is_subagent_lane = lane.namespace == SUBAGENT_NAMESPACE;
     let (effective_model, effective_model_reasoning_effort) = if is_subagent_lane {
@@ -1816,7 +1824,14 @@ fn load_bootstrap_for_lane(
         workspace: if is_subagent_lane {
             json!({ "cwd": workspace_root.to_string_lossy() })
         } else {
-            workspace_state(workspace_root)
+            match workspace_mode {
+                BootstrapWorkspaceMode::FullGit => workspace_state(workspace_root),
+                // Avoid spawning external `git` subprocesses during in-band
+                // resets/switches so the WebSocket frame loop stays responsive.
+                BootstrapWorkspaceMode::PathOnly => {
+                    json!({ "path": workspace_root.to_string_lossy() })
+                }
+            }
         },
     })
 }
@@ -4920,6 +4935,7 @@ async fn switch_chat_and_reply(
             history_config,
             &workspace_root,
             None,
+            BootstrapWorkspaceMode::PathOnly,
         )
     })
     .await;
@@ -5015,6 +5031,7 @@ async fn apply_session_switch(
             history_config,
             &workspace_root,
             None,
+            BootstrapWorkspaceMode::PathOnly,
         )
     })
     .await;
@@ -5391,6 +5408,7 @@ async fn apply_lane_reset(
             history_config,
             &workspace_root,
             None,
+            BootstrapWorkspaceMode::PathOnly,
         )
     })
     .await;
@@ -5485,6 +5503,7 @@ fn reset_shared_state(
         history_config,
         workspace_root,
         None,
+        BootstrapWorkspaceMode::PathOnly,
     )?;
     Ok(SharedResetResult {
         next_lane,
@@ -5545,6 +5564,7 @@ fn reset_lane_state(
         history_config,
         workspace_root,
         None,
+        BootstrapWorkspaceMode::PathOnly,
     )?;
     Ok((next_lane, bootstrap, deleted_subagent_keys))
 }
@@ -6291,6 +6311,7 @@ mod tests {
             },
             Path::new("/tmp"),
             Some((1, 1)),
+            BootstrapWorkspaceMode::FullGit,
         )
         .expect("bootstrap");
         assert_eq!(bootstrap.history_mode, "snapshot");
@@ -7501,6 +7522,7 @@ mod tests {
             },
             dir.path(),
             Some((1, 1)),
+            BootstrapWorkspaceMode::FullGit,
         )
         .expect("resume bootstrap");
         assert_eq!(bootstrap.history_mode, "resume");

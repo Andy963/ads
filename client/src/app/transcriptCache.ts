@@ -263,14 +263,16 @@ export function createTranscriptCache() {
         }
       }, FLUSH_DELAY_MS);
     };
-    const invalidate = (): void => {
+    const invalidate = (options?: { preserveAuthoritative?: boolean }): void => {
       if (disposed) return;
       cancel();
       rt.transcriptCursor = 0;
       rt.transcriptReady = false;
       rt.transcriptRestored = false;
       rt.transcriptViewport.value = null;
-      rt.transcriptAuthoritative.value = false;
+      if (!options?.preserveAuthoritative) {
+        rt.transcriptAuthoritative.value = false;
+      }
       try { localStorage.removeItem(key); } catch { /* Best effort. */ }
     };
     // Array commits are already batched by the streaming reducer. A deep

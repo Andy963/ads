@@ -271,4 +271,22 @@ describe("webSocketActions model preference restore", () => {
 
     expect(rt.ws).not.toBe(firstWs);
   });
+
+  it("does not attach the retired actions lane on foreground visibility when only acopilot is connected", async () => {
+    const { ctx, actions } = setup();
+    await actions.connectAcopilotWs("default");
+    const acopilotRt = ctx.getAcopilotRuntime("default");
+    const firstAcopilotWs = acopilotRt.ws;
+    acopilotRt.connected.value = true;
+    acopilotRt.transcriptAuthoritative.value = true;
+    const actionsRt = ctx.getRuntime("default");
+    expect(actionsRt.ws).toBeNull();
+
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    actions.handleVisibilityChange();
+    await Promise.resolve();
+
+    expect(actionsRt.ws).toBeNull();
+    expect(acopilotRt.ws).toBe(firstAcopilotWs);
+  });
 });
