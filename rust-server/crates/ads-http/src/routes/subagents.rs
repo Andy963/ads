@@ -126,6 +126,31 @@ pub(super) async fn detail(
     let limit = query.limit.map(|value| value.clamp(1, 1000)).or(Some(1000));
     let db = state.auth.db().clone();
     let ws = state.ws.clone();
+    let state_dir = state.workspace_state_dir.clone();
+
+    let initial_record = {
+        let user_id = user_id.clone();
+        let session_id = session_id.clone();
+        let child_session_id = child_session_id.clone();
+        run_db(db.clone(), move |connection| {
+            get_subagent_session(&connection, &user_id, &session_id, &child_session_id)
+        })
+        .await?
+    };
+
+    let Some(initial_record) = initial_record else {
+        return Err(ApiError::not_found("Subagent session not found"));
+    };
+
+    // Idempotent on-demand backfill for AGY subagent transcripts so history & terminal
+    // metadata survive restarts seamlessly without fabricating synthetic events.
+    let _ = crate::subagent_sync::backfill_subagent_from_disk(
+        &db,
+        &ws,
+        state_dir.as_ref(),
+        &initial_record,
+    )
+    .await;
 
     let loaded = run_db(db.clone(), move |mut connection| {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;

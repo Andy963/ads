@@ -94,6 +94,7 @@ function validMessage(value: unknown): value is ChatItem {
       !["running", "completed", "failed", "cancelled"].includes(String(sub.status)) ||
       !Array.isArray(sub.steps)) return false;
     if (sub.childSessionId !== undefined && typeof sub.childSessionId !== "string") return false;
+    if (sub.reasoningEffort !== undefined && typeof sub.reasoningEffort !== "string") return false;
     if (sub.readOnly !== undefined && typeof sub.readOnly !== "boolean") return false;
     if (sub.transcriptMode !== undefined &&
       !["full_stream", "acp_bridged", "upstream_snapshot"].includes(String(sub.transcriptMode))) return false;

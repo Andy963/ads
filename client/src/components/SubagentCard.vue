@@ -27,7 +27,6 @@ let timer: ReturnType<typeof setInterval> | null = null;
 
 const isRunning = computed(() => props.subagent.status === "running");
 const hasChildThread = computed(() => Boolean(String(props.subagent.childSessionId ?? "").trim()));
-const isUpstreamSnapshot = computed(() => props.subagent.transcriptMode === "upstream_snapshot");
 
 function syncTimer(): void {
   if (isRunning.value) {
@@ -62,11 +61,29 @@ onBeforeUnmount(() => {
   }
 });
 
+const displayTitle = computed(() => {
+  const title = String(props.subagent.title ?? "").trim();
+  if (title) return title;
+  const role = String(props.subagent.role ?? "").trim();
+  if (role && role.toLowerCase() !== "subagent") return role;
+  return "Subagent";
+});
+
+function normalizeCompareLabel(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^subagent\s*[·:|-]\s*/i, "")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
 const roleBadge = computed(() => {
   const role = String(props.subagent.role ?? "").trim();
-  if (!role || role.toLowerCase() === "subagent") return "Subagent";
-  const label = role.charAt(0).toUpperCase() + role.slice(1);
-  return `Subagent · ${label}`;
+  if (!role || role.toLowerCase() === "subagent") return "";
+  if (normalizeCompareLabel(role) === normalizeCompareLabel(displayTitle.value)) {
+    return "";
+  }
+  return role.charAt(0).toUpperCase() + role.slice(1);
 });
 
 const statusLabel = computed(() => {
@@ -85,11 +102,21 @@ const statusLabel = computed(() => {
 
 const durationLabel = computed(() => {
   if (
+    !isRunning.value &&
     typeof props.subagent.elapsedMs === "number" &&
     Number.isFinite(props.subagent.elapsedMs) &&
     props.subagent.elapsedMs >= 0
   ) {
     return formatWorkDuration(props.subagent.elapsedMs);
+  }
+  if (
+    !isRunning.value &&
+    typeof props.subagent.startedAt === "number" &&
+    props.subagent.startedAt > 0 &&
+    typeof props.subagent.completedAt === "number" &&
+    props.subagent.completedAt >= props.subagent.startedAt
+  ) {
+    return formatWorkDuration(props.subagent.completedAt - props.subagent.startedAt);
   }
   if (isRunning.value && typeof props.subagent.startedAt === "number" && props.subagent.startedAt > 0) {
     const adjustedNow = nowMs.value + (props.serverClockOffsetMs ?? 0);
@@ -102,10 +129,18 @@ const durationLabel = computed(() => {
 const modelBadge = computed(() => {
   const runtime = String(props.subagent.runtimeId ?? "").trim();
   const model = String(props.subagent.modelId ?? "").trim();
-  if (runtime && model && !model.startsWith(`${runtime}:`)) {
-    return `${runtime} · ${model}`;
+  const effort = String(props.subagent.reasoningEffort ?? "").trim();
+  const parts: string[] = [];
+  if (runtime && (!model || !model.toLowerCase().startsWith(`${runtime.toLowerCase()}:`))) {
+    parts.push(runtime);
   }
-  return model || runtime || "";
+  if (model) {
+    parts.push(model);
+  }
+  if (effort && (!model || !model.toLowerCase().endsWith(`-${effort.toLowerCase()}`))) {
+    parts.push(effort);
+  }
+  return parts.join(" · ");
 });
 
 const steps = computed<SubagentStep[]>(() => (Array.isArray(props.subagent.steps) ? props.subagent.steps : []));
@@ -118,12 +153,55 @@ const outputContent = computed(() => {
   return String(props.subagent.summary ?? "").trim();
 });
 
+function sanitizePreviewText(raw: string): string {
+  const lines: string[] = [];
+  for (const rawLine of raw.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^[-=*_`]{3,}$/.test(trimmed) || trimmed.startsWith("```")) continue;
+    const cleaned = trimmed
+      .replace(/^#+\s*/, "")
+      .replace(/^[-*•]\s+/, "")
+      .replace(/\*\*/g, "")
+      .replace(/__/g, "")
+      .trim();
+    if (!cleaned) continue;
+    lines.push(cleaned);
+    if (lines.length >= 3) break;
+  }
+  return lines.join("\n");
+}
+
+function echoesPrompt(candidate: string): boolean {
+  const normCandidate = candidate.replace(/\s+/g, " ").trim().toLowerCase();
+  const normPrompt = promptText.value.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!normCandidate || !normPrompt) return false;
+  return normCandidate === normPrompt || (normCandidate.length >= 24 && normPrompt.startsWith(normCandidate));
+}
+
+const activeRunningStepLabel = computed(() => {
+  if (!isRunning.value) return "";
+  const runningStep = [...steps.value].reverse().find((step) => step.status === "running");
+  if (!runningStep?.title) return "";
+  return runningStep.title.trim();
+});
+
 const collapsedPreview = computed(() => {
+  if (isRunning.value) {
+    if (activeRunningStepLabel.value) return activeRunningStepLabel.value;
+    const liveSummary = String(props.subagent.summary ?? "").trim();
+    if (liveSummary && !echoesPrompt(liveSummary)) return sanitizePreviewText(liveSummary);
+    return "";
+  }
   const summary = String(props.subagent.summary ?? "").trim();
-  if (summary) return summary;
+  if (summary && !echoesPrompt(summary)) {
+    const cleaned = sanitizePreviewText(summary);
+    if (cleaned) return cleaned;
+  }
   const output = String(props.subagent.output ?? "").trim();
-  if (output) return output.split("\n")[0]?.trim() ?? "";
-  if (promptText.value) return promptText.value.split("\n")[0]?.trim() ?? "";
+  if (output && !echoesPrompt(output)) {
+    const cleaned = sanitizePreviewText(output);
+    if (cleaned) return cleaned;
+  }
   return "";
 });
 
@@ -221,16 +299,15 @@ function chevronPath(open: boolean): string {
       @click="openChildThread"
     >
       <div class="subagentCardHeaderRow">
-        <span v-if="isRunning" class="subagentPulseDot" aria-hidden="true"></span>
-        <span class="subagentRoleTag">{{ roleBadge }}</span>
-        <span class="subagentTitle" :title="subagent.title">{{ subagent.title }}</span>
+        <span
+          class="subagentStatusDot"
+          :class="`subagentStatusDot--${subagent.status}`"
+          aria-hidden="true"
+        ></span>
+        <span class="subagentTitle" :title="displayTitle">{{ displayTitle }}</span>
+        <span v-if="roleBadge" class="subagentRoleTag" data-testid="subagent-role-badge">{{ roleBadge }}</span>
         <span v-if="modelBadge" class="subagentModelBadge" :title="modelBadge">{{ modelBadge }}</span>
         <span v-if="subagent.readOnly" class="subagentMetaPill" data-testid="subagent-readonly-badge">只读</span>
-        <span
-          v-if="isUpstreamSnapshot"
-          class="subagentMetaPill subagentMetaPill--snapshot"
-          data-testid="subagent-snapshot-badge"
-        >上游快照</span>
         <span class="subagentHeaderRight">
           <span v-if="durationLabel" class="subagentDuration" data-testid="subagent-duration">{{ durationLabel }}</span>
           <span class="subagentStatusPill" :class="`subagentStatusPill--${subagent.status}`" data-testid="subagent-status">
@@ -238,9 +315,11 @@ function chevronPath(open: boolean): string {
           </span>
         </span>
       </div>
+      <div v-if="collapsedPreview" class="subagentVerdictPreview" data-testid="subagent-preview" :title="collapsedPreview">
+        {{ collapsedPreview }}
+      </div>
       <div class="subagentPreviewRow">
-        <span v-if="collapsedPreview" class="subagentPreviewText" :title="collapsedPreview">{{ collapsedPreview }}</span>
-        <span v-else class="subagentPreviewText subagentPreviewText--muted">
+        <span v-if="!collapsedPreview" class="subagentPreviewText subagentPreviewText--muted">
           {{ isRunning ? "正在独立子会话中执行…" : "查看完整独立子会话记录" }}
         </span>
         <span v-if="steps.length > 0" class="subagentStepCountBadge">{{ steps.length }} 步</span>
@@ -267,9 +346,13 @@ function chevronPath(open: boolean): string {
             <path :d="chevronPath(legacyExpanded)" />
           </svg>
         </span>
-        <span v-if="isRunning" class="subagentPulseDot" aria-hidden="true"></span>
-        <span class="subagentRoleTag">{{ roleBadge }}</span>
-        <span class="subagentTitle" :title="subagent.title">{{ subagent.title }}</span>
+        <span
+          class="subagentStatusDot"
+          :class="`subagentStatusDot--${subagent.status}`"
+          aria-hidden="true"
+        ></span>
+        <span class="subagentTitle" :title="displayTitle">{{ displayTitle }}</span>
+        <span v-if="roleBadge" class="subagentRoleTag">{{ roleBadge }}</span>
         <span v-if="modelBadge" class="subagentModelBadge" :title="modelBadge">{{ modelBadge }}</span>
         <span class="subagentHeaderRight">
           <span v-if="durationLabel" class="subagentDuration" data-testid="subagent-duration">{{ durationLabel }}</span>
@@ -458,6 +541,46 @@ function chevronPath(open: boolean): string {
   min-width: 0;
 }
 
+.subagentVerdictPreview {
+  width: 100%;
+  padding-left: 15px;
+  box-sizing: border-box;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: #475569;
+  white-space: pre-line;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.subagentStatusDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+  background: #64748b;
+}
+
+.subagentStatusDot--running {
+  background: var(--accent, #0969da);
+  animation: subagentPulse 1.5s ease-in-out infinite;
+}
+
+.subagentStatusDot--completed {
+  background: #1a7f37;
+}
+
+.subagentStatusDot--failed {
+  background: #cf222e;
+}
+
+.subagentStatusDot--cancelled {
+  background: #64748b;
+}
+
 .subagentPreviewText--muted {
   color: #94a3b8;
 }
@@ -474,14 +597,9 @@ function chevronPath(open: boolean): string {
   white-space: nowrap;
 }
 
-.subagentMetaPill--snapshot {
-  color: #9a3412;
-  background: rgba(245, 158, 11, 0.12);
-  border-color: rgba(245, 158, 11, 0.32);
-}
-
 .subagentOpenCta {
   flex: 0 0 auto;
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 2px;

@@ -353,6 +353,7 @@ pub struct WebSocketHub {
     delta_coalescers: Mutex<HashMap<String, Arc<DeltaStreamCoalescer>>>,
     command_coalescers: Mutex<HashMap<String, Arc<CommandSnapshotCoalescer>>>,
     active_subagents: Mutex<HashSet<String>>,
+    subagent_sync: Arc<crate::subagent_sync::SubagentSyncRegistry>,
     next_command_token: AtomicU64,
     metrics: WebSocketMetrics,
 }
@@ -373,9 +374,18 @@ impl WebSocketHub {
             delta_coalescers: Mutex::new(HashMap::new()),
             command_coalescers: Mutex::new(HashMap::new()),
             active_subagents: Mutex::new(HashSet::new()),
+            subagent_sync: Arc::new(crate::subagent_sync::SubagentSyncRegistry::new()),
             next_command_token: AtomicU64::new(1),
             metrics: WebSocketMetrics::default(),
         }
+    }
+
+    pub(crate) fn subagent_sync(&self) -> &Arc<crate::subagent_sync::SubagentSyncRegistry> {
+        &self.subagent_sync
+    }
+
+    pub fn cancel_subagent_watchers(&self) {
+        self.subagent_sync.cancel_all();
     }
 
     pub fn config(&self) -> &WebSocketConfig {
@@ -577,6 +587,7 @@ impl WebSocketHub {
         if child_history_keys.is_empty() {
             return;
         }
+        self.subagent_sync.cancel_for_keys(child_history_keys);
         let key_set: HashSet<&str> = child_history_keys
             .iter()
             .map(|key| key.trim())
@@ -2153,13 +2164,20 @@ pub(crate) fn emit_prompt_event(state: &AppState, entry: &PromptQueueEntry, payl
             _ => None,
         });
     let turn = LaneTurn::from_prompt_entry(entry);
-    emit_lane_turn_event_with(
+    if let Some(watcher_target) = emit_lane_turn_event_with(
         state.auth.db(),
         &state.ws,
         &turn,
         Some(prompt_queue_event_revision(entry)),
         payload,
-    );
+    ) {
+        state.ws.subagent_sync().ensure_watching(
+            state.auth.db().clone(),
+            Arc::clone(&state.ws),
+            state.workspace_state_dir.as_ref().clone(),
+            watcher_target,
+        );
+    }
     let Some(kind) = notification_kind else {
         return;
     };
@@ -2208,7 +2226,7 @@ pub(crate) fn emit_lane_turn_event_with(
     turn: &LaneTurn,
     prompt_queue_revision: Option<i64>,
     payload: Value,
-) {
+) -> Option<crate::subagent_sync::AgyWatcherTarget> {
     if payload
         .as_object()
         .and_then(|record| record.get("type"))
@@ -2217,7 +2235,7 @@ pub(crate) fn emit_lane_turn_event_with(
         == Some("subagent_child_event")
     {
         emit_subagent_child_event(db, ws, turn, payload);
-        return;
+        return None;
     }
 
     let is_subagent_lane = turn.lane_namespace == SUBAGENT_NAMESPACE;
@@ -2287,9 +2305,10 @@ pub(crate) fn emit_lane_turn_event_with(
     if event_type == "assistant_item" && !is_subagent_lane {
         persist_assistant_item_history(db, turn, &framed);
     }
+    let mut watcher_target = None;
     if event_type == "subagent" && !is_subagent_lane {
-        enrich_and_persist_subagent_session(db, ws, turn, &mut framed);
-        persist_terminal_subagent_history(db, turn, &framed);
+        watcher_target = enrich_and_persist_subagent_session(db, ws, turn, &mut framed);
+        persist_subagent_card_history(db, turn, &framed);
     }
     // Main lanes (`web-acopilot`, `web-actions`) do not render `thought` tokens
     // in the chat transcript. Persisting every reasoning token into Durable
@@ -2386,6 +2405,7 @@ pub(crate) fn emit_lane_turn_event_with(
         turn.lane_generation,
         &framed,
     );
+    watcher_target
 }
 
 fn resolve_turn_child_session_id(
@@ -2488,6 +2508,7 @@ fn finalize_parent_turn_running_subagents(
         terminal_status,
         reason,
         now,
+        is_cancelled,
     ) {
         Ok(records) => records,
         Err(error) => {
@@ -2495,6 +2516,17 @@ fn finalize_parent_turn_running_subagents(
             return;
         }
     };
+    let finalized_keys: Vec<String> = finalized
+        .iter()
+        .map(|record| record.child_history_key.clone())
+        .collect();
+    ws.subagent_sync().cancel_for_keys(&finalized_keys);
+
+    let parent_history_store = HistoryStore::new(
+        &parent_turn.lane_namespace,
+        ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+        ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+    );
     for record in finalized {
         ws.set_subagent_active(&record.child_history_key, false);
         ws.release_subagent_coalescers(&record.child_history_key);
@@ -2522,7 +2554,112 @@ fn finalize_parent_turn_running_subagents(
             1,
             &child_error,
         );
+        let completed_at = record.completed_at.unwrap_or(now);
+        let parent_card = json!({
+            "id": record.subagent_id,
+            "childSessionId": record.child_session_id,
+            "role": record.role,
+            "title": record.title,
+            "status": record.status,
+            "readOnly": record.read_only,
+            "transcriptMode": record.transcript_mode,
+            "prompt": record.prompt,
+            "runtimeId": record.runtime_id,
+            "modelId": record.model_id,
+            "startedAt": record.started_at,
+            "completedAt": completed_at,
+            "elapsedMs": record.elapsed_ms.unwrap_or(0),
+            "summary": record.summary,
+            "output": record.output,
+            "steps": [],
+        });
+        let kind = format!("subagent:{}", record.child_session_id);
+        if let Ok(text) = serde_json::to_string(&parent_card) {
+            let _ = parent_history_store.upsert_status_by_kind(
+                &connection,
+                &parent_turn.history_key,
+                &kind,
+                &text,
+                completed_at,
+            );
+        }
     }
+}
+
+pub(crate) fn emit_subagent_child_event_direct(
+    db: &ads_state::StateDb,
+    ws: &WebSocketHub,
+    parent_turn: &LaneTurn,
+    subagent_id: &str,
+    child_session_id: &str,
+    event: Value,
+    persist_history: Option<Value>,
+) {
+    let mut envelope = Map::new();
+    envelope.insert("type".to_string(), json!("subagent_child_event"));
+    envelope.insert("subagentId".to_string(), json!(subagent_id));
+    envelope.insert("childSessionId".to_string(), json!(child_session_id));
+    envelope.insert("event".to_string(), event);
+    if let Some(history) = persist_history {
+        envelope.insert("persistHistory".to_string(), history);
+    }
+    emit_subagent_child_event(db, ws, parent_turn, Value::Object(envelope));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_subagent_parent_snapshot(
+    db: &ads_state::StateDb,
+    ws: &WebSocketHub,
+    parent_turn: &LaneTurn,
+    subagent_id: &str,
+    child_session_id: &str,
+    revision: i64,
+    ts: i64,
+    subagent_card: Value,
+) {
+    let mut framed = json!({
+        "type": "subagent",
+        "clientMessageId": parent_turn.client_message_id,
+        "eventId": format!("subagent:{subagent_id}"),
+        "revision": revision,
+        "metadataOnly": true,
+        "ts": ts,
+        "subagent": subagent_card,
+    });
+    persist_subagent_card_history(db, parent_turn, &framed);
+    let seq = db.connect().ok().and_then(|mut connection| {
+        let store = SyncEventStore::default();
+        store
+            .append_coalesced(
+                &mut connection,
+                AppendSyncEvent {
+                    namespace: &parent_turn.lane_namespace,
+                    lane_key: &parent_turn.history_key,
+                    event_type: "subagent",
+                    event_id: Some(&format!("subagent:{subagent_id}")),
+                    revision: Some(revision),
+                    payload: &framed,
+                    ts: Some(ts),
+                    run_id: None,
+                },
+            )
+            .ok()
+            .flatten()
+    });
+    if let Some(seq) = seq
+        && let Some(obj) = framed.as_object_mut()
+    {
+        obj.insert("seq".to_string(), json!(seq));
+    }
+    let _ = child_session_id;
+    ws.broadcast_lane_frame(
+        &parent_turn.auth_user_id,
+        &parent_turn.session_id,
+        &parent_turn.chat_session_id,
+        &parent_turn.logical_history_key,
+        parent_turn.lane_generation,
+        &framed,
+    );
 }
 
 fn emit_subagent_child_event(
@@ -2653,7 +2790,7 @@ fn enrich_and_persist_subagent_session(
     ws: &WebSocketHub,
     turn: &LaneTurn,
     framed: &mut Value,
-) {
+) -> Option<crate::subagent_sync::AgyWatcherTarget> {
     let now = ads_contract::time::now_unix_millis();
     let revision = framed.get("revision").and_then(Value::as_i64).unwrap_or(1);
     let frame_ts = framed
@@ -2661,25 +2798,18 @@ fn enrich_and_persist_subagent_session(
         .and_then(Value::as_i64)
         .filter(|value| *value > 0)
         .unwrap_or(now);
-    let Some(subagent) = framed.get_mut("subagent").and_then(Value::as_object_mut) else {
-        return;
-    };
-    let Some(subagent_id) = subagent
+    let subagent = framed.get_mut("subagent").and_then(Value::as_object_mut)?;
+    let subagent_id = subagent
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
-    else {
-        return;
-    };
-    let Some(child_session_id) = resolve_turn_child_session_id(
+        .map(str::to_string)?;
+    let child_session_id = resolve_turn_child_session_id(
         turn,
         subagent.get("childSessionId").and_then(Value::as_str),
         &subagent_id,
-    ) else {
-        return;
-    };
+    )?;
     subagent.insert("childSessionId".to_string(), json!(child_session_id));
 
     let transcript_mode = subagent
@@ -2747,9 +2877,37 @@ fn enrich_and_persist_subagent_session(
         .and_then(Value::as_i64)
         .filter(|value| *value >= 0);
 
+    // Extract internal linkage fields and strip host filesystem paths before broadcasting/persisting card JSON.
+    let upstream_session_id = subagent
+        .remove("upstreamSessionId")
+        .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+    let transcript_path = subagent
+        .remove("transcriptPath")
+        .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+    let background_async = subagent
+        .remove("backgroundAsync")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let parent_upstream_session_id = subagent
+        .remove("parentUpstreamSessionId")
+        .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+    let explicit_data_dirs: Vec<PathBuf> = subagent
+        .remove("agyDataDirs")
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            item.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .collect();
+
     let child_history_key =
         logical_history_key(&turn.auth_user_id, &turn.session_id, &child_session_id);
 
+    let mut watcher_target = None;
     if let Ok(connection) = db.connect() {
         match upsert_subagent_session(
             &connection,
@@ -2777,6 +2935,10 @@ fn enrich_and_persist_subagent_session(
                 started_at,
                 completed_at,
                 elapsed_ms,
+                upstream_session_id: upstream_session_id.as_deref(),
+                transcript_path: transcript_path.as_deref(),
+                background_async,
+                ingested_step_count: 0,
                 revision,
                 updated_at: now,
             },
@@ -2790,12 +2952,35 @@ fn enrich_and_persist_subagent_session(
                 subagent.insert("transcriptMode".to_string(), json!(saved.transcript_mode));
                 subagent.insert("readOnly".to_string(), json!(saved.read_only));
                 subagent.insert("status".to_string(), json!(saved.status));
+                if let Some(rt) = saved.runtime_id.as_deref() {
+                    subagent.insert("runtimeId".to_string(), json!(rt));
+                }
+                if let Some(model) = saved.model_id.as_deref() {
+                    subagent.insert("modelId".to_string(), json!(model));
+                }
+                if is_running
+                    && (saved.background_async
+                        || saved
+                            .runtime_id
+                            .as_deref()
+                            .is_some_and(|rt| rt.eq_ignore_ascii_case("agy")))
+                {
+                    watcher_target = Some(crate::subagent_sync::AgyWatcherTarget {
+                        auth_user_id: saved.auth_user_id,
+                        session_id: saved.session_id,
+                        child_session_id: saved.child_session_id,
+                        child_history_key: saved.child_history_key,
+                        parent_upstream_session_id,
+                        explicit_data_dirs,
+                    });
+                }
             }
             Err(error) => {
                 eprintln!("[ads-ws] failed to persist subagent session metadata: {error}");
             }
         }
     }
+    watcher_target
 }
 
 fn persist_assistant_item_history(db: &ads_state::StateDb, turn: &LaneTurn, framed: &Value) {
@@ -2856,14 +3041,14 @@ fn persist_assistant_item_history(db: &ads_state::StateDb, turn: &LaneTurn, fram
     }
 }
 
-fn persist_terminal_subagent_history(db: &ads_state::StateDb, turn: &LaneTurn, framed: &Value) {
+fn persist_subagent_card_history(db: &ads_state::StateDb, turn: &LaneTurn, framed: &Value) {
     let Some(subagent) = framed.get("subagent").and_then(Value::as_object) else {
         return;
     };
     let status = subagent.get("status").and_then(Value::as_str).unwrap_or("");
     if !matches!(
         status,
-        "completed" | "failed" | "cancelled" | "pass" | "reject" | "incomplete"
+        "running" | "completed" | "failed" | "cancelled" | "pass" | "reject" | "incomplete"
     ) {
         return;
     }
@@ -2889,6 +3074,7 @@ fn persist_terminal_subagent_history(db: &ads_state::StateDb, turn: &LaneTurn, f
         .get("completedAt")
         .and_then(Value::as_i64)
         .or_else(|| framed.get("ts").and_then(Value::as_i64))
+        .or_else(|| subagent.get("startedAt").and_then(Value::as_i64))
         .unwrap_or_else(ads_contract::time::now_unix_millis);
     let kind = format!("subagent:{subagent_key}");
     let Ok(connection) = db.connect() else {
@@ -2899,23 +3085,7 @@ fn persist_terminal_subagent_history(db: &ads_state::StateDb, turn: &LaneTurn, f
         ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
         ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
     );
-    if let Ok(existing) = store.get(&connection, &turn.history_key)
-        && existing
-            .iter()
-            .any(|entry| entry.kind.as_deref() == Some(kind.as_str()))
-    {
-        return;
-    }
-    let _ = store.add(
-        &connection,
-        &turn.history_key,
-        HistoryEntry {
-            role: "status".to_string(),
-            text,
-            ts,
-            kind: Some(kind),
-        },
-    );
+    let _ = store.upsert_status_by_kind(&connection, &turn.history_key, &kind, &text, ts);
 }
 
 fn prompt_queue_cancelled_payload(

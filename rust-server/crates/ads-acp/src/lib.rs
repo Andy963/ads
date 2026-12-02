@@ -1,3 +1,4 @@
+pub mod agy_transcript;
 pub mod bridge;
 pub mod driver;
 pub mod drivers;
@@ -8,10 +9,17 @@ pub mod session;
 pub mod supervisor;
 pub mod transport;
 
+pub use agy_transcript::{
+    AgyChildDiscovery, AgyChildEvent, AgyConversationSummary, AgyTranscriptSyncResult,
+    agy_transcript_path_for, derive_acp_dir_and_conv_id, discover_agy_child_transcript,
+    parse_agy_timestamp_ms, query_agy_conversation_summary, sync_agy_transcript,
+};
+
 pub use bridge::{
     AcpEventBridge, AcpStreamEvent, AutoApprovePermissionHandler, AutoDenyPermissionHandler,
     InteractivePermissionBroker, PendingPermissionRequest, PermissionDecision, PermissionHandler,
-    resolve_permission_outcome,
+    build_subagent_card_summary, build_unified_diff_section, file_uri_to_path_string,
+    parse_agy_spawn_json_from_text, resolve_permission_outcome,
 };
 pub use driver::{AcpDriver, AcpLaunchContext, AcpLaunchSpec, AcpSessionContext, GenericAcpDriver};
 pub use drivers::{
@@ -28,8 +36,8 @@ pub use drivers::{
     normalize_agy_tier, parse_agy_authorization_url, parse_agy_usage_quota_json,
     prepare_agy_isolated_profile, probe_agy_runtime, probe_codex_runtime, query_agy_usage_quota,
     read_agy_profile_email, read_codex_auth_metadata, resolve_acp_probe_timeout,
-    resolve_agy_binary, resolve_agy_profile_dir, resolve_codex_acp_binary, resolve_codex_home_dir,
-    start_agy_login, validate_agy_login_response,
+    resolve_agy_binary, resolve_agy_data_dirs, resolve_agy_profile_dir, resolve_codex_acp_binary,
+    resolve_codex_home_dir, start_agy_login, validate_agy_login_response,
 };
 pub use error::{AcpError, AcpResult, DriverErrorDetails, RpcErrorDetails};
 pub use prompt_runner::{
@@ -42,11 +50,13 @@ pub use protocol::{
     InitializeRequest, InitializeResponse, JsonRpcId, McpCapabilities, PermissionOption,
     PermissionOptionKind, PermissionOutcome, PlanEntry, PromptCapabilities,
     RequestPermissionParams, RequestPermissionResponse, SessionCancelParams, SessionCapabilities,
-    SessionLoadRequest, SessionLoadResponse, SessionMode, SessionModeInfo, SessionModeState,
-    SessionNewRequest, SessionNewResponse, SessionPromptRequest, SessionPromptResponse,
-    SessionResumeRequest, SessionResumeResponse, SessionSetConfigOptionRequest,
-    SessionSetConfigOptionResponse, SessionSetModeRequest, SessionSetModeResponse, SessionUpdate,
-    SessionUpdateNotification, StopReason, ToolCallInfo, ToolCallLocation, UsageUpdateInfo,
+    SessionInfoUpdateInfo, SessionLoadRequest, SessionLoadResponse, SessionMessageChunkInfo,
+    SessionMessageInfo, SessionMode, SessionModeInfo, SessionModeState, SessionNewRequest,
+    SessionNewResponse, SessionPromptRequest, SessionPromptResponse, SessionResumeRequest,
+    SessionResumeResponse, SessionSetConfigOptionRequest, SessionSetConfigOptionResponse,
+    SessionSetModeRequest, SessionSetModeResponse, SessionUpdate, SessionUpdateNotification,
+    StopReason, SubagentSpawnedInfo, SubagentStateUpdate, SubagentStateUpdateInfo,
+    SubagentUpdateInfo, ToolCallInfo, ToolCallLocation, UsageUpdateInfo,
 };
 pub use session::{
     AcpPromptRequest, AcpSession, AcpSessionConfig, AcpSessionLifecycle, AcpTurnLiveness,

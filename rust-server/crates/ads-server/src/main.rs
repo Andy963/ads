@@ -113,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_prompt_queue_runner(prompt_runner)
     .with_schedule_compiler(schedule_compiler)
     .with_scheduler(Arc::clone(&scheduler))
-    .with_websocket_hub(websocket_hub)
+    .with_websocket_hub(Arc::clone(&websocket_hub))
     .with_runtime_registry(Arc::clone(&runtime_registry));
     let app = build_router(auth, config);
 
@@ -131,6 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
+    websocket_hub.cancel_subagent_watchers();
     scheduler.stop();
     startup_probe.abort();
     runtime_registry.shutdown_all().await;

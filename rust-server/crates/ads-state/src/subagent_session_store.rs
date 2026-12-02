@@ -33,6 +33,10 @@ CREATE TABLE IF NOT EXISTS subagent_sessions (
   started_at INTEGER NOT NULL,
   completed_at INTEGER,
   elapsed_ms INTEGER,
+  upstream_session_id TEXT,
+  transcript_path TEXT,
+  background_async INTEGER NOT NULL DEFAULT 0 CHECK(background_async IN (0, 1)),
+  ingested_step_count INTEGER NOT NULL DEFAULT 0 CHECK(ingested_step_count >= 0),
   revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (auth_user_id, session_id, child_session_id)
@@ -77,6 +81,14 @@ pub struct SubagentSessionRecord {
     pub completed_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_session_id: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub transcript_path: Option<String>,
+    #[serde(default)]
+    pub background_async: bool,
+    #[serde(default)]
+    pub ingested_step_count: i64,
     pub revision: i64,
     pub updated_at: i64,
 }
@@ -106,12 +118,47 @@ pub struct UpsertSubagentSession<'a> {
     pub started_at: i64,
     pub completed_at: Option<i64>,
     pub elapsed_ms: Option<i64>,
+    pub upstream_session_id: Option<&'a str>,
+    pub transcript_path: Option<&'a str>,
+    pub background_async: bool,
+    pub ingested_step_count: i64,
     pub revision: i64,
     pub updated_at: i64,
 }
 
 pub fn ensure_subagent_session_tables(connection: &Connection) -> StateResult<()> {
     connection.execute_batch(SUBAGENT_SESSIONS_SCHEMA_SQL)?;
+    ensure_subagent_column(connection, "upstream_session_id", "TEXT")?;
+    ensure_subagent_column(connection, "transcript_path", "TEXT")?;
+    ensure_subagent_column(
+        connection,
+        "background_async",
+        "INTEGER NOT NULL DEFAULT 0 CHECK(background_async IN (0, 1))",
+    )?;
+    ensure_subagent_column(
+        connection,
+        "ingested_step_count",
+        "INTEGER NOT NULL DEFAULT 0 CHECK(ingested_step_count >= 0)",
+    )?;
+    Ok(())
+}
+
+fn ensure_subagent_column(
+    connection: &Connection,
+    column: &str,
+    definition: &str,
+) -> StateResult<()> {
+    let exists: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('subagent_sessions') WHERE name = ?1",
+        params![column],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        connection.execute(
+            &format!("ALTER TABLE subagent_sessions ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -236,14 +283,31 @@ pub fn upsert_subagent_session(
         .as_ref()
         .map(|c| c.started_at.min(started_at))
         .unwrap_or(started_at);
-    let merged_completed_at = input
-        .completed_at
-        .filter(|value| *value > 0)
-        .or_else(|| existing.as_ref().and_then(|c| c.completed_at));
-    let merged_elapsed_ms = input
-        .elapsed_ms
-        .filter(|value| *value >= 0)
-        .or_else(|| existing.as_ref().and_then(|c| c.elapsed_ms));
+    let (merged_completed_at, merged_elapsed_ms) = if !is_terminal_subagent_status(&status) {
+        (None, None)
+    } else {
+        (
+            input
+                .completed_at
+                .filter(|value| *value > 0)
+                .or_else(|| existing.as_ref().and_then(|c| c.completed_at)),
+            input
+                .elapsed_ms
+                .filter(|value| *value >= 0)
+                .or_else(|| existing.as_ref().and_then(|c| c.elapsed_ms)),
+        )
+    };
+    let merged_upstream_session_id = opt_trimmed(input.upstream_session_id)
+        .or_else(|| existing.as_ref().and_then(|c| c.upstream_session_id.clone()));
+    let merged_transcript_path = opt_trimmed(input.transcript_path)
+        .or_else(|| existing.as_ref().and_then(|c| c.transcript_path.clone()));
+    let merged_background_async =
+        input.background_async || existing.as_ref().is_some_and(|c| c.background_async);
+    let incoming_ingested = input.ingested_step_count.max(0);
+    let merged_ingested_step_count = existing
+        .as_ref()
+        .map(|c| c.ingested_step_count.max(incoming_ingested))
+        .unwrap_or(incoming_ingested);
 
     transaction.execute(
         "INSERT INTO subagent_sessions (
@@ -252,10 +316,12 @@ pub fn upsert_subagent_session(
            parent_lane_generation, parent_client_message_id, child_history_key,
            role, title, prompt, runtime_id, model_id, read_only, transcript_mode,
            status, summary, output, started_at, completed_at, elapsed_ms,
+           upstream_session_id, transcript_path, background_async, ingested_step_count,
            revision, updated_at
          ) VALUES (
            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-           ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25
+           ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+           ?24, ?25, ?26, ?27, ?28, ?29
          )
          ON CONFLICT(auth_user_id, session_id, child_session_id) DO UPDATE SET
            role = excluded.role,
@@ -271,6 +337,10 @@ pub fn upsert_subagent_session(
            started_at = excluded.started_at,
            completed_at = excluded.completed_at,
            elapsed_ms = excluded.elapsed_ms,
+           upstream_session_id = excluded.upstream_session_id,
+           transcript_path = excluded.transcript_path,
+           background_async = excluded.background_async,
+           ingested_step_count = excluded.ingested_step_count,
            revision = excluded.revision,
            updated_at = excluded.updated_at",
         params![
@@ -297,6 +367,10 @@ pub fn upsert_subagent_session(
             merged_started_at,
             merged_completed_at,
             merged_elapsed_ms,
+            merged_upstream_session_id,
+            merged_transcript_path,
+            i64::from(merged_background_async),
+            merged_ingested_step_count,
             revision,
             updated_at,
         ],
@@ -306,6 +380,42 @@ pub fn upsert_subagent_session(
         .ok_or_else(|| StateError::InvalidInput("Failed to read saved subagent session".into()))?;
     transaction.commit()?;
     Ok(saved)
+}
+
+pub fn advance_subagent_ingested_steps(
+    connection: &Connection,
+    auth_user_id: &str,
+    session_id: &str,
+    child_session_id: &str,
+    ingested_step_count: i64,
+    transcript_path: Option<&str>,
+    upstream_session_id: Option<&str>,
+) -> StateResult<bool> {
+    let auth_user_id = auth_user_id.trim();
+    let session_id = session_id.trim();
+    let child_session_id = child_session_id.trim();
+    if auth_user_id.is_empty() || session_id.is_empty() || child_session_id.is_empty() {
+        return Ok(false);
+    }
+    let next_count = ingested_step_count.max(0);
+    let clean_path = opt_trimmed(transcript_path);
+    let clean_upstream = opt_trimmed(upstream_session_id);
+    let updated = connection.execute(
+        "UPDATE subagent_sessions
+         SET ingested_step_count = MAX(ingested_step_count, ?1),
+             transcript_path = COALESCE(?2, transcript_path),
+             upstream_session_id = COALESCE(?3, upstream_session_id)
+         WHERE auth_user_id = ?4 AND session_id = ?5 AND child_session_id = ?6",
+        params![
+            next_count,
+            clean_path,
+            clean_upstream,
+            auth_user_id,
+            session_id,
+            child_session_id
+        ],
+    )?;
+    Ok(updated > 0)
 }
 
 pub fn get_subagent_session(
@@ -327,6 +437,7 @@ pub fn get_subagent_session(
                     parent_lane_generation, parent_client_message_id, child_history_key,
                     role, title, prompt, runtime_id, model_id, read_only, transcript_mode,
                     status, summary, output, started_at, completed_at, elapsed_ms,
+                    upstream_session_id, transcript_path, background_async, ingested_step_count,
                     revision, updated_at
              FROM subagent_sessions
              WHERE auth_user_id = ?1 AND session_id = ?2 AND child_session_id = ?3",
@@ -360,6 +471,7 @@ pub fn list_subagent_sessions_for_parent(
                     parent_lane_generation, parent_client_message_id, child_history_key,
                     role, title, prompt, runtime_id, model_id, read_only, transcript_mode,
                     status, summary, output, started_at, completed_at, elapsed_ms,
+                    upstream_session_id, transcript_path, background_async, ingested_step_count,
                     revision, updated_at
              FROM subagent_sessions
              WHERE auth_user_id = ?1 AND session_id = ?2 AND parent_logical_history_key = ?3
@@ -378,6 +490,7 @@ pub fn list_subagent_sessions_for_parent(
                     parent_lane_generation, parent_client_message_id, child_history_key,
                     role, title, prompt, runtime_id, model_id, read_only, transcript_mode,
                     status, summary, output, started_at, completed_at, elapsed_ms,
+                    upstream_session_id, transcript_path, background_async, ingested_step_count,
                     revision, updated_at
              FROM subagent_sessions
              WHERE auth_user_id = ?1 AND session_id = ?2
@@ -539,6 +652,7 @@ pub fn finalize_running_subagent_sessions_for_parent_turn(
     terminal_status: &str,
     reason: &str,
     now: i64,
+    include_background_async: bool,
 ) -> StateResult<Vec<SubagentSessionRecord>> {
     let auth_user_id = auth_user_id.trim();
     let session_id = session_id.trim();
@@ -575,7 +689,8 @@ pub fn finalize_running_subagent_sessions_for_parent_turn(
                AND session_id = ?2
                AND parent_logical_history_key = ?3
                AND parent_client_message_id = ?4
-               AND status = 'running'",
+               AND status = 'running'
+               AND (?5 = 1 OR background_async = 0)",
         )?;
         statement
             .query_map(
@@ -583,7 +698,8 @@ pub fn finalize_running_subagent_sessions_for_parent_turn(
                     auth_user_id,
                     session_id,
                     parent_logical_history_key,
-                    parent_client_message_id
+                    parent_client_message_id,
+                    i64::from(include_background_async)
                 ],
                 |row| {
                     Ok((
@@ -699,8 +815,12 @@ fn map_subagent_session(row: &Row<'_>) -> rusqlite::Result<SubagentSessionRecord
         started_at: row.get(20)?,
         completed_at: row.get(21)?,
         elapsed_ms: row.get(22)?,
-        revision: row.get(23)?,
-        updated_at: row.get(24)?,
+        upstream_session_id: row.get(23)?,
+        transcript_path: row.get(24)?,
+        background_async: row.get::<_, i64>(25)? != 0,
+        ingested_step_count: row.get(26)?,
+        revision: row.get(27)?,
+        updated_at: row.get(28)?,
     })
 }
 
@@ -767,6 +887,10 @@ mod tests {
                 started_at: 1_000,
                 completed_at: None,
                 elapsed_ms: None,
+                upstream_session_id: Some("upstream-1"),
+                transcript_path: Some("/tmp/transcript.jsonl"),
+                background_async: false,
+                ingested_step_count: 0,
                 revision: 2,
                 updated_at: 1_000,
             },
@@ -774,6 +898,11 @@ mod tests {
         .expect("initial upsert");
         assert_eq!(initial.transcript_mode, SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT);
         assert!(initial.read_only);
+        assert_eq!(initial.upstream_session_id.as_deref(), Some("upstream-1"));
+        assert_eq!(
+            initial.transcript_path.as_deref(),
+            Some("/tmp/transcript.jsonl")
+        );
 
         // Stale revision is ignored.
         let stale = upsert_subagent_session(
@@ -802,6 +931,10 @@ mod tests {
                 started_at: 1_000,
                 completed_at: Some(1_100),
                 elapsed_ms: Some(100),
+                upstream_session_id: None,
+                transcript_path: None,
+                background_async: false,
+                ingested_step_count: 0,
                 revision: 1,
                 updated_at: 1_100,
             },
@@ -837,6 +970,10 @@ mod tests {
                 started_at: 1_050,
                 completed_at: None,
                 elapsed_ms: None,
+                upstream_session_id: None,
+                transcript_path: None,
+                background_async: false,
+                ingested_step_count: 5,
                 revision: 3,
                 updated_at: 1_200,
             },
@@ -846,6 +983,8 @@ mod tests {
         assert_eq!(upgraded.prompt, "Audit changes");
         assert!(upgraded.read_only);
         assert_eq!(upgraded.started_at, 1_000);
+        assert_eq!(upgraded.ingested_step_count, 5);
+        assert_eq!(upgraded.upstream_session_id.as_deref(), Some("upstream-1"));
 
         // Terminal update with lower transcript_mode never downgrades acp_bridged.
         let completed = upsert_subagent_session(
@@ -874,6 +1013,10 @@ mod tests {
                 started_at: 1_000,
                 completed_at: Some(2_000),
                 elapsed_ms: Some(1_000),
+                upstream_session_id: None,
+                transcript_path: None,
+                background_async: false,
+                ingested_step_count: 2,
                 revision: 4,
                 updated_at: 2_000,
             },
@@ -882,6 +1025,7 @@ mod tests {
         assert_eq!(completed.transcript_mode, SUBAGENT_TRANSCRIPT_ACP_BRIDGED);
         assert_eq!(completed.status, "completed");
         assert_eq!(completed.output.as_deref(), Some("All checks passed"));
+        assert_eq!(completed.ingested_step_count, 5);
 
         // Equal-revision running update never regresses terminal status or blanks role/title.
         let equal_rev_running = upsert_subagent_session(
@@ -910,6 +1054,10 @@ mod tests {
                 started_at: 1_000,
                 completed_at: None,
                 elapsed_ms: None,
+                upstream_session_id: None,
+                transcript_path: None,
+                background_async: false,
+                ingested_step_count: 0,
                 revision: 4,
                 updated_at: 2_100,
             },
@@ -947,6 +1095,10 @@ mod tests {
                 started_at: 1_000,
                 completed_at: None,
                 elapsed_ms: None,
+                upstream_session_id: None,
+                transcript_path: None,
+                background_async: false,
+                ingested_step_count: 0,
                 revision: 99,
                 updated_at: 3_000,
             },
@@ -982,6 +1134,10 @@ mod tests {
                 started_at: 1_500,
                 completed_at: None,
                 elapsed_ms: None,
+                upstream_session_id: None,
+                transcript_path: None,
+                background_async: false,
+                ingested_step_count: 0,
                 revision: 1,
                 updated_at: 1_500,
             },
@@ -1015,9 +1171,9 @@ mod tests {
         let child_a_key = logical_history_key("user-1", "proj-1", &child_a);
         let child_b_key = logical_history_key("user-1", "proj-1", &child_b);
 
-        for (child_id, sub_id, cmid, child_key) in [
-            (&child_a, "sub-a", "cm-a", &child_a_key),
-            (&child_b, "sub-b", "cm-b", &child_b_key),
+        for (child_id, sub_id, cmid, child_key, background_async) in [
+            (&child_a, "sub-a", "cm-a", &child_a_key, true),
+            (&child_b, "sub-b", "cm-b", &child_b_key, false),
         ] {
             upsert_subagent_session(
                 &conn,
@@ -1045,6 +1201,10 @@ mod tests {
                     started_at: 1_000,
                     completed_at: None,
                     elapsed_ms: None,
+                    upstream_session_id: None,
+                    transcript_path: None,
+                    background_async,
+                    ingested_step_count: 0,
                     revision: 1,
                     updated_at: 1_000,
                 },
@@ -1052,7 +1212,22 @@ mod tests {
             .expect("insert running");
         }
 
-        // Finalize only turn cm-a as cancelled.
+        // Clean parent turn completion skips background_async sessions when include_background_async = false.
+        let skipped = finalize_running_subagent_sessions_for_parent_turn(
+            &conn,
+            "user-1",
+            "proj-1",
+            &parent_key,
+            "cm-a",
+            "failed",
+            "Parent turn ended.",
+            2_000,
+            false,
+        )
+        .expect("skip async on clean parent completion");
+        assert!(skipped.is_empty());
+
+        // Explicit cancellation finalizes background_async sessions when include_background_async = true.
         let finalized = finalize_running_subagent_sessions_for_parent_turn(
             &conn,
             "user-1",
@@ -1062,6 +1237,7 @@ mod tests {
             "cancelled",
             "Parent turn cancelled.",
             2_500,
+            true,
         )
         .expect("finalize parent turn");
         assert_eq!(finalized.len(), 1);
@@ -1138,6 +1314,10 @@ mod tests {
                 started_at: 1_000,
                 completed_at: Some(1_500),
                 elapsed_ms: Some(500),
+                upstream_session_id: None,
+                transcript_path: None,
+                background_async: false,
+                ingested_step_count: 0,
                 revision: 1,
                 updated_at: 1_500,
             },

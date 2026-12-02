@@ -159,6 +159,7 @@ export type SubagentCardData = {
   elapsedMs?: number;
   runtimeId?: string;
   modelId?: string;
+  reasoningEffort?: string;
   readOnly?: boolean;
   transcriptMode?: SubagentTranscriptMode;
   summary?: string;

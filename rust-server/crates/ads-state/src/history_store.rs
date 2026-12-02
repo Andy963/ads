@@ -218,6 +218,71 @@ impl HistoryStore {
         Ok(inserted > 0)
     }
 
+    /// Chronologically insert or update a `status` row keyed by exact `kind`
+    /// (such as `subagent:<childSessionId>`) without changing its row `id`
+    /// ordering relative to surrounding assistant phases and tool entries.
+    pub fn upsert_status_by_kind(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        kind: &str,
+        text: &str,
+        ts: i64,
+    ) -> StateResult<bool> {
+        let session_id = session_id.trim();
+        let kind = kind.trim();
+        if session_id.is_empty() || kind.is_empty() {
+            return Ok(false);
+        }
+        let Some(entry) = self.normalize(HistoryEntry {
+            role: "status".to_string(),
+            text: text.to_string(),
+            ts,
+            kind: Some(kind.to_string()),
+        }) else {
+            return Ok(false);
+        };
+
+        let transaction = write_transaction(connection)?;
+        let existing_id: Option<i64> = transaction
+            .query_row(
+                "SELECT id FROM history_entries
+                 WHERE namespace = ?1 AND session_id = ?2 AND role = 'status' AND kind = ?3
+                 ORDER BY id ASC LIMIT 1",
+                params![&self.namespace, session_id, kind],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(row_id) = existing_id {
+            transaction.execute(
+                "UPDATE history_entries SET text = ?1, ts = ?2 WHERE id = ?3",
+                params![entry.text, entry.ts, row_id],
+            )?;
+            transaction.commit()?;
+            return Ok(true);
+        }
+
+        let inserted = transaction.execute(
+            "INSERT INTO history_entries
+               (namespace, session_id, role, text, ts, kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &self.namespace,
+                session_id,
+                entry.role,
+                entry.text,
+                entry.ts,
+                entry.kind
+            ],
+        )?;
+        if inserted > 0 {
+            self.trim_sqlite(&transaction, session_id)?;
+        }
+        transaction.commit()?;
+        Ok(inserted > 0)
+    }
+
     pub fn replace_entries(
         &self,
         connection: &Connection,

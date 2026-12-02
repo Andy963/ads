@@ -608,3 +608,11 @@ fn codex_driver_resolve_alignment_handles_aliases_efforts_and_unknown_models() {
     );
     assert_eq!(seeded_unknown.thought_level.as_deref(), Some("high"));
 }
+
+#[test]
+fn codex_driver_advertises_subagents_client_capability() {
+    let driver = CodexDriver::from_env();
+    let caps = driver.client_capabilities(ads_acp::ClientCapabilities::default());
+    assert_eq!(caps.subagents, Some(json!({})));
+    assert!(!caps.terminal);
+}

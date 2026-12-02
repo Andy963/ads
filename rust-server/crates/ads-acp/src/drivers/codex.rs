@@ -386,6 +386,7 @@ impl AcpDriver for CodexDriver {
             write_text_file: false,
         });
         default.terminal = false;
+        default.subagents = Some(json!({}));
         default
     }
 

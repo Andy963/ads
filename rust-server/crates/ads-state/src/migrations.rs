@@ -244,6 +244,9 @@ pub(crate) fn migrate_state(connection: &Connection, from: i64, to: i64) -> Stat
     if from < 54 {
         migrate_state_54(&transaction)?;
     }
+    if from < 55 {
+        migrate_state_55(&transaction)?;
+    }
     transaction.execute(
         "UPDATE schema_version SET version = ?1, updated_at = datetime('now') WHERE id = 1",
         params![to],
@@ -2313,6 +2316,25 @@ fn migrate_state_53(connection: &Connection) -> StateResult<()> {
 
 fn migrate_state_54(connection: &Connection) -> StateResult<()> {
     crate::ensure_subagent_session_tables(connection)
+}
+
+fn migrate_state_55(connection: &Connection) -> StateResult<()> {
+    crate::ensure_subagent_session_tables(connection)?;
+    add_column_if_missing(connection, "subagent_sessions", "upstream_session_id", "TEXT")?;
+    add_column_if_missing(connection, "subagent_sessions", "transcript_path", "TEXT")?;
+    add_column_if_missing(
+        connection,
+        "subagent_sessions",
+        "background_async",
+        "INTEGER NOT NULL DEFAULT 0 CHECK(background_async IN (0, 1))",
+    )?;
+    add_column_if_missing(
+        connection,
+        "subagent_sessions",
+        "ingested_step_count",
+        "INTEGER NOT NULL DEFAULT 0 CHECK(ingested_step_count >= 0)",
+    )?;
+    Ok(())
 }
 fn migrate_legacy_review_wakes(connection: &Connection) -> StateResult<Vec<String>> {
     let mut migrated_client_message_ids = Vec::new();

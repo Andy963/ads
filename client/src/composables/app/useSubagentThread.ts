@@ -304,10 +304,19 @@ export function applySubagentChildFrame(
   if (type === "user") {
     const text = String(frame.text ?? "").trim();
     if (!text) return next;
-    const alreadyPresent = next.some((item) => item.role === "user" && item.kind === "text" && item.content.trim() === text);
+    const eventId = String(frame.eventId ?? "").trim();
+    const lastUser = [...next].reverse().find((item) => item.role === "user" && item.kind === "text");
+    const hasAssistantReplyAfterLastUser = lastUser
+      ? next
+          .slice(next.indexOf(lastUser) + 1)
+          .some((item) => item.role === "assistant" && item.kind === "text")
+      : false;
+    const alreadyPresent =
+      (eventId && next.some((item) => item.id === `sub-${eventId}`)) ||
+      (lastUser !== undefined && lastUser.content.trim() === text && !hasAssistantReplyAfterLastUser);
     if (!alreadyPresent) {
       next.push({
-        id: `sub-user-${ts}-${next.length}`,
+        id: eventId ? `sub-${eventId}` : `sub-user-${ts}-${next.length}`,
         role: "user",
         kind: "text",
         content: text,
@@ -1026,6 +1035,9 @@ export function useSubagentThread(options?: {
     const merged: SubagentCardData = {
       ...current,
       ...match,
+      runtimeId: match.runtimeId ?? current.runtimeId,
+      modelId: match.modelId ?? current.modelId,
+      reasoningEffort: match.reasoningEffort ?? current.reasoningEffort,
       transcriptMode: match.transcriptMode ?? current.transcriptMode,
       readOnly: match.readOnly ?? current.readOnly,
       revision: Math.max(currentRevision, nextRevision) || undefined,
@@ -1035,6 +1047,9 @@ export function useSubagentThread(options?: {
       merged.status !== current.status ||
       merged.title !== current.title ||
       merged.role !== current.role ||
+      merged.runtimeId !== current.runtimeId ||
+      merged.modelId !== current.modelId ||
+      merged.reasoningEffort !== current.reasoningEffort ||
       merged.summary !== current.summary ||
       merged.output !== current.output ||
       merged.transcriptMode !== current.transcriptMode ||

@@ -134,7 +134,8 @@ const emit = defineEmits<{
 
 const openCommandTrees = ref<Set<string>>(new Set());
 const expandedPatchKeys = ref<Set<string>>(new Set());
-const collapsedThoughtIds = ref<Set<string>>(new Set());
+const expandedThoughtIds = ref<Set<string>>(new Set());
+const collapsedStreamingThoughtIds = ref<Set<string>>(new Set());
 const collapsedFailedToolIds = ref<Set<string>>(new Set());
 const expandedSubagentToolIds = ref<Set<string>>(new Set());
 const messageImageViewerOpen = ref(false);
@@ -651,6 +652,25 @@ watch([executeCommandSignature, loadedStart], refreshExecuteCommandLayout, { flu
 defineExpose({ loadEarlierMessages });
 
 watch(
+  () => renderMessages.value.map((m) => m.id),
+  (ids) => {
+    const visibleIds = new Set(ids);
+    const prune = (refSet: { value: Set<string> }) => {
+      if (refSet.value.size === 0) return;
+      const next = new Set([...refSet.value].filter((id) => visibleIds.has(id)));
+      if (next.size !== refSet.value.size) {
+        refSet.value = next;
+      }
+    };
+    prune(expandedThoughtIds);
+    prune(collapsedStreamingThoughtIds);
+    prune(expandedSubagentToolIds);
+    prune(collapsedFailedToolIds);
+  },
+  { immediate: true },
+);
+
+watch(
   () =>
     renderMessages.value
       .filter((m) => Boolean(m.patch))
@@ -717,15 +737,33 @@ function toggleCommandTree(id: string): void {
   openCommandTrees.value = next;
 }
 
-function isThoughtExpanded(id: string): boolean {
-  return !collapsedThoughtIds.value.has(id);
+function isThoughtExpanded(m: RenderMessage): boolean {
+  if (m.streaming) {
+    return !collapsedStreamingThoughtIds.value.has(m.id);
+  }
+  return expandedThoughtIds.value.has(m.id);
 }
 
-function toggleThoughtExpanded(id: string): void {
-  const next = new Set(collapsedThoughtIds.value);
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
-  collapsedThoughtIds.value = next;
+function toggleThoughtExpanded(m: RenderMessage): void {
+  if (m.streaming) {
+    const next = new Set(collapsedStreamingThoughtIds.value);
+    if (next.has(m.id)) next.delete(m.id);
+    else next.add(m.id);
+    collapsedStreamingThoughtIds.value = next;
+    return;
+  }
+  const next = new Set(expandedThoughtIds.value);
+  if (next.has(m.id)) next.delete(m.id);
+  else next.add(m.id);
+  expandedThoughtIds.value = next;
+}
+
+function thoughtPreviewSnippet(content: unknown): string {
+  const firstLine = String(content ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .find(Boolean) ?? "";
+  return firstLine.length > 96 ? `${firstLine.slice(0, 96)}…` : firstLine;
 }
 
 function subagentToolHasBody(m: RenderMessage): boolean {
@@ -884,19 +922,22 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
           <button
             type="button"
             class="subagentThoughtHeader"
-            :aria-expanded="isThoughtExpanded(m.id)"
+            :aria-expanded="isThoughtExpanded(m)"
             :data-testid="`subagent-thought-toggle-${m.id}`"
-            @click="toggleThoughtExpanded(m.id)"
+            @click="toggleThoughtExpanded(m)"
           >
             <span class="command-caret" aria-hidden="true">
               <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path :d="caretPath(isThoughtExpanded(m.id))" />
+                <path :d="caretPath(isThoughtExpanded(m))" />
               </svg>
             </span>
             <span class="subagentThoughtLabel">思考过程</span>
+            <span v-if="!isThoughtExpanded(m) && thoughtPreviewSnippet(m.content)" class="subagentThoughtPreview">
+              {{ thoughtPreviewSnippet(m.content) }}
+            </span>
             <span v-if="m.streaming" class="thoughtSpinner" aria-label="Thinking..."></span>
           </button>
-          <div v-if="isThoughtExpanded(m.id)" class="subagentThoughtBody" :data-testid="`subagent-thought-body-${m.id}`">
+          <div v-if="isThoughtExpanded(m)" class="subagentThoughtBody" :data-testid="`subagent-thought-body-${m.id}`">
             <MarkdownContent :content="m.content" />
           </div>
         </div>
@@ -2359,7 +2400,19 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .subagentThoughtLabel {
+  flex: 0 0 auto;
   letter-spacing: 0.01em;
+}
+
+.subagentThoughtPreview {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 450;
+  color: #6b21a8;
+  opacity: 0.72;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .subagentThoughtBody {
