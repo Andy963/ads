@@ -835,7 +835,15 @@ export function createChatActions(ctx: AppContext) {
       source?: string;
     },
   ): void => {
-    rt.transcriptCache?.invalidate();
+    const wasConnectedAndAuthoritative = Boolean(
+      rt.connected.value && rt.transcriptAuthoritative.value,
+    );
+    const canPreserveAuthoritative =
+      wasConnectedAndAuthoritative && (!params.clearBackendHistory || Boolean(rt.ws));
+    rt.transcriptCache?.invalidate({ preserveAuthoritative: canPreserveAuthoritative });
+    if (!canPreserveAuthoritative) {
+      rt.transcriptAuthoritative.value = false;
+    }
     rt.transcriptReady = false;
     rt.transcriptCursor = 0;
     rt.threadWarning.value = params.warning ?? null;
@@ -852,7 +860,14 @@ export function createChatActions(ctx: AppContext) {
     }
     if (params.clearBackendHistory) {
       rt.suppressNextClearHistoryResult = true;
-      rt.ws?.clearHistory(resolveClearHistoryPayload(rt, params.clearHistoryPayload));
+      const sendResult = rt.ws?.clearHistory(resolveClearHistoryPayload(rt, params.clearHistoryPayload));
+      const accepted = Boolean(rt.ws) && sendResult !== false;
+      if (!accepted) {
+        rt.transcriptAuthoritative.value = false;
+        rt.suppressNextClearHistoryResult = false;
+        rt.ignoreNextHistory = false;
+        rt.ignoreNextHistoryGeneration = undefined;
+      }
     }
     recordChatClear("thread_reset", params.source ?? "unknown");
   };

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { defineComponent } from "vue";
+import { defineComponent, watch } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 
 import { createAppController } from "../app/controller";
@@ -16,6 +16,7 @@ vi.mock("../api/ws", () => {
     onMessage?: (message: unknown) => void;
     send = vi.fn();
     sendPrompt = vi.fn(() => true);
+    clearHistory = vi.fn(() => true);
     close = vi.fn();
     connect = vi.fn();
     constructor(public options: unknown) { state.sockets.push(this); }
@@ -404,5 +405,100 @@ describe("local-first reconnect integration", () => {
     expect(info.rt.laneGeneration).toBe(1);
     expect(info.rt.transcriptCursor).toBe(1);
     expect(socket.close).not.toHaveBeenCalled();
+  });
+
+  it("keeps acopilot authoritative and socket open across in-band new session reset and foreground visibility", async () => {
+    const info = await harness("acopilot");
+    await bootstrap(info);
+    expect(state.sockets).toHaveLength(1);
+    expect(info.controller.getRuntime("default").ws).toBeNull();
+
+    const authoritativeHistory: boolean[] = [];
+    const stopWatch = watch(
+      info.rt.transcriptAuthoritative,
+      (value) => authoritativeHistory.push(value),
+      { flush: "sync" },
+    );
+
+    info.controller.startNewAcopilotSession();
+    expect(info.socket.clearHistory).toHaveBeenCalledWith({
+      scope: "lane",
+      sourceChatSessionId: "acopilot",
+      mode: "new_session",
+    });
+    expect(info.rt.connected.value).toBe(true);
+    expect(info.rt.transcriptAuthoritative.value).toBe(true);
+    expect(info.rt.messages.value).toEqual([]);
+
+    // A foreground visibility event while clear_history is in flight must not
+    // close acopilot's socket or attach the retired actions lane.
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flushPromises();
+    expect(info.socket.close).not.toHaveBeenCalled();
+    expect(state.sockets).toHaveLength(1);
+    expect(info.controller.getRuntime("default").ws).toBeNull();
+
+    info.socket.onMessage({
+      type: "session_reset",
+      source: "clear_history",
+      sourceChatSessionId: "acopilot",
+      scope: "lane",
+      laneGeneration: 2,
+    });
+    expect(info.rt.transcriptAuthoritative.value).toBe(true);
+
+    info.socket.onMessage({
+      type: "welcome",
+      chatSessionId: "acopilot",
+      historyMode: "snapshot",
+      bootstrapHistory: false,
+      latestSeq: 0,
+      laneGeneration: 2,
+      inFlight: false,
+      workspace: { path: "/repo" },
+    });
+    info.socket.onMessage({
+      type: "result",
+      ok: true,
+      output: "cleared",
+      kind: "clear_history",
+    });
+    await flushPromises();
+    stopWatch();
+
+    expect(authoritativeHistory).not.toContain(false);
+    expect(info.rt.connected.value).toBe(true);
+    expect(info.rt.transcriptAuthoritative.value).toBe(true);
+    expect(info.rt.transcriptAuthoritativeSeq.value).toBe(2);
+    expect(info.rt.laneGeneration).toBe(2);
+    expect(info.rt.transcriptReady).toBe(true);
+    expect(info.socket.close).not.toHaveBeenCalled();
+    expect(state.sockets).toHaveLength(1);
+  });
+
+  it("drops authority when clearHistory fails to send and keeps authority on server clear_history error or thread_reset", async () => {
+    const info = await harness("acopilot");
+    await bootstrap(info);
+
+    // 1. Server clear_history error (without trailing welcome) must not trap the UI in disconnected state.
+    info.controller.startNewAcopilotSession();
+    info.socket.onMessage({ type: "error", message: "Failed to clear history" });
+    await flushPromises();
+    expect(info.rt.connected.value).toBe(true);
+    expect(info.rt.transcriptAuthoritative.value).toBe(true);
+
+    // 2. Server-initiated thread_reset without welcome keeps the live lane authoritative.
+    info.socket.onMessage({ type: "thread_reset" });
+    await flushPromises();
+    expect(info.rt.connected.value).toBe(true);
+    expect(info.rt.transcriptAuthoritative.value).toBe(true);
+
+    // 3. When clearHistory itself fails to send over the socket, authority drops cleanly.
+    info.socket.clearHistory.mockReturnValueOnce(false);
+    info.controller.startNewAcopilotSession();
+    expect(info.rt.transcriptAuthoritative.value).toBe(false);
+    expect(info.rt.suppressNextClearHistoryResult).toBe(false);
+    expect(info.rt.ignoreNextHistory).toBe(false);
   });
 });

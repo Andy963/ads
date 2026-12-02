@@ -486,8 +486,8 @@ export class AdsWebSocket {
     return true;
   }
 
-  clearHistory(payload?: unknown): void {
-    this.send("clear_history", payload);
+  clearHistory(payload?: unknown): boolean {
+    return this.send("clear_history", payload);
   }
 
   connect(): void {

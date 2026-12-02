@@ -271,7 +271,10 @@ export type ProjectRuntime = {
   /** Invalidates reading state when the current lane generation is replaced. */
   transcriptResetSeq: Ref<number>;
   transcriptAlignSeq: Ref<number>;
-  transcriptCache?: { schedule: () => void; invalidate: () => void };
+  transcriptCache?: {
+    schedule: () => void;
+    invalidate: (options?: { preserveAuthoritative?: boolean }) => void;
+  };
   laneGeneration?: number;
   /** Client ids the user removed from a server-tracked card; see OutboxSnapshot. */
   dismissedPromptIds?: Set<string>;
