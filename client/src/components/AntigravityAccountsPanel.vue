@@ -11,7 +11,6 @@ import type {
   RuntimesSnapshot,
 } from "../api/types";
 import { clearPendingAgyLoginView, markPendingAgyLoginView } from "../lib/agyPendingLogin";
-import { copyTextToClipboard } from "../lib/clipboard";
 import HostDefaultIcon from "./HostDefaultIcon.vue";
 import SettingsSheet from "./SettingsSheet.vue";
 
@@ -31,8 +30,6 @@ const busy = ref(false);
 const usageQueryingTarget = ref<string | null>(null);
 const error = ref("");
 const notice = ref("");
-const copiedAccountId = ref<string | null>(null);
-let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
 const normalizedActiveAgentId = computed(() => props.activeAgentId?.trim() || "");
 
@@ -151,23 +148,10 @@ const accountForm = reactive<{
 
 const activeLogins = ref<Record<string, { authorizationUrl: string; code: string }>>({});
 
-const isStandalonePwa =
-  (typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(display-mode: standalone)").matches) ||
-  (typeof navigator !== "undefined" &&
-    (navigator as Navigator & { standalone?: boolean }).standalone === true);
-
 const isIosDevice =
   typeof navigator !== "undefined" &&
   (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
-
-const canShare =
-  typeof navigator !== "undefined" && typeof navigator.share === "function";
-
-const canReadClipboard =
-  typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function";
 
 const needsApiKey = computed(
   () => accountForm.authMethod === "gemini-api-key" || accountForm.authMethod === "agent-platform",
@@ -242,6 +226,12 @@ function accountErrorDetail(account: AgyAccountView): string {
   if (account.ready) return "";
   const detail = account.error?.trim() ?? "";
   if (!detail || detail === statusLabel(account)) return "";
+  if (
+    account.status === "authentication_required" &&
+    detail.toLowerCase().startsWith("sign in required")
+  ) {
+    return "";
+  }
   return detail;
 }
 
@@ -460,7 +450,6 @@ async function startLogin(account: AgyAccountView): Promise<void> {
       },
     };
     markPendingAgyLoginView();
-    notice.value = `Open the Google sign-in link for "${accountDisplayName(account)}", then paste the authorization code below.`;
   });
 }
 
@@ -498,61 +487,11 @@ function openSignInLink(event: MouseEvent, url: string): void {
   }
 }
 
-async function copySignInLink(accountId: string): Promise<void> {
-  const url = activeLogins.value[accountId]?.authorizationUrl?.trim();
-  if (!url) return;
-  const ok = await copyTextToClipboard(url);
-  if (!ok) {
-    error.value = "Unable to copy sign-in link.";
-    return;
-  }
-  copiedAccountId.value = accountId;
-  if (copiedTimer !== null) clearTimeout(copiedTimer);
-  copiedTimer = setTimeout(() => {
-    copiedAccountId.value = null;
-    copiedTimer = null;
-  }, 2000);
-  notice.value = "Sign-in link copied. Open it in Safari or another browser, then paste the code below.";
-}
-
-async function shareSignInLink(account: AgyAccountView): Promise<void> {
-  const url = activeLogins.value[account.id]?.authorizationUrl?.trim();
-  if (!url || !canShare) return;
-  try {
-    await navigator.share({
-      title: "Antigravity Google Sign-In",
-      url,
-    });
-  } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") return;
-    error.value = "Unable to share sign-in link.";
-  }
-}
-
-async function pasteLoginCode(accountId: string): Promise<void> {
-  if (!activeLogins.value[accountId]) return;
-  error.value = "";
-  try {
-    const text = (await navigator.clipboard?.readText?.()) ?? "";
-    const trimmed = text.trim();
-    if (!trimmed) {
-      error.value = "Clipboard is empty. Copy the authorization code or callback URL first.";
-      return;
-    }
-    const current = activeLogins.value[accountId];
-    if (current) {
-      current.code = trimmed;
-    }
-  } catch {
-    error.value = "Clipboard read permission was denied. Paste manually into the field.";
-  }
-}
-
 async function completeLogin(account: AgyAccountView): Promise<void> {
   const pending = activeLogins.value[account.id];
   const code = pending?.code.trim() ?? "";
   if (!code) {
-    error.value = "Paste the authorization code or callback URL first.";
+    error.value = "Paste the code from the Antigravity page first.";
     return;
   }
   await perform(async () => {
@@ -590,7 +529,6 @@ async function cancelLogin(account: AgyAccountView): Promise<void> {
     if (Object.keys(next).length === 0) {
       clearPendingAgyLoginView();
     }
-    notice.value = `Cancelled sign-in for "${accountDisplayName(account)}".`;
   });
 }
 
@@ -621,18 +559,11 @@ async function confirmDeleteAccount(): Promise<void> {
 onMounted(() => perform(load));
 onBeforeUnmount(() => {
   accountForm.apiKey = "";
-  if (copiedTimer !== null) {
-    clearTimeout(copiedTimer);
-    copiedTimer = null;
-  }
 });
 </script>
 
 <template>
   <div data-testid="settings-runtimes-panel">
-    <p class="settingsNote introduction">
-      Available agent runtimes are auto-probed at startup. Native uses Settings → Providers; Codex and Antigravity run over ACP with automatic model discovery and persistent credentials.
-    </p>
     <p v-if="error && !accountDialog && !deleteTarget" class="settingsFeedback" role="alert">{{ error }}</p>
     <p v-if="notice" class="settingsFeedback" role="status">{{ notice }}</p>
 
@@ -694,203 +625,37 @@ onBeforeUnmount(() => {
           class="agyAccountCard"
           :data-testid="`agy-account-row-${account.id}`"
         >
-          <div class="settingsRow agyAccountHeader">
-            <div class="agyAccountTopRow">
-              <div class="agyAccountIdentity">
-                <span class="agyAccountTitle" :title="accountDisplayName(account)">
-                  <span
-                    v-if="account.ready && account.accountEmail"
-                    class="agyAccountEmail"
-                    :data-testid="`agy-account-email-${account.id}`"
-                  >{{ account.accountEmail }}</span>
-                  <span v-else class="agyAccountName">{{ accountDisplayName(account) }}</span>
-                </span>
-                <span
-                  v-if="account.isDefault || isActiveAgyAccount(account)"
-                  class="agyAccountInlineBadges"
-                >
-                  <HostDefaultIcon v-if="account.isDefault" />
-                  <small
-                    v-if="isActiveAgyAccount(account)"
-                    class="activeBadge"
-                    :data-testid="`agy-account-active-${account.id}`"
-                  >Active</small>
-                </span>
-              </div>
-              <div class="agyAccountControls">
-                <button
-                  v-if="hasInlineSignIn(account)"
-                  type="button"
-                  class="agyActionBtn primary agyInlineSignInBtn"
-                  :data-testid="`agy-login-start-${account.id}`"
-                  :disabled="busy || account.status === 'binary_not_found'"
-                  @click="startLogin(account)"
-                >
-                  Sign in
-                </button>
-                <button
-                  type="button"
-                  class="settingsIconButton agyAccountMoreBtn"
-                  :aria-label="`Actions for ${accountDisplayName(account)}`"
-                  :data-testid="`agy-account-actions-${account.id}`"
-                  :disabled="busy"
-                  @click="openAccountActions(account)"
-                >
-                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <circle cx="5" cy="12" r="1.6" />
-                    <circle cx="12" cy="12" r="1.6" />
-                    <circle cx="19" cy="12" r="1.6" />
-                  </svg>
-                </button>
-              </div>
-            </div>
-            <div class="agyAccountMetaRow">
-              <small
-                v-if="account.ready && account.tier"
-                class="tierBadge"
-                :data-testid="`agy-account-tier-${account.id}`"
-              >{{ account.tier }}</small>
-              <span class="runtimeBadge agyAccountStatus" :class="{ ready: account.ready }">{{ statusLabel(account) }}</span>
-            </div>
-            <small
-              v-if="accountErrorDetail(account)"
-              class="settingsDetail agyAccountError"
-              :data-testid="`agy-account-error-${account.id}`"
-            >{{ accountErrorDetail(account) }}</small>
-          </div>
-
-          <div
-            v-if="usageGroupsForAccount(account).length > 0"
-            class="agyUsageQuotaBox"
-            :data-testid="`agy-usage-quota-${account.id}`"
-          >
-            <div
-              v-for="group in usageGroupsForAccount(account)"
-              :key="group.name"
-              class="agyUsageGroup"
-            >
-              <div class="agyUsageGroupHeader">
-                <span class="agyUsageGroupName">{{ group.name }}</span>
-                <small v-if="group.description" class="agyUsageGroupDesc">{{ group.description }}</small>
-              </div>
-              <div class="agyUsageBuckets">
-                <div
-                  v-for="bucket in usageBucketsForGroup(group)"
-                  :key="bucket.id"
-                  class="agyUsageBucket"
-                  :data-testid="`agy-usage-bucket-${account.id}-${bucket.id}`"
-                >
-                  <div class="agyUsageBucketTop">
-                    <span class="agyUsageWindowLabel">{{ usageWindowLabel(bucket.window) }}</span>
-                    <span
-                      class="agyUsagePercent"
-                      :class="usageToneClass(clampedPercent(bucket))"
-                    >{{ clampedPercent(bucket) }}%</span>
-                  </div>
-                  <div class="agyUsageBarTrack" aria-hidden="true">
-                    <div
-                      class="agyUsageBarFill"
-                      :class="usageToneClass(clampedPercent(bucket))"
-                      :style="{ width: `${clampedPercent(bucket)}%` }"
-                    />
-                  </div>
-                  <small v-if="bucket.resetTime" class="agyUsageResetTime">
-                    Resets {{ formatQuotaTimestamp(bucket.resetTime) }}
-                  </small>
-                </div>
-              </div>
-            </div>
-            <div
-              v-if="account.usageQuota?.queriedAt"
-              class="agyUsageCheckedAt"
-              :data-testid="`agy-usage-checked-at-${account.id}`"
-            >
-              Last checked {{ formatQuotaTimestamp(account.usageQuota.queriedAt) }}
-            </div>
-          </div>
-
           <div
             v-if="activeLogins[account.id]"
             class="agyLoginBox"
+            data-keyboard-keep-visible
             :data-testid="`agy-login-flow-${account.id}`"
           >
-            <p class="settingsNote agyLoginHint">
-              <template v-if="isStandalonePwa">
-                1. Open Google sign-in (opens an in-app sheet — copy the code, then tap Done to return), or use Copy link / Share to sign in from Safari or another browser without covering this app. 2. Paste the authorization code or callback URL below.
-              </template>
-              <template v-else>
-                1. Open Google sign-in and approve access. 2. Copy the authorization code (or full callback URL) and paste it below.
-              </template>
-            </p>
-            <div class="agyLoginLinkRow">
-              <a
-                :href="activeLogins[account.id].authorizationUrl"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="agyOAuthLink"
-                :data-testid="`agy-login-link-${account.id}`"
-                @click="openSignInLink($event, activeLogins[account.id].authorizationUrl)"
-              >
-                Open Google Sign-In ↗
-              </a>
+            <div class="agyLoginHeader">
+              <div class="agyLoginHeaderText">
+                <div class="agyAccountIdentity">
+                  <span class="agyAccountTitle" :title="accountDisplayName(account)">
+                    <span class="agyAccountName">{{ accountDisplayName(account) }}</span>
+                  </span>
+                  <span
+                    v-if="account.isDefault || isActiveAgyAccount(account)"
+                    class="agyAccountInlineBadges"
+                  >
+                    <HostDefaultIcon v-if="account.isDefault" />
+                    <small
+                      v-if="isActiveAgyAccount(account)"
+                      class="activeBadge"
+                      :data-testid="`agy-account-active-${account.id}`"
+                    >Active</small>
+                  </span>
+                </div>
+                <p class="agyLoginHint">
+                  Open the Google sign-in link, then paste the code here.
+                </p>
+              </div>
               <button
                 type="button"
-                class="agyActionBtn agyCompactBtn"
-                :data-testid="`agy-login-copy-${account.id}`"
-                :disabled="busy"
-                @click="copySignInLink(account.id)"
-              >
-                {{ copiedAccountId === account.id ? "Copied" : "Copy link" }}
-              </button>
-              <button
-                v-if="canShare"
-                type="button"
-                class="agyActionBtn agyCompactBtn"
-                :data-testid="`agy-login-share-${account.id}`"
-                :disabled="busy"
-                @click="shareSignInLink(account)"
-              >
-                Share…
-              </button>
-            </div>
-            <label class="agyCodeField">
-              <span class="agyCodeLabel">Authorization code or callback URL</span>
-              <span class="agyCodeInputRow">
-                <input
-                  v-model="activeLogins[account.id].code"
-                  type="text"
-                  class="agyCodeInput"
-                  autocomplete="off"
-                  autocapitalize="none"
-                  spellcheck="false"
-                  :data-testid="`agy-login-code-${account.id}`"
-                  placeholder="Paste code or callback URL"
-                />
-                <button
-                  v-if="canReadClipboard"
-                  type="button"
-                  class="agyActionBtn agyCompactBtn"
-                  :data-testid="`agy-login-paste-${account.id}`"
-                  :disabled="busy"
-                  @click="pasteLoginCode(account.id)"
-                >
-                  Paste
-                </button>
-              </span>
-            </label>
-            <div class="agyAccountActions agyLoginActions">
-              <button
-                type="button"
-                class="agyActionBtn primary"
-                :data-testid="`agy-login-complete-${account.id}`"
-                :disabled="busy"
-                @click="completeLogin(account)"
-              >
-                Complete sign-in
-              </button>
-              <button
-                type="button"
-                class="agyActionBtn"
+                class="agyCancelPill"
                 :data-testid="`agy-login-cancel-${account.id}`"
                 :disabled="busy"
                 @click="cancelLogin(account)"
@@ -898,7 +663,166 @@ onBeforeUnmount(() => {
                 Cancel
               </button>
             </div>
+            <input
+              v-model="activeLogins[account.id].code"
+              type="text"
+              class="agyCodeInput"
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-label="Code from the Antigravity page"
+              :data-testid="`agy-login-code-${account.id}`"
+              placeholder="Code from the Antigravity page"
+              @keydown.enter.prevent="completeLogin(account)"
+            />
+            <div class="agyLoginActionList">
+              <button
+                type="button"
+                class="agyLoginActionRow"
+                :data-testid="`agy-login-complete-${account.id}`"
+                :disabled="busy"
+                @click="completeLogin(account)"
+              >
+                <svg class="agyLoginRowIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" />
+                  <circle cx="12" cy="9.5" r="2.75" />
+                  <path d="M7.4 18.2a5.5 5.5 0 0 1 9.2 0" />
+                </svg>
+                <span>Connect</span>
+              </button>
+              <a
+                :href="activeLogins[account.id].authorizationUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="agyLoginActionRow"
+                :data-testid="`agy-login-link-${account.id}`"
+                @click="openSignInLink($event, activeLogins[account.id].authorizationUrl)"
+              >
+                <svg class="agyLoginRowIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18" />
+                </svg>
+                <span>Open sign-in page</span>
+              </a>
+            </div>
           </div>
+
+          <template v-else>
+            <div class="settingsRow agyAccountHeader">
+              <div class="agyAccountTopRow">
+                <div class="agyAccountIdentity">
+                  <span class="agyAccountTitle" :title="accountDisplayName(account)">
+                    <span
+                      v-if="account.ready && account.accountEmail"
+                      class="agyAccountEmail"
+                      :data-testid="`agy-account-email-${account.id}`"
+                    >{{ account.accountEmail }}</span>
+                    <span v-else class="agyAccountName">{{ accountDisplayName(account) }}</span>
+                  </span>
+                  <span
+                    v-if="account.isDefault || isActiveAgyAccount(account)"
+                    class="agyAccountInlineBadges"
+                  >
+                    <HostDefaultIcon v-if="account.isDefault" />
+                    <small
+                      v-if="isActiveAgyAccount(account)"
+                      class="activeBadge"
+                      :data-testid="`agy-account-active-${account.id}`"
+                    >Active</small>
+                  </span>
+                </div>
+                <div class="agyAccountControls">
+                  <button
+                    v-if="hasInlineSignIn(account)"
+                    type="button"
+                    class="agyActionBtn primary agyInlineSignInBtn"
+                    :data-testid="`agy-login-start-${account.id}`"
+                    :disabled="busy || account.status === 'binary_not_found'"
+                    @click="startLogin(account)"
+                  >
+                    Sign in
+                  </button>
+                  <button
+                    type="button"
+                    class="settingsIconButton agyAccountMoreBtn"
+                    :aria-label="`Actions for ${accountDisplayName(account)}`"
+                    :data-testid="`agy-account-actions-${account.id}`"
+                    :disabled="busy"
+                    @click="openAccountActions(account)"
+                  >
+                    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <circle cx="5" cy="12" r="1.6" />
+                      <circle cx="12" cy="12" r="1.6" />
+                      <circle cx="19" cy="12" r="1.6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div class="agyAccountMetaRow">
+                <small
+                  v-if="account.ready && account.tier"
+                  class="tierBadge"
+                  :data-testid="`agy-account-tier-${account.id}`"
+                >{{ account.tier }}</small>
+                <small
+                  v-if="accountErrorDetail(account)"
+                  class="settingsDetail agyAccountError"
+                  :data-testid="`agy-account-error-${account.id}`"
+                >{{ accountErrorDetail(account) }}</small>
+                <span v-else class="runtimeBadge agyAccountStatus" :class="{ ready: account.ready }">{{ statusLabel(account) }}</span>
+              </div>
+            </div>
+
+            <div
+              v-if="usageGroupsForAccount(account).length > 0"
+              class="agyUsageQuotaBox"
+              :data-testid="`agy-usage-quota-${account.id}`"
+            >
+              <div
+                v-for="group in usageGroupsForAccount(account)"
+                :key="group.name"
+                class="agyUsageGroup"
+              >
+                <div class="agyUsageGroupHeader">
+                  <span class="agyUsageGroupName">{{ group.name }}</span>
+                  <small v-if="group.description" class="agyUsageGroupDesc">{{ group.description }}</small>
+                </div>
+                <div class="agyUsageBuckets">
+                  <div
+                    v-for="bucket in usageBucketsForGroup(group)"
+                    :key="bucket.id"
+                    class="agyUsageBucket"
+                    :data-testid="`agy-usage-bucket-${account.id}-${bucket.id}`"
+                  >
+                    <div class="agyUsageBucketTop">
+                      <span class="agyUsageWindowLabel">{{ usageWindowLabel(bucket.window) }}</span>
+                      <span
+                        class="agyUsagePercent"
+                        :class="usageToneClass(clampedPercent(bucket))"
+                      >{{ clampedPercent(bucket) }}%</span>
+                    </div>
+                    <div class="agyUsageBarTrack" aria-hidden="true">
+                      <div
+                        class="agyUsageBarFill"
+                        :class="usageToneClass(clampedPercent(bucket))"
+                        :style="{ width: `${clampedPercent(bucket)}%` }"
+                      />
+                    </div>
+                    <small v-if="bucket.resetTime" class="agyUsageResetTime">
+                      Resets {{ formatQuotaTimestamp(bucket.resetTime) }}
+                    </small>
+                  </div>
+                </div>
+              </div>
+              <div
+                v-if="account.usageQuota?.queriedAt"
+                class="agyUsageCheckedAt"
+                :data-testid="`agy-usage-checked-at-${account.id}`"
+              >
+                Last checked {{ formatQuotaTimestamp(account.usageQuota.queriedAt) }}
+              </div>
+            </div>
+          </template>
         </div>
 
         <button
@@ -912,7 +836,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <p class="settingsNote" data-testid="agy-accounts-note">
-        Each added account persists its own isolated GEMINI_HOME credentials on the server. Sign in once and switch directly between accounts in chat without re-logging in. Official agy /usage quota is only supported for the Host-default account.
+        Usage quota is only supported for the Host-default account.
       </p>
     </article>
 
@@ -1283,9 +1207,14 @@ onBeforeUnmount(() => {
   margin-left: auto;
 }
 .agyActionBtn.agyInlineSignInBtn {
-  min-height: 28px;
-  padding: 4px 10px;
-  font-size: 12px;
+  min-height: 30px;
+  padding: 5px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--settings-tint);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
   white-space: nowrap;
 }
 .agyAccountControls .agyAccountMoreBtn {
@@ -1308,8 +1237,8 @@ onBeforeUnmount(() => {
 .agyAccountMetaRow .tierBadge + .agyAccountStatus {
   margin-left: auto;
 }
-.agyAccountHeader .agyAccountError {
-  margin-top: 2px;
+.agyAccountMetaRow .agyAccountError {
+  margin-top: 0;
 }
 p.settingsNote.agySheetMeta {
   margin-top: 12px;
@@ -1323,16 +1252,7 @@ p.settingsNote.agySheetMeta {
   align-items: stretch;
   gap: 4px;
   min-height: 0;
-  padding: 11px 16px;
-}
-.agyAccountActions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 0 16px 12px;
-}
-.agyLoginActions {
-  padding: 4px 0 0;
+  padding: 12px 16px;
 }
 .agyActionBtn {
   min-height: 32px;
@@ -1349,71 +1269,60 @@ p.settingsNote.agySheetMeta {
   border-color: var(--settings-tint);
   color: var(--settings-tint);
 }
-.agyCompactBtn {
-  min-height: 36px;
-  padding: 6px 12px;
-  font-size: 13px;
+.agyLoginBox {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 8px;
   background: var(--settings-surface);
 }
-.agyCodeInputRow .agyCompactBtn {
-  min-height: 40px;
+.agyLoginHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
 }
-.agyLoginBox {
-  margin: 0 16px 14px;
-  padding: 12px;
-  border: 1px solid var(--settings-separator);
-  border-radius: 10px;
-  background: rgba(0, 122, 255, 0.04);
+.agyLoginHeaderText {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .agyLoginHint {
-  margin: 0 0 10px;
-}
-.agyLoginLinkRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-.agyOAuthLink {
-  display: inline-block;
-  margin-right: auto;
+  margin: 0;
   font-size: 14px;
-  font-weight: 600;
-  color: var(--settings-tint);
-  text-decoration: none;
-}
-.agyOAuthLink:hover {
-  text-decoration: underline;
-}
-.agyCodeField {
-  display: block;
-  padding: 6px 0 8px;
-}
-.agyCodeLabel {
-  display: block;
-  margin-bottom: 6px;
-  font-size: 13px;
+  line-height: 1.4;
   color: var(--settings-secondary);
 }
-.agyCodeInputRow {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.agyCancelPill {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 5px 14px;
+  border: 1px solid var(--settings-separator);
+  border-radius: 999px;
+  background: var(--settings-background);
+  color: var(--settings-text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.agyCancelPill:active:not(:disabled) {
+  background: var(--hover-bg);
 }
 .agyCodeInput {
   -webkit-appearance: none;
   appearance: none;
-  flex: 1;
+  display: block;
   min-width: 0;
   width: 100%;
   box-sizing: border-box;
-  height: 40px;
+  height: 44px;
   margin: 0;
-  padding: 8px 10px;
+  padding: 10px 12px;
   border: 1px solid var(--settings-separator);
-  border-radius: 8px;
-  background: var(--settings-surface);
+  border-radius: 10px;
+  background: var(--settings-background);
   color: var(--settings-text);
   font-size: 16px;
   line-height: 22px;
@@ -1424,36 +1333,50 @@ p.settingsNote.agySheetMeta {
 .agyCodeInput:focus {
   outline: none;
   border-color: var(--settings-tint);
+  background: var(--settings-surface);
   box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.14);
+}
+.agyLoginActionList {
+  display: flex;
+  flex-direction: column;
+  margin: 0 -4px;
+}
+.agyLoginActionRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--settings-text);
+  font-size: 16px;
+  font-weight: 400;
+  text-align: left;
+  text-decoration: none;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+.agyLoginActionRow:active:not(:disabled) {
+  background: var(--hover-bg);
+}
+.agyLoginRowIcon {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  color: var(--settings-text);
 }
 @media (max-width: 900px) {
   .agyAccountCard .settingsRow.agyAccountHeader {
     padding: 11px 12px;
   }
-  .agyAccountActions.agyLoginActions {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    padding: 4px 0 0;
-  }
-  .agyAccountActions.agyLoginActions .agyActionBtn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 0;
-    min-height: 38px;
-    padding: 8px 10px;
-    text-align: center;
-  }
   .agyLoginBox {
-    margin: 0 12px 12px;
+    padding: 12px 12px 6px;
   }
   .agyUsageQuotaBox {
     margin: 0 12px 12px;
-  }
-  .agyOAuthLink {
-    flex: 1 0 100%;
-    margin-right: 0;
   }
 }
 </style>

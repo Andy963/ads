@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { installKeyboardScrollIntoView } from "../lib/keyboardScroll";
 import "./modelSettings.css";
 
 const props = withDefaults(defineProps<{
@@ -16,9 +17,11 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{ (event: "close"): void; (event: "submit"): void }>();
 const dialog = ref<HTMLDialogElement | null>(null);
 const heading = ref<HTMLElement | null>(null);
+const sheetBodyEl = ref<HTMLElement | null>(null);
 const discard = ref(false);
 let previousFocus: HTMLElement | null = null;
 let backdropPointer = false;
+let stopKeyboardScroll: (() => void) | null = null;
 
 function requestClose(): void {
   if (props.busy) return;
@@ -39,10 +42,15 @@ onMounted(async () => {
   if (typeof dialog.value?.showModal === "function") dialog.value.showModal();
   else dialog.value?.setAttribute("open", "");
   await nextTick();
+  if (sheetBodyEl.value) {
+    stopKeyboardScroll = installKeyboardScrollIntoView(sheetBodyEl.value);
+  }
   // Opening an editor should not immediately open the iOS keyboard.
   heading.value?.focus({ preventScroll: true });
 });
 onBeforeUnmount(() => {
+  stopKeyboardScroll?.();
+  stopKeyboardScroll = null;
   dialog.value?.close?.();
   if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
 });
@@ -61,7 +69,7 @@ onBeforeUnmount(() => {
           <button v-if="actionLabel && !discard" type="button" class="sheetNavigationButton sheetDone" :class="{ destructive }" :disabled="busy || actionDisabled" :data-testid="actionTestId" @click="emit('submit')">{{ busy ? 'Saving…' : actionLabel }}</button>
           <span v-else />
         </header>
-        <div class="sheetBody settingsScrollArea">
+        <div ref="sheetBodyEl" class="sheetBody settingsScrollArea">
           <div v-if="discard" class="settingsBlock">
             <p class="settingsNote">Your changes have not been saved.</p>
             <div class="settingsList"><button type="button" class="settingsRow destructive centered" data-testid="sheet-discard" @click="emit('close')">Discard changes</button></div>
@@ -82,7 +90,7 @@ onBeforeUnmount(() => {
 .sheetNavigation h2 { margin: 0; text-align: center; font-size: 17px; font-weight: 600; outline: none; overflow-wrap: anywhere; }
 .sheetNavigationButton { background: none; border: 0; padding: 10px 8px; min-height: 44px; color: var(--settings-tint); font-size: 17px; text-align: left; }
 .sheetDone { text-align: right; font-weight: 600; }
-.sheetBody { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px max(16px, env(safe-area-inset-right, 0px)) max(24px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); scroll-padding-block: 20px; }
+.sheetBody { min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 8px max(16px, env(safe-area-inset-right, 0px)) max(24px, var(--app-safe-bottom, env(safe-area-inset-bottom, 0px))) max(16px, env(safe-area-inset-left, 0px)); scroll-padding-block: 20px; }
 @media (max-width: 900px) {
   .settingsSheet { padding: max(12px, env(safe-area-inset-top, 0px)) 0 0; }
   .settingsSheet[open] { align-items: flex-end; }

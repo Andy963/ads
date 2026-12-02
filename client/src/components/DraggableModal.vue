@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
-type CardVariant = "default" | "wide" | "large";
+type CardVariant = "default" | "wide" | "large" | "fit";
 
 const props = withDefaults(
   defineProps<{
@@ -255,7 +255,7 @@ onBeforeUnmount(() => {
     @pointerup="stopDragging"
     @pointercancel="stopDragging"
   >
-    <div ref="cardEl" class="draggableCard" :class="{ wide: cardVariant === 'wide', large: cardVariant === 'large', resizableCard: resizable }" :style="cardStyle">
+    <div ref="cardEl" class="draggableCard" :class="{ wide: cardVariant === 'wide', large: cardVariant === 'large', fit: cardVariant === 'fit', resizableCard: resizable }" :style="cardStyle">
       <slot />
       <div
         v-if="resizable"
@@ -322,6 +322,21 @@ onBeforeUnmount(() => {
 
 .draggableCard.large.resizableCard {
   height: 88vh;
+}
+
+.draggableCard.fit {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  width: fit-content;
+  max-width: min(900px, calc(100vw - 24px));
+  max-height: min(88vh, calc(var(--ads-visual-viewport-height, 100dvh) - 24px));
+  overflow: hidden;
+  border-radius: 20px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 
 :deep([data-drag-handle]) {
