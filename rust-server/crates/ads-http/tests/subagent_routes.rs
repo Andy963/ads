@@ -1992,8 +1992,9 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
     std::fs::create_dir_all(&workspace).expect("workspace");
 
     // Prepare a completed AGY child transcript + conversation_summaries.db inside the
-    // isolated multi-account profile directory `resolve_agy_profile_dir(&state_dir, "acct-restart")`.
-    let acp_dir = ads_acp::resolve_agy_profile_dir(&state_dir, "acct-restart").join("antigravity-acp");
+    // host-default Antigravity CLI directory (`<host_gemini_dir>/antigravity-cli`).
+    let host_gemini_dir = directory.path().join("host-gemini");
+    let acp_dir = host_gemini_dir.join(ads_acp::AGY_HOST_CLI_DIR_NAME);
     let child_conv_id = "conv-restart-809";
     let logs_dir = acp_dir
         .join("brain")
@@ -2212,6 +2213,13 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
         },
     ));
     let origin = "https://allowed.example";
+    let mut reg_cfg = ads_http::RuntimeRegistryConfig::new(
+        db.clone(),
+        state_dir.clone(),
+        workspace.clone(),
+    );
+    reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir);
+    let registry = ads_http::RuntimeRegistry::new(reg_cfg);
     let config = RouterConfig::new(
         CookieSecureMode::Never,
         vec![workspace.clone()],
@@ -2219,7 +2227,8 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
         workspace_db,
         workspace.clone(),
     )
-    .with_workspace_state_dir(state_dir);
+    .with_workspace_state_dir(state_dir)
+    .with_runtime_registry(registry);
     let router = build_router(auth, config);
     let cookie = login_cookie_for(&router, "alice", "secret-pass", origin).await;
 

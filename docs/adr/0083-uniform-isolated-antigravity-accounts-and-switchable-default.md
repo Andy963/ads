@@ -1,6 +1,6 @@
 # ADR 0083: Uniform Isolated Antigravity Accounts, Switchable Default Account, Host Credential Sync, and Per-Account Usage Quota
 
-- **Status**: Accepted
+- **Status**: Superseded by [ADR 0084](0084-single-host-default-oauth-antigravity-account.md)
 - **Date**: 2026-12-02
 - **Issue**: #815
 - **Related**: [ADR 0073](0073-agy-driver-and-acp-prompt-runner.md), [ADR 0074](0074-dynamic-runtime-autoprobing-and-multi-account-switcher.md), [ADR 0075](0075-unify-codex-and-antigravity-on-acp-and-scope-providers-to-native.md)

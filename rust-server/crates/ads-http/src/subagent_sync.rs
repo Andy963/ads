@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ads_acp::{
-    AgyChildDiscovery, AgyChildEvent, AgyTranscriptSyncResult, agy_account_id_from_runtime_id,
-    discover_agy_child_transcript, is_agy_runtime_id, resolve_agy_profile_dir, sync_agy_transcript,
+    AgyChildDiscovery, AgyChildEvent, AgyTranscriptSyncResult, discover_agy_child_transcript,
+    is_agy_runtime_id, sync_agy_transcript,
 };
 use ads_contract::time::now_unix_millis;
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind};
@@ -205,6 +205,7 @@ pub(crate) async fn backfill_subagent_from_disk(
     ws: &WebSocketHub,
     state_dir: &Path,
     workspace_root: Option<&Path>,
+    explicit_data_dirs: &[PathBuf],
     record: &SubagentSessionRecord,
 ) -> Option<SubagentSessionRecord> {
     if !is_agy_backfill_candidate(record) {
@@ -222,7 +223,7 @@ pub(crate) async fn backfill_subagent_from_disk(
         &record.child_session_id,
         record.parent_upstream_session_id.as_deref(),
         workspace_root,
-        &[],
+        explicit_data_dirs,
         None,
         &mut state,
         true,
@@ -337,7 +338,7 @@ async fn sync_child_once_locked(
     let user = auth_user_id.to_string();
     let sess = session_id.to_string();
     let child_id = child_session_id.to_string();
-    let state_dir_owned = state_dir.to_path_buf();
+    let _ = state_dir;
     let explicit_dirs_owned = explicit_data_dirs.to_vec();
     let parent_upstream_override = parent_upstream_session_id.map(str::to_string);
     let workspace_root_owned = workspace_root.map(Path::to_path_buf);
@@ -370,17 +371,9 @@ async fn sync_child_once_locked(
         .get(&conn, &record.child_history_key)
         .map(|entries| entries.iter().any(|entry| entry.role == "user"))
         .unwrap_or(false);
-        let default_agy_account_id = crate::runtimes::load_default_agy_account_id_from_conn(&conn)
-            .ok()
-            .flatten();
         drop(conn);
 
-        let data_dirs = collect_candidate_agy_data_dirs_with_default(
-            &state_dir_owned,
-            record.runtime_id.as_deref(),
-            &explicit_dirs_owned,
-            default_agy_account_id.as_deref(),
-        );
+        let data_dirs = collect_candidate_agy_data_dirs(&explicit_dirs_owned);
         let effective_parent_upstream = parent_upstream_override
             .as_deref()
             .or(record.parent_upstream_session_id.as_deref());
@@ -885,28 +878,10 @@ fn synthetic_parent_turn(record: &SubagentSessionRecord) -> LaneTurn {
     }
 }
 
-/// Resolves the strictly account-scoped AGY data directories allowed for transcript lookup:
-/// - When `explicit_dirs` are supplied (from the live `AgyDriver`), uses ONLY those directories.
-/// - When `runtime_id` is an isolated account (`"agy:<account_id>"`), uses ONLY that account's
-///   hashed profile directory (`<state_dir>/providers/agy/<sha256(account_id)>`) and never scans
-///   sibling accounts or host `~/.gemini`.
-/// - When `runtime_id` is host default (`"agy"` or `None`), uses only the default profile dir
-///   and host `$GEMINI_HOME` / `~/.gemini`, never scanning isolated sibling accounts.
-#[allow(dead_code)]
-pub(crate) fn collect_candidate_agy_data_dirs(
-    state_dir: &Path,
-    runtime_id: Option<&str>,
-    explicit_dirs: &[PathBuf],
-) -> Vec<PathBuf> {
-    collect_candidate_agy_data_dirs_with_default(state_dir, runtime_id, explicit_dirs, None)
-}
-
-pub(crate) fn collect_candidate_agy_data_dirs_with_default(
-    state_dir: &Path,
-    runtime_id: Option<&str>,
-    explicit_dirs: &[PathBuf],
-    default_account_id: Option<&str>,
-) -> Vec<PathBuf> {
+/// Resolves the host-default AGY data directories allowed for transcript lookup:
+/// - When `explicit_dirs` are supplied (from the live `AgyDriver` or `RuntimeRegistry`), uses ONLY those directories.
+/// - Otherwise checks host `$GEMINI_HOME/{antigravity-cli,antigravity-acp}` and `~/.gemini/{antigravity-cli,antigravity-acp}`.
+pub(crate) fn collect_candidate_agy_data_dirs(explicit_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_if_new = |path: PathBuf| {
         if !path.as_os_str().is_empty() && path.is_dir() && !dirs.iter().any(|d| d == &path) {
@@ -921,41 +896,19 @@ pub(crate) fn collect_candidate_agy_data_dirs_with_default(
         return dirs;
     }
 
-    if let Some(account_id) = agy_account_id_from_runtime_id(runtime_id) {
-        let profile_dir = resolve_agy_profile_dir(state_dir, account_id);
-        push_if_new(profile_dir.join("antigravity-acp"));
-        push_if_new(profile_dir.join("antigravity-cli"));
-        push_if_new(profile_dir);
-        return dirs;
-    }
-
-    // Legacy `"agy"` or runtime-less record: check current managed default profile dir (if any),
-    // legacy `"default"` isolated dir, and host `$GEMINI_HOME` / `~/.gemini`.
-    if let Some(account_id) = default_account_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let current_default_profile = resolve_agy_profile_dir(state_dir, account_id);
-        push_if_new(current_default_profile.join("antigravity-acp"));
-        push_if_new(current_default_profile.join("antigravity-cli"));
-        push_if_new(current_default_profile);
-    }
-    let default_profile = resolve_agy_profile_dir(state_dir, "default");
-    push_if_new(default_profile.join("antigravity-acp"));
-    push_if_new(default_profile.join("antigravity-cli"));
     if let Ok(gemini_home) = std::env::var("GEMINI_HOME") {
         let trimmed = gemini_home.trim();
         if !trimmed.is_empty() {
             let base = PathBuf::from(trimmed);
-            push_if_new(base.join("antigravity-acp"));
             push_if_new(base.join("antigravity-cli"));
+            push_if_new(base.join("antigravity-acp"));
             push_if_new(base);
         }
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         let gemini = home.join(".gemini");
-        push_if_new(gemini.join("antigravity-acp"));
         push_if_new(gemini.join("antigravity-cli"));
+        push_if_new(gemini.join("antigravity-acp"));
     }
     dirs
 }

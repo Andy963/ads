@@ -54,7 +54,6 @@ export interface RuntimeAgentDescriptor {
   name: string;
   kind: string;
   ready: boolean;
-  isDefault?: boolean;
   error?: string | null;
   accountId?: string | null;
   authMethod?: string | null;
@@ -68,11 +67,7 @@ export interface RuntimesSnapshot {
   agents: RuntimeAgentDescriptor[];
 }
 
-export type AgyAuthMethod =
-  | "oauth-personal"
-  | "oauth-business"
-  | "gemini-api-key"
-  | "agent-platform";
+export type AgyAuthMethod = "oauth-personal";
 
 export interface AgyUsageQuotaBucket {
   id: string;
@@ -98,11 +93,7 @@ export interface AgyAccountView {
   id: string;
   agentId: string;
   label: string;
-  isDefault: boolean;
   authMethod: AgyAuthMethod;
-  gcpProject?: string | null;
-  gcpLocation?: string | null;
-  hasApiKey: boolean;
   ready: boolean;
   status: string;
   version?: string | null;
@@ -112,8 +103,6 @@ export interface AgyAccountView {
   modelCount: number;
   loginPending: boolean;
   authorizationUrl?: string | null;
-  usageQuotaSupported?: boolean;
-  usageQuotaUnsupportedReason?: string | null;
   usageQuota?: AgyUsageQuotaSnapshot | null;
 }
 

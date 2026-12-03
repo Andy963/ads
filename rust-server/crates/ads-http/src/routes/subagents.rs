@@ -163,11 +163,17 @@ pub(super) async fn detail(
 
     // Idempotent on-demand backfill for AGY subagent transcripts so history & terminal
     // metadata survive restarts seamlessly without fabricating synthetic events.
+    let explicit_agy_dirs = state
+        .runtime_registry
+        .as_ref()
+        .map(|registry| registry.agy_data_dirs())
+        .unwrap_or_default();
     let _ = crate::subagent_sync::backfill_subagent_from_disk(
         &db,
         &ws,
         state_dir.as_ref(),
         workspace_root.as_deref(),
+        &explicit_agy_dirs,
         &initial_record,
     )
     .await;

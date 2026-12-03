@@ -30,7 +30,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{get, patch, post, put};
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -251,15 +251,7 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         )
         .route(
             "/api/runtimes/agy/accounts",
-            get(runtimes::list_agy_accounts).post(runtimes::upsert_agy_account),
-        )
-        .route(
-            "/api/runtimes/agy/accounts/{account_id}",
-            delete(runtimes::delete_agy_account),
-        )
-        .route(
-            "/api/runtimes/agy/accounts/{account_id}/default",
-            post(runtimes::set_default_agy_account),
+            get(runtimes::list_agy_accounts),
         )
         .route(
             "/api/runtimes/agy/accounts/{account_id}/login/start",
