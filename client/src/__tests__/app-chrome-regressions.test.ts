@@ -648,6 +648,24 @@ describe("project and lane composer draft isolation (project-switch-clears-compo
 
     wrapper.unmount();
   }, 30_000);
+
+  it("deactivates main-chat voice input while Notes drawer is open and closes Notes on logout", async () => {
+    const wrapper = await mountApp();
+    const mainChat = wrapper.findComponent({ name: "MainChatView" });
+    expect(mainChat.exists()).toBe(true);
+    expect(mainChat.props("voiceInputActive")).toBe(true);
+
+    await wrapper.get('[data-testid="lane-quick-notes"]').trigger("click");
+    await settleUi(wrapper);
+    expect((wrapper.vm as any).notesOpen).toBe(true);
+    expect(mainChat.props("voiceInputActive")).toBe(false);
+
+    (wrapper.vm as any).loggedIn = false;
+    await settleUi(wrapper);
+    expect((wrapper.vm as any).notesOpen).toBe(false);
+
+    wrapper.unmount();
+  }, 30_000);
 });
 
 describe("LoginGate", () => {

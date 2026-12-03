@@ -13,12 +13,9 @@ use crate::AppState;
 use crate::error::ApiError;
 
 #[derive(Debug, Deserialize)]
-pub(super) struct NotesListQuery {
+pub(super) struct NotesProjectQuery {
     #[serde(rename = "projectId", alias = "project_id")]
     project_id: Option<String>,
-    all: Option<String>,
-    #[serde(rename = "includeArchived", alias = "include_archived")]
-    include_archived: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,44 +33,29 @@ struct CreateNoteRequest {
 
 #[derive(Debug, Deserialize)]
 struct UpdateNoteRequest {
+    #[serde(rename = "projectId", alias = "project_id")]
+    project_id: Option<String>,
     content: Option<String>,
-    #[serde(rename = "isArchived", alias = "is_archived")]
-    is_archived: Option<bool>,
 }
 
-fn parse_bool_query(value: Option<&str>) -> bool {
-    matches!(
-        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "true" | "yes")
-    )
+fn require_project_id(raw: Option<String>) -> Result<String, ApiError> {
+    raw.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("projectId is required"))
 }
 
 pub(super) async fn list(
     State(state): State<AppState>,
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
-    Query(query): Query<NotesListQuery>,
+    Query(query): Query<NotesProjectQuery>,
 ) -> Result<Json<NotesListResponse>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
     let user_id = session.user.id;
-    let all = parse_bool_query(query.all.as_deref());
-    let include_archived = parse_bool_query(query.include_archived.as_deref());
-    let project_id = if all {
-        None
-    } else {
-        query
-            .project_id
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
+    let project_id = require_project_id(query.project_id)?;
 
     let notes = run_db(state.auth.db().clone(), move |connection| {
-        list_project_notes(
-            &connection,
-            &user_id,
-            project_id.as_deref(),
-            include_archived,
-        )
+        list_project_notes(&connection, &user_id, &project_id)
     })
     .await?;
 
@@ -109,16 +91,31 @@ pub(super) async fn update(
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(note_id): Path<String>,
+    Query(query): Query<NotesProjectQuery>,
     body: Request,
 ) -> Result<Json<ProjectNote>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<UpdateNoteRequest>(body, &state).await?;
-    if request.content.is_none() && request.is_archived.is_none() {
-        return Err(ApiError::bad_request("No note fields provided to update"));
-    }
-    if let Some(content) = request.content.as_deref()
-        && content.trim().is_empty()
-    {
+    let query_project_id = query
+        .project_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let body_project_id = request
+        .project_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let project_id = match (query_project_id, body_project_id) {
+        (Some(from_query), Some(from_body)) if from_query != from_body => {
+            return Err(ApiError::bad_request("Conflicting projectId values"));
+        }
+        (Some(from_query), _) => from_query,
+        (None, Some(from_body)) => from_body,
+        (None, None) => return Err(ApiError::bad_request("projectId is required")),
+    };
+    let Some(content) = request.content else {
+        return Err(ApiError::bad_request("Note content is required"));
+    };
+    if content.trim().is_empty() {
         return Err(ApiError::bad_request("Note content cannot be empty"));
     }
     let user_id = session.user.id;
@@ -127,9 +124,9 @@ pub(super) async fn update(
         update_project_note(
             &connection,
             &user_id,
+            &project_id,
             &note_id,
-            request.content.as_deref(),
-            request.is_archived,
+            content.as_str(),
             now,
         )
     })
@@ -145,11 +142,13 @@ pub(super) async fn delete(
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(note_id): Path<String>,
+    Query(query): Query<NotesProjectQuery>,
 ) -> Result<Json<SuccessResponse>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
+    let project_id = require_project_id(query.project_id)?;
     let user_id = session.user.id;
     let deleted = run_db(state.auth.db().clone(), move |connection| {
-        delete_project_note(&connection, &user_id, &note_id)
+        delete_project_note(&connection, &user_id, &project_id, &note_id)
     })
     .await?;
     if !deleted {
