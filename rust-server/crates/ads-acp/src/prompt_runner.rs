@@ -175,8 +175,32 @@ impl AcpPromptRunner {
         self.config.account_id.as_deref()
     }
 
+    /// Cancels currently active turns and recycles all live ACP subprocesses and in-memory
+    /// session IDs so subsequent turns spawn fresh subprocesses (for example after OAuth
+    /// sign-out or re-authentication). Unlike [`Self::shutdown`], the runner remains reusable.
+    pub async fn recycle(&self) {
+        self.cancel_active_turns();
+        self.workspace_supervisor.recycle_all(true).await;
+    }
+
+    /// Permanently shuts down the runner, cancels active turns, stops its idle reaper, and
+    /// rejects all future turns. Intended only for server/registry teardown.
     pub async fn shutdown(&self) {
+        self.cancel_active_turns();
         self.workspace_supervisor.shutdown_all().await;
+    }
+
+    fn cancel_active_turns(&self) {
+        let active_cancels: Vec<watch::Sender<bool>> = self
+            .active_turns
+            .lock()
+            .expect("active acp turns")
+            .values()
+            .cloned()
+            .collect();
+        for cancel_tx in active_cancels {
+            let _ = cancel_tx.send(true);
+        }
     }
 
     fn history(&self, namespace: &str) -> HistoryStore {

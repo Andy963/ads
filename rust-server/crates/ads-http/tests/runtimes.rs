@@ -2662,3 +2662,178 @@ async fn startup_cleanup_deletes_legacy_multi_account_agy_state_and_preserves_ho
 
     registry.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn agy_runner_remains_usable_after_logout_and_relogin() {
+    let fixture = build_runtime_fixture();
+    fixture.registry.probe_all().await;
+    let cookie = login_cookie(&fixture.app).await;
+    let routing = RoutingPromptRunner::new(Arc::clone(&fixture.registry));
+    let workspace_root = fixture
+        ._dir
+        .path()
+        .join("workspace")
+        .to_string_lossy()
+        .to_string();
+
+    let run_agy_turn = |id: i64, cmid: &str, text: &str| {
+        let routing = &routing;
+        let workspace_root = workspace_root.clone();
+        let cmid = cmid.to_string();
+        let text = text.to_string();
+        async move {
+            let mut payload = serde_json::Map::new();
+            payload.insert("text".to_string(), json!(text));
+            payload.insert("agentId".to_string(), json!(AGY_DEFAULT_AGENT_ID));
+            let turn = LaneTurn {
+                kind: LaneTurnKind::UserPrompt,
+                key: LaneTurnKey::PromptQueue(id),
+                client_message_id: cmid,
+                auth_user_id: "user-1".to_string(),
+                user_id: 1,
+                session_id: "proj-agy-reauth".to_string(),
+                chat_session_id: "acopilot".to_string(),
+                history_key: "user-1::proj-agy-reauth::acopilot:generation:1".to_string(),
+                logical_history_key: "user-1::proj-agy-reauth::acopilot".to_string(),
+                lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+                lane_generation: 1,
+                workspace_root,
+                payload,
+                history_display_text: None,
+                created_at: 1_000 + id,
+                started_at: None,
+            };
+            let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let events_ref = Arc::clone(&events);
+            let outcome = routing
+                .run_lane_turn(
+                    turn,
+                    PromptRunContext::new(Arc::new(move |ev| {
+                        events_ref.lock().expect("events").push(ev);
+                    })),
+                )
+                .await
+                .expect("run_lane_turn state result");
+            let collected = events.lock().expect("events").clone();
+            (outcome, collected)
+        }
+    };
+
+    // 1. Baseline AGY turn before logout/re-auth succeeds.
+    let (outcome_1, events_1) = run_agy_turn(1, "agy-reauth-1", "before logout").await;
+    assert!(outcome_1.ok, "baseline turn failed: {:?}", outcome_1.error);
+    assert!(
+        events_1.iter().any(|ev| {
+            ev["type"] == "result"
+                && ev["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("before logout [via-mock-agy]")
+        }),
+        "missing expected baseline result: {events_1:?}"
+    );
+
+    // 2. Logout recycles live subprocesses and marks AGY unauthenticated (without poisoning runner).
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/logout",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let err = fixture
+        .registry
+        .runner_for(AGY_DEFAULT_AGENT_ID)
+        .err()
+        .expect("runner_for must reject while signed out");
+    assert!(
+        err.to_ascii_lowercase().contains("sign in"),
+        "expected sign-in error while logged out, got: {err}"
+    );
+
+    // 3. Complete fresh OAuth login after logout -> subsequent turn must succeed (not turn_cancelled).
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, completed) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["ready"], json!(true));
+
+    let (outcome_2, events_2) = run_agy_turn(2, "agy-reauth-2", "after logout and login").await;
+    assert!(
+        outcome_2.ok,
+        "turn after logout+login must succeed instead of turn_cancelled: {:?} events={events_2:?}",
+        outcome_2.error
+    );
+    assert!(
+        !events_2
+            .iter()
+            .any(|ev| ev["type"] == "error" && ev["errorInfo"]["code"] == "turn_cancelled"),
+        "unexpected turn_cancelled after login: {events_2:?}"
+    );
+    assert!(
+        events_2.iter().any(|ev| {
+            ev["type"] == "result"
+                && ev["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("after logout and login [via-mock-agy]")
+        }),
+        "missing expected post-login result: {events_2:?}"
+    );
+
+    // 4. In-place re-authentication (without prior logout) also recycles cleanly without breaking turns.
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reauthed) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reauthed}");
+    assert_eq!(reauthed["ready"], json!(true));
+
+    let (outcome_3, events_3) = run_agy_turn(3, "agy-reauth-3", "after in-place reauth").await;
+    assert!(
+        outcome_3.ok,
+        "turn after in-place re-auth must succeed instead of turn_cancelled: {:?} events={events_3:?}",
+        outcome_3.error
+    );
+    assert!(
+        events_3.iter().any(|ev| {
+            ev["type"] == "result"
+                && ev["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("after in-place reauth [via-mock-agy]")
+        }),
+        "missing expected post-reauth result: {events_3:?}"
+    );
+
+    fixture.registry.shutdown_all().await;
+}

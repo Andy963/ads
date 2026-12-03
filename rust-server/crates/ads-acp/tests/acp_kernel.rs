@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ads_acp::{
-    AcpDriver, AcpError, AcpLaunchContext, AcpPromptRequest, AcpSession, AcpSessionConfig,
-    AcpSessionContext, AcpSessionLifecycle, AcpSessionSupervisor, AcpStreamEvent,
-    AcpSupervisorConfig, AcpTransportConfig, AutoApprovePermissionHandler, ContentBlock,
-    DesiredConfigAlignment, GenericAcpDriver, InteractivePermissionBroker, PermissionDecision,
-    SessionAttachMode, SessionMode, StopReason, SupervisedSessionRequest,
+    AcpDriver, AcpError, AcpLaunchContext, AcpPromptRequest, AcpPromptRunner,
+    AcpPromptRunnerConfig, AcpSession, AcpSessionConfig, AcpSessionContext, AcpSessionLifecycle,
+    AcpSessionSupervisor, AcpStreamEvent, AcpSupervisorConfig, AcpTransportConfig,
+    AutoApprovePermissionHandler, ContentBlock, DesiredConfigAlignment, GenericAcpDriver,
+    InteractivePermissionBroker, PermissionDecision, SessionAttachMode, SessionMode, StopReason,
+    SupervisedSessionRequest,
 };
-use ads_runtime::PromptRunContext;
+use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueRunner, PromptRunContext};
+use ads_state::StateDb;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -816,4 +818,354 @@ async fn failure_modes_crash_malformed_frame_timeout_auth_and_process_group_clea
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+#[tokio::test]
+async fn supervisor_recycle_all_preserves_reaper_and_cancels_racing_attach() {
+    let temp = TempDir::new().expect("temp dir");
+    let driver = build_mock_driver(temp.path());
+    let supervisor = AcpSessionSupervisor::new(
+        driver,
+        Arc::new(AutoApprovePermissionHandler),
+        AcpSupervisorConfig {
+            idle_ttl: Duration::from_millis(250),
+            reap_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+    );
+
+    let req = SupervisedSessionRequest::new("thread-recycle", temp.path());
+    let turn1 = supervisor
+        .run_turn(req.clone(), AcpPromptRequest::text("m1", "echo_session"))
+        .await
+        .expect("turn 1");
+    let pid1 = supervisor.active_pid("thread-recycle").expect("pid 1");
+    assert_eq!(turn1.attach_mode, SessionAttachMode::CreatedNew);
+    assert!(supervisor.known_session_id("thread-recycle").is_some());
+
+    // Non-terminal recycle with clear_session_ids=true drops the live process and cached ID,
+    // while keeping the supervisor and background idle reaper alive.
+    supervisor.recycle_all(true).await;
+    assert_eq!(supervisor.active_process_count(), 0);
+    assert!(supervisor.known_session_id("thread-recycle").is_none());
+
+    let turn2 = supervisor
+        .run_turn(req.clone(), AcpPromptRequest::text("m2", "echo_session"))
+        .await
+        .expect("turn 2 after recycle_all(true) must succeed");
+    assert_eq!(turn2.attach_mode, SessionAttachMode::CreatedNew);
+    let pid2 = supervisor.active_pid("thread-recycle").expect("pid 2");
+    assert_ne!(pid2, pid1, "recycled turn must spawn a fresh subprocess");
+    let saved_id_2 = supervisor
+        .known_session_id("thread-recycle")
+        .expect("saved session id after turn 2");
+
+    // Verify background idle TTL reaper is still active after recycle_all.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while supervisor.active_process_count() > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "idle reaper must remain active after recycle_all"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Spawn a fresh live process, then verify recycle_all(false) retains known_session_id so
+    // the next turn re-attaches via session/resume on a brand-new subprocess.
+    let turn3 = supervisor
+        .run_turn(req.clone(), AcpPromptRequest::text("m3", "echo_session"))
+        .await
+        .expect("turn 3");
+    assert_eq!(turn3.attach_mode, SessionAttachMode::Resumed);
+    assert_eq!(turn3.turn.session_id, saved_id_2);
+    let pid3 = supervisor.active_pid("thread-recycle").expect("pid 3");
+
+    supervisor.recycle_all(false).await;
+    assert_eq!(supervisor.active_process_count(), 0);
+    assert_eq!(
+        supervisor.known_session_id("thread-recycle").as_deref(),
+        Some(saved_id_2.as_str())
+    );
+
+    let turn4 = supervisor
+        .run_turn(req.clone(), AcpPromptRequest::text("m4", "echo_session"))
+        .await
+        .expect("turn 4 after recycle_all(false) must resume cleanly");
+    assert_eq!(turn4.attach_mode, SessionAttachMode::Resumed);
+    assert_eq!(turn4.turn.session_id, saved_id_2);
+    let pid4 = supervisor.active_pid("thread-recycle").expect("pid 4");
+    assert_ne!(pid4, pid3);
+
+    // Terminal shutdown_all must still reject all future turns with AcpError::Cancelled.
+    supervisor.shutdown_all().await;
+    assert_eq!(supervisor.active_process_count(), 0);
+    let err = supervisor
+        .run_turn(req, AcpPromptRequest::text("m5", "echo_session"))
+        .await
+        .expect_err("shutdown_all must permanently reject future turns");
+    assert!(matches!(err, AcpError::Cancelled), "got {err:?}");
+}
+
+#[tokio::test]
+async fn supervisor_recycle_all_discards_session_racing_during_attach_and_runner_recovers() {
+    let temp = TempDir::new().expect("temp dir");
+    let started_gate = temp.path().join("attach-started.txt");
+    let release_gate = temp.path().join("attach-release.txt");
+    let prompt_started = temp.path().join("prompt-started.txt");
+    let script_path = temp.path().join("gated-acp.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+started_gate = {started_gate:?}
+release_gate = {release_gate:?}
+prompt_started = {prompt_started:?}
+cancel_events = {{}}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def handle_prompt(req_id, sid, text):
+    if text.strip().endswith("block_prompt"):
+        with open(prompt_started, "w") as fh:
+            fh.write(str(os.getpid()))
+        ev = cancel_events.setdefault(sid, threading.Event())
+        ev.wait(timeout=10.0)
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "cancelled"}}}})
+        return
+    send({{
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {{
+            "sessionId": sid,
+            "update": {{
+                "sessionUpdate": "agent_message_chunk",
+                "content": {{"type": "text", "text": f"ok pid={{os.getpid()}} {{text}}"}}
+            }}
+        }}
+    }})
+    send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "gated-acp", "version": "1.0.0"}},
+                "agentCapabilities": {{}},
+                "authMethods": []
+            }}
+        }})
+    elif method == "session/new":
+        if os.environ.get("GATE_NEW_SESSION") == "1" and not os.path.exists(release_gate):
+            with open(started_gate, "w") as fh:
+                fh.write(str(os.getpid()))
+            deadline = time.time() + 10.0
+            while not os.path.exists(release_gate) and time.time() < deadline:
+                time.sleep(0.01)
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": f"sess-{{os.getpid()}}",
+                "configOptions": []
+            }}
+        }})
+    elif method == "session/set_mode":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+    elif method == "session/cancel":
+        sid = params.get("sessionId")
+        ev = cancel_events.get(sid)
+        if ev is not None:
+            ev.set()
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "sess-unknown")
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        threading.Thread(target=handle_prompt, args=(req_id, sid, text), daemon=True).start()
+"#,
+        started_gate = started_gate.to_string_lossy(),
+        release_gate = release_gate.to_string_lossy(),
+        prompt_started = prompt_started.to_string_lossy(),
+    );
+    fs::write(&script_path, script).expect("write gated script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod");
+    }
+
+    // Part 1: recycle_all during spawn_and_attach discards the racing session without leaking
+    // it into supervisor entries, and the next turn succeeds cleanly.
+    let gated_driver: Arc<dyn AcpDriver> = Arc::new(
+        GenericAcpDriver::new("gated-acp", script_path.to_string_lossy().to_string())
+            .with_env("GATE_NEW_SESSION", "1"),
+    );
+    let supervisor = AcpSessionSupervisor::new(
+        gated_driver,
+        Arc::new(AutoApprovePermissionHandler),
+        AcpSupervisorConfig::default(),
+    );
+    let req = SupervisedSessionRequest::new("thread-race", temp.path());
+    let sup_clone = Arc::clone(&supervisor);
+    let req_clone = req.clone();
+    let racing_turn = tokio::spawn(async move {
+        sup_clone
+            .run_turn(req_clone, AcpPromptRequest::text("race-1", "hello"))
+            .await
+    });
+
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !started_gate.exists() && tokio::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        started_gate.exists(),
+        "racing turn should have entered session/new"
+    );
+
+    supervisor.recycle_all(true).await;
+    fs::write(&release_gate, "go\n").expect("release gate");
+
+    let racing_err = racing_turn
+        .await
+        .expect("join racing turn")
+        .expect_err("turn racing with recycle_all must be cancelled");
+    assert!(
+        matches!(racing_err, AcpError::Cancelled),
+        "expected Cancelled, got {racing_err:?}"
+    );
+    assert_eq!(
+        supervisor.active_process_count(),
+        0,
+        "stale session that finished attach after recycle_all must not stay cached"
+    );
+
+    let after_race = supervisor
+        .run_turn(req, AcpPromptRequest::text("race-2", "after-recycle"))
+        .await
+        .expect("subsequent turn after racing recycle_all must succeed");
+    assert!(after_race.turn.response_text.contains("after-recycle"));
+    supervisor.shutdown_all().await;
+
+    // Part 2: AcpPromptRunner::recycle cancels an in-flight turn and remains usable afterward.
+    let db = StateDb::open(temp.path().join("state.db")).expect("state db");
+    let runner_driver: Arc<dyn AcpDriver> = Arc::new(GenericAcpDriver::new(
+        "gated-acp",
+        script_path.to_string_lossy().to_string(),
+    ));
+    let runner = Arc::new(AcpPromptRunner::new(
+        db,
+        AcpPromptRunnerConfig::new(runner_driver).with_agent_id("gated-acp"),
+    ));
+
+    let make_turn = |id: i64, cmid: &str, text: &str| {
+        let mut payload = serde_json::Map::new();
+        payload.insert("text".to_string(), json!(text));
+        LaneTurn {
+            kind: LaneTurnKind::UserPrompt,
+            key: LaneTurnKey::PromptQueue(id),
+            client_message_id: cmid.to_string(),
+            auth_user_id: "user-1".to_string(),
+            user_id: 1,
+            session_id: "proj-1".to_string(),
+            chat_session_id: "acopilot".to_string(),
+            history_key: "user-1::proj-1::acopilot:generation:1".to_string(),
+            logical_history_key: "user-1::proj-1::acopilot".to_string(),
+            lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+            lane_generation: 1,
+            workspace_root: temp.path().to_string_lossy().to_string(),
+            payload,
+            history_display_text: None,
+            created_at: 1_000 + id,
+            started_at: None,
+        }
+    };
+
+    let events_1 = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_1_ref = Arc::clone(&events_1);
+    let runner_bg = Arc::clone(&runner);
+    let turn_1 = make_turn(1, "cmid-1", "block_prompt");
+    let inflight = tokio::spawn(async move {
+        runner_bg
+            .run_lane_turn(
+                turn_1,
+                PromptRunContext::new(Arc::new(move |ev| {
+                    events_1_ref.lock().expect("events 1").push(ev);
+                })),
+            )
+            .await
+    });
+
+    let wait_prompt = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !prompt_started.exists() && tokio::time::Instant::now() < wait_prompt {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        prompt_started.exists(),
+        "in-flight prompt should have started"
+    );
+
+    runner.recycle().await;
+    let outcome_1 = inflight
+        .await
+        .expect("join inflight turn")
+        .expect("turn 1 state result");
+    assert!(
+        !outcome_1.ok,
+        "in-flight turn should be cancelled by recycle"
+    );
+    assert!(
+        events_1
+            .lock()
+            .expect("events 1")
+            .iter()
+            .any(|ev| ev["type"] == "error" && ev["errorInfo"]["code"] == "turn_cancelled"),
+        "expected turn_cancelled for in-flight turn during recycle"
+    );
+
+    let events_2 = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_2_ref = Arc::clone(&events_2);
+    let outcome_2 = runner
+        .run_lane_turn(
+            make_turn(2, "cmid-2", "post-recycle-hello"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events_2_ref.lock().expect("events 2").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 2 state result");
+    assert!(
+        outcome_2.ok,
+        "subsequent turn after AcpPromptRunner::recycle must succeed, error={:?}",
+        outcome_2.error
+    );
+    let result_ev = events_2
+        .lock()
+        .expect("events 2")
+        .iter()
+        .find(|ev| ev["type"] == "result")
+        .cloned()
+        .expect("result event after recycle");
+    assert!(
+        result_ev["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("post-recycle-hello"),
+        "unexpected output: {result_ev}"
+    );
+
+    runner.shutdown().await;
 }
