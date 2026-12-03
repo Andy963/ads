@@ -167,10 +167,8 @@ describe("keyboardScroll", () => {
             {
               id: "default",
               agentId: "agy",
-              label: "Antigravity",
-              isDefault: true,
+              label: "Google OAuth",
               authMethod: "oauth-personal",
-              hasApiKey: false,
               ready: false,
               status: "authentication_required",
               error: null,

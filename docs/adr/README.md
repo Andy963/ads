@@ -92,4 +92,5 @@
 - 0081 - [ADR 0081: First-Class Clickable Subagent Child Threads](0081-first-class-clickable-subagent-child-threads.md)
 - 0082 - [ADR 0082: Full ACP Subagent Conversations and Asynchronous Transcript Synchronization](0082-full-acp-subagent-conversations-and-async-transcript-sync.md)
 - 0083 - [ADR 0083: Uniform Isolated Antigravity Accounts, Switchable Default Account, Host Credential Sync, and Per-Account Usage Quota](0083-uniform-isolated-antigravity-accounts-and-switchable-default.md)
+- 0084 - [ADR 0084: Single Host-Default Google OAuth Antigravity Account](0084-single-host-default-oauth-antigravity-account.md)
 <!-- ADS:ADR_INDEX_END -->

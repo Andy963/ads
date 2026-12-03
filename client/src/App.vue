@@ -1589,7 +1589,7 @@ const readyAcpAgentSignature = computed(() => {
     const list = runtime?.availableAgents?.value ?? [];
     for (const agent of list) {
       const id = String(agent?.id ?? "").trim();
-      if (agent?.ready && (id === "codex" || id === "agy" || id.startsWith("agy:"))) {
+      if (agent?.ready && (id === "codex" || id === "agy")) {
         ids.add(id);
       }
     }

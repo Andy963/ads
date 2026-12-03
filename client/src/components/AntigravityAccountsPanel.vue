@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import type { ApiClient } from "../api/client";
 import type {
   AgyAccountView,
-  AgyAuthMethod,
   AgyLoginStartView,
   AgyUsageQuotaBucket,
   AgyUsageQuotaGroup,
@@ -17,52 +16,37 @@ import SettingsSheet from "./SettingsSheet.vue";
 const props = defineProps<{ api: ApiClient; activeAgentId?: string | null }>();
 const emit = defineEmits<{ (e: "changed"): void }>();
 
-const AUTH_METHOD_LABELS: Record<AgyAuthMethod, string> = {
-  "oauth-personal": "Google OAuth (Personal)",
-  "oauth-business": "Gemini Enterprise (GCP)",
-  "gemini-api-key": "Gemini API Key",
-  "agent-platform": "Agent Platform",
-};
-
 const runtimes = ref<RuntimeAgentDescriptor[]>([]);
-const accounts = ref<AgyAccountView[]>([]);
+const account = ref<AgyAccountView | null>(null);
 const busy = ref(false);
-const usageQueryingTarget = ref<string | null>(null);
+const queryingUsage = ref(false);
 const error = ref("");
 const notice = ref("");
-const copiedAccountId = ref<string | null>(null);
+const copied = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
-const normalizedActiveAgentId = computed(() => props.activeAgentId?.trim() || "");
+const accountActionsOpen = ref(false);
+const activeLogin = ref<{ authorizationUrl: string; code: string } | null>(null);
 
-function isActiveAgyAccount(account: AgyAccountView): boolean {
-  const active = normalizedActiveAgentId.value;
-  if (!active) return false;
-  return account.agentId === active || (active === "agy" && account.isDefault);
-}
+const isIosDevice =
+  typeof navigator !== "undefined" &&
+  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
 
-function isUsageQuotaSupported(account: AgyAccountView): boolean {
-  if (typeof account.usageQuotaSupported === "boolean") {
-    return account.usageQuotaSupported;
-  }
-  return isOAuthAccount(account);
-}
-
-function usageQuotaUnsupportedReason(account: AgyAccountView): string {
-  const serverReason = account.usageQuotaUnsupportedReason?.trim();
-  if (serverReason) return serverReason;
-  if (account.authMethod === "gemini-api-key" || account.authMethod === "agent-platform") {
-    return "API-key Antigravity accounts do not have 5-hour or weekly quota limits.";
-  }
-  return "5-hour and weekly quota is only available for OAuth Antigravity accounts.";
-}
-
-function usageQuotaUnsupportedShortNote(account: AgyAccountView): string {
-  if (account.authMethod === "gemini-api-key" || account.authMethod === "agent-platform") {
-    return "5h & weekly quota is not available for API-key accounts.";
-  }
-  return "5h & weekly quota is only available for OAuth accounts.";
-}
+const detectedRuntimes = computed<RuntimeAgentDescriptor[]>(() =>
+  runtimes.value.map((runtime) => {
+    if (runtime.id === "agy" || runtime.id.startsWith("agy:")) {
+      return {
+        ...runtime,
+        id: "agy",
+        name: "Antigravity",
+        accountEmail: null,
+        tier: null,
+      };
+    }
+    return runtime;
+  }),
+);
 
 function usageBucketsForGroup(group: AgyUsageQuotaGroup): AgyUsageQuotaBucket[] {
   return (group.buckets ?? []).filter(
@@ -70,8 +54,8 @@ function usageBucketsForGroup(group: AgyUsageQuotaGroup): AgyUsageQuotaBucket[] 
   );
 }
 
-function usageGroupsForAccount(account: AgyAccountView): AgyUsageQuotaGroup[] {
-  const groups = account.usageQuota?.groups;
+function usageGroupsForAccount(target: AgyAccountView): AgyUsageQuotaGroup[] {
+  const groups = target.usageQuota?.groups;
   if (!Array.isArray(groups)) return [];
   return groups.filter((group) => usageBucketsForGroup(group).length > 0);
 }
@@ -114,127 +98,34 @@ function formatQuotaTimestamp(input: string | number | null | undefined): string
   }
 }
 
-function applyUpdatedAccount(updated: AgyAccountView): void {
-  const idx = accounts.value.findIndex((item) => item.id === updated.id);
-  if (idx >= 0) {
-    accounts.value = [
-      ...accounts.value.slice(0, idx),
-      updated,
-      ...accounts.value.slice(idx + 1),
-    ];
-  } else {
-    accounts.value = [...accounts.value, updated];
-  }
-}
-
-const accountDialog = ref(false);
-const accountEditor = ref<HTMLFormElement | null>(null);
-const accountActionsTargetId = ref<string | null>(null);
-const deleteTarget = ref<AgyAccountView | null>(null);
-
-const accountActionsTarget = computed<AgyAccountView | null>(() => {
-  const id = accountActionsTargetId.value;
-  if (!id) return null;
-  return accounts.value.find((item) => item.id === id) ?? null;
-});
-
-const accountForm = reactive<{
-  authMethod: AgyAuthMethod;
-  apiKey: string;
-  gcpProject: string;
-  gcpLocation: string;
-}>({
-  authMethod: "oauth-personal",
-  apiKey: "",
-  gcpProject: "",
-  gcpLocation: "",
-});
-
-const activeLogins = ref<Record<string, { authorizationUrl: string; code: string }>>({});
-
-const isIosDevice =
-  typeof navigator !== "undefined" &&
-  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
-    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
-
-const needsApiKey = computed(
-  () => accountForm.authMethod === "gemini-api-key" || accountForm.authMethod === "agent-platform",
-);
-const needsGcp = computed(
-  () => accountForm.authMethod === "oauth-business" || accountForm.authMethod === "agent-platform",
-);
-
-/** Collapse all Antigravity account routes (`agy`, `agy:*`) into a single Detected Runtime entry without account details. */
-const detectedRuntimes = computed<RuntimeAgentDescriptor[]>(() => {
-  const nonAgy: RuntimeAgentDescriptor[] = [];
-  const agyEntries: RuntimeAgentDescriptor[] = [];
-  for (const runtime of runtimes.value) {
-    if (runtime.id === "agy" || runtime.id.startsWith("agy:")) {
-      agyEntries.push(runtime);
-    } else {
-      nonAgy.push(runtime);
-    }
-  }
-  if (agyEntries.length === 0) {
-    return nonAgy;
-  }
-  const defaultEntry =
-    agyEntries.find((entry) => entry.isDefault) ??
-    agyEntries.find((entry) => entry.id === "agy") ??
-    agyEntries[0];
-  const readyEntries = agyEntries.filter((entry) => entry.ready);
-  if (readyEntries.length === 0) {
-    return [
-      ...nonAgy,
-      {
-        ...defaultEntry,
-        id: "agy",
-        name: "Antigravity",
-        accountEmail: null,
-        tier: null,
-      },
-    ];
-  }
-  const version = readyEntries.find((entry) => entry.version)?.version ?? defaultEntry.version ?? null;
-  return [
-    ...nonAgy,
-    {
-      id: "agy",
-      name: "Antigravity",
-      kind: "agy",
-      ready: true,
-      version,
-      accountEmail: null,
-      tier: null,
-      error: null,
-    },
-  ];
-});
-
-function accountDisplayName(account: AgyAccountView): string {
-  const email = account.accountEmail?.trim();
-  if (account.ready && email) return email;
-  const project = account.gcpProject?.trim();
-  if (project) return project;
-  const explicit = account.label?.trim();
+function accountDisplayName(target: AgyAccountView): string {
+  const email = target.accountEmail?.trim();
+  if (target.ready && email) return email;
+  const explicit = target.label?.trim();
   if (explicit) return explicit;
-  return AUTH_METHOD_LABELS[account.authMethod] || "Antigravity account";
+  return "Google OAuth";
 }
 
-function isOAuthAccount(account: AgyAccountView): boolean {
-  return account.authMethod === "oauth-personal" || account.authMethod === "oauth-business";
+function hasInlineSignIn(target: AgyAccountView): boolean {
+  return !target.ready && activeLogin.value === null;
 }
 
-function hasInlineSignIn(account: AgyAccountView): boolean {
-  return isOAuthAccount(account) && !account.ready && !activeLogins.value[account.id];
+function statusLabel(target: AgyAccountView): string {
+  if (target.ready) {
+    const count = target.modelCount;
+    return count > 0 ? `Ready · ${count} model${count === 1 ? "" : "s"}` : "Ready";
+  }
+  if (target.status === "authentication_required") return "Sign in required";
+  if (target.status === "binary_not_found") return "CLI not found";
+  return "Unavailable";
 }
 
-function accountErrorDetail(account: AgyAccountView): string {
-  if (account.ready) return "";
-  const detail = account.error?.trim() ?? "";
-  if (!detail || detail === statusLabel(account)) return "";
+function accountErrorDetail(target: AgyAccountView): string {
+  if (target.ready) return "";
+  const detail = target.error?.trim() ?? "";
+  if (!detail || detail === statusLabel(target)) return "";
   if (
-    account.status === "authentication_required" &&
+    target.status === "authentication_required" &&
     detail.toLowerCase().startsWith("sign in required")
   ) {
     return "";
@@ -242,52 +133,28 @@ function accountErrorDetail(account: AgyAccountView): string {
   return detail;
 }
 
-function accountSheetMeta(account: AgyAccountView): string {
-  const parts: string[] = [];
-  const methodLabel = AUTH_METHOD_LABELS[account.authMethod] || account.authMethod;
-  if (methodLabel) parts.push(methodLabel);
-  if (account.isDefault) parts.push("Default");
-  if (isActiveAgyAccount(account)) parts.push("Active");
+function formatRuntimeDetail(runtime: RuntimeAgentDescriptor): string {
+  if (!runtime.ready) {
+    return runtime.error || "Unavailable";
+  }
+  const summary = runtime.id === "agy" ? "" : runtime.accountEmail?.trim() || "";
+  const parts = [
+    summary,
+    runtime.id,
+    runtime.version ? `v${runtime.version}` : "",
+  ].filter(Boolean);
   return parts.join(" · ");
 }
 
-function openAccountActions(account: AgyAccountView): void {
-  accountActionsTargetId.value = account.id;
-}
-
-function closeAccountActions(): void {
-  accountActionsTargetId.value = null;
-}
-
-async function runAccountAction(
-  account: AgyAccountView,
-  work: (target: AgyAccountView) => Promise<void>,
-): Promise<void> {
-  closeAccountActions();
-  await work(account);
-}
-
-function requestDeleteAccount(account: AgyAccountView): void {
-  closeAccountActions();
-  error.value = "";
-  deleteTarget.value = account;
-}
-
-function syncPendingLogins(list: AgyAccountView[]): void {
-  const next: Record<string, { authorizationUrl: string; code: string }> = {};
-  let hasAnyPending = false;
-  for (const account of list) {
-    const pendingUrl = account.loginPending ? account.authorizationUrl?.trim() : "";
-    if (pendingUrl) {
-      hasAnyPending = true;
-      next[account.id] = {
-        authorizationUrl: pendingUrl,
-        code: activeLogins.value[account.id]?.code ?? "",
-      };
-    }
-  }
-  activeLogins.value = next;
-  if (!hasAnyPending) {
+function syncPendingLogin(target: AgyAccountView | null): void {
+  const pendingUrl = target?.loginPending ? target.authorizationUrl?.trim() : "";
+  if (pendingUrl) {
+    activeLogin.value = {
+      authorizationUrl: pendingUrl,
+      code: activeLogin.value?.code ?? "",
+    };
+  } else {
+    activeLogin.value = null;
     clearPendingAgyLoginView();
   }
 }
@@ -298,8 +165,8 @@ async function load(): Promise<void> {
     props.api.get<AgyAccountView[]>("/api/runtimes/agy/accounts"),
   ]);
   runtimes.value = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
-  accounts.value = Array.isArray(accountList) ? accountList : [];
-  syncPendingLogins(accounts.value);
+  account.value = Array.isArray(accountList) && accountList.length > 0 ? accountList[0] : null;
+  syncPendingLogin(account.value);
 }
 
 async function perform(work: () => Promise<void>): Promise<void> {
@@ -316,67 +183,12 @@ async function perform(work: () => Promise<void>): Promise<void> {
   }
 }
 
-function formatRuntimeDetail(runtime: RuntimeAgentDescriptor): string {
-  if (!runtime.ready) {
-    return runtime.error || "Unavailable";
-  }
-  const summary = runtime.id === "agy" ? "" : runtime.accountEmail?.trim() || "";
-  const parts = [
-    summary,
-    runtime.id,
-    runtime.version ? `v${runtime.version}` : "",
-  ].filter(Boolean);
-  return parts.join(" · ");
-}
-
-function statusLabel(account: AgyAccountView): string {
-  if (account.ready) {
-    const count = account.modelCount;
-    return count > 0 ? `Ready · ${count} model${count === 1 ? "" : "s"}` : "Ready";
-  }
-  if (account.status === "authentication_required") return "Sign in required";
-  if (account.status === "binary_not_found") return "CLI not found";
-  return "Unavailable";
-}
-
-function openCreateAccount(): void {
-  Object.assign(accountForm, {
-    authMethod: "oauth-personal" as AgyAuthMethod,
-    apiKey: "",
-    gcpProject: "",
-    gcpLocation: "",
-  });
-  error.value = "";
-  accountDialog.value = true;
-}
-
-function closeCreateAccount(): void {
-  accountDialog.value = false;
-  accountForm.apiKey = "";
-}
-
-async function saveAccount(): Promise<void> {
-  if (accountEditor.value && !accountEditor.value.reportValidity()) return;
-  await perform(async () => {
-    const payload: Record<string, unknown> = {
-      authMethod: accountForm.authMethod,
-    };
-    if (needsApiKey.value && accountForm.apiKey.trim()) {
-      payload.apiKey = accountForm.apiKey.trim();
-    }
-    if (needsGcp.value) {
-      if (accountForm.gcpProject.trim()) payload.gcpProject = accountForm.gcpProject.trim();
-      if (accountForm.gcpLocation.trim()) payload.gcpLocation = accountForm.gcpLocation.trim();
-    }
-    const created = await props.api.post<AgyAccountView>("/api/runtimes/agy/accounts", payload);
-    closeCreateAccount();
-    await load();
-    emit("changed");
-    const name = accountDisplayName(created);
-    notice.value = created.ready
-      ? `Account "${name}" is ready.`
-      : `Account "${name}" added. Click Sign in to authenticate.`;
-  });
+async function runAccountAction(
+  target: AgyAccountView,
+  work: (item: AgyAccountView) => Promise<void>,
+): Promise<void> {
+  accountActionsOpen.value = false;
+  await work(target);
 }
 
 async function refreshAllRuntimes(): Promise<void> {
@@ -388,73 +200,53 @@ async function refreshAllRuntimes(): Promise<void> {
   });
 }
 
-async function refreshAccount(account: AgyAccountView): Promise<void> {
+async function refreshAccount(target: AgyAccountView): Promise<void> {
   await perform(async () => {
     await props.api.post<AgyAccountView>(
-      `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/refresh`,
+      `/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}/refresh`,
       {},
     );
     await load();
     emit("changed");
-    notice.value = `Refreshed "${accountDisplayName(account)}".`;
+    notice.value = `Refreshed "${accountDisplayName(account.value ?? target)}".`;
   });
 }
 
-async function queryActiveUsage(): Promise<void> {
+async function queryUsage(target?: AgyAccountView): Promise<void> {
+  const current = target ?? account.value;
+  if (!current) return;
   await perform(async () => {
-    usageQueryingTarget.value = "active";
+    queryingUsage.value = true;
     try {
-      const payload = normalizedActiveAgentId.value
-        ? { activeAgentId: normalizedActiveAgentId.value }
-        : {};
-      const updated = await props.api.post<AgyAccountView>("/api/runtimes/agy/usage", payload);
-      applyUpdatedAccount(updated);
+      const updated = target
+        ? await props.api.post<AgyAccountView>(
+            `/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}/usage`,
+            {},
+          )
+        : await props.api.post<AgyAccountView>(
+            "/api/runtimes/agy/usage",
+            props.activeAgentId?.trim() ? { activeAgentId: props.activeAgentId.trim() } : {},
+          );
+      account.value = updated;
       notice.value = `Updated 5h & weekly quota for "${accountDisplayName(updated)}".`;
     } catch (err) {
       await load().catch(() => {});
       throw err;
     } finally {
-      usageQueryingTarget.value = null;
+      queryingUsage.value = false;
     }
   });
 }
 
-async function queryAccountUsage(account: AgyAccountView): Promise<void> {
-  if (!isUsageQuotaSupported(account)) {
-    notice.value = "";
-    error.value = usageQuotaUnsupportedReason(account);
-    return;
-  }
-  await perform(async () => {
-    usageQueryingTarget.value = account.id;
-    try {
-      const updated = await props.api.post<AgyAccountView>(
-        `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/usage`,
-        {},
-      );
-      applyUpdatedAccount(updated);
-      notice.value = `Updated 5h & weekly quota for "${accountDisplayName(updated)}".`;
-    } catch (err) {
-      await load().catch(() => {});
-      throw err;
-    } finally {
-      usageQueryingTarget.value = null;
-    }
-  });
-}
-
-async function startLogin(account: AgyAccountView): Promise<void> {
+async function startLogin(target: AgyAccountView): Promise<void> {
   await perform(async () => {
     const started = await props.api.post<AgyLoginStartView>(
-      `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/login/start`,
+      `/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}/login/start`,
       {},
     );
-    activeLogins.value = {
-      ...activeLogins.value,
-      [account.id]: {
-        authorizationUrl: started.authorizationUrl,
-        code: "",
-      },
+    activeLogin.value = {
+      authorizationUrl: started.authorizationUrl,
+      code: "",
     };
     markPendingAgyLoginView();
   });
@@ -472,9 +264,6 @@ function openSignInLink(event: MouseEvent, url: string): void {
   ) {
     return;
   }
-  // On desktop (including desktop PWA), open a dedicated popup without `noopener` in
-  // features (which forces `window.open` to return `null` per HTML spec and causes a
-  // duplicate `_blank` tab), sever `opener` while on `about:blank`, then navigate.
   if (typeof window.open === "function") {
     const popup = window.open("", "_blank", "popup=yes,width=540,height=720");
     if (popup) {
@@ -494,38 +283,36 @@ function openSignInLink(event: MouseEvent, url: string): void {
   }
 }
 
-async function copySignInLink(accountId: string): Promise<void> {
-  const url = activeLogins.value[accountId]?.authorizationUrl?.trim();
-  if (!url) return;
-  error.value = "";
-  const ok = await copyTextToClipboard(url);
-  if (!ok) {
-    clearCopiedState(accountId);
-    notice.value = "";
-    error.value = "Unable to copy sign-in link.";
-    return;
-  }
-  copiedAccountId.value = accountId;
-  if (copiedTimer !== null) clearTimeout(copiedTimer);
-  copiedTimer = setTimeout(() => {
-    copiedAccountId.value = null;
-    copiedTimer = null;
-  }, 2000);
-  notice.value = "Sign-in link copied. Open it in your browser, then paste the code below.";
-}
-
-function clearCopiedState(accountId?: string): void {
-  if (accountId && copiedAccountId.value !== accountId) return;
-  copiedAccountId.value = null;
+function clearCopiedState(): void {
+  copied.value = false;
   if (copiedTimer !== null) {
     clearTimeout(copiedTimer);
     copiedTimer = null;
   }
 }
 
-async function completeLogin(account: AgyAccountView): Promise<void> {
-  const pending = activeLogins.value[account.id];
-  const code = pending?.code.trim() ?? "";
+async function copySignInLink(): Promise<void> {
+  const url = activeLogin.value?.authorizationUrl?.trim();
+  if (!url) return;
+  error.value = "";
+  const ok = await copyTextToClipboard(url);
+  if (!ok) {
+    clearCopiedState();
+    notice.value = "";
+    error.value = "Unable to copy sign-in link.";
+    return;
+  }
+  copied.value = true;
+  if (copiedTimer !== null) clearTimeout(copiedTimer);
+  copiedTimer = setTimeout(() => {
+    copied.value = false;
+    copiedTimer = null;
+  }, 2000);
+  notice.value = "Sign-in link copied. Open it in your browser, then paste the code below.";
+}
+
+async function completeLogin(target: AgyAccountView): Promise<void> {
+  const code = activeLogin.value?.code.trim() ?? "";
   if (!code) {
     error.value = "Paste the code from the Antigravity page first.";
     return;
@@ -533,91 +320,55 @@ async function completeLogin(account: AgyAccountView): Promise<void> {
   await perform(async () => {
     try {
       await props.api.post<AgyAccountView>(
-        `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/login/complete`,
+        `/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}/login/complete`,
         { code },
       );
     } catch (err) {
       await load().catch(() => {});
       throw err;
     }
-    const next = { ...activeLogins.value };
-    delete next[account.id];
-    activeLogins.value = next;
-    clearCopiedState(account.id);
-    if (Object.keys(next).length === 0) {
-      clearPendingAgyLoginView();
-    }
+    activeLogin.value = null;
+    clearCopiedState();
+    clearPendingAgyLoginView();
     await load();
     emit("changed");
-    const updated = accounts.value.find((item) => item.id === account.id) ?? account;
-    notice.value = `Signed in to "${accountDisplayName(updated)}".`;
+    notice.value = `Signed in to "${accountDisplayName(account.value ?? target)}".`;
   });
 }
 
-async function cancelLogin(account: AgyAccountView): Promise<void> {
+async function cancelLogin(target: AgyAccountView): Promise<void> {
   await perform(async () => {
     await props.api.post(
-      `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/login/cancel`,
+      `/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}/login/cancel`,
       {},
     );
-    const next = { ...activeLogins.value };
-    delete next[account.id];
-    activeLogins.value = next;
-    clearCopiedState(account.id);
-    if (Object.keys(next).length === 0) {
-      clearPendingAgyLoginView();
-    }
+    activeLogin.value = null;
+    clearCopiedState();
+    clearPendingAgyLoginView();
   });
 }
 
-async function setDefaultAccount(account: AgyAccountView): Promise<void> {
+async function logoutAccount(target: AgyAccountView): Promise<void> {
   await perform(async () => {
     await props.api.post<AgyAccountView>(
-      `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/default`,
+      `/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}/logout`,
       {},
     );
     await load();
     emit("changed");
-    const updated = accounts.value.find((item) => item.id === account.id) ?? account;
-    notice.value = `"${accountDisplayName(updated)}" is now the default Antigravity account.`;
-  });
-}
-
-async function logoutAccount(account: AgyAccountView): Promise<void> {
-  await perform(async () => {
-    await props.api.post<AgyAccountView>(
-      `/api/runtimes/agy/accounts/${encodeURIComponent(account.id)}/logout`,
-      {},
-    );
-    await load();
-    emit("changed");
-    notice.value = `Signed out "${accountDisplayName(account)}".`;
-  });
-}
-
-async function confirmDeleteAccount(): Promise<void> {
-  const target = deleteTarget.value;
-  if (!target) return;
-  await perform(async () => {
-    await props.api.delete(`/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}`);
-    deleteTarget.value = null;
-    clearCopiedState(target.id);
-    await load();
-    emit("changed");
-    notice.value = `Deleted "${accountDisplayName(target)}".`;
+    notice.value = `Signed out "${accountDisplayName(target)}".`;
   });
 }
 
 onMounted(() => perform(load));
 onBeforeUnmount(() => {
   clearCopiedState();
-  accountForm.apiKey = "";
 });
 </script>
 
 <template>
   <div data-testid="settings-runtimes-panel">
-    <p v-if="error && !accountDialog && !deleteTarget" class="settingsFeedback" role="alert">{{ error }}</p>
+    <p v-if="error" class="settingsFeedback" role="alert">{{ error }}</p>
     <p v-if="notice" class="settingsFeedback" role="status">{{ notice }}</p>
 
     <article class="settingsBlock" data-testid="detected-runtimes-block">
@@ -658,28 +409,23 @@ onBeforeUnmount(() => {
       </div>
     </article>
 
-    <article class="settingsBlock" data-testid="agy-accounts-block">
+    <article v-if="account" class="settingsBlock" data-testid="agy-accounts-block">
       <div class="agySectionHeader">
-        <h2 class="settingsBlockTitle">Antigravity accounts</h2>
+        <h2 class="settingsBlockTitle">Antigravity account</h2>
         <button
           type="button"
           class="agyActionBtn agyHeaderActionBtn"
           data-testid="agy-usage-query-active"
-          :disabled="busy || accounts.length === 0"
-          @click="queryActiveUsage"
+          :disabled="busy || account.status === 'binary_not_found'"
+          @click="queryUsage()"
         >
-          {{ usageQueryingTarget !== null ? "Querying…" : "Query usage" }}
+          {{ queryingUsage ? "Querying…" : "Query usage" }}
         </button>
       </div>
       <div class="settingsList">
-        <div
-          v-for="account in accounts"
-          :key="account.id"
-          class="agyAccountCard"
-          :data-testid="`agy-account-row-${account.id}`"
-        >
+        <div class="agyAccountCard" :data-testid="`agy-account-row-${account.id}`">
           <div
-            v-if="activeLogins[account.id]"
+            v-if="activeLogin"
             class="agyLoginBox"
             data-keyboard-keep-visible
             :data-testid="`agy-login-flow-${account.id}`"
@@ -689,21 +435,6 @@ onBeforeUnmount(() => {
                 <div class="agyAccountIdentity">
                   <span class="agyAccountTitle" :title="accountDisplayName(account)">
                     <span class="agyAccountName">{{ accountDisplayName(account) }}</span>
-                  </span>
-                  <span
-                    v-if="account.isDefault || isActiveAgyAccount(account)"
-                    class="agyAccountInlineBadges"
-                  >
-                    <small
-                      v-if="account.isDefault"
-                      class="defaultBadge"
-                      :data-testid="`agy-account-default-${account.id}`"
-                    >Default</small>
-                    <small
-                      v-if="isActiveAgyAccount(account)"
-                      class="activeBadge"
-                      :data-testid="`agy-account-active-${account.id}`"
-                    >Active</small>
                   </span>
                 </div>
                 <p class="agyLoginHint">
@@ -721,7 +452,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <input
-              v-model="activeLogins[account.id].code"
+              v-model="activeLogin.code"
               type="text"
               class="agyCodeInput"
               autocomplete="off"
@@ -748,12 +479,12 @@ onBeforeUnmount(() => {
                 <span>Connect</span>
               </button>
               <a
-                :href="activeLogins[account.id].authorizationUrl"
+                :href="activeLogin.authorizationUrl"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="agyLoginActionRow"
                 :data-testid="`agy-login-link-${account.id}`"
-                @click="openSignInLink($event, activeLogins[account.id].authorizationUrl)"
+                @click="openSignInLink($event, activeLogin.authorizationUrl)"
               >
                 <svg class="agyLoginRowIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="12" cy="12" r="9" />
@@ -766,13 +497,13 @@ onBeforeUnmount(() => {
                 class="agyLoginActionRow"
                 :data-testid="`agy-login-copy-${account.id}`"
                 :disabled="busy"
-                @click="copySignInLink(account.id)"
+                @click="copySignInLink"
               >
                 <svg class="agyLoginRowIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="9" y="9" width="11" height="11" rx="2" />
                   <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                 </svg>
-                <span>{{ copiedAccountId === account.id ? "Copied" : "Copy sign-in link" }}</span>
+                <span>{{ copied ? "Copied" : "Copy sign-in link" }}</span>
               </button>
             </div>
           </div>
@@ -788,21 +519,6 @@ onBeforeUnmount(() => {
                       :data-testid="`agy-account-email-${account.id}`"
                     >{{ account.accountEmail }}</span>
                     <span v-else class="agyAccountName">{{ accountDisplayName(account) }}</span>
-                  </span>
-                  <span
-                    v-if="account.isDefault || isActiveAgyAccount(account)"
-                    class="agyAccountInlineBadges"
-                  >
-                    <small
-                      v-if="account.isDefault"
-                      class="defaultBadge"
-                      :data-testid="`agy-account-default-${account.id}`"
-                    >Default</small>
-                    <small
-                      v-if="isActiveAgyAccount(account)"
-                      class="activeBadge"
-                      :data-testid="`agy-account-active-${account.id}`"
-                    >Active</small>
                   </span>
                 </div>
                 <div class="agyAccountControls">
@@ -822,7 +538,7 @@ onBeforeUnmount(() => {
                     :aria-label="`Actions for ${accountDisplayName(account)}`"
                     :data-testid="`agy-account-actions-${account.id}`"
                     :disabled="busy"
-                    @click="openAccountActions(account)"
+                    @click="accountActionsOpen = true"
                   >
                     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                       <circle cx="5" cy="12" r="1.6" />
@@ -898,197 +614,60 @@ onBeforeUnmount(() => {
             </div>
           </template>
         </div>
-
-        <button
-          type="button"
-          class="settingsRow tinted"
-          data-testid="agy-account-add"
-          :disabled="busy"
-          @click="openCreateAccount"
-        >
-          <span aria-hidden="true">＋</span>Add Antigravity account
-        </button>
       </div>
       <p class="settingsNote" data-testid="agy-accounts-note">
-        The default account syncs OAuth credentials with the host CLI and handles legacy Antigravity routing. 5h and weekly quota is supported for OAuth accounts.
+        Uses the host Antigravity CLI Google OAuth session. Query usage fetches 5h and weekly remaining quota on demand.
       </p>
     </article>
 
     <SettingsSheet
-      v-if="accountActionsTarget"
-      :title="accountDisplayName(accountActionsTarget)"
+      v-if="accountActionsOpen && account"
+      :title="accountDisplayName(account)"
       test-id="agy-account-actions-sheet"
-      @close="closeAccountActions"
+      @close="accountActionsOpen = false"
     >
       <p class="settingsNote agySheetMeta" data-testid="agy-account-actions-meta">
-        {{ accountSheetMeta(accountActionsTarget) }}
+        Google OAuth
       </p>
       <div class="settingsBlock settingsList">
         <button
-          v-if="!accountActionsTarget.isDefault"
           type="button"
           class="settingsRow tinted"
-          :data-testid="`agy-set-default-${accountActionsTarget.id}`"
-          :disabled="busy"
-          @click="runAccountAction(accountActionsTarget, setDefaultAccount)"
-        >
-          Set as default
-        </button>
-        <button
-          type="button"
-          class="settingsRow tinted"
-          :data-testid="`agy-usage-query-${accountActionsTarget.id}`"
-          :disabled="busy || !isUsageQuotaSupported(accountActionsTarget) || accountActionsTarget.status === 'binary_not_found'"
-          :title="isUsageQuotaSupported(accountActionsTarget) ? 'Query official agy /usage 5h and weekly remaining quota' : usageQuotaUnsupportedReason(accountActionsTarget)"
-          @click="runAccountAction(accountActionsTarget, queryAccountUsage)"
+          :data-testid="`agy-usage-query-${account.id}`"
+          :disabled="busy || account.status === 'binary_not_found'"
+          title="Query official agy /usage 5h and weekly remaining quota"
+          @click="runAccountAction(account, queryUsage)"
         >
           Query usage
         </button>
         <button
           type="button"
           class="settingsRow tinted"
-          :data-testid="`agy-refresh-${accountActionsTarget.id}`"
+          :data-testid="`agy-refresh-${account.id}`"
           :disabled="busy"
-          @click="runAccountAction(accountActionsTarget, refreshAccount)"
+          @click="runAccountAction(account, refreshAccount)"
         >
           Refresh models
         </button>
         <button
-          v-if="isOAuthAccount(accountActionsTarget)"
           type="button"
           class="settingsRow tinted"
-          :data-testid="hasInlineSignIn(accountActionsTarget) ? `agy-sheet-login-start-${accountActionsTarget.id}` : `agy-login-start-${accountActionsTarget.id}`"
-          :disabled="busy || accountActionsTarget.status === 'binary_not_found'"
-          @click="runAccountAction(accountActionsTarget, startLogin)"
+          :data-testid="hasInlineSignIn(account) ? `agy-sheet-login-start-${account.id}` : `agy-login-start-${account.id}`"
+          :disabled="busy || account.status === 'binary_not_found'"
+          @click="runAccountAction(account, startLogin)"
         >
-          {{ accountActionsTarget.ready ? "Re-authenticate" : "Sign in" }}
+          {{ account.ready ? "Re-authenticate" : "Sign in" }}
         </button>
         <button
-          v-if="accountActionsTarget.ready && isOAuthAccount(accountActionsTarget)"
+          v-if="account.ready"
           type="button"
           class="settingsRow"
-          :data-testid="`agy-logout-${accountActionsTarget.id}`"
+          :data-testid="`agy-logout-${account.id}`"
           :disabled="busy"
-          @click="runAccountAction(accountActionsTarget, logoutAccount)"
+          @click="runAccountAction(account, logoutAccount)"
         >
           Sign out
         </button>
-      </div>
-      <p
-        v-if="!isUsageQuotaSupported(accountActionsTarget)"
-        class="settingsNote"
-        :title="usageQuotaUnsupportedReason(accountActionsTarget)"
-        :data-testid="`agy-usage-unsupported-${accountActionsTarget.id}`"
-      >
-        {{ usageQuotaUnsupportedShortNote(accountActionsTarget) }}
-      </p>
-      <div class="settingsBlock settingsList">
-        <button
-          type="button"
-          class="settingsRow destructive"
-          :data-testid="`agy-delete-${accountActionsTarget.id}`"
-          :disabled="busy"
-          @click="requestDeleteAccount(accountActionsTarget)"
-        >
-          Delete account
-        </button>
-      </div>
-    </SettingsSheet>
-
-    <SettingsSheet
-      v-if="accountDialog"
-      title="Add Antigravity account"
-      action-label="Add"
-      action-test-id="agy-account-save"
-      test-id="agy-account-dialog"
-      :busy="busy"
-      @close="closeCreateAccount"
-      @submit="saveAccount"
-    >
-      <form ref="accountEditor" data-testid="agy-account-form" @submit.prevent="saveAccount">
-        <p v-if="error" class="settingsFeedback" role="alert">{{ error }}</p>
-        <fieldset :disabled="busy">
-          <div class="settingsBlock settingsList">
-            <label class="settingsField">
-              <span>Authentication method</span>
-              <select v-model="accountForm.authMethod" data-testid="agy-account-auth-method">
-                <option value="oauth-personal">Google OAuth (Personal)</option>
-                <option value="oauth-business">Gemini Enterprise (GCP OAuth)</option>
-                <option value="gemini-api-key">Gemini API Key</option>
-                <option value="agent-platform">Agent Platform</option>
-              </select>
-            </label>
-            <label v-if="needsApiKey" class="settingsField">
-              <span>API Key</span>
-              <input
-                v-model="accountForm.apiKey"
-                type="password"
-                autocomplete="new-password"
-                autocapitalize="none"
-                spellcheck="false"
-                :required="accountForm.authMethod === 'gemini-api-key'"
-                data-testid="agy-account-api-key"
-                placeholder="Enter Gemini API key"
-              />
-            </label>
-            <label v-if="needsGcp" class="settingsField">
-              <span>GCP Project</span>
-              <input
-                v-model="accountForm.gcpProject"
-                type="text"
-                autocapitalize="none"
-                spellcheck="false"
-                :required="accountForm.authMethod === 'oauth-business'"
-                data-testid="agy-account-gcp-project"
-                placeholder="my-gcp-project"
-              />
-            </label>
-            <label v-if="needsGcp" class="settingsField">
-              <span>GCP Location</span>
-              <input
-                v-model="accountForm.gcpLocation"
-                type="text"
-                autocapitalize="none"
-                spellcheck="false"
-                :required="accountForm.authMethod === 'oauth-business'"
-                data-testid="agy-account-gcp-location"
-                placeholder="us-central1"
-              />
-            </label>
-          </div>
-          <p class="settingsNote">
-            <template v-if="accountForm.authMethod === 'oauth-personal' || accountForm.authMethod === 'oauth-business'">
-              After adding, sign in with Google to bind your account email automatically.
-            </template>
-            <template v-else>
-              API keys are encrypted on the server and never written to browser storage or plaintext profile files.
-            </template>
-          </p>
-        </fieldset>
-      </form>
-    </SettingsSheet>
-
-    <SettingsSheet
-      v-if="deleteTarget"
-      title="Delete account?"
-      action-label="Delete"
-      destructive
-      :busy="busy"
-      test-id="agy-account-delete-confirm"
-      @close="deleteTarget = null; error = ''"
-      @submit="confirmDeleteAccount"
-    >
-      <div class="settingsBlock">
-        <p>Delete {{ accountDisplayName(deleteTarget) }}?</p>
-        <p class="settingsNote">
-          <template v-if="deleteTarget.isDefault">
-            This removes the isolated Antigravity profile directory and stored credentials on the server. Because this is the current default account, another saved account will be promoted to default automatically if one exists.
-          </template>
-          <template v-else>
-            This removes the isolated Antigravity profile directory and stored credentials on the server.
-          </template>
-        </p>
-        <p v-if="error" class="settingsFeedback" role="alert">{{ error }}</p>
       </div>
     </SettingsSheet>
   </div>
@@ -1122,30 +701,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
   background: rgba(0, 122, 255, 0.12);
   color: var(--settings-tint);
-}
-.defaultBadge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 6px;
-  font-size: 11px;
-  line-height: 1.3;
-  white-space: nowrap;
-  font-weight: 600;
-  background: rgba(15, 23, 42, 0.08);
-  color: var(--settings-secondary);
-}
-.activeBadge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 6px;
-  font-size: 11px;
-  line-height: 1.3;
-  white-space: nowrap;
-  font-weight: 600;
-  background: rgba(36, 138, 61, 0.14);
-  color: #248a3d;
 }
 .agySectionHeader {
   display: flex;
@@ -1292,13 +847,6 @@ onBeforeUnmount(() => {
   color: var(--settings-text);
   font-weight: 500;
 }
-.agyAccountInlineBadges {
-  display: inline-flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-}
 .agyAccountControls {
   display: inline-flex;
   flex-wrap: nowrap;
@@ -1343,10 +891,6 @@ onBeforeUnmount(() => {
 }
 p.settingsNote.agySheetMeta {
   margin-top: 12px;
-}
-.agyAccountCard + .agyAccountCard,
-.agyAccountCard + .settingsRow {
-  border-top: 0.5px solid var(--settings-separator);
 }
 .agyAccountCard .settingsRow.agyAccountHeader {
   flex-direction: column;

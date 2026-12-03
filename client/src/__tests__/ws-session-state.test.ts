@@ -79,10 +79,9 @@ describe("ws session state", () => {
           { id: "codex", name: "Codex", ready: true },
           { id: "claude", name: "Claude", ready: false, error: "missing api key" },
           {
-            id: "agy:work",
-            name: "work@example.com",
+            id: "agy",
+            name: "Antigravity",
             ready: true,
-            isDefault: true,
             accountEmail: "dev@example.com",
             tier: "Pro",
           },
@@ -97,10 +96,9 @@ describe("ws session state", () => {
       expect(rt.availableAgents.value[0].tier).toBeUndefined();
       expect(rt.availableAgents.value[1].ready).toBe(false);
       expect(rt.availableAgents.value[2]).toMatchObject({
-        id: "agy:work",
-        name: "work@example.com",
+        id: "agy",
+        name: "Antigravity",
         ready: true,
-        isDefault: true,
         accountEmail: "dev@example.com",
         tier: "Pro",
       });

@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -10,7 +11,6 @@ use std::time::Duration;
 use ads_contract::time::now_unix_millis;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
@@ -30,6 +30,7 @@ use crate::protocol::{
 use crate::session::{AcpSession, AcpSessionConfig, DesiredConfigAlignment};
 
 pub const AGY_DRIVER_ID: &str = "agy";
+pub const AGY_OAUTH_AUTH_METHOD: &str = "oauth-personal";
 pub const AGY_BINARY_ENV: &str = "ADS_AGY_BIN";
 pub const DEFAULT_AGY_BINARY: &str = "agy";
 pub const AGY_APP_DATA_DIR_NAME: &str = "antigravity-acp";
@@ -73,28 +74,18 @@ const TOOL_TEXT_TRUNCATED: &str = "[Earlier output truncated]\n\n";
 const COMMAND_LINE_TRUNCATED: &str = "\n\n[Command truncated]";
 const KNOWN_THOUGHT_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 
-/// Environment variables stripped before launching an isolated `agy` profile so ambient
-/// credentials, project configuration, or inherited Electron Crashpad pipes cannot interfere.
-/// Note: any `GOOGLE_*` variable is also stripped before selectively injecting `GOOGLE_API_KEY`.
-const REMOVED_ISOLATED_ENV_KEYS: &[&str] = &[
+/// Environment variables stripped before launching `agy` so ambient API keys, project overrides,
+/// or inherited Electron Crashpad pipes cannot interfere with host Google OAuth.
+const REMOVED_HOST_ENV_KEYS: &[&str] = &[
     "GEMINI_API_KEY",
-    "GCLOUD_PROJECT",
-    "CLOUDSDK_CORE_PROJECT",
+    "GOOGLE_API_KEY",
     "AGY_ACP_CCPA_PROJECT",
     "AGY_ACP_ENABLE_OAUTH",
-    "GEMINI_HOME",
-    "AGY_ACP_FORCE_FILE_STORAGE",
-    "AGY_CLI_DISABLE_AUTO_UPDATE",
     "BROWSER",
-    "PYTHONUNBUFFERED",
     "ELECTRON_RUN_AS_NODE",
     "CHROME_CRASHPAD_PIPE_NAME",
 ];
 
-const USER_SKILL_RELATIVE_DIRS: [&[&str]; 2] =
-    [&["config", "skills"], &["antigravity-cli", "skills"]];
-const USER_CONFIG_RELATIVE_FILES: [&[&str]; 3] =
-    [&["AGENTS.md"], &["GEMINI.md"], &["config", "skills.json"]];
 const PROFILE_TOKEN_FILES: [&str; 7] = [
     "antigravity-oauth-token",
     "acp_token.json",
@@ -105,167 +96,14 @@ const PROFILE_TOKEN_FILES: [&str; 7] = [
     "token.json",
 ];
 const MAX_OAUTH_META_FILE_BYTES: u64 = 256 * 1024;
-const MAX_OAUTH_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub enum AgyAuthMethod {
-    #[default]
-    #[serde(rename = "oauth-personal")]
-    OAuthPersonal,
-    #[serde(rename = "oauth-business")]
-    OAuthBusiness,
-    #[serde(rename = "gemini-api-key")]
-    GeminiApiKey,
-    #[serde(rename = "agent-platform")]
-    AgentPlatform,
-}
-
-impl AgyAuthMethod {
-    pub fn as_wire_str(self) -> &'static str {
-        match self {
-            Self::OAuthPersonal => "oauth-personal",
-            Self::OAuthBusiness => "oauth-business",
-            Self::GeminiApiKey => "gemini-api-key",
-            Self::AgentPlatform => "agent-platform",
-        }
-    }
-
-    pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "oauth-personal" => Some(Self::OAuthPersonal),
-            "oauth-business" => Some(Self::OAuthBusiness),
-            "gemini-api-key" => Some(Self::GeminiApiKey),
-            "agent-platform" => Some(Self::AgentPlatform),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::OAuthPersonal => "Google account",
-            Self::OAuthBusiness => "Gemini Enterprise",
-            Self::GeminiApiKey => "Gemini API key",
-            Self::AgentPlatform => "Agent Platform",
-        }
-    }
-
-    pub fn uses_browser(self) -> bool {
-        matches!(self, Self::OAuthPersonal | Self::OAuthBusiness)
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgyAuthConfig {
-    #[serde(default)]
-    pub method: AgyAuthMethod,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gcp_project: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gcp_location: Option<String>,
-}
-
-impl AgyAuthConfig {
-    pub fn validate(&self) -> Result<(), String> {
-        let has_api_key = self
-            .api_key
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-        let has_gcp = self
-            .gcp_project
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-            && self
-                .gcp_location
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty());
-        match self.method {
-            AgyAuthMethod::OAuthPersonal => Ok(()),
-            AgyAuthMethod::OAuthBusiness => {
-                if has_gcp {
-                    Ok(())
-                } else {
-                    Err("Gemini Enterprise requires both gcp_project and gcp_location.".to_string())
-                }
-            }
-            AgyAuthMethod::GeminiApiKey => {
-                if has_api_key {
-                    Ok(())
-                } else {
-                    Err("Gemini API key auth requires a non-empty api_key.".to_string())
-                }
-            }
-            AgyAuthMethod::AgentPlatform => {
-                if has_api_key || has_gcp {
-                    Ok(())
-                } else {
-                    Err(
-                        "Agent Platform requires an api_key or both gcp_project and gcp_location."
-                            .to_string(),
-                    )
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgyIsolatedProfile {
-    pub profile_dir: PathBuf,
-    pub runtime_temp_dir: Option<PathBuf>,
-    pub user_home: Option<PathBuf>,
-    pub auth: AgyAuthConfig,
-    pub link_user_skills: bool,
-}
-
-impl AgyIsolatedProfile {
-    pub fn new(profile_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            profile_dir: profile_dir.into(),
-            runtime_temp_dir: None,
-            user_home: None,
-            auth: AgyAuthConfig::default(),
-            link_user_skills: true,
-        }
-    }
-
-    pub fn with_auth(mut self, auth: AgyAuthConfig) -> Self {
-        self.auth = auth;
-        self
-    }
-
-    pub fn with_temp_dir(mut self, temp_dir: impl Into<PathBuf>) -> Self {
-        self.runtime_temp_dir = Some(temp_dir.into());
-        self
-    }
-
-    pub fn with_user_home(mut self, user_home: impl Into<PathBuf>) -> Self {
-        self.user_home = Some(user_home.into());
-        self
-    }
-
-    pub fn with_link_user_skills(mut self, link: bool) -> Self {
-        self.link_user_skills = link;
-        self
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum AgyProfileMode {
-    /// Inherit the host user's default `~/.gemini` configuration and CLI authentication.
-    #[default]
-    HostDefault,
-    /// Isolate credentials, settings, and temp storage inside a private `GEMINI_HOME` profile.
-    Isolated(AgyIsolatedProfile),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyDriverConfig {
     pub id: String,
     pub binary: String,
-    pub profile: AgyProfileMode,
+    /// Optional override for the host `.gemini` directory (used by tests to avoid touching
+    /// the real `~/.gemini` state). Production leaves this `None` so `agy` uses `~/.gemini/antigravity-cli`.
+    pub host_gemini_dir: Option<PathBuf>,
     pub system_prompt_append: Option<String>,
     pub disable_telemetry: bool,
     pub process_per_session: bool,
@@ -285,7 +123,7 @@ impl Default for AgyDriverConfig {
         Self {
             id: AGY_DRIVER_ID.to_string(),
             binary,
-            profile: AgyProfileMode::HostDefault,
+            host_gemini_dir: None,
             system_prompt_append: None,
             disable_telemetry: true,
             process_per_session: false,
@@ -298,13 +136,6 @@ impl Default for AgyDriverConfig {
 }
 
 impl AgyDriverConfig {
-    pub fn isolated(profile: AgyIsolatedProfile) -> Self {
-        Self {
-            profile: AgyProfileMode::Isolated(profile),
-            ..Self::default()
-        }
-    }
-
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = id.into();
         self
@@ -312,6 +143,14 @@ impl AgyDriverConfig {
 
     pub fn with_binary(mut self, binary: impl Into<String>) -> Self {
         self.binary = binary.into();
+        self
+    }
+
+    pub fn with_host_gemini_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        if !dir.as_os_str().is_empty() {
+            self.host_gemini_dir = Some(dir);
+        }
         self
     }
 
@@ -339,94 +178,7 @@ impl AgyDriverConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedAgyProfile {
-    pub gemini_home: PathBuf,
-    pub acp_dir: PathBuf,
-    pub token_path: PathBuf,
-    pub settings_path: PathBuf,
-    pub temp_dir: PathBuf,
-    pub ca_bundle_path: Option<PathBuf>,
-}
-
-/// Resolves a deterministic, case-safe isolated profile directory under `<state_dir>/providers/agy`.
-pub fn resolve_agy_profile_dir(state_dir: &Path, profile_id: &str) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update(profile_id.as_bytes());
-    let digest = hasher.finalize();
-    let hex_digest = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    state_dir.join("providers").join("agy").join(hex_digest)
-}
-
-/// Creates and initializes an isolated `GEMINI_HOME` profile directory (`0700`), writes
-/// credential-free `settings.json`, discovers Linux CA bundles if unset, and symlinks user skills/rules.
-pub fn prepare_agy_isolated_profile(
-    profile: &AgyIsolatedProfile,
-    base_env: &HashMap<String, String>,
-) -> AcpResult<PreparedAgyProfile> {
-    profile.auth.validate().map_err(|message| {
-        AcpError::InvalidState(format!("invalid agy auth configuration: {message}"))
-    })?;
-
-    let gemini_home = absolutize_path(&profile.profile_dir)?;
-    let acp_dir = gemini_home.join(AGY_APP_DATA_DIR_NAME);
-    let temp_dir = profile
-        .runtime_temp_dir
-        .clone()
-        .unwrap_or_else(|| acp_dir.join("tmp"));
-    let settings_path = acp_dir.join("settings.json");
-    let token_path = acp_dir.join("acp_token.json");
-
-    for dir in [&gemini_home, &acp_dir, &temp_dir] {
-        ensure_private_dir(dir)?;
-    }
-
-    let settings_json = render_profile_settings_json(&profile.auth);
-    write_private_file_atomically(&settings_path, settings_json.as_bytes())?;
-
-    if profile.link_user_skills
-        && let Some(user_home) = resolve_user_home(profile.user_home.as_deref(), base_env)
-    {
-        link_user_gemini_config(&gemini_home, &user_home);
-    }
-
-    let ca_bundle_path = discover_linux_ca_bundle(base_env);
-    Ok(PreparedAgyProfile {
-        gemini_home,
-        acp_dir,
-        token_path,
-        settings_path,
-        temp_dir,
-        ca_bundle_path,
-    })
-}
-
-/// Removes cached credential/token files inside an isolated profile directory without
-/// removing global skill symlinks or workspace history.
-pub fn logout_agy_profile(profile_dir: &Path) -> AcpResult<()> {
-    let acp_dir = profile_dir.join(AGY_APP_DATA_DIR_NAME);
-    if !acp_dir.exists() {
-        return Ok(());
-    }
-    for file_name in PROFILE_TOKEN_FILES {
-        let candidate = acp_dir.join(file_name);
-        if candidate.exists() {
-            fs::remove_file(&candidate).map_err(|error| {
-                AcpError::Transport(format!(
-                    "failed to remove agy credential file {}: {error}",
-                    candidate.display()
-                ))
-            })?;
-        }
-    }
-    Ok(())
-}
-
 /// Resolves the host user's `.gemini` root directory (`~/.gemini` unless explicitly overridden).
-/// Deliberately ignores `GEMINI_HOME` so isolated ACP subprocesses cannot redirect host CLI sync.
 pub fn resolve_agy_host_gemini_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = explicit
         && !path.as_os_str().is_empty()
@@ -437,84 +189,6 @@ pub fn resolve_agy_host_gemini_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| env::var_os("USERPROFILE"))
         .filter(|value| !value.is_empty())
         .map(|home| PathBuf::from(home).join(".gemini"))
-}
-
-fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> AcpResult<Option<Vec<u8>>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(AcpError::Transport(format!(
-                "failed to stat agy credential file {}: {error}",
-                path.display()
-            )));
-        }
-    };
-    if !meta.file_type().is_file() || meta.len() == 0 {
-        return Ok(None);
-    }
-    if meta.len() > max_bytes {
-        return Err(AcpError::InvalidState(format!(
-            "agy credential file {} exceeds maximum allowed size ({max_bytes} bytes)",
-            path.display()
-        )));
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(path).map_err(|error| {
-        AcpError::Transport(format!(
-            "failed to open agy credential file {}: {error}",
-            path.display()
-        ))
-    })?;
-    let opened_meta = file.metadata().map_err(|error| {
-        AcpError::Transport(format!(
-            "failed to inspect opened agy credential file {}: {error}",
-            path.display()
-        ))
-    })?;
-    if !opened_meta.file_type().is_file() {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            AcpError::Transport(format!(
-                "failed to read agy credential file {}: {error}",
-                path.display()
-            ))
-        })?;
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    if (bytes.len() as u64) > max_bytes {
-        return Err(AcpError::InvalidState(format!(
-            "agy credential file {} exceeds maximum allowed size ({max_bytes} bytes)",
-            path.display()
-        )));
-    }
-    Ok(Some(bytes))
-}
-
-fn read_oauth_token_files_from_dir(dir: &Path) -> AcpResult<Vec<(&'static str, Vec<u8>)>> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut found = Vec::new();
-    for file_name in PROFILE_TOKEN_FILES {
-        if let Some(bytes) =
-            read_bounded_regular_file(&dir.join(file_name), MAX_OAUTH_CREDENTIAL_FILE_BYTES)?
-        {
-            found.push((file_name, bytes));
-        }
-    }
-    Ok(found)
 }
 
 fn remove_file_if_present(path: &Path) -> AcpResult<()> {
@@ -538,90 +212,18 @@ fn remove_file_if_present(path: &Path) -> AcpResult<()> {
     }
 }
 
-/// Returns `true` when the host `.gemini` directory contains at least one non-empty OAuth
-/// credential file under `antigravity-cli/` (or legacy `antigravity-acp/`).
-pub fn has_host_agy_oauth_credentials(host_gemini_dir: &Path) -> bool {
+/// Removes OAuth token files from host `<host_gemini_dir>/antigravity-cli/` (and legacy
+/// `<host_gemini_dir>/antigravity-acp/`) while preserving `settings.json`, `brain/`,
+/// `conversations/`, `log/`, and all other host state.
+pub fn clear_host_agy_oauth_credentials(host_gemini_dir: &Path) -> AcpResult<()> {
     for sub in [AGY_HOST_CLI_DIR_NAME, AGY_APP_DATA_DIR_NAME] {
         let dir = host_gemini_dir.join(sub);
-        if dir.is_dir()
-            && PROFILE_TOKEN_FILES.iter().any(|name| {
-                matches!(
-                    read_bounded_regular_file(&dir.join(name), MAX_OAUTH_CREDENTIAL_FILE_BYTES),
-                    Ok(Some(_))
-                )
-            })
-        {
-            return true;
+        if !dir.exists() {
+            continue;
         }
-    }
-    false
-}
-
-/// One-time non-destructive import of OAuth token files from host `~/.gemini/antigravity-cli/`
-/// (falling back to `~/.gemini/antigravity-acp/`) into an isolated profile directory (`0600`).
-/// Leaves all host files, history, and settings completely untouched.
-pub fn import_host_agy_oauth_credentials(
-    host_gemini_dir: &Path,
-    target_profile_dir: &Path,
-) -> AcpResult<bool> {
-    let mut files = read_oauth_token_files_from_dir(&host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME))?;
-    if files.is_empty() {
-        files = read_oauth_token_files_from_dir(&host_gemini_dir.join(AGY_APP_DATA_DIR_NAME))?;
-    }
-    if files.is_empty() {
-        return Ok(false);
-    }
-
-    let target_acp_dir = target_profile_dir.join(AGY_APP_DATA_DIR_NAME);
-    ensure_private_dir(target_profile_dir)?;
-    ensure_private_dir(&target_acp_dir)?;
-    for (file_name, bytes) in files {
-        write_private_file_atomically(&target_acp_dir.join(file_name), &bytes)?;
-    }
-    Ok(true)
-}
-
-/// Atomically syncs OAuth token files from an isolated profile (`<profile_dir>/antigravity-acp/`)
-/// into host `<host_gemini_dir>/antigravity-cli/` (`0600` temp file + rename), removing stale
-/// host token files while preserving `settings.json`, `brain/`, `conversations/`, `log/`, etc.
-pub fn sync_agy_profile_credentials_to_host(
-    profile_dir: &Path,
-    host_gemini_dir: &Path,
-) -> AcpResult<()> {
-    let source_acp_dir = profile_dir.join(AGY_APP_DATA_DIR_NAME);
-    let source_files = read_oauth_token_files_from_dir(&source_acp_dir)?;
-    let host_cli_dir = host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME);
-
-    if source_files.is_empty() {
-        return clear_host_agy_oauth_credentials(host_gemini_dir);
-    }
-
-    if !host_cli_dir.exists() {
-        ensure_private_dir(&host_cli_dir)?;
-    }
-
-    let mut present_names = HashSet::with_capacity(source_files.len());
-    for (file_name, bytes) in source_files {
-        present_names.insert(file_name);
-        write_private_file_atomically(&host_cli_dir.join(file_name), &bytes)?;
-    }
-    for file_name in PROFILE_TOKEN_FILES {
-        if !present_names.contains(file_name) {
-            remove_file_if_present(&host_cli_dir.join(file_name))?;
+        for file_name in PROFILE_TOKEN_FILES {
+            remove_file_if_present(&dir.join(file_name))?;
         }
-    }
-    Ok(())
-}
-
-/// Removes synced OAuth token files from host `<host_gemini_dir>/antigravity-cli/` while
-/// preserving `settings.json`, `brain/`, `conversations/`, `log/`, and all other host state.
-pub fn clear_host_agy_oauth_credentials(host_gemini_dir: &Path) -> AcpResult<()> {
-    let host_cli_dir = host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME);
-    if !host_cli_dir.exists() {
-        return Ok(());
-    }
-    for file_name in PROFILE_TOKEN_FILES {
-        remove_file_if_present(&host_cli_dir.join(file_name))?;
     }
     Ok(())
 }
@@ -667,38 +269,65 @@ fn prepare_agy_command_parts(
         }
     }
 
-    let launch_env = match &config.profile {
-        AgyProfileMode::HostDefault => build_host_default_env(&base_env),
-        AgyProfileMode::Isolated(isolated) => {
-            let prepared = prepare_agy_isolated_profile(isolated, &base_env)?;
-            args.push("--gemini-dir".to_string());
-            args.push(prepared.gemini_home.to_string_lossy().to_string());
-            args.push("--app-data-dir".to_string());
-            args.push(AGY_APP_DATA_DIR_NAME.to_string());
-            build_isolated_env(&base_env, &prepared, &isolated.auth)
-        }
-    };
+    if let Some(host_dir) = config.host_gemini_dir.as_deref() {
+        args.push("--gemini-dir".to_string());
+        args.push(host_dir.to_string_lossy().to_string());
+        args.push("--app-data-dir".to_string());
+        args.push(AGY_HOST_CLI_DIR_NAME.to_string());
+    }
 
+    let launch_env = build_host_default_env(&base_env, config.host_gemini_dir.as_deref());
     Ok((args, launch_env))
 }
 
-fn build_host_default_env(base_env: &HashMap<String, String>) -> HashMap<String, String> {
+fn build_host_default_env(
+    base_env: &HashMap<String, String>,
+    host_gemini_dir: Option<&Path>,
+) -> HashMap<String, String> {
     let mut env = HashMap::new();
     for (key, value) in base_env {
         let upper = key.to_ascii_uppercase();
-        if matches!(
-            upper.as_str(),
-            "CHROME_CRASHPAD_PIPE_NAME" | "ELECTRON_RUN_AS_NODE" | "BROWSER"
-        ) {
+        if REMOVED_HOST_ENV_KEYS.contains(&upper.as_str()) {
             continue;
         }
         env.insert(key.clone(), value.clone());
     }
+
+    // `agy` 1.5 ignores AGY_ACP_FORCE_FILE_STORAGE for personal OAuth unless it detects SSH.
+    let ssh_connection = base_env
+        .get("SSH_CONNECTION")
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("127.0.0.1 0 127.0.0.1 0")
+        .to_string();
+    env.insert("SSH_CONNECTION".to_string(), ssh_connection);
+    env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string());
     env.insert(
         "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
         "true".to_string(),
     );
     env.insert("PYTHONUNBUFFERED".to_string(), "1".to_string());
+
+    if let Some(dir) = host_gemini_dir
+        && !dir.as_os_str().is_empty()
+    {
+        env.insert(
+            "GEMINI_HOME".to_string(),
+            dir.to_string_lossy().to_string(),
+        );
+        if dir.file_name() == Some(OsStr::new(".gemini"))
+            && let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let home_str = parent.to_string_lossy().to_string();
+            env.insert("HOME".to_string(), home_str.clone());
+            #[cfg(windows)]
+            {
+                env.insert("USERPROFILE".to_string(), home_str);
+            }
+        }
+    }
+
     if !env.contains_key("SSL_CERT_FILE")
         && !env.contains_key("SSL_CERT_DIR")
         && let Some(bundle) = discover_linux_ca_bundle(base_env)
@@ -711,123 +340,7 @@ fn build_host_default_env(base_env: &HashMap<String, String>) -> HashMap<String,
     env
 }
 
-fn build_isolated_env(
-    base_env: &HashMap<String, String>,
-    prepared: &PreparedAgyProfile,
-    auth: &AgyAuthConfig,
-) -> HashMap<String, String> {
-    let mut env = HashMap::new();
-    for (key, value) in base_env {
-        let upper = key.to_ascii_uppercase();
-        if upper.starts_with("GOOGLE_") || REMOVED_ISOLATED_ENV_KEYS.contains(&upper.as_str()) {
-            continue;
-        }
-        env.insert(key.clone(), value.clone());
-    }
-
-    if let Some(api_key) = auth
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        match auth.method {
-            AgyAuthMethod::GeminiApiKey => {
-                env.insert("GEMINI_API_KEY".to_string(), api_key.to_string());
-            }
-            AgyAuthMethod::AgentPlatform => {
-                env.insert("GOOGLE_API_KEY".to_string(), api_key.to_string());
-            }
-            AgyAuthMethod::OAuthPersonal | AgyAuthMethod::OAuthBusiness => {}
-        }
-    }
-
-    if !env.contains_key("SSL_CERT_FILE")
-        && !env.contains_key("SSL_CERT_DIR")
-        && let Some(bundle) = prepared.ca_bundle_path.as_ref()
-    {
-        env.insert(
-            "SSL_CERT_FILE".to_string(),
-            bundle.to_string_lossy().to_string(),
-        );
-    }
-
-    // `agy` 1.5 ignores AGY_ACP_FORCE_FILE_STORAGE for personal OAuth unless it detects SSH.
-    if auth.method == AgyAuthMethod::OAuthPersonal {
-        let ssh_connection = base_env
-            .get("SSH_CONNECTION")
-            .map(String::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("127.0.0.1 0 127.0.0.1 0")
-            .to_string();
-        env.insert("SSH_CONNECTION".to_string(), ssh_connection);
-    }
-
-    env.insert(
-        "GEMINI_HOME".to_string(),
-        prepared.gemini_home.to_string_lossy().to_string(),
-    );
-    env.insert("AGY_ACP_FORCE_FILE_STORAGE".to_string(), "1".to_string());
-    env.insert(
-        "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
-        "true".to_string(),
-    );
-    env.insert("PYTHONUNBUFFERED".to_string(), "1".to_string());
-    let temp = prepared.temp_dir.to_string_lossy().to_string();
-    #[cfg(windows)]
-    {
-        env.insert("TEMP".to_string(), temp.clone());
-        env.insert("TMP".to_string(), temp);
-    }
-    #[cfg(not(windows))]
-    {
-        env.insert("TMPDIR".to_string(), temp);
-    }
-
-    env
-}
-
-fn render_profile_settings_json(auth: &AgyAuthConfig) -> String {
-    let mut gcp = Map::new();
-    if let Some(project) = auth
-        .gcp_project
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        gcp.insert("project".to_string(), Value::String(project.to_string()));
-    }
-    if let Some(location) = auth
-        .gcp_location
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        gcp.insert("location".to_string(), Value::String(location.to_string()));
-    }
-    let mut root = Map::new();
-    root.insert(
-        "auth".to_string(),
-        json!({ "type": auth.method.as_wire_str() }),
-    );
-    if !gcp.is_empty() {
-        root.insert("gcp".to_string(), Value::Object(gcp));
-    }
-    let mut encoded = serde_json::to_string_pretty(&Value::Object(root))
-        .unwrap_or_else(|_| "{\"auth\":{\"type\":\"oauth-personal\"}}".to_string());
-    encoded.push('\n');
-    encoded
-}
-
-fn resolve_user_home(
-    explicit: Option<&Path>,
-    base_env: &HashMap<String, String>,
-) -> Option<PathBuf> {
-    if let Some(path) = explicit
-        && !path.as_os_str().is_empty()
-    {
-        return Some(path.to_path_buf());
-    }
+fn resolve_user_home(base_env: &HashMap<String, String>) -> Option<PathBuf> {
     base_env
         .get("HOME")
         .or_else(|| base_env.get("USERPROFILE"))
@@ -863,175 +376,6 @@ fn discover_linux_ca_bundle(base_env: &HashMap<String, String>) -> Option<PathBu
     {
         let _ = base_env;
         None
-    }
-}
-
-fn absolutize_path(path: &Path) -> AcpResult<PathBuf> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .map_err(|error| {
-                AcpError::Transport(format!("failed to resolve profile path: {error}"))
-            })
-    }
-}
-
-fn ensure_private_dir(path: &Path) -> AcpResult<()> {
-    fs::create_dir_all(path).map_err(|error| {
-        AcpError::Transport(format!(
-            "failed to create agy directory {}: {error}",
-            path.display()
-        ))
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(path, perms).map_err(|error| {
-            AcpError::Transport(format!(
-                "failed to chmod agy directory {}: {error}",
-                path.display()
-            ))
-        })?;
-    }
-    Ok(())
-}
-
-fn write_private_file_atomically(path: &Path, bytes: &[u8]) -> AcpResult<()> {
-    let parent = path.parent().ok_or_else(|| {
-        AcpError::Transport(format!("missing parent directory for {}", path.display()))
-    })?;
-    let temp_path = parent.join(format!(".tmp-{}", uuid::Uuid::new_v4().simple()));
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = options.open(&temp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        Ok(())
-    })();
-    if let Err(error) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(AcpError::Transport(format!(
-            "failed to write temp agy file {}: {error}",
-            temp_path.display()
-        )));
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(AcpError::Transport(format!(
-                "failed to set permissions on {}: {error}",
-                temp_path.display()
-            )));
-        }
-    }
-
-    fs::rename(&temp_path, path).map_err(|error| {
-        let _ = fs::remove_file(&temp_path);
-        AcpError::Transport(format!(
-            "failed to finalize agy file {}: {error}",
-            path.display()
-        ))
-    })
-}
-
-fn link_user_gemini_config(profile_dir: &Path, user_home: &Path) {
-    let user_gemini = user_home.join(".gemini");
-    for segments in USER_SKILL_RELATIVE_DIRS {
-        let link = join_segments(profile_dir, segments);
-        let target = join_segments(&user_gemini, segments);
-        sync_symlink_target(&link, &target, true);
-    }
-    #[cfg(unix)]
-    for segments in USER_CONFIG_RELATIVE_FILES {
-        let link = join_segments(profile_dir, segments);
-        let target = join_segments(&user_gemini, segments);
-        sync_symlink_target(&link, &target, false);
-    }
-    #[cfg(not(unix))]
-    for segments in USER_CONFIG_RELATIVE_FILES {
-        let link = join_segments(profile_dir, segments);
-        let target = join_segments(&user_gemini, segments);
-        if target.exists() {
-            if let Some(parent) = link.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::copy(&target, &link);
-        }
-    }
-}
-
-fn join_segments(base: &Path, segments: &[&str]) -> PathBuf {
-    let mut path = base.to_path_buf();
-    for segment in segments {
-        path.push(segment);
-    }
-    path
-}
-
-fn sync_symlink_target(link: &Path, target: &Path, is_dir: bool) {
-    if !target.exists() {
-        if fs::symlink_metadata(link)
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            let _ = fs::remove_file(link);
-        }
-        return;
-    }
-
-    if let Ok(meta) = fs::symlink_metadata(link) {
-        if meta.file_type().is_symlink() {
-            if let Ok(existing) = fs::read_link(link) {
-                let resolved = if existing.is_absolute() {
-                    existing
-                } else {
-                    link.parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .join(existing)
-                };
-                if resolved == target {
-                    return;
-                }
-            }
-            let _ = fs::remove_file(link);
-        } else if is_dir && meta.is_dir() {
-            // `remove_dir` removes an empty harness placeholder without deleting user files.
-            if fs::remove_dir(link).is_err() {
-                return;
-            }
-        } else {
-            return;
-        }
-    }
-
-    if let Some(parent) = link.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    #[cfg(unix)]
-    {
-        let _ = std::os::unix::fs::symlink(target, link);
-    }
-    #[cfg(windows)]
-    {
-        if is_dir {
-            let _ = std::os::windows::fs::symlink_dir(target, link);
-        } else {
-            let _ = std::os::windows::fs::symlink_file(target, link);
-        }
     }
 }
 
@@ -1704,45 +1048,47 @@ impl AgyDriver {
 
 pub fn resolve_agy_data_dirs(config: &AgyDriverConfig) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    match &config.profile {
-        AgyProfileMode::Isolated(profile) => {
-            if !profile.profile_dir.as_os_str().is_empty() {
-                dirs.push(profile.profile_dir.join(AGY_APP_DATA_DIR_NAME));
-            }
+    let mut candidates = Vec::new();
+
+    if let Some(host_dir) = config
+        .host_gemini_dir
+        .as_ref()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        candidates.push(host_dir.join(AGY_HOST_CLI_DIR_NAME));
+        candidates.push(host_dir.join(AGY_APP_DATA_DIR_NAME));
+    } else {
+        if let Some(gemini_home) = config
+            .extra_env
+            .get("GEMINI_HOME")
+            .cloned()
+            .or_else(|| env::var("GEMINI_HOME").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            let base = PathBuf::from(gemini_home);
+            candidates.push(base.join(AGY_HOST_CLI_DIR_NAME));
+            candidates.push(base.join(AGY_APP_DATA_DIR_NAME));
         }
-        AgyProfileMode::HostDefault => {
-            let mut candidates = Vec::new();
-            if let Some(gemini_home) = config
-                .extra_env
-                .get("GEMINI_HOME")
-                .cloned()
-                .or_else(|| env::var("GEMINI_HOME").ok())
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-            {
-                let base = PathBuf::from(gemini_home);
-                candidates.push(base.join(AGY_APP_DATA_DIR_NAME));
-                candidates.push(base.join("antigravity-cli"));
-            }
-            if let Some(home) = config
-                .extra_env
-                .get("HOME")
-                .or_else(|| config.extra_env.get("USERPROFILE"))
-                .cloned()
-                .or_else(|| env::var("HOME").ok())
-                .or_else(|| env::var("USERPROFILE").ok())
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-            {
-                let base = PathBuf::from(home).join(".gemini");
-                candidates.push(base.join(AGY_APP_DATA_DIR_NAME));
-                candidates.push(base.join("antigravity-cli"));
-            }
-            for candidate in candidates {
-                if !dirs.iter().any(|existing| existing == &candidate) {
-                    dirs.push(candidate);
-                }
-            }
+        if let Some(home) = config
+            .extra_env
+            .get("HOME")
+            .or_else(|| config.extra_env.get("USERPROFILE"))
+            .cloned()
+            .or_else(|| env::var("HOME").ok())
+            .or_else(|| env::var("USERPROFILE").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            let base = PathBuf::from(home).join(".gemini");
+            candidates.push(base.join(AGY_HOST_CLI_DIR_NAME));
+            candidates.push(base.join(AGY_APP_DATA_DIR_NAME));
+        }
+    }
+
+    for candidate in candidates {
+        if !dirs.iter().any(|existing| existing == &candidate) {
+            dirs.push(candidate);
         }
     }
     dirs
@@ -2593,52 +1939,43 @@ fn read_email_from_oauth_file(path: &Path) -> Option<String> {
     None
 }
 
-/// Reads the signed-in Google account email for an OAuth Antigravity profile from its local
-/// token metadata file (`antigravity-oauth-token`, `google_accounts.json`, or `oauth_creds.json`),
-/// without reading, returning, or logging any OAuth token secrets.
+/// Reads the signed-in Google account email from the host Antigravity `.gemini` directory
+/// (`antigravity-cli/antigravity-oauth-token`, `antigravity-acp/antigravity-oauth-token`,
+/// `google_accounts.json`, or `oauth_creds.json`), without reading, returning, or logging
+/// any OAuth token secrets.
 pub fn read_agy_profile_email(config: &AgyDriverConfig) -> Option<String> {
-    let candidates: Vec<PathBuf> = match &config.profile {
-        AgyProfileMode::Isolated(isolated) => {
-            if !isolated.auth.method.uses_browser() {
-                return None;
-            }
-            let acp_dir = isolated.profile_dir.join(AGY_APP_DATA_DIR_NAME);
-            vec![
-                acp_dir.join("antigravity-oauth-token"),
-                acp_dir.join("google_accounts.json"),
-                acp_dir.join("oauth_creds.json"),
-            ]
-        }
-        AgyProfileMode::HostDefault => {
-            let gemini_home = config
+    let gemini_home = config
+        .host_gemini_dir
+        .clone()
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| {
+            config
                 .extra_env
                 .get("GEMINI_HOME")
                 .map(String::as_str)
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| {
-                    env::var("GEMINI_HOME")
-                        .ok()
-                        .map(|value| value.trim().to_string())
-                        .filter(|value| !value.is_empty())
-                        .map(PathBuf::from)
-                })
-                .or_else(|| {
-                    resolve_user_home(None, &config.extra_env).map(|home| home.join(".gemini"))
-                })?;
-            vec![
-                gemini_home
-                    .join("antigravity-cli")
-                    .join("antigravity-oauth-token"),
-                gemini_home
-                    .join(AGY_APP_DATA_DIR_NAME)
-                    .join("antigravity-oauth-token"),
-                gemini_home.join("google_accounts.json"),
-                gemini_home.join("oauth_creds.json"),
-            ]
-        }
-    };
+        })
+        .or_else(|| {
+            env::var("GEMINI_HOME")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| resolve_user_home(&config.extra_env).map(|home| home.join(".gemini")))?;
+
+    let candidates = [
+        gemini_home
+            .join(AGY_HOST_CLI_DIR_NAME)
+            .join("antigravity-oauth-token"),
+        gemini_home
+            .join(AGY_APP_DATA_DIR_NAME)
+            .join("antigravity-oauth-token"),
+        gemini_home.join("google_accounts.json"),
+        gemini_home.join("oauth_creds.json"),
+    ];
 
     for path in candidates {
         if let Some(email) = read_email_from_oauth_file(&path) {
@@ -2881,25 +2218,6 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
     };
     let binary_str = binary_path.to_string_lossy().to_string();
 
-    if let AgyProfileMode::Isolated(isolated) = &config.profile
-        && let Err(issue) = isolated.auth.validate()
-    {
-        return AgyProbeResult {
-            status: AgyProbeStatus::Error,
-            binary_path: Some(binary_str),
-            version: None,
-            account_email: None,
-            tier: None,
-            auth_methods: Vec::new(),
-            models: Vec::new(),
-            thought_levels: Vec::new(),
-            modes: None,
-            config_options: Vec::new(),
-            message: Some(issue),
-            probed_at_ms,
-        };
-    }
-
     let mut effective_config = config.clone();
     effective_config.binary = binary_str.clone();
     let timeout = if effective_config.probe_timeout.is_zero() {
@@ -2977,16 +2295,8 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
                 })
                 .unwrap_or_default();
             let tier = extract_agy_tier_from_session_extra(&created.extra);
-            let is_oauth_profile = match &effective_config.profile {
-                AgyProfileMode::HostDefault => true,
-                AgyProfileMode::Isolated(isolated) => isolated.auth.method.uses_browser(),
-            };
-            let account_email = if is_oauth_profile {
-                read_agy_profile_email(&effective_config)
-                    .or_else(|| extract_agy_email_from_session_extra(&created.extra))
-            } else {
-                None
-            };
+            let account_email = read_agy_profile_email(&effective_config)
+                .or_else(|| extract_agy_email_from_session_extra(&created.extra));
             AgyProbeResult {
                 status: AgyProbeStatus::Ready,
                 binary_path: Some(binary_str),
@@ -3135,20 +2445,6 @@ impl std::fmt::Display for AgyUsageQuotaError {
 
 impl std::error::Error for AgyUsageQuotaError {}
 
-/// Returns `None` when official `agy -p "/usage" --output-format json` can target `profile`,
-/// or `Some(reason)` explaining why querying is unsupported.
-pub fn agy_usage_quota_unsupported_reason(profile: &AgyProfileMode) -> Option<&'static str> {
-    match profile {
-        AgyProfileMode::HostDefault => None,
-        AgyProfileMode::Isolated(isolated) => match isolated.auth.method {
-            AgyAuthMethod::GeminiApiKey | AgyAuthMethod::AgentPlatform => {
-                Some("API-key Antigravity accounts do not have 5-hour or weekly quota limits.")
-            }
-            AgyAuthMethod::OAuthPersonal | AgyAuthMethod::OAuthBusiness => None,
-        },
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct RawUsageEnvelope {
     #[serde(default)]
@@ -3255,7 +2551,7 @@ pub fn parse_agy_usage_quota_json(
         let raw_detail = envelope.error.as_deref().or(envelope.response.as_deref());
         if raw_detail.is_some_and(looks_like_usage_auth_error_text) {
             return Err(AgyUsageQuotaError::AuthenticationRequired(
-                "Host-default Antigravity CLI is not signed in. Sign in with `agy` on the host before querying quota."
+                "Antigravity is not signed in. Sign in with Google OAuth before querying quota."
                     .to_string(),
             ));
         }
@@ -3420,67 +2716,13 @@ enum UsageReadOutcome {
     AuthPromptDetected,
 }
 
-struct EphemeralDirGuard {
-    path: PathBuf,
-}
-
-impl Drop for EphemeralDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-fn prepare_isolated_usage_home(
-    prepared: &PreparedAgyProfile,
-    profile_dir: &Path,
-) -> Result<EphemeralDirGuard, AgyUsageQuotaError> {
-    let ephemeral_home = prepared
-        .temp_dir
-        .join(format!("usage-home-{}", uuid::Uuid::new_v4().simple()));
-    let ephemeral_gemini = ephemeral_home.join(".gemini");
-    let ephemeral_cli = ephemeral_gemini.join(AGY_HOST_CLI_DIR_NAME);
-    ensure_private_dir(&ephemeral_home)
-        .and_then(|_| ensure_private_dir(&ephemeral_gemini))
-        .and_then(|_| ensure_private_dir(&ephemeral_cli))
-        .map_err(|error| {
-            let _ = fs::remove_dir_all(&ephemeral_home);
-            AgyUsageQuotaError::Failed(format!(
-                "Failed to prepare isolated usage directory: {error}"
-            ))
-        })?;
-    let guard = EphemeralDirGuard {
-        path: ephemeral_home,
-    };
-    sync_agy_profile_credentials_to_host(profile_dir, &ephemeral_gemini).map_err(|error| {
-        AgyUsageQuotaError::Failed(format!(
-            "Failed to stage isolated credentials for usage query: {error}"
-        ))
-    })?;
-    if let Ok(Some(settings_bytes)) =
-        read_bounded_regular_file(&prepared.settings_path, MAX_OAUTH_CREDENTIAL_FILE_BYTES)
-    {
-        write_private_file_atomically(&ephemeral_cli.join("settings.json"), &settings_bytes)
-            .map_err(|error| {
-                AgyUsageQuotaError::Failed(format!(
-                    "Failed to stage isolated settings for usage query: {error}"
-                ))
-            })?;
-    }
-    Ok(guard)
-}
-
 /// Runs the official read-only `agy -p "/usage" --output-format json` command on-demand
-/// with a bounded timeout, isolated process-group cleanup, and safe environment construction.
-/// For isolated OAuth profiles, stages the profile's OAuth credentials into an ephemeral
-/// `0700` home directory so each account's quota can be queried without touching host `~/.gemini`.
+/// against the host-default Antigravity profile with a bounded timeout, isolated process-group
+/// cleanup, and safe environment construction.
 pub async fn query_agy_usage_quota(
     config: &AgyDriverConfig,
     workspace_root: &Path,
 ) -> Result<AgyUsageQuotaSnapshot, AgyUsageQuotaError> {
-    if let Some(reason) = agy_usage_quota_unsupported_reason(&config.profile) {
-        return Err(AgyUsageQuotaError::Unsupported(reason.to_string()));
-    }
-
     let Some(binary_path) = resolve_agy_binary(Some(&config.binary)) else {
         return Err(AgyUsageQuotaError::BinaryNotFound(format!(
             "Antigravity CLI '{}' was not found on PATH.",
@@ -3493,34 +2735,10 @@ pub async fn query_agy_usage_quota(
         base_env.insert(key.clone(), value.clone());
     }
 
-    let is_isolated = matches!(config.profile, AgyProfileMode::Isolated(_));
-    let auth_required_message = if is_isolated {
-        "This Antigravity account is not signed in. Sign in to this account before querying quota."
-    } else {
-        "Host-default Antigravity CLI is not signed in. Sign in with `agy` on the host before querying quota."
-    };
+    let auth_required_message =
+        "Antigravity is not signed in. Sign in with Google OAuth before querying quota.";
 
-    let mut _ephemeral_home_guard: Option<EphemeralDirGuard> = None;
-    let mut launch_env = match &config.profile {
-        AgyProfileMode::HostDefault => build_host_default_env(&base_env),
-        AgyProfileMode::Isolated(isolated) => {
-            let prepared = prepare_agy_isolated_profile(isolated, &base_env).map_err(|error| {
-                AgyUsageQuotaError::Failed(format!("Failed to prepare isolated profile: {error}"))
-            })?;
-            let guard = prepare_isolated_usage_home(&prepared, &isolated.profile_dir)?;
-            let ephemeral_home_str = guard.path.to_string_lossy().to_string();
-            let ephemeral_gemini_str = guard.path.join(".gemini").to_string_lossy().to_string();
-            let mut env = build_isolated_env(&base_env, &prepared, &isolated.auth);
-            env.insert("HOME".to_string(), ephemeral_home_str.clone());
-            #[cfg(windows)]
-            {
-                env.insert("USERPROFILE".to_string(), ephemeral_home_str);
-            }
-            env.insert("GEMINI_HOME".to_string(), ephemeral_gemini_str);
-            _ephemeral_home_guard = Some(guard);
-            env
-        }
-    };
+    let mut launch_env = build_host_default_env(&base_env, config.host_gemini_dir.as_deref());
     launch_env.remove("DISPLAY");
     launch_env.remove("WAYLAND_DISPLAY");
 
@@ -3676,16 +2894,7 @@ pub async fn query_agy_usage_quota(
             let stderr_text = String::from_utf8_lossy(&stderr);
             let exit_status = status.expect("completed usage query includes exit status");
             if exit_status.success() {
-                return parse_agy_usage_quota_json(&stdout_text, now_unix_millis()).map_err(
-                    |err| match err {
-                        AgyUsageQuotaError::AuthenticationRequired(_) if is_isolated => {
-                            AgyUsageQuotaError::AuthenticationRequired(
-                                auth_required_message.to_string(),
-                            )
-                        }
-                        other => other,
-                    },
-                );
+                return parse_agy_usage_quota_json(&stdout_text, now_unix_millis());
             }
 
             let envelope_detail = decode_usage_envelope(&stdout_text).and_then(|envelope| {

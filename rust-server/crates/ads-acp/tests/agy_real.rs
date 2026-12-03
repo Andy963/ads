@@ -7,17 +7,14 @@ use ads_acp::{
     ACP_THREAD_NAMESPACE, AGY_APP_DATA_DIR_NAME, AGY_AUTH_STDOUT_PREFIX, AGY_CODE_REDIRECT_URI,
     AGY_HOST_CLI_DIR_NAME, AcpDriver, AcpError, AcpLaunchContext, AcpPromptRequest,
     AcpPromptRunner, AcpPromptRunnerConfig, AcpSession, AcpSessionConfig, AcpSessionContext,
-    AcpStreamEvent, AgyAuthConfig, AgyAuthMethod, AgyAuthUrlKind, AgyDriver, AgyDriverConfig,
-    AgyIsolatedProfile, AgyProbeCache, AgyProbeStatus, AgyUsageQuotaError,
-    AutoApprovePermissionHandler, ClientCapabilities, ConfigOption, ConfigOptionChoice,
-    ConfigOptionValue, ConfigOptionsState, DesiredConfigAlignment, FileSystemCapabilities,
-    GenericAcpDriver, InitializeResponse, PlanEntry, SessionMode, SessionModeInfo,
-    SessionModeState, SessionUpdate, StopReason, ToolCallInfo, agy_usage_quota_unsupported_reason,
-    build_agy_launch_spec, clear_host_agy_oauth_credentials, has_host_agy_oauth_credentials,
-    import_host_agy_oauth_credentials, logout_agy_profile, parse_agy_authorization_url,
-    parse_agy_usage_quota_json, prepare_agy_isolated_profile, probe_agy_runtime,
-    query_agy_usage_quota, resolve_agy_binary, resolve_agy_profile_dir, start_agy_login,
-    sync_agy_profile_credentials_to_host, validate_agy_login_response,
+    AcpStreamEvent, AgyAuthUrlKind, AgyDriver, AgyDriverConfig, AgyProbeCache, AgyProbeStatus,
+    AgyUsageQuotaError, AutoApprovePermissionHandler, ClientCapabilities, ConfigOption,
+    ConfigOptionChoice, ConfigOptionValue, ConfigOptionsState, DesiredConfigAlignment,
+    FileSystemCapabilities, GenericAcpDriver, InitializeResponse, PlanEntry, SessionMode,
+    SessionModeInfo, SessionModeState, SessionUpdate, StopReason, ToolCallInfo,
+    build_agy_launch_spec, clear_host_agy_oauth_credentials, parse_agy_authorization_url,
+    parse_agy_usage_quota_json, probe_agy_runtime, query_agy_usage_quota, resolve_agy_binary,
+    start_agy_login, validate_agy_login_response,
 };
 use ads_runtime::scheduler::{ScheduleExecutor, SchedulerExecutionInput, SchedulerJobPayload};
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueRunner, PromptRunContext};
@@ -72,39 +69,9 @@ fn build_lane_turn(
 }
 
 #[test]
-fn agy_isolated_profiles_stay_separate_and_sanitize_env() {
+fn agy_host_default_launch_spec_sanitizes_env_and_supports_host_dir_override() {
     let temp = TempDir::new().expect("temp dir");
-    let fake_home = temp.path().join("home");
-    let user_skill = fake_home.join(".gemini/config/skills/demo-skill");
-    fs::create_dir_all(&user_skill).expect("create fake user skill dir");
-    fs::write(fake_home.join(".gemini/AGENTS.md"), "# User Global Rules\n").expect("write rules");
-
-    let profile_a = resolve_agy_profile_dir(temp.path(), "Work");
-    let profile_b = resolve_agy_profile_dir(temp.path(), "work");
-    assert_ne!(
-        profile_a, profile_b,
-        "case differences must hash distinctly"
-    );
-
-    let mut cfg_a = AgyDriverConfig::isolated(
-        AgyIsolatedProfile::new(&profile_a)
-            .with_user_home(&fake_home)
-            .with_auth(AgyAuthConfig {
-                method: AgyAuthMethod::OAuthPersonal,
-                ..Default::default()
-            }),
-    );
-    cfg_a.binary = "agy".to_string();
-
-    let cfg_b = AgyDriverConfig::isolated(
-        AgyIsolatedProfile::new(&profile_b)
-            .with_user_home(&fake_home)
-            .with_auth(AgyAuthConfig {
-                method: AgyAuthMethod::GeminiApiKey,
-                api_key: Some("test-secret-key".to_string()),
-                ..Default::default()
-            }),
-    );
+    let override_gemini = temp.path().join("fake-home").join(".gemini");
 
     let mut launch_env = HashMap::new();
     launch_env.insert("GEMINI_API_KEY".to_string(), "ambient-leak".to_string());
@@ -113,137 +80,75 @@ fn agy_isolated_profiles_stay_separate_and_sanitize_env() {
         "ambient-google-leak".to_string(),
     );
     launch_env.insert(
-        "GOOGLE_OAUTH_ACCESS_TOKEN".to_string(),
-        "ambient-oauth-token".to_string(),
-    );
-    launch_env.insert(
         "CHROME_CRASHPAD_PIPE_NAME".to_string(),
         "/tmp/dead.pipe".to_string(),
     );
-    launch_env.insert("GEMINI_HOME".to_string(), "/tmp/wrong-home".to_string());
+    launch_env.insert("BROWSER".to_string(), "firefox".to_string());
 
-    let ctx_a = AcpLaunchContext {
-        session_key: "acct-a".to_string(),
+    let ctx = AcpLaunchContext {
+        session_key: "default".to_string(),
         workspace_root: temp.path().to_path_buf(),
         working_directory: None,
         env: launch_env.clone(),
     };
-    let spec_a = build_agy_launch_spec(&cfg_a, &ctx_a).expect("build launch spec A");
-    assert!(spec_a.clear_env);
-    assert!(
-        spec_a
-            .args
-            .windows(2)
-            .any(|w| w == ["--gemini-dir", profile_a.to_str().unwrap()])
-    );
-    assert!(
-        spec_a
-            .args
-            .windows(2)
-            .any(|w| w == ["--app-data-dir", "antigravity-acp"])
-    );
+
+    // 1. Default host config omits --gemini-dir / --app-data-dir so agy uses ~/.gemini/antigravity-cli.
+    let host_cfg = AgyDriverConfig::default().with_binary("agy");
+    let host_spec = build_agy_launch_spec(&host_cfg, &ctx).expect("build host launch spec");
+    assert!(host_spec.clear_env);
+    assert!(!host_spec.args.iter().any(|arg| arg == "--gemini-dir"));
+    assert!(!host_spec.args.iter().any(|arg| arg == "--app-data-dir"));
     assert_eq!(
-        spec_a.env.get("GEMINI_HOME").map(String::as_str),
-        profile_a.to_str()
-    );
-    assert_eq!(
-        spec_a
+        host_spec
             .env
             .get("AGY_ACP_FORCE_FILE_STORAGE")
             .map(String::as_str),
         Some("1")
     );
     assert_eq!(
-        spec_a
+        host_spec
             .env
             .get("AGY_CLI_DISABLE_AUTO_UPDATE")
             .map(String::as_str),
         Some("true")
     );
     assert_eq!(
-        spec_a.env.get("PYTHONUNBUFFERED").map(String::as_str),
+        host_spec.env.get("PYTHONUNBUFFERED").map(String::as_str),
         Some("1")
     );
-    assert!(spec_a.env.contains_key("SSH_CONNECTION"));
-    assert!(!spec_a.env.contains_key("GEMINI_API_KEY"));
-    assert!(!spec_a.env.contains_key("GOOGLE_API_KEY"));
-    assert!(!spec_a.env.contains_key("GOOGLE_OAUTH_ACCESS_TOKEN"));
-    assert!(!spec_a.env.contains_key("CHROME_CRASHPAD_PIPE_NAME"));
+    assert!(host_spec.env.contains_key("SSH_CONNECTION"));
+    assert!(!host_spec.env.contains_key("GEMINI_API_KEY"));
+    assert!(!host_spec.env.contains_key("GOOGLE_API_KEY"));
+    assert!(!host_spec.env.contains_key("CHROME_CRASHPAD_PIPE_NAME"));
+    assert!(!host_spec.env.contains_key("BROWSER"));
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let dir_mode = fs::metadata(&profile_a).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(dir_mode, 0o700);
-        let settings_mode = fs::metadata(profile_a.join("antigravity-acp/settings.json"))
-            .expect("settings meta")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(settings_mode, 0o600);
-        assert!(profile_a.join("AGENTS.md").exists());
-        assert!(profile_a.join("config/skills/demo-skill").exists());
-    }
-
-    let settings_a = fs::read_to_string(profile_a.join("antigravity-acp/settings.json"))
-        .expect("settings.json A");
-    assert!(settings_a.contains("oauth-personal"));
-    assert!(!settings_a.contains("secret"));
-
-    let ctx_b = AcpLaunchContext {
-        session_key: "acct-b".to_string(),
-        workspace_root: temp.path().to_path_buf(),
-        working_directory: None,
-        env: launch_env,
-    };
-    let spec_b = build_agy_launch_spec(&cfg_b, &ctx_b).expect("build launch spec B");
-    assert_eq!(
-        spec_b.env.get("GEMINI_HOME").map(String::as_str),
-        profile_b.to_str()
-    );
-    assert_eq!(
-        spec_b.env.get("GEMINI_API_KEY").map(String::as_str),
-        Some("test-secret-key")
-    );
-    assert!(!spec_b.env.contains_key("GOOGLE_API_KEY"));
-
-    let token_a = profile_a.join("antigravity-acp/acp_token.json");
-    let token_b = profile_b.join("antigravity-acp/acp_token.json");
-    fs::write(&token_a, "{\"token\":\"a\"}").expect("write token A");
-    fs::write(&token_b, "{\"token\":\"b\"}").expect("write token B");
-    logout_agy_profile(&profile_a).expect("logout profile A");
-    assert!(!token_a.exists());
+    // 2. Explicit host_gemini_dir override passes --gemini-dir + --app-data-dir antigravity-cli
+    // and updates GEMINI_HOME + HOME for test isolation.
+    let override_cfg = AgyDriverConfig::default()
+        .with_binary("agy")
+        .with_host_gemini_dir(&override_gemini);
+    let override_spec =
+        build_agy_launch_spec(&override_cfg, &ctx).expect("build override launch spec");
     assert!(
-        token_b.exists(),
-        "logging out profile A must not touch profile B"
+        override_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--gemini-dir", override_gemini.to_str().unwrap()])
     );
     assert!(
-        profile_a.join("AGENTS.md").exists(),
-        "logout preserves linked rules"
+        override_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--app-data-dir", AGY_HOST_CLI_DIR_NAME])
     );
-}
-
-#[test]
-fn agy_auth_config_validation_enforces_required_fields() {
-    let temp = TempDir::new().expect("temp dir");
-    let missing_business =
-        AgyIsolatedProfile::new(temp.path().join("biz")).with_auth(AgyAuthConfig {
-            method: AgyAuthMethod::OAuthBusiness,
-            gcp_project: Some("my-project".to_string()),
-            gcp_location: None,
-            api_key: None,
-        });
-    let err = prepare_agy_isolated_profile(&missing_business, &HashMap::new())
-        .expect_err("oauth-business without gcp_location must fail");
-    assert!(err.to_string().contains("gcp_location"));
-
-    let valid_platform =
-        AgyIsolatedProfile::new(temp.path().join("plat")).with_auth(AgyAuthConfig {
-            method: AgyAuthMethod::AgentPlatform,
-            api_key: Some("ap-key".to_string()),
-            ..Default::default()
-        });
-    assert!(prepare_agy_isolated_profile(&valid_platform, &HashMap::new()).is_ok());
+    assert_eq!(
+        override_spec.env.get("GEMINI_HOME").map(String::as_str),
+        override_gemini.to_str()
+    );
+    assert_eq!(
+        override_spec.env.get("HOME").map(String::as_str),
+        temp.path().join("fake-home").to_str()
+    );
 
     #[cfg(unix)]
     {
@@ -1232,29 +1137,22 @@ async fn real_agy_probe_and_cached_catalog() {
 }
 
 #[tokio::test]
-async fn real_agy_isolated_unauthenticated_profile_reports_auth_required_and_login_emits_url() {
+async fn real_agy_unauthenticated_profile_reports_auth_required_and_login_emits_url() {
     if !real_agy_enabled() {
         eprintln!(
-            "skipping real_agy_isolated_unauthenticated_profile_reports_auth_required_and_login_emits_url (set ADS_TEST_REAL_AGY=1 to enable)"
+            "skipping real_agy_unauthenticated_profile_reports_auth_required_and_login_emits_url (set ADS_TEST_REAL_AGY=1 to enable)"
         );
         return;
     }
     let temp = TempDir::new().expect("temp dir");
-    let profile_dir = temp.path().join("isolated-fresh");
-    let cfg = AgyDriverConfig::isolated(
-        AgyIsolatedProfile::new(&profile_dir)
-            .with_link_user_skills(false)
-            .with_auth(AgyAuthConfig {
-                method: AgyAuthMethod::OAuthPersonal,
-                ..Default::default()
-            }),
-    );
+    let gemini_dir = temp.path().join(".gemini");
+    let cfg = AgyDriverConfig::default().with_host_gemini_dir(&gemini_dir);
 
     let probe = probe_agy_runtime(&cfg, temp.path()).await;
     assert_eq!(
         probe.status,
         AgyProbeStatus::AuthenticationRequired,
-        "fresh isolated profile must require authentication instead of reading host keyring: {probe:?}"
+        "fresh unauthenticated profile must require authentication instead of reading host keyring: {probe:?}"
     );
 
     let handle = start_agy_login(&cfg, &HashMap::new())
@@ -1539,48 +1437,38 @@ fn read_agy_profile_email_extracts_oauth_email_and_ignores_non_oauth_or_malforme
         Some("fallback.user@example.com")
     );
 
-    // 3. Isolated OAuth profile via antigravity-acp/antigravity-oauth-token
-    let isolated_dir = temp.path().join("isolated-oauth");
-    fs::create_dir_all(isolated_dir.join(ads_acp::AGY_APP_DATA_DIR_NAME)).expect("acp dir");
+    // 3. Explicit host_gemini_dir override via antigravity-acp/antigravity-oauth-token fallback
+    let legacy_dir = temp.path().join("legacy-acp");
+    fs::create_dir_all(legacy_dir.join(ads_acp::AGY_APP_DATA_DIR_NAME)).expect("acp dir");
     fs::write(
-        isolated_dir
+        legacy_dir
             .join(ads_acp::AGY_APP_DATA_DIR_NAME)
             .join("antigravity-oauth-token"),
-        r#"{"token":"iso-secret","auth_method":"oauth-personal","id_token_email":"work@corp.example.com"}"#,
+        r#"{"token":"legacy-secret","auth_method":"oauth-personal","id_token_email":"work@corp.example.com"}"#,
     )
-    .expect("write isolated oauth token");
-    let iso_oauth_cfg = AgyDriverConfig::isolated(AgyIsolatedProfile::new(&isolated_dir));
+    .expect("write legacy oauth token");
+    let legacy_cfg = AgyDriverConfig::default().with_host_gemini_dir(&legacy_dir);
     assert_eq!(
-        ads_acp::read_agy_profile_email(&iso_oauth_cfg).as_deref(),
+        ads_acp::read_agy_profile_email(&legacy_cfg).as_deref(),
         Some("work@corp.example.com")
     );
 
-    // 4. Non-OAuth isolated profile returns None even if token file exists
-    let api_key_cfg = AgyDriverConfig::isolated(AgyIsolatedProfile::new(&isolated_dir).with_auth(
-        AgyAuthConfig {
-            method: AgyAuthMethod::GeminiApiKey,
-            api_key: Some("AIza-test".to_string()),
-            ..AgyAuthConfig::default()
-        },
-    ));
-    assert_eq!(ads_acp::read_agy_profile_email(&api_key_cfg), None);
-
-    // 5. Malformed JSON or invalid email returns None cleanly
+    // 4. Malformed JSON or invalid email returns None cleanly
     let malformed_dir = temp.path().join("malformed");
-    fs::create_dir_all(malformed_dir.join(ads_acp::AGY_APP_DATA_DIR_NAME)).expect("malformed dir");
+    fs::create_dir_all(malformed_dir.join(AGY_HOST_CLI_DIR_NAME)).expect("malformed dir");
     fs::write(
         malformed_dir
-            .join(ads_acp::AGY_APP_DATA_DIR_NAME)
+            .join(AGY_HOST_CLI_DIR_NAME)
             .join("antigravity-oauth-token"),
         "{not-json",
     )
     .expect("write bad json");
-    let malformed_cfg = AgyDriverConfig::isolated(AgyIsolatedProfile::new(&malformed_dir));
+    let malformed_cfg = AgyDriverConfig::default().with_host_gemini_dir(&malformed_dir);
     assert_eq!(ads_acp::read_agy_profile_email(&malformed_cfg), None);
 
     fs::write(
         malformed_dir
-            .join(ads_acp::AGY_APP_DATA_DIR_NAME)
+            .join(AGY_HOST_CLI_DIR_NAME)
             .join("antigravity-oauth-token"),
         r#"{"id_token_email":"not-an-email"}"#,
     )
@@ -1590,7 +1478,7 @@ fn read_agy_profile_email_extracts_oauth_email_and_ignores_non_oauth_or_malforme
     // Non-string unrelated email candidate (e.g. boolean active) must not break valid id_token_email
     fs::write(
         malformed_dir
-            .join(ads_acp::AGY_APP_DATA_DIR_NAME)
+            .join(AGY_HOST_CLI_DIR_NAME)
             .join("antigravity-oauth-token"),
         r#"{"active":true,"id_token_email":"mixed.types@example.com"}"#,
     )
@@ -1600,8 +1488,8 @@ fn read_agy_profile_email_extracts_oauth_email_and_ignores_non_oauth_or_malforme
         Some("mixed.types@example.com")
     );
 
-    // 6. Missing profile returns None
-    let missing_cfg = AgyDriverConfig::isolated(AgyIsolatedProfile::new(temp.path().join("nope")));
+    // 5. Missing directory returns None
+    let missing_cfg = AgyDriverConfig::default().with_host_gemini_dir(temp.path().join("nope"));
     assert_eq!(ads_acp::read_agy_profile_email(&missing_cfg), None);
 }
 
@@ -1662,28 +1550,44 @@ fn normalize_agy_tier_and_extract_session_meta_cover_known_and_fallback_tiers() 
 }
 
 #[test]
-fn logout_agy_profile_removes_antigravity_oauth_token_file() {
+fn clear_host_agy_oauth_credentials_removes_tokens_and_preserves_host_state() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let profile_dir = temp.path().join("profile-logout");
-    let acp_dir = profile_dir.join(ads_acp::AGY_APP_DATA_DIR_NAME);
-    fs::create_dir_all(&acp_dir).expect("acp dir");
-    let oauth_file = acp_dir.join("antigravity-oauth-token");
-    let settings_file = acp_dir.join("settings.json");
+    let host_gemini = temp.path().join("host-gemini");
+    let host_cli = host_gemini.join(AGY_HOST_CLI_DIR_NAME);
+    let legacy_acp = host_gemini.join(AGY_APP_DATA_DIR_NAME);
+    let host_brain = host_cli.join("brain").join("conv-1");
+    fs::create_dir_all(&host_brain).expect("create host brain");
+    fs::create_dir_all(&legacy_acp).expect("create legacy acp");
+
+    let oauth_file = host_cli.join("antigravity-oauth-token");
+    let legacy_oauth_file = legacy_acp.join("antigravity-oauth-token");
+    let settings_file = host_cli.join("settings.json");
+    let brain_note = host_brain.join("note.txt");
     fs::write(
         &oauth_file,
         r#"{"token":"secret","id_token_email":"bye@example.com"}"#,
     )
     .expect("write oauth token");
-    fs::write(&settings_file, r#"{"auth":{"type":"oauth-personal"}}"#).expect("write settings");
+    fs::write(&legacy_oauth_file, r#"{"token":"legacy"}"#).expect("write legacy token");
+    fs::write(&settings_file, r#"{"theme":"dark"}"#).expect("write settings");
+    fs::write(&brain_note, "keep-me").expect("write brain note");
 
-    ads_acp::logout_agy_profile(&profile_dir).expect("logout");
+    clear_host_agy_oauth_credentials(&host_gemini).expect("clear host creds");
     assert!(
         !oauth_file.exists(),
-        "antigravity-oauth-token must be deleted on logout"
+        "antigravity-cli/antigravity-oauth-token must be deleted on sign-out"
     );
     assert!(
-        settings_file.exists(),
-        "settings.json must be preserved on logout"
+        !legacy_oauth_file.exists(),
+        "antigravity-acp/antigravity-oauth-token must be deleted on sign-out"
+    );
+    assert_eq!(
+        fs::read_to_string(&settings_file).expect("settings preserved"),
+        r#"{"theme":"dark"}"#
+    );
+    assert_eq!(
+        fs::read_to_string(&brain_note).expect("brain note preserved"),
+        "keep-me"
     );
 }
 
@@ -1926,64 +1830,20 @@ print(json.dumps({{
         ),
     );
 
-    // 1. API-key profiles MUST fail with Unsupported WITHOUT spawning binary.
-    let isolated_key = AgyDriverConfig::isolated(
-        AgyIsolatedProfile::new(temp.path().join("iso-key")).with_auth(AgyAuthConfig {
-            method: AgyAuthMethod::GeminiApiKey,
-            api_key: Some("test-key".to_string()),
-            ..AgyAuthConfig::default()
-        }),
-    )
-    .with_binary(ok_script.to_string_lossy());
-    assert!(agy_usage_quota_unsupported_reason(&isolated_key.profile).is_some());
-    let err = query_agy_usage_quota(&isolated_key, temp.path())
-        .await
-        .expect_err("API key account must be rejected");
-    assert!(matches!(err, AgyUsageQuotaError::Unsupported(_)));
-    assert!(err.to_string().contains("API-key"));
-    assert!(
-        !marker.exists(),
-        "API-key usage query must never invoke the binary"
-    );
-
-    // 1b. Isolated OAuth profiles ARE supported via an ephemeral isolated HOME that stages
-    // ONLY the profile's own token files and cleans up on drop.
-    let iso_profile_dir = temp.path().join("iso-oauth");
-    let iso_acp_dir = iso_profile_dir.join(AGY_APP_DATA_DIR_NAME);
-    fs::create_dir_all(&iso_acp_dir).expect("create iso acp dir");
+    // 1. Host-default runs exact official args with safe sanitized env and respects host_gemini_dir override.
+    let fake_home = temp.path().join("fake-home");
+    let fake_gemini = fake_home.join(".gemini");
+    let fake_cli = fake_gemini.join(AGY_HOST_CLI_DIR_NAME);
+    fs::create_dir_all(&fake_cli).expect("create fake host cli dir");
     fs::write(
-        iso_acp_dir.join("antigravity-oauth-token"),
-        r#"{"token":"iso-secret","id_token_email":"iso@example.com"}"#,
+        fake_cli.join("antigravity-oauth-token"),
+        r#"{"token":"host-secret","id_token_email":"host@example.com"}"#,
     )
-    .expect("write iso token");
-    let mut isolated_oauth = AgyDriverConfig::isolated(AgyIsolatedProfile::new(&iso_profile_dir))
-        .with_binary(ok_script.to_string_lossy());
-    isolated_oauth.probe_timeout = Duration::from_secs(10);
-    assert!(agy_usage_quota_unsupported_reason(&isolated_oauth.profile).is_none());
-    let iso_snapshot = query_agy_usage_quota(&isolated_oauth, temp.path())
-        .await
-        .expect("isolated OAuth usage query should succeed");
-    assert_eq!(iso_snapshot.groups.len(), 1);
-    assert_eq!(iso_snapshot.groups[0].buckets[0].remaining_percent, 63);
-    let iso_captured: Value =
-        serde_json::from_str(&fs::read_to_string(&args_log).expect("read iso args log"))
-            .expect("parse iso args log");
-    let ephemeral_home = iso_captured["home"].as_str().expect("ephemeral home");
-    assert!(
-        ephemeral_home.starts_with(iso_profile_dir.to_string_lossy().as_ref()),
-        "ephemeral HOME should live inside isolated profile tmp dir, got {ephemeral_home}"
-    );
-    assert_eq!(
-        iso_captured["staged_token"],
-        json!(r#"{"token":"iso-secret","id_token_email":"iso@example.com"}"#)
-    );
-    assert!(
-        !std::path::Path::new(ephemeral_home).exists(),
-        "ephemeral usage HOME must be removed after query completes"
-    );
+    .expect("write fake host token");
 
-    // 2. Host-default runs exact official args with safe sanitized env.
-    let mut host_cfg = AgyDriverConfig::default().with_binary(ok_script.to_string_lossy());
+    let mut host_cfg = AgyDriverConfig::default()
+        .with_binary(ok_script.to_string_lossy())
+        .with_host_gemini_dir(&fake_gemini);
     host_cfg
         .extra_env
         .insert("DISPLAY".to_string(), ":0".to_string());
@@ -1998,6 +1858,7 @@ print(json.dumps({{
     let snapshot = query_agy_usage_quota(&host_cfg, temp.path())
         .await
         .expect("host-default usage query should succeed");
+    assert!(marker.exists());
     assert_eq!(snapshot.groups.len(), 1);
     assert_eq!(snapshot.groups[0].buckets[0].window, "5h");
     assert_eq!(snapshot.groups[0].buckets[0].remaining_percent, 63);
@@ -2010,6 +1871,12 @@ print(json.dumps({{
     assert_eq!(
         captured["argv"],
         json!(["-p", "/usage", "--output-format", "json"])
+    );
+    assert_eq!(captured["home"], json!(fake_home.to_string_lossy()));
+    assert_eq!(captured["gemini_home"], json!(fake_gemini.to_string_lossy()));
+    assert_eq!(
+        captured["staged_token"],
+        json!(r#"{"token":"host-secret","id_token_email":"host@example.com"}"#)
     );
     assert_eq!(captured["display"], Value::Null);
     assert_eq!(captured["wayland"], Value::Null);
@@ -2081,114 +1948,6 @@ time.sleep(30)
         started.elapsed() < Duration::from_secs(5),
         "timeout cleanup should kill process group promptly, elapsed={:?}",
         started.elapsed()
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn host_agy_oauth_import_atomic_sync_and_clear_preserve_host_state() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let temp = TempDir::new().expect("tempdir");
-    let host_gemini = temp.path().join("host-gemini");
-    let host_cli = host_gemini.join(AGY_HOST_CLI_DIR_NAME);
-    let host_brain = host_cli.join("brain").join("conv-1");
-    fs::create_dir_all(&host_brain).expect("create host brain");
-    fs::write(host_cli.join("settings.json"), r#"{"theme":"dark"}"#).expect("write host settings");
-    fs::write(host_brain.join("note.txt"), "keep-me").expect("write host brain note");
-
-    assert!(!has_host_agy_oauth_credentials(&host_gemini));
-    let imported_profile = temp.path().join("imported-profile");
-    assert!(
-        !import_host_agy_oauth_credentials(&host_gemini, &imported_profile).expect("empty import")
-    );
-    assert!(!imported_profile.exists());
-
-    // Seed host OAuth token and verify one-time import copies it with 0600 without modifying host.
-    let host_token_body = r#"{"token":"host-tok-1","id_token_email":"host@example.com"}"#;
-    fs::write(host_cli.join("antigravity-oauth-token"), host_token_body).expect("write host tok");
-    fs::write(host_cli.join("oauth_creds.json"), r#"{"stale":"yes"}"#).expect("write secondary");
-    assert!(has_host_agy_oauth_credentials(&host_gemini));
-
-    assert!(
-        import_host_agy_oauth_credentials(&host_gemini, &imported_profile)
-            .expect("import host credentials")
-    );
-    let imported_tok_path = imported_profile
-        .join(AGY_APP_DATA_DIR_NAME)
-        .join("antigravity-oauth-token");
-    assert_eq!(
-        fs::read_to_string(&imported_tok_path).expect("read imported token"),
-        host_token_body
-    );
-    assert_eq!(
-        fs::metadata(&imported_tok_path)
-            .expect("imported meta")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert_eq!(
-        fs::read_to_string(host_cli.join("settings.json")).expect("host settings"),
-        r#"{"theme":"dark"}"#
-    );
-    assert_eq!(
-        fs::read_to_string(host_brain.join("note.txt")).expect("host brain"),
-        "keep-me"
-    );
-
-    // Sync a second isolated profile with ONLY `antigravity-oauth-token` to host:
-    // atomically replaces token with 0600, removes stale `oauth_creds.json`, preserves host state.
-    let second_profile = temp.path().join("second-profile");
-    let second_acp = second_profile.join(AGY_APP_DATA_DIR_NAME);
-    fs::create_dir_all(&second_acp).expect("create second acp");
-    let second_token_body = r#"{"token":"second-tok-2","id_token_email":"second@example.com"}"#;
-    fs::write(
-        second_acp.join("antigravity-oauth-token"),
-        second_token_body,
-    )
-    .expect("write second tok");
-
-    sync_agy_profile_credentials_to_host(&second_profile, &host_gemini)
-        .expect("sync second profile to host");
-    let host_tok_path = host_cli.join("antigravity-oauth-token");
-    assert_eq!(
-        fs::read_to_string(&host_tok_path).expect("read synced host token"),
-        second_token_body
-    );
-    assert_eq!(
-        fs::metadata(&host_tok_path)
-            .expect("host tok meta")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert!(
-        !host_cli.join("oauth_creds.json").exists(),
-        "stale host token files not in the newly synced profile must be removed"
-    );
-    assert_eq!(
-        fs::read_to_string(host_cli.join("settings.json")).expect("host settings preserved"),
-        r#"{"theme":"dark"}"#
-    );
-    assert_eq!(
-        fs::read_to_string(host_brain.join("note.txt")).expect("host brain preserved"),
-        "keep-me"
-    );
-
-    // Clearing host OAuth credentials removes token files while preserving settings and brain.
-    clear_host_agy_oauth_credentials(&host_gemini).expect("clear host creds");
-    assert!(!host_tok_path.exists());
-    assert!(!has_host_agy_oauth_credentials(&host_gemini));
-    assert_eq!(
-        fs::read_to_string(host_cli.join("settings.json")).expect("host settings still preserved"),
-        r#"{"theme":"dark"}"#
-    );
-    assert_eq!(
-        fs::read_to_string(host_brain.join("note.txt")).expect("host brain still preserved"),
-        "keep-me"
     );
 }
 

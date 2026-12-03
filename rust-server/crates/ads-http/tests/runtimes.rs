@@ -5,14 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ads_acp::{
-    AGY_APP_DATA_DIR_NAME, AGY_HOST_CLI_DIR_NAME, AcpDriver, AgyDriver, ConfigOptionsState,
-    DesiredConfigAlignment, resolve_agy_profile_dir,
+    AGY_HOST_CLI_DIR_NAME, AcpDriver, AgyDriver, ConfigOptionsState, DesiredConfigAlignment,
 };
 use ads_auth::{AuthConfig, AuthService, hash_password_scrypt};
 use ads_http::{
-    AGY_DEFAULT_ACCOUNT_NAMESPACE, AGY_DEFAULT_AGENT_ID, AGY_USAGE_QUOTA_NAMESPACE, CODEX_AGENT_ID,
-    CookieSecureMode, NATIVE_AGENT_ID, RouterConfig, RoutingPromptRunner, RuntimeRegistry,
-    RuntimeRegistryConfig, WebSocketConfig, WebSocketHub, build_router,
+    AGY_DEFAULT_ACCOUNT_ID, AGY_DEFAULT_AGENT_ID, AGY_USAGE_QUOTA_NAMESPACE, CODEX_AGENT_ID,
+    CookieSecureMode, LANE_AGENT_NAMESPACE, NATIVE_AGENT_ID, RouterConfig, RoutingPromptRunner,
+    RuntimeRegistry, RuntimeRegistryConfig, WebSocketConfig, WebSocketHub, build_router,
 };
 use ads_runtime::scheduler::{ScheduleExecuteFuture, ScheduleExecutor, SchedulerExecutionInput};
 use ads_runtime::{
@@ -96,14 +95,10 @@ impl ScheduleExecutor for RecordingNativeRunner {
     }
 }
 
-fn write_mock_agy_script(dir: &Path, isolated_root: &Path) -> PathBuf {
+fn write_mock_agy_script(dir: &Path) -> PathBuf {
     let script_path = dir.join("mock-agy.py");
-    let isolated_root_escaped = isolated_root.to_string_lossy().replace('\\', "\\\\");
-    let script = format!(
-        r#"#!/usr/bin/env python3
+    let script = r#"#!/usr/bin/env python3
 import json, os, sys
-
-ISOLATED_ROOT = "{isolated_root_escaped}"
 
 args = sys.argv[1:]
 if "--version" in args:
@@ -117,30 +112,27 @@ if "--login" in args:
     if line == "ok-code":
         home = os.environ.get("GEMINI_HOME")
         if home:
-            acp_dir = os.path.join(home, "antigravity-acp")
-            os.makedirs(acp_dir, exist_ok=True)
-            with open(os.path.join(acp_dir, "antigravity-oauth-token"), "w") as fh:
-                json.dump({{
+            cli_dir = os.path.join(home, "antigravity-cli")
+            os.makedirs(cli_dir, exist_ok=True)
+            with open(os.path.join(cli_dir, "antigravity-oauth-token"), "w") as fh:
+                json.dump({
                     "token": "super-secret-oauth-token",
                     "auth_method": "oauth-personal",
                     "id_token_email": "work.user@example.com"
-                }}, fh)
+                }, fh)
         print("Authentication successful.", flush=True)
         sys.exit(0)
     print("Invalid authorization code", file=sys.stderr, flush=True)
     sys.exit(1)
 
 def is_authenticated():
-    if os.environ.get("GEMINI_API_KEY", "").strip():
-        return True
     home = os.environ.get("GEMINI_HOME", "").strip()
-    if not home or not home.startswith(ISOLATED_ROOT):
-        # Host default profile is treated as pre-authenticated in tests.
-        return True
-    acp_dir = os.path.join(home, "antigravity-acp")
+    if not home:
+        return False
+    cli_dir = os.path.join(home, "antigravity-cli")
     return (
-        os.path.exists(os.path.join(acp_dir, "antigravity-oauth-token"))
-        or os.path.exists(os.path.join(acp_dir, "oauth_creds.json"))
+        os.path.exists(os.path.join(cli_dir, "antigravity-oauth-token"))
+        or os.path.exists(os.path.join(cli_dir, "oauth_creds.json"))
     )
 
 def send(obj):
@@ -158,124 +150,117 @@ for raw in sys.stdin:
     method = msg.get("method")
     req_id = msg.get("id")
     if method == "initialize":
-        send({{
+        send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {{
+            "result": {
                 "protocolVersion": 1,
-                "agentInfo": {{"name": "antigravity", "version": "1.5.18"}},
-                "agentCapabilities": {{}},
-                "authMethods": [{{"id": "oauth-personal", "name": "Google OAuth"}}]
-            }}
-        }})
+                "agentInfo": {"name": "antigravity", "version": "1.5.18"},
+                "agentCapabilities": {},
+                "authMethods": [{"id": "oauth-personal", "name": "Google OAuth"}]
+            }
+        })
     elif method == "session/new":
         if not is_authenticated():
-            send({{
+            send({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {{"code": -32000, "message": "Authentication required"}}
-            }})
+                "error": {"code": -32000, "message": "Authentication required"}
+            })
             continue
         current_model = "gemini-2.5-pro"
         current_thought = "medium"
-        send({{
+        send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {{
+            "result": {
                 "sessionId": "agy-sess-1",
-                "_meta": {{
-                    "antigravity": {{
-                        "tier": {{
+                "_meta": {
+                    "antigravity": {
+                        "tier": {
                             "id": "g1-pro-tier",
                             "name": "Google AI Pro"
-                        }}
-                    }}
-                }},
+                        }
+                    }
+                },
                 "configOptions": [
-                    {{
+                    {
                         "id": "model",
                         "name": "Model",
                         "category": "model",
                         "type": "select",
                         "currentValue": current_model,
                         "options": [
-                            {{"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"}},
-                            {{"value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"}}
+                            {"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
+                            {"value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"}
                         ]
-                    }},
-                    {{
+                    },
+                    {
                         "id": "thought_level",
                         "name": "Thinking",
                         "category": "thought_level",
                         "type": "select",
                         "currentValue": current_thought,
                         "options": [
-                            {{"value": "low", "name": "Low"}},
-                            {{"value": "medium", "name": "Medium"}},
-                            {{"value": "high", "name": "High"}}
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"}
                         ]
-                    }}
+                    }
                 ]
-            }}
-        }})
+            }
+        })
     elif method == "session/set_config_option":
-        params = msg.get("params") or {{}}
+        params = msg.get("params") or {}
         cid = params.get("configId")
         val = params.get("value")
         if cid == "model":
             if val not in ("gemini-2.5-pro", "gemini-2.5-flash"):
-                send({{
+                send({
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {{"code": -32602, "message": f"Invalid params: unknown model {{val}}"}}
-                }})
+                    "error": {"code": -32602, "message": f"Invalid params: unknown model {val}"}
+                })
                 continue
             current_model = val
         elif cid == "thought_level":
             current_thought = str(val)
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": []}}}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
     elif method == "session/set_mode":
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
     elif method == "session/prompt":
-        params = msg.get("params") or {{}}
+        params = msg.get("params") or {}
         session_id = params.get("sessionId", "agy-sess-1")
         blocks = params.get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
-        home = os.environ.get("GEMINI_HOME", "").strip()
-        profile_tag = (
-            os.path.basename(home.rstrip(os.sep))
-            if home and home.startswith(ISOLATED_ROOT)
-            else "host-default"
-        )
         reply = (
-            json.dumps({{
+            json.dumps({
                 "status": "PASS",
-                "summary": f"Mock Agy reviewer pass (profile={{profile_tag}}, model={{current_model}}, thought={{current_thought}})",
+                "summary": f"Mock Agy reviewer pass (profile=host-default, model={current_model}, thought={current_thought})",
                 "defects": []
-            }})
+            })
             if "Review runtime protocol:" in text
-            else f"{{text}} [via-mock-agy]"
+            else f"{text} [via-mock-agy]"
         )
-        send({{
+        send({
             "jsonrpc": "2.0",
             "method": "session/update",
-            "params": {{
+            "params": {
                 "sessionId": session_id,
-                "update": {{
+                "update": {
                     "sessionUpdate": "agent_message_chunk",
-                    "content": {{"type": "text", "text": reply}}
-                }}
-            }}
-        }})
-        send({{
+                    "content": {"type": "text", "text": reply}
+                }
+            }
+        })
+        send({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {{"stopReason": "end_turn"}}
-        }})
+            "result": {"stopReason": "end_turn"}
+        })
     elif req_id is not None:
-        send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
-"#
-    );
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#;
     fs::write(&script_path, script).expect("write mock agy script");
     #[cfg(unix)]
     {
@@ -346,7 +331,7 @@ fn build_runtime_fixture() -> TestRuntimeFixture {
     let workspace_db =
         Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
 
-    let mock_agy = write_mock_agy_script(dir.path(), &state_dir.join("providers").join("agy"));
+    let mock_agy = write_mock_agy_script(dir.path());
     let native_runner = Arc::new(RecordingNativeRunner::new());
 
     let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
@@ -507,10 +492,13 @@ async fn startup_probe_lists_runtimes_and_merges_discovered_agy_models_into_api_
     assert_eq!(codex["ready"], false);
     let agy = agents
         .iter()
-        .find(|a| a["kind"] == "agy" && a["isDefault"] == true)
-        .expect("default isolated agy");
-    let default_agy_agent_id = agy["id"].as_str().expect("agy agent id").to_string();
-    assert!(default_agy_agent_id.starts_with("agy:"));
+        .find(|a| a["id"] == AGY_DEFAULT_AGENT_ID)
+        .expect("host-default agy");
+    assert_eq!(agy["name"], "Antigravity");
+    assert_eq!(agy["kind"], "agy");
+    assert_eq!(agy["accountId"], AGY_DEFAULT_ACCOUNT_ID);
+    assert_eq!(agy["authMethod"], "oauth-personal");
+    assert!(agy.get("isDefault").is_none());
     assert_eq!(agy["ready"], true);
     assert_eq!(agy["version"], "1.5.18");
     assert_eq!(agy["accountEmail"], "host.user@example.com");
@@ -538,7 +526,7 @@ async fn startup_probe_lists_runtimes_and_merges_discovered_agy_models_into_api_
     assert_eq!(pro["provider"], "antigravity");
     assert_eq!(
         pro["configJson"]["allowedAgents"],
-        json!([default_agy_agent_id, "agy"])
+        json!([AGY_DEFAULT_AGENT_ID])
     );
     assert_eq!(
         pro["configJson"]["reasoningEfforts"],
@@ -549,14 +537,13 @@ async fn startup_probe_lists_runtimes_and_merges_discovered_agy_models_into_api_
 }
 
 #[tokio::test]
-async fn multi_account_agy_crud_encrypted_api_key_and_headless_oauth_flow() {
+async fn single_host_default_agy_oauth_login_logout_refresh_and_removed_multi_account_routes() {
     let fixture = build_runtime_fixture();
     fixture.registry.probe_all().await;
     let cookie = login_cookie(&fixture.app).await;
 
-    // 1. Create an API-key account and verify key is encrypted (never plaintext in kv_state or settings.json).
-    let secret_key = "AIza-super-secret-test-key-9999";
-    let create_api_resp = fixture
+    // 1. Multi-account CRUD routes are removed (405 / 404).
+    let create_resp = fixture
         .app
         .clone()
         .oneshot(
@@ -566,99 +553,55 @@ async fn multi_account_agy_crud_encrypted_api_key_and_headless_oauth_flow() {
                 .header(header::COOKIE, &cookie)
                 .header(header::ORIGIN, "http://localhost")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "label": "API Key Account",
-                        "authMethod": "gemini-api-key",
-                        "apiKey": secret_key,
-                    })
-                    .to_string(),
-                ))
-                .expect("create api account"),
+                .body(Body::from(r#"{"authMethod":"oauth-personal"}"#))
+                .expect("create req"),
         )
         .await
-        .expect("create api response");
-    assert_eq!(create_api_resp.status(), StatusCode::OK);
-    let api_account = response_json(create_api_resp).await;
-    let api_account_id = api_account["id"].as_str().expect("id").to_string();
-    assert_eq!(api_account["ready"], true);
-    assert_eq!(api_account["hasApiKey"], true);
-    assert_eq!(api_account["modelCount"], 2);
-    assert!(!api_account.to_string().contains(secret_key));
+        .expect("create resp");
+    assert_eq!(create_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
-    // Check kv_state web_agy_accounts and profile settings.json never store plaintext API key.
-    {
-        let conn = fixture.db.connect().expect("db conn");
-        let kv_value: String = conn
-            .query_row(
-                "SELECT value FROM kv_state WHERE namespace = 'web_agy_accounts' AND key = ?1",
-                [&api_account_id],
-                |row| row.get(0),
-            )
-            .expect("kv row");
-        assert!(!kv_value.contains(secret_key));
+    let delete_resp = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/runtimes/agy/accounts/default")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost")
+                .body(Body::empty())
+                .expect("delete req"),
+        )
+        .await
+        .expect("delete resp");
+    assert_eq!(delete_resp.status(), StatusCode::NOT_FOUND);
 
-        let mut stmt = conn
-            .prepare("SELECT value FROM kv_state WHERE namespace = 'web_upstream_credentials'")
-            .expect("cred stmt");
-        let cred_rows: Vec<String> = stmt
-            .query_map([], |row| row.get(0))
-            .expect("cred query")
-            .filter_map(Result::ok)
-            .collect();
-        assert!(
-            !cred_rows.is_empty(),
-            "expected encrypted credential row in web_upstream_credentials"
-        );
-        for cred_raw in &cred_rows {
-            assert!(
-                !cred_raw.contains(secret_key),
-                "credential row must be encrypted, not plaintext"
-            );
-        }
-    }
-    let api_profile_dir = resolve_agy_profile_dir(&fixture.state_dir, &api_account_id);
-    let settings_json_path = api_profile_dir
-        .join("antigravity-acp")
-        .join("settings.json");
-    assert!(
-        settings_json_path.exists(),
-        "expected isolated settings.json at {}",
-        settings_json_path.display()
-    );
-    let settings_text = fs::read_to_string(&settings_json_path).expect("settings.json");
-    assert!(!settings_text.contains(secret_key));
+    let set_default_resp = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/runtimes/agy/accounts/default/default")
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, "http://localhost")
+                .body(Body::empty())
+                .expect("set default req"),
+        )
+        .await
+        .expect("set default resp");
+    assert_eq!(set_default_resp.status(), StatusCode::NOT_FOUND);
 
-    // Verify reserved 'agy' and path-traversal account IDs are rejected.
-    for bad_id in ["agy", "default", "../escape", "bad/id"] {
-        let resp = fixture
-            .app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/runtimes/agy/accounts")
-                    .header(header::COOKIE, &cookie)
-                    .header(header::ORIGIN, "http://localhost")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "id": bad_id,
-                            "label": "Invalid",
-                            "authMethod": "oauth-personal",
-                        })
-                        .to_string(),
-                    ))
-                    .expect("bad id req"),
-            )
-            .await
-            .expect("bad id resp");
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "expected 400 for account id '{bad_id}'"
-        );
-    }
+    // Unknown account IDs return 404.
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/nonexistent/refresh",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Disallowed CSRF Origin must be rejected with 403 Forbidden.
     let csrf_resp = fixture
@@ -677,200 +620,8 @@ async fn multi_account_agy_crud_encrypted_api_key_and_headless_oauth_flow() {
         .expect("csrf resp");
     assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
 
-    // 2. Create an isolated OAuth account, run headless start -> complete -> logout -> delete.
-    let create_oauth_resp = fixture
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/runtimes/agy/accounts")
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, "http://localhost")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "label": "Work Google",
-                        "authMethod": "oauth-personal",
-                    })
-                    .to_string(),
-                ))
-                .expect("create oauth account"),
-        )
-        .await
-        .expect("create oauth response");
-    assert_eq!(create_oauth_resp.status(), StatusCode::OK);
-    let oauth_account = response_json(create_oauth_resp).await;
-    let oauth_id = oauth_account["id"].as_str().expect("oauth id").to_string();
-    assert_eq!(oauth_account["ready"], false);
-    assert_eq!(oauth_account["status"], "authentication_required");
-
-    let start_resp = fixture
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/runtimes/agy/accounts/{oauth_id}/login/start"))
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, "http://localhost")
-                .body(Body::empty())
-                .expect("start login"),
-        )
-        .await
-        .expect("start login response");
-    assert_eq!(start_resp.status(), StatusCode::OK);
-    let started = response_json(start_resp).await;
-    assert!(
-        started["authorizationUrl"]
-            .as_str()
-            .expect("auth url")
-            .starts_with("https://accounts.google.com/o/oauth2/auth?")
-    );
-
-    // Verify malformed code returns 400 WITHOUT killing the live login subprocess,
-    // so retrying immediately with the valid code succeeds.
-    let bad_code_resp = fixture
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!(
-                    "/api/runtimes/agy/accounts/{oauth_id}/login/complete"
-                ))
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, "http://localhost")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "code": "https://evil.example/cb?code=x&state=wrong" }).to_string(),
-                ))
-                .expect("bad complete login"),
-        )
-        .await
-        .expect("bad complete login response");
-    assert_eq!(bad_code_resp.status(), StatusCode::BAD_REQUEST);
-
-    let complete_resp = fixture
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!(
-                    "/api/runtimes/agy/accounts/{oauth_id}/login/complete"
-                ))
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, "http://localhost")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "code": "ok-code" }).to_string()))
-                .expect("complete login"),
-        )
-        .await
-        .expect("complete login response");
-    assert_eq!(complete_resp.status(), StatusCode::OK);
-    let completed = response_json(complete_resp).await;
-    assert_eq!(completed["ready"], true);
-    assert_eq!(completed["modelCount"], 2);
-    assert_eq!(completed["loginPending"], false);
-
-    let oauth_profile_dir = resolve_agy_profile_dir(&fixture.state_dir, &oauth_id);
-    assert!(
-        oauth_profile_dir
-            .join("antigravity-acp")
-            .join("antigravity-oauth-token")
-            .exists(),
-        "expected antigravity-oauth-token inside hashed antigravity-acp profile dir"
-    );
-
-    // Logout removes credentials on disk; re-probing via /refresh confirms authentication_required.
-    let logout_resp = fixture
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/runtimes/agy/accounts/{oauth_id}/logout"))
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, "http://localhost")
-                .body(Body::empty())
-                .expect("logout"),
-        )
-        .await
-        .expect("logout response");
-    assert_eq!(logout_resp.status(), StatusCode::OK);
-    let logged_out = response_json(logout_resp).await;
-    assert_eq!(logged_out["ready"], false);
-    assert_eq!(logged_out["status"], "authentication_required");
-    assert!(
-        !oauth_profile_dir
-            .join("antigravity-acp")
-            .join("antigravity-oauth-token")
-            .exists(),
-        "logout must delete antigravity-oauth-token on disk"
-    );
-
-    let refresh_after_logout = fixture
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/runtimes/agy/accounts/{oauth_id}/refresh"))
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, "http://localhost")
-                .body(Body::empty())
-                .expect("refresh after logout"),
-        )
-        .await
-        .expect("refresh after logout resp");
-    assert_eq!(refresh_after_logout.status(), StatusCode::OK);
-    let refreshed = response_json(refresh_after_logout).await;
-    assert_eq!(refreshed["ready"], false);
-    assert_eq!(refreshed["status"], "authentication_required");
-
-    // Deleting isolated account succeeds and removes the hashed profile directory.
-    assert!(
-        oauth_profile_dir.exists(),
-        "expected hashed profile dir to exist before deletion"
-    );
-    let del_oauth = fixture
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/runtimes/agy/accounts/{oauth_id}"))
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, "http://localhost")
-                .body(Body::empty())
-                .expect("delete oauth"),
-        )
-        .await
-        .expect("delete oauth resp");
-    assert_eq!(del_oauth.status(), StatusCode::OK);
-    assert!(
-        !oauth_profile_dir.exists(),
-        "expected hashed profile dir to be deleted"
-    );
-
-    // Deleting the current default account via alias or ID now succeeds and promotes another account.
-    let del_default = fixture
-        .app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri("/api/runtimes/agy/accounts/default")
-                .header(header::COOKIE, &cookie)
-                .header(header::ORIGIN, "http://localhost")
-                .body(Body::empty())
-                .expect("delete default"),
-        )
-        .await
-        .expect("delete default resp");
-    assert_eq!(del_default.status(), StatusCode::OK);
-    let (status, remaining) = authed_request(
+    // 2. GET /api/runtimes/agy/accounts always returns the single host-default OAuth account.
+    let (status, accounts_body) = authed_request(
         &fixture.app,
         "GET",
         "/api/runtimes/agy/accounts",
@@ -878,11 +629,138 @@ async fn multi_account_agy_crud_encrypted_api_key_and_headless_oauth_flow() {
         None,
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{accounts_body}");
+    let accounts = accounts_body.as_array().expect("accounts array");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0]["id"], AGY_DEFAULT_ACCOUNT_ID);
+    assert_eq!(accounts[0]["agentId"], AGY_DEFAULT_AGENT_ID);
+    assert_eq!(accounts[0]["authMethod"], "oauth-personal");
+    assert_eq!(accounts[0]["ready"], true);
+    assert_eq!(accounts[0]["accountEmail"], "host.user@example.com");
+    assert_eq!(accounts[0]["label"], "host.user@example.com");
+    assert_eq!(accounts[0]["tier"], "Pro");
+    assert!(
+        !fixture.state_dir.join("providers").join("agy").exists(),
+        "isolated providers/agy directory must never be created"
+    );
+
+    // 3. Logout removes host token file while preserving host settings and brain history.
+    let host_cli_dir = fixture.host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME);
+    let host_token_path = host_cli_dir.join("antigravity-oauth-token");
+    assert!(host_token_path.exists());
+
+    let (status, logged_out) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/logout",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{logged_out}");
+    assert_eq!(logged_out["ready"], false);
+    assert_eq!(logged_out["status"], "authentication_required");
+    assert_eq!(logged_out["label"], "Google OAuth");
+    assert!(logged_out.get("accountEmail").is_none());
+    assert!(logged_out.get("tier").is_none());
+    assert!(!host_token_path.exists(), "logout must remove host OAuth token");
+    assert_eq!(
+        fs::read_to_string(host_cli_dir.join("settings.json")).expect("host settings preserved"),
+        r#"{"theme":"dark"}"#
+    );
+    assert_eq!(
+        fs::read_to_string(
+            host_cli_dir
+                .join("brain")
+                .join("host-conv-1")
+                .join("transcript.jsonl")
+        )
+        .expect("host brain preserved"),
+        "{\"step\":0}\n"
+    );
+
+    let (status, refreshed_unauth) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/refresh",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{refreshed_unauth}");
+    assert_eq!(refreshed_unauth["ready"], false);
+    assert_eq!(refreshed_unauth["status"], "authentication_required");
+
+    // 4. Headless OAuth login start -> bad code rejected without killing flow -> valid code completes.
+    let (status, started) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["accountId"], AGY_DEFAULT_ACCOUNT_ID);
+    assert_eq!(started["agentId"], AGY_DEFAULT_AGENT_ID);
+    assert!(
+        started["authorizationUrl"]
+            .as_str()
+            .expect("auth url")
+            .starts_with("https://accounts.google.com/o/oauth2/auth?")
+    );
+
+    let (bad_status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "https://evil.example/cb?code=x&state=wrong" })),
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+    let (status, completed) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["ready"], true);
+    assert_eq!(completed["modelCount"], 2);
+    assert_eq!(completed["loginPending"], false);
+    assert_eq!(completed["accountEmail"], "work.user@example.com");
+    assert_eq!(completed["label"], "work.user@example.com");
+    assert_eq!(completed["tier"], "Pro");
+    assert!(!completed.to_string().contains("super-secret-oauth-token"));
+    assert!(
+        host_token_path.exists(),
+        "OAuth login must write token directly into host antigravity-cli directory"
+    );
+
+    // 5. Cancel login flow works cleanly.
+    let (status, _) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    let remaining_arr = remaining.as_array().expect("remaining accounts");
-    assert_eq!(remaining_arr.len(), 1);
-    assert_eq!(remaining_arr[0]["id"], json!(api_account_id));
-    assert_eq!(remaining_arr[0]["isDefault"], json!(true));
+    let (status, cancelled) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/cancel",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["success"], true);
 
     fixture.registry.shutdown_all().await;
 }
@@ -1259,28 +1137,11 @@ async fn agy_account_email_and_tier_are_exposed_and_cleared_on_logout() {
     fixture.registry.probe_all().await;
     let cookie = login_cookie(&fixture.app).await;
 
-    // 1. Create an isolated OAuth account and complete login -> writes antigravity-oauth-token.
-    let (status, created) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({
-            "label": "Work Pro",
-            "authMethod": "oauth-personal"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    let account_id = created["id"].as_str().expect("account id").to_string();
-    let agent_id = created["agentId"].as_str().expect("agent id").to_string();
-    assert!(created.get("accountEmail").is_none());
-    assert!(created.get("tier").is_none());
-
+    // 1. Re-authenticate via headless OAuth -> writes host antigravity-oauth-token.
     let (status, started) = authed_request(
         &fixture.app,
         "POST",
-        &format!("/api/runtimes/agy/accounts/{account_id}/login/start"),
+        "/api/runtimes/agy/accounts/default/login/start",
         &cookie,
         Some(json!({})),
     )
@@ -1290,7 +1151,7 @@ async fn agy_account_email_and_tier_are_exposed_and_cleared_on_logout() {
     let (status, completed) = authed_request(
         &fixture.app,
         "POST",
-        &format!("/api/runtimes/agy/accounts/{account_id}/login/complete"),
+        "/api/runtimes/agy/accounts/default/login/complete",
         &cookie,
         Some(json!({ "code": "ok-code" })),
     )
@@ -1304,7 +1165,7 @@ async fn agy_account_email_and_tier_are_exposed_and_cleared_on_logout() {
         "OAuth token secret must never appear in account view"
     );
 
-    // 2. Verify /api/runtimes and /api/runtimes/agy/accounts expose email & tier without secret.
+    // 2. Verify /api/runtimes exposes email & tier without secret.
     let (status, runtimes_body) =
         authed_request(&fixture.app, "GET", "/api/runtimes", &cookie, None).await;
     assert_eq!(status, StatusCode::OK, "{runtimes_body}");
@@ -1313,34 +1174,17 @@ async fn agy_account_email_and_tier_are_exposed_and_cleared_on_logout() {
             .to_string()
             .contains("super-secret-oauth-token")
     );
-    let work_agent = runtimes_body["agents"]
+    let agy_agent = runtimes_body["agents"]
         .as_array()
         .expect("agents array")
         .iter()
-        .find(|entry| entry["id"] == agent_id)
-        .expect("work agent in /api/runtimes");
-    assert_eq!(work_agent["accountEmail"], json!("work.user@example.com"));
-    assert_eq!(work_agent["tier"], json!("Pro"));
+        .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
+        .expect("agy agent in /api/runtimes");
+    assert_eq!(agy_agent["name"], json!("Antigravity"));
+    assert_eq!(agy_agent["accountEmail"], json!("work.user@example.com"));
+    assert_eq!(agy_agent["tier"], json!("Pro"));
 
-    // 3. Create an API-key isolated account: must omit accountEmail while exposing tier.
-    let (status, api_key_acc) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({
-            "label": "Key Account",
-            "authMethod": "gemini-api-key",
-            "apiKey": "AIza-test-secret"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{api_key_acc}");
-    assert_eq!(api_key_acc["ready"], json!(true));
-    assert!(api_key_acc.get("accountEmail").is_none());
-    assert_eq!(api_key_acc["tier"], json!("Pro"));
-
-    // 4. Verify WebSocket `agents` frame carries accountEmail and tier without leaking token secret.
+    // 3. Verify WebSocket `agents` frame carries accountEmail and tier without leaking token secret.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let app = fixture.app.clone();
@@ -1372,26 +1216,26 @@ async fn agy_account_email_and_tier_are_exposed_and_cleared_on_logout() {
             .to_string()
             .contains("super-secret-oauth-token")
     );
-    let ws_work = agents_frame["agents"]
+    let ws_agy = agents_frame["agents"]
         .as_array()
         .expect("ws agents array")
         .iter()
-        .find(|entry| entry["id"] == agent_id)
-        .expect("work agent in ws agents");
-    assert_eq!(ws_work["accountEmail"], json!("work.user@example.com"));
-    assert_eq!(ws_work["tier"], json!("Pro"));
+        .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
+        .expect("agy agent in ws agents");
+    assert_eq!(ws_agy["accountEmail"], json!("work.user@example.com"));
+    assert_eq!(ws_agy["tier"], json!("Pro"));
 
-    // 5. Logout must delete antigravity-oauth-token and clear accountEmail & tier everywhere.
-    let profile_dir = resolve_agy_profile_dir(&fixture.state_dir, &account_id);
-    let token_path = profile_dir
-        .join(ads_acp::AGY_APP_DATA_DIR_NAME)
+    // 4. Logout must delete host antigravity-oauth-token and clear accountEmail & tier everywhere.
+    let token_path = fixture
+        .host_gemini_dir
+        .join(AGY_HOST_CLI_DIR_NAME)
         .join("antigravity-oauth-token");
     assert!(token_path.exists(), "expected token file before logout");
 
     let (status, logged_out) = authed_request(
         &fixture.app,
         "POST",
-        &format!("/api/runtimes/agy/accounts/{account_id}/logout"),
+        "/api/runtimes/agy/accounts/default/logout",
         &cookie,
         Some(json!({})),
     )
@@ -1408,15 +1252,15 @@ async fn agy_account_email_and_tier_are_exposed_and_cleared_on_logout() {
     let (status, runtimes_after) =
         authed_request(&fixture.app, "GET", "/api/runtimes", &cookie, None).await;
     assert_eq!(status, StatusCode::OK, "{runtimes_after}");
-    let work_after = runtimes_after["agents"]
+    let agy_after = runtimes_after["agents"]
         .as_array()
         .expect("agents array after logout")
         .iter()
-        .find(|entry| entry["id"] == agent_id)
-        .expect("work agent after logout");
-    assert_eq!(work_after["ready"], json!(false));
-    assert!(work_after.get("accountEmail").is_none());
-    assert!(work_after.get("tier").is_none());
+        .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
+        .expect("agy agent after logout");
+    assert_eq!(agy_after["ready"], json!(false));
+    assert!(agy_after.get("accountEmail").is_none());
+    assert!(agy_after.get("tier").is_none());
 
     drop(ws);
     server.abort();
@@ -1620,7 +1464,7 @@ async fn codex_acp_probing_three_way_runtime_switching_and_persistent_auth_reuse
         Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
 
     let mock_codex = write_mock_codex_acp_script(dir.path());
-    let mock_agy = write_mock_agy_script(dir.path(), &state_dir.join("providers").join("agy"));
+    let mock_agy = write_mock_agy_script(dir.path());
     let host_gemini_dir = dir.path().join("host-gemini");
     seed_host_agy_credentials(&host_gemini_dir, "host.3way@example.com", "host-3way-tok");
     let native_runner = Arc::new(RecordingNativeRunner::new());
@@ -1997,111 +1841,6 @@ async fn codex_acp_probing_three_way_runtime_switching_and_persistent_auth_reuse
 }
 
 #[tokio::test]
-async fn agy_account_creation_allows_omitted_label_and_falls_back_to_email() {
-    let fixture = build_runtime_fixture();
-    fixture.registry.probe_all().await;
-    let cookie = login_cookie(&fixture.app).await;
-
-    let (status, created) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({
-            "authMethod": "oauth-personal"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    let account_id = created["id"].as_str().expect("account id").to_string();
-    assert!(account_id.starts_with("acct-"));
-    assert_eq!(created["label"], json!("Google OAuth (Personal)"));
-    assert_eq!(created["ready"], json!(false));
-
-    let (status, _) = authed_request(
-        &fixture.app,
-        "POST",
-        &format!("/api/runtimes/agy/accounts/{account_id}/login/start"),
-        &cookie,
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    let (status, completed) = authed_request(
-        &fixture.app,
-        "POST",
-        &format!("/api/runtimes/agy/accounts/{account_id}/login/complete"),
-        &cookie,
-        Some(json!({ "code": "ok-code" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{completed}");
-    assert_eq!(completed["ready"], json!(true));
-    assert_eq!(completed["accountEmail"], json!("work.user@example.com"));
-    assert_eq!(completed["label"], json!("work.user@example.com"));
-
-    // /api/runtimes descriptor `name` for the label-less isolated account also resolves to email.
-    let (status, runtimes_body) =
-        authed_request(&fixture.app, "GET", "/api/runtimes", &cookie, None).await;
-    assert_eq!(status, StatusCode::OK, "{runtimes_body}");
-    let agent_id = completed["agentId"].as_str().expect("agentId");
-    let runtime_entry = runtimes_body["agents"]
-        .as_array()
-        .expect("agents array")
-        .iter()
-        .find(|entry| entry["id"] == agent_id)
-        .expect("label-less agent in /api/runtimes");
-    assert_eq!(runtime_entry["name"], json!("work.user@example.com"));
-
-    // Logging out reverts the resolved label from email back to the auth method display label.
-    let (status, logged_out) = authed_request(
-        &fixture.app,
-        "POST",
-        &format!("/api/runtimes/agy/accounts/{account_id}/logout"),
-        &cookie,
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{logged_out}");
-    assert_eq!(logged_out["label"], json!("Google OAuth (Personal)"));
-
-    // Whitespace-only label is treated as omitted, and oauth-business seeds ID/label from gcpProject.
-    let (status, gcp_created) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({
-            "label": "   ",
-            "authMethod": "oauth-business",
-            "gcpProject": "Acme Prod",
-            "gcpLocation": "us-central1"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{gcp_created}");
-    assert_eq!(gcp_created["id"], json!("acme-prod"));
-    assert_eq!(gcp_created["label"], json!("Acme Prod"));
-
-    let too_long_label = "x".repeat(81);
-    let (status, err_body) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({
-            "label": too_long_label,
-            "authMethod": "oauth-personal"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{err_body}");
-
-    fixture.registry.shutdown_all().await;
-}
-
-#[tokio::test]
 async fn runtime_registry_config_defaults_to_native_without_env_override() {
     let dir = TempDir::new().expect("tempdir");
     let db = StateDb::open(dir.path().join("state.db")).expect("state db");
@@ -2118,7 +1857,7 @@ async fn runtime_registry_config_defaults_to_native_without_env_override() {
     .expect("auth.json");
 
     let mock_codex = write_mock_codex_acp_script(dir.path());
-    let mock_agy = write_mock_agy_script(dir.path(), &state_dir.join("providers").join("agy"));
+    let mock_agy = write_mock_agy_script(dir.path());
     let native_runner = Arc::new(RecordingNativeRunner::new());
 
     let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir, workspace);
@@ -2241,21 +1980,14 @@ async fn routing_prompt_runner_emits_turn_timing_when_runtime_is_unavailable() {
 }
 
 #[cfg(unix)]
-fn write_mock_agy_usage_script(
-    dir: &Path,
-    isolated_root: &Path,
-    usage_counter: &Path,
-    usage_mode: &Path,
-) -> PathBuf {
+fn write_mock_agy_usage_script(dir: &Path, usage_counter: &Path, usage_mode: &Path) -> PathBuf {
     let script_path = dir.join("mock-agy-usage.py");
-    let isolated_root_escaped = isolated_root.to_string_lossy().replace('\\', "\\\\");
     let counter_escaped = usage_counter.to_string_lossy().replace('\\', "\\\\");
     let mode_escaped = usage_mode.to_string_lossy().replace('\\', "\\\\");
     let script = format!(
         r#"#!/usr/bin/env python3
 import json, os, sys
 
-ISOLATED_ROOT = "{isolated_root_escaped}"
 COUNTER_PATH = "{counter_escaped}"
 MODE_PATH = "{mode_escaped}"
 
@@ -2351,21 +2083,19 @@ if "--login" in args:
     if line == "ok-code":
         home = os.environ.get("GEMINI_HOME")
         if home:
-            acp_dir = os.path.join(home, "antigravity-acp")
-            os.makedirs(acp_dir, exist_ok=True)
-            with open(os.path.join(acp_dir, "antigravity-oauth-token"), "w") as fh:
-                json.dump({{"token": "tok", "auth_method": "oauth-personal", "id_token_email": "iso@example.com"}}, fh)
+            cli_dir = os.path.join(home, "antigravity-cli")
+            os.makedirs(cli_dir, exist_ok=True)
+            with open(os.path.join(cli_dir, "antigravity-oauth-token"), "w") as fh:
+                json.dump({{"token": "tok", "auth_method": "oauth-personal", "id_token_email": "host.reauth@example.com"}}, fh)
         sys.exit(0)
     sys.exit(1)
 
 def is_authenticated():
-    if os.environ.get("GEMINI_API_KEY", "").strip():
-        return True
     home = os.environ.get("GEMINI_HOME", "").strip()
-    if not home or not home.startswith(ISOLATED_ROOT):
-        return True
-    acp_dir = os.path.join(home, "antigravity-acp")
-    return os.path.exists(os.path.join(acp_dir, "antigravity-oauth-token"))
+    if not home:
+        return False
+    cli_dir = os.path.join(home, "antigravity-cli")
+    return os.path.exists(os.path.join(cli_dir, "antigravity-oauth-token"))
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
@@ -2424,8 +2154,7 @@ for raw in sys.stdin:
 
 #[cfg(unix)]
 #[tokio::test]
-async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on_logout_and_delete()
-{
+async fn agy_usage_quota_routes_are_on_demand_cached_and_invalidated_on_logout_and_reauth() {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = StateDb::open(dir.path().join("state.db")).expect("state db");
     insert_user(
@@ -2458,12 +2187,7 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
     let usage_mode = dir.path().join("usage-mode.txt");
     let host_gemini_dir = dir.path().join("host-gemini");
     seed_host_agy_credentials(&host_gemini_dir, "host.usage@example.com", "host-usage-tok");
-    let mock_agy = write_mock_agy_usage_script(
-        dir.path(),
-        &state_dir.join("providers").join("agy"),
-        &usage_counter,
-        &usage_mode,
-    );
+    let mock_agy = write_mock_agy_usage_script(dir.path(), &usage_counter, &usage_mode);
 
     let read_usage_calls = || -> usize {
         fs::read_to_string(&usage_counter)
@@ -2487,9 +2211,6 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
     };
 
     let registry = make_registry();
-    let default_id = registry
-        .default_agy_account_id()
-        .expect("imported default account id");
     let mut origins = HashSet::new();
     origins.insert("http://localhost".to_string());
     let app = build_router(
@@ -2513,7 +2234,7 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
     let (status, _) = authed_request(
         &app,
         "POST",
-        &format!("/api/runtimes/agy/accounts/{default_id}/refresh"),
+        "/api/runtimes/agy/accounts/default/refresh",
         &cookie,
         None,
     )
@@ -2525,85 +2246,7 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
         "startup probe and runtime refresh must never invoke agy /usage"
     );
 
-    // 2. Create an isolated OAuth account and an API-key account.
-    let (status, iso_acct) = authed_request(
-        &app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({ "id": "work", "authMethod": "oauth-personal" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(iso_acct["usageQuotaSupported"], json!(true));
-    assert!(iso_acct.get("usageQuotaUnsupportedReason").is_none());
-
-    let (status, key_acct) = authed_request(
-        &app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({ "id": "apikey", "authMethod": "gemini-api-key", "apiKey": "fake-key" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(key_acct["usageQuotaSupported"], json!(false));
-
-    // 3. Query usage on API-key account MUST fail with 400 and NEVER invoke CLI.
-    let (status, key_err) = authed_request(
-        &app,
-        "POST",
-        "/api/runtimes/agy/accounts/apikey/usage",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        key_err["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("API-key")
-    );
-    let (status, key_active_err) = authed_request(
-        &app,
-        "POST",
-        "/api/runtimes/agy/usage",
-        &cookie,
-        Some(json!({ "activeAgentId": "agy:apikey" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        key_active_err["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("API-key")
-    );
-    assert_eq!(
-        read_usage_calls(),
-        0,
-        "API-key usage queries must never invoke agy /usage"
-    );
-
-    // 3b. Query usage on a non-default isolated OAuth account succeeds via isolated ephemeral HOME.
-    let (status, work_usage) = authed_request(
-        &app,
-        "POST",
-        "/api/runtimes/agy/usage",
-        &cookie,
-        Some(json!({ "activeAgentId": "agy:work" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{work_usage}");
-    assert_eq!(work_usage["id"], json!("work"));
-    assert_eq!(read_usage_calls(), 1);
-    assert_eq!(
-        work_usage["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
-        json!(63)
-    );
-
-    // 4. Query active usage when active runtime is `native` falls back to current default account.
+    // 2. Query active usage via POST /api/runtimes/agy/usage (including legacy agy:* or non-ASCII).
     let (status, updated) = authed_request(
         &app,
         "POST",
@@ -2612,11 +2255,10 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
         Some(json!({ "activeAgentId": "native" })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(read_usage_calls(), 2);
-    assert_eq!(updated["id"], json!(default_id));
-    assert_eq!(updated["isDefault"], json!(true));
-    assert_eq!(updated["usageQuotaSupported"], json!(true));
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(read_usage_calls(), 1);
+    assert_eq!(updated["id"], json!(AGY_DEFAULT_ACCOUNT_ID));
+    assert_eq!(updated["agentId"], json!(AGY_DEFAULT_AGENT_ID));
     assert_eq!(
         updated["usageQuota"]["groups"][0]["name"],
         json!("Gemini Models")
@@ -2642,7 +2284,7 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
     assert!(!serialized.contains("input_tokens"));
     assert!(!serialized.contains("output_tokens"));
 
-    // 5. Explicit /accounts/default/usage alias resolves to current default account.
+    // 3. Explicit /accounts/default/usage refreshes cached quota.
     fs::write(&usage_mode, "updated").expect("set updated mode");
     let (status, refreshed) = authed_request(
         &app,
@@ -2652,9 +2294,8 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(read_usage_calls(), 3);
-    assert_eq!(refreshed["id"], json!(default_id));
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_eq!(read_usage_calls(), 2);
     assert_eq!(
         refreshed["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
         json!(42)
@@ -2664,7 +2305,7 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
         json!(75)
     );
 
-    // 6. Fresh RuntimeRegistry reload returns cached quota from kv_state immediately without re-running CLI.
+    // 4. Fresh RuntimeRegistry reload returns cached quota from kv_state without re-running CLI.
     let restarted_registry = make_registry();
     let restarted_app = build_router(
         Arc::clone(&auth),
@@ -2687,97 +2328,25 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(read_usage_calls(), 3);
-    let default_after_restart = accounts_after_restart
-        .as_array()
-        .expect("accounts array")
-        .iter()
-        .find(|entry| entry["id"] == json!(default_id))
-        .expect("default account");
+    assert_eq!(read_usage_calls(), 2);
+    let default_after_restart = &accounts_after_restart.as_array().expect("accounts array")[0];
+    assert_eq!(default_after_restart["id"], json!(AGY_DEFAULT_ACCOUNT_ID));
     assert_eq!(
         default_after_restart["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
         json!(42)
     );
-    assert_eq!(
-        default_after_restart["usageQuota"]["groups"][0]["buckets"][1]["remainingPercent"],
-        json!(75)
-    );
 
-    // 7. Logout and Delete clear any cached quota entry for that account in StateDb kv_state.
-    let seed_quota_in_db = |account_id: &str| {
-        let conn = db.connect().expect("conn");
-        conn.execute(
-            "INSERT INTO kv_state (namespace, key, value, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            rusqlite::params![
-                AGY_USAGE_QUOTA_NAMESPACE,
-                account_id,
-                json!({
-                    "groups": [{
-                        "name": "Gemini Models",
-                        "buckets": [{
-                            "id": "gemini-5h",
-                            "name": "Five Hour Limit Remaining",
-                            "window": "5h",
-                            "remainingFraction": 0.5,
-                            "remainingPercent": 50
-                        }]
-                    }],
-                    "queriedAt": 1_795_900_000_000i64
-                })
-                .to_string(),
-                1_795_900_000_000i64
-            ],
-        )
-        .expect("seed kv_state quota");
-    };
-    let count_quota_rows = |account_id: &str| -> i64 {
+    let count_quota_rows = || -> i64 {
         let conn = db.connect().expect("conn");
         conn.query_row(
             "SELECT COUNT(*) FROM kv_state WHERE namespace = ?1 AND key = ?2",
-            rusqlite::params![AGY_USAGE_QUOTA_NAMESPACE, account_id],
+            rusqlite::params![AGY_USAGE_QUOTA_NAMESPACE, AGY_DEFAULT_ACCOUNT_ID],
             |row| row.get(0),
         )
         .expect("count quota rows")
     };
 
-    seed_quota_in_db("work");
-    assert_eq!(count_quota_rows("work"), 1);
-    let (status, logged_out) = authed_request(
-        &restarted_app,
-        "POST",
-        "/api/runtimes/agy/accounts/work/logout",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(logged_out.get("usageQuota").is_none());
-    assert_eq!(
-        count_quota_rows("work"),
-        0,
-        "logout must delete cached quota row from kv_state"
-    );
-
-    seed_quota_in_db("work");
-    assert_eq!(count_quota_rows("work"), 1);
-    let (status, _) = authed_request(
-        &restarted_app,
-        "DELETE",
-        "/api/runtimes/agy/accounts/work",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        count_quota_rows("work"),
-        0,
-        "delete must delete cached quota row from kv_state"
-    );
-
-    // 8. Non-ASCII multi-byte activeAgentId must not panic on UTF-8 char boundaries and falls back cleanly.
+    // 5. Non-ASCII activeAgentId falls back cleanly without panicking.
     let (status, utf8_fallback) = authed_request(
         &restarted_app,
         "POST",
@@ -2787,20 +2356,27 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(utf8_fallback["id"], json!(default_id));
+    assert_eq!(utf8_fallback["id"], json!(AGY_DEFAULT_ACCOUNT_ID));
 
-    let (status, emoji_fallback) = authed_request(
+    // 6. Logout clears cached quota from kv_state and memory.
+    assert_eq!(count_quota_rows(), 1);
+    let (status, logged_out) = authed_request(
         &restarted_app,
         "POST",
-        "/api/runtimes/agy/usage",
+        "/api/runtimes/agy/accounts/default/logout",
         &cookie,
-        Some(json!({ "activeAgentId": "a🔥" })),
+        None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(emoji_fallback["id"], json!(default_id));
+    assert!(logged_out.get("usageQuota").is_none());
+    assert_eq!(
+        count_quota_rows(),
+        0,
+        "logout must delete cached quota row from kv_state"
+    );
 
-    // 9. When CLI reports unauthenticated, query fails with 503 and clears stale cache.
+    // 7. When CLI reports unauthenticated, query fails with 503 and clears stale cache.
     fs::write(&usage_mode, "auth_required").expect("set auth_required mode");
     let (status, unauth_err) = authed_request(
         &restarted_app,
@@ -2817,20 +2393,16 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
             .unwrap_or_default()
             .contains("not signed in")
     );
-    assert_eq!(
-        count_quota_rows(&default_id),
-        0,
-        "unauthenticated CLI must clear stale cached quota"
-    );
+    assert_eq!(count_quota_rows(), 0);
 
-    // 10. In-flight /usage query across complete_agy_account_login must return 409 Conflict
-    // and never resurrect stale pre-login quota in kv_state or memory.
+    // 8. In-flight /usage query across complete_agy_account_login returns 409 Conflict
+    // and never resurrects stale pre-login quota.
     let started_gate = dir.path().join("usage-gate-started.txt");
     let release_gate = dir.path().join("usage-gate-release.txt");
     let (status, _) = authed_request(
         &restarted_app,
         "POST",
-        &format!("/api/runtimes/agy/accounts/{default_id}/login/start"),
+        "/api/runtimes/agy/accounts/default/login/start",
         &cookie,
         None,
     )
@@ -2865,19 +2437,17 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
         "in-flight /usage CLI subprocess should have started"
     );
 
-    // Re-authenticate default account while /usage is still running.
     let (status, completed_login) = authed_request(
         &restarted_app,
         "POST",
-        &format!("/api/runtimes/agy/accounts/{default_id}/login/complete"),
+        "/api/runtimes/agy/accounts/default/login/complete",
         &cookie,
         Some(json!({ "code": "ok-code" })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{completed_login}");
     assert!(completed_login.get("usageQuota").is_none());
 
-    // Release the stale in-flight CLI and verify it is rejected with 409 Conflict without persisting.
     fs::write(&release_gate, "go\n").expect("release gate");
     let (inflight_status, _) = inflight.await.expect("join inflight usage");
     assert_eq!(
@@ -2886,475 +2456,209 @@ async fn agy_usage_quota_routes_are_on_demand_cached_isolated_and_invalidated_on
         "stale in-flight /usage query across re-auth must fail with 409 Conflict"
     );
     assert_eq!(
-        count_quota_rows(&default_id),
+        count_quota_rows(),
         0,
         "stale in-flight /usage query must not resurrect kv_state quota after re-auth"
-    );
-    let (status, post_reauth_accounts) = authed_request(
-        &restarted_app,
-        "GET",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let post_reauth_default = post_reauth_accounts
-        .as_array()
-        .expect("accounts array")
-        .iter()
-        .find(|entry| entry["id"] == json!(default_id))
-        .expect("default account");
-    assert!(
-        post_reauth_default.get("usageQuota").is_none(),
-        "stale in-flight /usage query must not overwrite in-memory usageQuota after re-auth"
     );
 
     registry.shutdown_all().await;
     restarted_registry.shutdown_all().await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn uniform_isolated_agy_migration_switchable_default_host_sync_and_lifecycle() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let fixture = build_runtime_fixture();
-    fixture.registry.probe_all().await;
-    let cookie = login_cookie(&fixture.app).await;
-
-    let host_cli = fixture.host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME);
-    let host_token_path = host_cli.join("antigravity-oauth-token");
-    let host_settings_path = host_cli.join("settings.json");
-    let host_brain_file = host_cli
-        .join("brain")
-        .join("host-conv-1")
-        .join("transcript.jsonl");
-    // Add an extra stale host token file to verify sync cleans stale tokens without touching settings/brain.
-    let stale_host_token = host_cli.join("oauth_creds.json");
-    fs::write(&stale_host_token, r#"{"stale":"token"}"#).expect("write stale host token");
-
-    // 1. One-time startup import created an isolated default account from host credentials
-    // without touching host settings/brain.
-    let (status, initial_accounts) = authed_request(
-        &fixture.app,
-        "GET",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        None,
+async fn startup_cleanup_deletes_legacy_multi_account_agy_state_and_preserves_host_credentials() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    let legacy_isolated_dir = state_dir
+        .join("providers")
+        .join("agy")
+        .join("deadbeef12345678")
+        .join("antigravity-acp");
+    fs::create_dir_all(&legacy_isolated_dir).expect("legacy isolated dir");
+    fs::write(
+        legacy_isolated_dir.join("antigravity-oauth-token"),
+        r#"{"token":"legacy-isolated-secret"}"#,
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let arr = initial_accounts.as_array().expect("accounts array");
-    assert_eq!(arr.len(), 1);
-    let imported_id = arr[0]["id"].as_str().expect("imported id").to_string();
-    assert_eq!(arr[0]["agentId"], json!(format!("agy:{imported_id}")));
-    assert_eq!(arr[0]["isDefault"], json!(true));
-    assert_eq!(arr[0]["ready"], json!(true));
-    assert_eq!(arr[0]["accountEmail"], json!("host.user@example.com"));
-    let imported_profile_dir = resolve_agy_profile_dir(&fixture.state_dir, &imported_id);
-    assert!(
-        imported_profile_dir
-            .join(AGY_APP_DATA_DIR_NAME)
-            .join("antigravity-oauth-token")
-            .exists()
-    );
-    assert_eq!(
-        fs::read_to_string(&host_settings_path).expect("host settings"),
-        r#"{"theme":"dark"}"#
-    );
-    assert!(host_brain_file.exists());
+    .expect("legacy isolated token");
 
-    // 2. Create a second isolated OAuth account (`work`) and sign it in.
-    let (status, work_acct) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({ "id": "work", "authMethod": "oauth-personal" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{work_acct}");
-    assert_eq!(work_acct["isDefault"], json!(false));
+    let host_gemini_dir = dir.path().join("host-gemini");
+    seed_host_agy_credentials(&host_gemini_dir, "host.keep@example.com", "host-keep-tok");
 
-    let (status, _) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts/work/login/start",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, work_ready) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts/work/login/complete",
-        &cookie,
-        Some(json!({ "code": "ok-code" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{work_ready}");
-    assert_eq!(work_ready["ready"], json!(true));
-    assert_eq!(work_ready["accountEmail"], json!("work.user@example.com"));
-    // Signing in a non-default account must NOT overwrite host credentials.
-    assert!(
-        fs::read_to_string(&host_token_path)
-            .expect("host token still original")
-            .contains("host.user@example.com")
-    );
-
-    // 3. Switch Default to `work` via POST /api/runtimes/agy/accounts/work/default:
-    // - Updates `isDefault` (at most one default) and persists in `web_agy_default_account`
-    // - Updates dynamic `"agy"` resolution
-    // - Atomically syncs OAuth token (`0600`) to host `~/.gemini/antigravity-cli/`, removes stale token files, preserves settings & brain.
-    let (status, switched) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts/work/default",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{switched}");
-    assert_eq!(switched["id"], json!("work"));
-    assert_eq!(switched["isDefault"], json!(true));
-    assert_eq!(
-        fixture
-            .registry
-            .resolve_runtime_agent_id(AGY_DEFAULT_AGENT_ID),
-        Some("agy:work".to_string())
-    );
-    // Legacy lane preference `"agy"` resolves dynamically to `"agy:work"`.
-    fixture
-        .registry
-        .save_lane_agent("user-1::proj-legacy::main", AGY_DEFAULT_AGENT_ID)
-        .expect("save legacy agy lane pref");
-    assert_eq!(
-        fixture
-            .registry
-            .resolve_active_agent_for_lane("user-1::proj-legacy::main"),
-        "agy:work"
-    );
-    let synced_host_token = fs::read_to_string(&host_token_path).expect("synced host token");
-    assert!(synced_host_token.contains("work.user@example.com"));
-    assert_eq!(
-        fs::metadata(&host_token_path)
-            .expect("host token meta")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert!(
-        !stale_host_token.exists(),
-        "stale host token files must be removed during default sync"
-    );
-    assert_eq!(
-        fs::read_to_string(&host_settings_path).expect("host settings preserved"),
-        r#"{"theme":"dark"}"#
-    );
-    assert!(host_brain_file.exists());
-
+    // Seed legacy multi-account rows in kv_state alongside unrelated rows that MUST survive.
     {
-        let conn = fixture.db.connect().expect("conn");
-        let saved_default: String = conn
-            .query_row(
-                "SELECT value FROM kv_state WHERE namespace = ?1 AND key = 'account_id'",
-                rusqlite::params![AGY_DEFAULT_ACCOUNT_NAMESPACE],
-                |row| row.get(0),
-            )
-            .expect("saved default account id");
-        assert_eq!(saved_default, "work");
+        let conn = db.connect().expect("conn");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params!["web_agy_accounts", "acct-old", r#"{"id":"acct-old"}"#],
+        )
+        .expect("seed web_agy_accounts");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params!["web_agy_default_account", "account_id", "acct-old"],
+        )
+        .expect("seed web_agy_default_account");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params!["web_agy_default_account", "host_import_v1", "1"],
+        )
+        .expect("seed host_import_v1");
+        let quota_json = json!({
+            "groups": [{
+                "name": "Gemini Models",
+                "buckets": [{
+                    "id": "gemini-5h",
+                    "name": "Five Hour Limit Remaining",
+                    "window": "5h",
+                    "remainingFraction": 0.8,
+                    "remainingPercent": 80
+                }]
+            }],
+            "queriedAt": 1_795_900_000_000i64
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params![AGY_USAGE_QUOTA_NAMESPACE, "acct-old", &quota_json],
+        )
+        .expect("seed legacy quota");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params![AGY_USAGE_QUOTA_NAMESPACE, AGY_DEFAULT_ACCOUNT_ID, &quota_json],
+        )
+        .expect("seed default quota");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params![
+                "web_upstream_credentials",
+                "runtime:agy\0profile:agy-account-acct-old",
+                r#"{"version":1}"#
+            ],
+        )
+        .expect("seed legacy agy credential");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params![
+                "web_upstream_credentials",
+                "provider:openai-custom",
+                r#"{"version":1}"#
+            ],
+        )
+        .expect("seed unrelated provider credential");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params![LANE_AGENT_NAMESPACE, "user-1::proj-a::main", "agy:acct-old"],
+        )
+        .expect("seed legacy agy lane agent");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params![LANE_AGENT_NAMESPACE, "user-1::proj-b::main", "codex"],
+        )
+        .expect("seed codex lane agent");
     }
 
-    // Verify at most one account has isDefault=true and default appears first.
-    let (status, list_after_switch) = authed_request(
-        &fixture.app,
-        "GET",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let list_arr = list_after_switch.as_array().expect("accounts array");
-    assert_eq!(list_arr.len(), 2);
-    assert_eq!(list_arr[0]["id"], json!("work"));
-    assert_eq!(list_arr[0]["isDefault"], json!(true));
-    assert_eq!(list_arr[1]["id"], json!(imported_id));
-    assert_eq!(list_arr[1]["isDefault"], json!(false));
-
-    // 4. Sign out the current Default account (`work`):
-    // clears BOTH isolated token files AND host synced token files while preserving host settings/brain.
-    let (status, logged_out_default) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts/work/logout",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{logged_out_default}");
-    assert_eq!(logged_out_default["isDefault"], json!(true));
-    assert_eq!(logged_out_default["ready"], json!(false));
-    assert!(
-        !resolve_agy_profile_dir(&fixture.state_dir, "work")
-            .join(AGY_APP_DATA_DIR_NAME)
-            .join("antigravity-oauth-token")
-            .exists()
-    );
-    assert!(
-        !host_token_path.exists(),
-        "signing out default account must clear synced host OAuth token"
-    );
-    assert_eq!(
-        fs::read_to_string(&host_settings_path).expect("host settings after logout"),
-        r#"{"theme":"dark"}"#
-    );
-    assert!(host_brain_file.exists());
-
-    // 5. Completing OAuth sign-in on the current Default account (`work`) re-syncs host credentials atomically.
-    let (status, _) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts/work/login/start",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, relogged) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts/work/login/complete",
-        &cookie,
-        Some(json!({ "code": "ok-code" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{relogged}");
-    assert_eq!(relogged["ready"], json!(true));
-    assert!(
-        fs::read_to_string(&host_token_path)
-            .expect("host token resynced after default login")
-            .contains("work.user@example.com")
-    );
-
-    // 6. Deleting the current Default account (`work`) automatically promotes `imported_id`
-    // and syncs `imported_id`'s credentials to host.
-    let (status, deleted_work) = authed_request(
-        &fixture.app,
-        "DELETE",
-        "/api/runtimes/agy/accounts/work",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{deleted_work}");
-    assert_eq!(
-        fixture.registry.default_agy_account_id().as_deref(),
-        Some(imported_id.as_str())
-    );
-    assert!(
-        fs::read_to_string(&host_token_path)
-            .expect("host token synced to promoted default")
-            .contains("host.user@example.com")
-    );
-
-    // 7. Deleting the last remaining account clears default pointer, clears host synced token,
-    // leaves an empty list, and restarting RuntimeRegistry does NOT re-import even if host token
-    // were present again because the one-time migration sentinel is set.
-    let (status, deleted_last) = authed_request(
-        &fixture.app,
-        "DELETE",
-        &format!("/api/runtimes/agy/accounts/{imported_id}"),
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{deleted_last}");
-    assert!(fixture.registry.default_agy_account_id().is_none());
-    assert!(!host_token_path.exists());
-    let (status, empty_list) = authed_request(
-        &fixture.app,
-        "GET",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(empty_list, json!([]));
-
-    // Re-seed host token and restart registry: sentinel must prevent re-importing deleted account!
-    seed_host_agy_credentials(
-        &fixture.host_gemini_dir,
-        "host.user@example.com",
-        "host-resurrect-check",
-    );
-    let mut restart_cfg = RuntimeRegistryConfig::new(
-        fixture.db.clone(),
-        fixture.state_dir.clone(),
-        fixture._dir.path().join("workspace"),
-    );
-    restart_cfg.agy_host_gemini_dir = Some(fixture.host_gemini_dir.clone());
-    let restarted = RuntimeRegistry::new(restart_cfg);
-    assert!(
-        restarted.list_agy_accounts().await.is_empty(),
-        "migration sentinel must prevent re-importing host account after user deleted it"
-    );
-
-    // Creating a new account when the list is empty automatically makes it the Default account.
-    let (status, fresh_acct) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({ "id": "fresh", "authMethod": "oauth-personal" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{fresh_acct}");
-    assert_eq!(fresh_acct["id"], json!("fresh"));
-    assert_eq!(fresh_acct["isDefault"], json!(true));
-
-    restarted.shutdown_all().await;
-    fixture.registry.shutdown_all().await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn switching_default_from_oauth_to_api_key_clears_host_credentials_and_preserves_state() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let fixture = build_runtime_fixture();
-    fixture.registry.probe_all().await;
-    let cookie = login_cookie(&fixture.app).await;
-
-    let host_cli = fixture.host_gemini_dir.join(AGY_HOST_CLI_DIR_NAME);
-    let host_token_path = host_cli.join("antigravity-oauth-token");
-    let host_settings_path = host_cli.join("settings.json");
-    let host_brain_file = host_cli
-        .join("brain")
-        .join("host-conv-1")
-        .join("transcript.jsonl");
-    assert!(
-        host_token_path.exists(),
-        "precondition: host OAuth token exists for imported OAuth default"
-    );
-
-    let (status, initial_accounts) = authed_request(
-        &fixture.app,
-        "GET",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let imported_id = initial_accounts.as_array().expect("accounts")[0]["id"]
-        .as_str()
-        .expect("imported id")
+    let mock_agy = write_mock_agy_script(dir.path());
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace);
+    reg_cfg.codex_acp_binary = dir
+        .path()
+        .join("missing-codex")
+        .to_string_lossy()
         .to_string();
+    reg_cfg.agy_binary = mock_agy.to_string_lossy().to_string();
+    reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+    reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir.clone());
+    let registry = RuntimeRegistry::new(reg_cfg);
+    registry.probe_all().await;
 
-    // 1. Create an API-key account (`apikey`) and switch default from OAuth -> API-key.
-    let (status, api_key_acct) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts",
-        &cookie,
-        Some(json!({
-            "id": "apikey",
-            "authMethod": "gemini-api-key",
-            "apiKey": "AIza-default-switch-secret"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{api_key_acct}");
-    assert_eq!(api_key_acct["isDefault"], json!(false));
-
-    let (status, switched) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts/apikey/default",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{switched}");
-    assert_eq!(switched["id"], json!("apikey"));
-    assert_eq!(switched["isDefault"], json!(true));
-    assert_eq!(
-        fixture
-            .registry
-            .resolve_runtime_agent_id(AGY_DEFAULT_AGENT_ID),
-        Some("agy:apikey".to_string())
+    // 1. Legacy isolated directory on disk was completely removed, while host credentials remain intact.
+    assert!(
+        !state_dir.join("providers").join("agy").exists(),
+        "legacy <state_dir>/providers/agy directory must be deleted on startup"
     );
     assert!(
-        !host_token_path.exists(),
-        "switching default from OAuth to API-key must clear host synced OAuth token"
+        host_gemini_dir
+            .join(AGY_HOST_CLI_DIR_NAME)
+            .join("antigravity-oauth-token")
+            .exists(),
+        "host OAuth token must remain untouched"
+    );
+
+    // 2. Legacy DB rows cleaned up and lane preferences normalized without touching unrelated state.
+    {
+        let conn = db.connect().expect("conn");
+        let count_ns = |ns: &str| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM kv_state WHERE namespace = ?1",
+                [ns],
+                |row| row.get(0),
+            )
+            .expect("count ns")
+        };
+        assert_eq!(count_ns("web_agy_accounts"), 0);
+        assert_eq!(count_ns("web_agy_default_account"), 0);
+
+        let quota_keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT key FROM kv_state WHERE namespace = ?1 ORDER BY key ASC")
+                .expect("quota stmt");
+            stmt.query_map([AGY_USAGE_QUOTA_NAMESPACE], |row| row.get(0))
+                .expect("quota rows")
+                .filter_map(Result::ok)
+                .collect()
+        };
+        assert_eq!(quota_keys, vec![AGY_DEFAULT_ACCOUNT_ID.to_string()]);
+
+        let cred_keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT key FROM kv_state WHERE namespace = 'web_upstream_credentials'")
+                .expect("cred stmt");
+            stmt.query_map([], |row| row.get(0))
+                .expect("cred rows")
+                .filter_map(Result::ok)
+                .collect()
+        };
+        assert_eq!(cred_keys, vec!["provider:openai-custom".to_string()]);
+
+        let migrated_lane: String = conn
+            .query_row(
+                "SELECT value FROM kv_state WHERE namespace = ?1 AND key = 'user-1::proj-a::main'",
+                [LANE_AGENT_NAMESPACE],
+                |row| row.get(0),
+            )
+            .expect("migrated lane");
+        assert_eq!(migrated_lane, AGY_DEFAULT_AGENT_ID);
+
+        let untouched_lane: String = conn
+            .query_row(
+                "SELECT value FROM kv_state WHERE namespace = ?1 AND key = 'user-1::proj-b::main'",
+                [LANE_AGENT_NAMESPACE],
+                |row| row.get(0),
+            )
+            .expect("codex lane");
+        assert_eq!(untouched_lane, CODEX_AGENT_ID);
+    }
+
+    // 3. Legacy `agy:*` IDs resolve cleanly to `"agy"`, and host account is ready with preserved quota.
+    assert_eq!(
+        registry.resolve_runtime_agent_id("agy:acct-old").as_deref(),
+        Some(AGY_DEFAULT_AGENT_ID)
     );
     assert_eq!(
-        fs::read_to_string(&host_settings_path).expect("host settings preserved"),
-        r#"{"theme":"dark"}"#
+        registry.resolve_active_agent_for_lane("user-1::proj-a::main"),
+        AGY_DEFAULT_AGENT_ID
     );
-    assert!(
-        host_brain_file.exists(),
-        "host brain transcripts must be preserved when clearing synced OAuth tokens"
-    );
-
-    // 2. Switch default back to the isolated OAuth account -> host OAuth token is re-synced (0600).
-    let (status, restored) = authed_request(
-        &fixture.app,
-        "POST",
-        &format!("/api/runtimes/agy/accounts/{imported_id}/default"),
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{restored}");
-    assert_eq!(restored["isDefault"], json!(true));
-    assert!(
-        fs::read_to_string(&host_token_path)
-            .expect("host token restored")
-            .contains("host.user@example.com")
-    );
+    let accounts = registry.list_agy_accounts().await;
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, AGY_DEFAULT_ACCOUNT_ID);
+    assert_eq!(accounts[0].agent_id, AGY_DEFAULT_AGENT_ID);
+    assert!(accounts[0].ready);
     assert_eq!(
-        fs::metadata(&host_token_path)
-            .expect("host token meta")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
+        accounts[0].account_email.as_deref(),
+        Some("host.keep@example.com")
     );
+    assert!(accounts[0].usage_quota.is_some());
 
-    // 3. Reserved alias `"default"` resolves to current default under mutation lock on logout/delete.
-    let (status, logged_out) = authed_request(
-        &fixture.app,
-        "POST",
-        "/api/runtimes/agy/accounts/default/logout",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{logged_out}");
-    assert_eq!(logged_out["id"], json!(imported_id));
-    assert_eq!(logged_out["ready"], json!(false));
-    assert!(!host_token_path.exists());
-
-    let (status, deleted) = authed_request(
-        &fixture.app,
-        "DELETE",
-        "/api/runtimes/agy/accounts/default",
-        &cookie,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{deleted}");
-    assert_eq!(deleted["success"], json!(true));
-    assert_eq!(
-        fixture.registry.default_agy_account_id().as_deref(),
-        Some("apikey")
-    );
-
-    fixture.registry.shutdown_all().await;
+    registry.shutdown_all().await;
 }

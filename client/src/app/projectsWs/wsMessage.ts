@@ -1730,14 +1730,11 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           const accountEmail = typeof rawEmail === "string" && rawEmail.trim() ? rawEmail.trim() : undefined;
           const rawTier = obj.tier;
           const tier = typeof rawTier === "string" && rawTier.trim() ? rawTier.trim() : undefined;
-          const rawIsDefault = obj.isDefault ?? obj.is_default;
-          const isDefault = typeof rawIsDefault === "boolean" ? rawIsDefault : undefined;
           return {
             id,
             name,
             ready,
             error,
-            ...(isDefault !== undefined ? { isDefault } : {}),
             ...(accountEmail ? { accountEmail } : {}),
             ...(tier ? { tier } : {}),
           };
@@ -1746,7 +1743,6 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           id: string;
           name: string;
           ready: boolean;
-          isDefault?: boolean;
           error?: string;
           accountEmail?: string;
           tier?: string;

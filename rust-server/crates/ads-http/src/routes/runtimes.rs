@@ -9,7 +9,6 @@ use crate::AppState;
 use crate::error::ApiError;
 use crate::runtimes::{
     AgyAccountView, AgyLoginStartView, RuntimeAgentDescriptor, RuntimeApiError, RuntimeRegistry,
-    UpsertAgyAccountInput,
 };
 
 #[derive(Debug, Serialize)]
@@ -75,7 +74,6 @@ pub(super) async fn list_runtimes(
             name: "Codex".to_string(),
             kind: "codex".to_string(),
             ready: true,
-            is_default: None,
             error: None,
             account_id: None,
             auth_method: None,
@@ -108,52 +106,6 @@ pub(super) async fn list_agy_accounts(
     let _session = require_session(&state, &headers, peer_ip).await?;
     let registry = require_registry(&state)?;
     Ok(Json(registry.list_agy_accounts().await))
-}
-
-pub(super) async fn upsert_agy_account(
-    State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
-    headers: HeaderMap,
-    body: Request,
-) -> Result<Json<AgyAccountView>, ApiError> {
-    let _session = require_session(&state, &headers, peer_ip).await?;
-    let registry = require_registry(&state)?.clone();
-    let payload = read_json_payload::<UpsertAgyAccountInput>(body, &state).await?;
-    let account = registry
-        .create_or_update_agy_account(payload)
-        .await
-        .map_err(map_runtime_error)?;
-    Ok(Json(account))
-}
-
-pub(super) async fn delete_agy_account(
-    State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
-    headers: HeaderMap,
-    Path(account_id): Path<String>,
-) -> Result<Json<SuccessResponse>, ApiError> {
-    let _session = require_session(&state, &headers, peer_ip).await?;
-    let registry = require_registry(&state)?;
-    let success = registry
-        .delete_agy_account(&account_id)
-        .await
-        .map_err(map_runtime_error)?;
-    Ok(Json(SuccessResponse { success }))
-}
-
-pub(super) async fn set_default_agy_account(
-    State(state): State<AppState>,
-    PeerIp(peer_ip): PeerIp,
-    headers: HeaderMap,
-    Path(account_id): Path<String>,
-) -> Result<Json<AgyAccountView>, ApiError> {
-    let _session = require_session(&state, &headers, peer_ip).await?;
-    let registry = require_registry(&state)?;
-    let view = registry
-        .set_default_agy_account(&account_id)
-        .await
-        .map_err(map_runtime_error)?;
-    Ok(Json(view))
 }
 
 pub(super) async fn start_agy_login(
