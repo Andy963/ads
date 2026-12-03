@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ads_acp::{
-    AcpDriver, AcpError, AcpLaunchContext, AcpPromptRequest, AcpPromptRunner,
+    ACP_THREAD_NAMESPACE, AcpDriver, AcpError, AcpLaunchContext, AcpPromptRequest, AcpPromptRunner,
     AcpPromptRunnerConfig, AcpSession, AcpSessionConfig, AcpSessionContext, AcpSessionLifecycle,
     AcpSessionSupervisor, AcpStreamEvent, AcpSupervisorConfig, AcpTransportConfig,
     AutoApprovePermissionHandler, ContentBlock, DesiredConfigAlignment, GenericAcpDriver,
@@ -821,7 +821,7 @@ async fn failure_modes_crash_malformed_frame_timeout_auth_and_process_group_clea
 }
 
 #[tokio::test]
-async fn supervisor_recycle_all_preserves_reaper_and_cancels_racing_attach() {
+async fn supervisor_recycle_all_preserves_reaper_and_shutdown_remains_terminal() {
     let temp = TempDir::new().expect("temp dir");
     let driver = build_mock_driver(temp.path());
     let supervisor = AcpSessionSupervisor::new(
@@ -928,9 +928,9 @@ def send(obj):
 
 def handle_prompt(req_id, sid, text):
     if text.strip().endswith("block_prompt"):
+        ev = cancel_events.setdefault(sid, threading.Event())
         with open(prompt_started, "w") as fh:
             fh.write(str(os.getpid()))
-        ev = cancel_events.setdefault(sid, threading.Event())
         ev.wait(timeout=10.0)
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "cancelled"}}}})
         return
@@ -985,9 +985,8 @@ for raw in sys.stdin:
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
     elif method == "session/cancel":
         sid = params.get("sessionId")
-        ev = cancel_events.get(sid)
-        if ev is not None:
-            ev.set()
+        if sid is not None:
+            cancel_events.setdefault(sid, threading.Event()).set()
     elif method == "session/prompt":
         sid = params.get("sessionId", "sess-unknown")
         blocks = params.get("prompt") or []
@@ -1052,6 +1051,10 @@ for raw in sys.stdin:
         0,
         "stale session that finished attach after recycle_all must not stay cached"
     );
+    assert!(
+        supervisor.known_session_id("thread-race").is_none(),
+        "stale session ID from racing attach must not stay cached"
+    );
 
     let after_race = supervisor
         .run_turn(req, AcpPromptRequest::text("race-2", "after-recycle"))
@@ -1060,14 +1063,26 @@ for raw in sys.stdin:
     assert!(after_race.turn.response_text.contains("after-recycle"));
     supervisor.shutdown_all().await;
 
-    // Part 2: AcpPromptRunner::recycle cancels an in-flight turn and remains usable afterward.
+    // Part 2: AcpPromptRunner::recycle cancels an in-flight turn, clears persisted SQLite
+    // web_acp_thread bindings for this runner while preserving unrelated drivers, and remains
+    // usable afterward.
     let db = StateDb::open(temp.path().join("state.db")).expect("state db");
+    let unrelated_codex_key =
+        "user-1::proj-1::acopilot:generation:1::/tmp::codex::default::acopilot";
+    {
+        let conn = db.connect().expect("conn");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params![ACP_THREAD_NAMESPACE, unrelated_codex_key, "codex-sess-keep"],
+        )
+        .expect("seed unrelated codex thread");
+    }
     let runner_driver: Arc<dyn AcpDriver> = Arc::new(GenericAcpDriver::new(
         "gated-acp",
         script_path.to_string_lossy().to_string(),
     ));
     let runner = Arc::new(AcpPromptRunner::new(
-        db,
+        db.clone(),
         AcpPromptRunnerConfig::new(runner_driver).with_agent_id("gated-acp"),
     ));
 
@@ -1159,12 +1174,64 @@ for raw in sys.stdin:
         .find(|ev| ev["type"] == "result")
         .cloned()
         .expect("result event after recycle");
+    assert_eq!(result_ev["contextMode"], json!("fresh"));
     assert!(
         result_ev["output"]
             .as_str()
             .unwrap_or_default()
             .contains("post-recycle-hello"),
         "unexpected output: {result_ev}"
+    );
+    let saved_thread_id_2 = result_ev["threadId"]
+        .as_str()
+        .expect("threadId after turn 2")
+        .to_string();
+
+    // A second recycle must wipe the persisted web_acp_thread row for this runner while
+    // leaving unrelated driver bindings (codex) intact.
+    runner.recycle().await;
+    {
+        let conn = db.connect().expect("conn");
+        let remaining_keys: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT key FROM kv_state WHERE namespace = ?1 ORDER BY key ASC")
+                .expect("stmt");
+            stmt.query_map([ACP_THREAD_NAMESPACE], |row| row.get(0))
+                .expect("rows")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect keys")
+        };
+        assert_eq!(
+            remaining_keys,
+            vec![unrelated_codex_key.to_string()],
+            "recycle must delete only this runner's persisted ACP thread rows"
+        );
+    }
+
+    let events_3 = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_3_ref = Arc::clone(&events_3);
+    let outcome_3 = runner
+        .run_lane_turn(
+            make_turn(3, "cmid-3", "after-persisted-clear"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events_3_ref.lock().expect("events 3").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 3 state result");
+    assert!(outcome_3.ok, "turn 3 failed: {:?}", outcome_3.error);
+    let result_ev_3 = events_3
+        .lock()
+        .expect("events 3")
+        .iter()
+        .find(|ev| ev["type"] == "result")
+        .cloned()
+        .expect("result event after second recycle");
+    assert_eq!(result_ev_3["contextMode"], json!("fresh"));
+    assert_ne!(
+        result_ev_3["threadId"].as_str(),
+        Some(saved_thread_id_2.as_str()),
+        "turn after persisted session clear must allocate a fresh session"
     );
 
     runner.shutdown().await;

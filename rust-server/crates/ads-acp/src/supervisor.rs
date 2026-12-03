@@ -90,6 +90,7 @@ pub struct SupervisedSessionRequest {
     pub env: HashMap<String, String>,
     pub preferred_session_id: Option<String>,
     pub prefer_load: bool,
+    pub expected_epoch: Option<u64>,
 }
 
 impl SupervisedSessionRequest {
@@ -102,6 +103,7 @@ impl SupervisedSessionRequest {
             env: HashMap::new(),
             preferred_session_id: None,
             prefer_load: false,
+            expected_epoch: None,
         }
     }
 
@@ -122,6 +124,11 @@ impl SupervisedSessionRequest {
 
     pub fn with_prefer_load(mut self, prefer_load: bool) -> Self {
         self.prefer_load = prefer_load;
+        self
+    }
+
+    pub fn with_expected_epoch(mut self, epoch: u64) -> Self {
+        self.expected_epoch = Some(epoch);
         self
     }
 }
@@ -239,6 +246,10 @@ impl AcpSessionSupervisor {
         supervisor
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
     pub fn active_process_count(&self) -> usize {
         self.entries
             .lock()
@@ -322,6 +333,12 @@ impl AcpSessionSupervisor {
                 return Err(AcpError::Cancelled);
             }
             let turn_epoch = self.epoch.load(Ordering::Acquire);
+            if session_request
+                .expected_epoch
+                .is_some_and(|expected| expected != turn_epoch)
+            {
+                return Err(AcpError::Cancelled);
+            }
             let entry = entries
                 .entry(session_key.clone())
                 .or_insert_with(ManagedSessionEntry::new);
@@ -490,23 +507,28 @@ impl AcpSessionSupervisor {
         }
     }
 
+    /// Atomically advances the recycle epoch, drains all currently live subprocesses, and
+    /// optionally clears cached session IDs without marking the supervisor terminally shut down.
+    /// Callers must await `session.shutdown().await` on every returned session.
+    pub(crate) fn begin_recycle_all(&self, clear_session_ids: bool) -> Vec<Arc<AcpSession>> {
+        let mut entries = self.entries.lock().expect("supervisor entries lock");
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        entries
+            .values_mut()
+            .filter_map(|entry| {
+                if clear_session_ids {
+                    entry.acp_session_id = None;
+                }
+                entry.session.take()
+            })
+            .collect()
+    }
+
     /// Shuts down all currently live subprocesses (and optionally clears cached session IDs)
     /// without marking the supervisor as terminally shut down. The background idle reaper
     /// remains active and subsequent turns spawn fresh subprocesses cleanly.
     pub async fn recycle_all(&self, clear_session_ids: bool) {
-        let sessions: Vec<Arc<AcpSession>> = {
-            let mut entries = self.entries.lock().expect("supervisor entries lock");
-            self.epoch.fetch_add(1, Ordering::AcqRel);
-            entries
-                .values_mut()
-                .filter_map(|entry| {
-                    if clear_session_ids {
-                        entry.acp_session_id = None;
-                    }
-                    entry.session.take()
-                })
-                .collect()
-        };
+        let sessions = self.begin_recycle_all(clear_session_ids);
         for session in sessions {
             session.shutdown().await;
         }

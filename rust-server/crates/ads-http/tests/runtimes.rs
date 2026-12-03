@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ads_acp::{
-    AGY_HOST_CLI_DIR_NAME, AcpDriver, AgyDriver, ConfigOptionsState, DesiredConfigAlignment,
+    ACP_THREAD_NAMESPACE, AGY_HOST_CLI_DIR_NAME, AcpDriver, AgyDriver, ConfigOptionsState,
+    DesiredConfigAlignment,
 };
 use ads_auth::{AuthConfig, AuthService, hash_password_scrypt};
 use ads_http::{
@@ -135,12 +136,55 @@ def is_authenticated():
         or os.path.exists(os.path.join(cli_dir, "oauth_creds.json"))
     )
 
+def current_account_email():
+    home = os.environ.get("GEMINI_HOME", "").strip()
+    if not home:
+        return "unknown"
+    token_path = os.path.join(home, "antigravity-cli", "antigravity-oauth-token")
+    try:
+        with open(token_path) as fh:
+            data = json.load(fh)
+        email = str(data.get("id_token_email") or "").strip()
+        if email:
+            return email
+    except Exception:
+        pass
+    return "unknown"
+
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
 current_model = "gemini-2.5-pro"
 current_thought = "medium"
+session_counter = 0
+
+def build_config_options():
+    return [
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": current_model,
+            "options": [
+                {"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
+                {"value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"}
+            ]
+        },
+        {
+            "id": "thought_level",
+            "name": "Thinking",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": current_thought,
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"}
+            ]
+        }
+    ]
 
 for raw in sys.stdin:
     raw = raw.strip()
@@ -170,11 +214,13 @@ for raw in sys.stdin:
             continue
         current_model = "gemini-2.5-pro"
         current_thought = "medium"
+        session_counter += 1
+        sid = f"agy-sess-{current_account_email()}-{os.getpid()}-{session_counter}"
         send({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "sessionId": "agy-sess-1",
+                "sessionId": sid,
                 "_meta": {
                     "antigravity": {
                         "tier": {
@@ -183,31 +229,29 @@ for raw in sys.stdin:
                         }
                     }
                 },
-                "configOptions": [
-                    {
-                        "id": "model",
-                        "name": "Model",
-                        "category": "model",
-                        "type": "select",
-                        "currentValue": current_model,
-                        "options": [
-                            {"value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
-                            {"value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"}
-                        ]
-                    },
-                    {
-                        "id": "thought_level",
-                        "name": "Thinking",
-                        "category": "thought_level",
-                        "type": "select",
-                        "currentValue": current_thought,
-                        "options": [
-                            {"value": "low", "name": "Low"},
-                            {"value": "medium", "name": "Medium"},
-                            {"value": "high", "name": "High"}
-                        ]
-                    }
-                ]
+                "configOptions": build_config_options()
+            }
+        })
+    elif method == "session/resume":
+        params = msg.get("params") or {}
+        sid = str(params.get("sessionId") or "")
+        expected_prefix = f"agy-sess-{current_account_email()}-"
+        if not is_authenticated() or not sid.startswith(expected_prefix):
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": "Authentication required: session belongs to another account"
+                }
+            })
+            continue
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": sid,
+                "configOptions": build_config_options()
             }
         })
     elif method == "session/set_config_option":
@@ -2719,21 +2763,57 @@ async fn agy_runner_remains_usable_after_logout_and_relogin() {
         }
     };
 
-    // 1. Baseline AGY turn before logout/re-auth succeeds.
+    // Seed an unrelated Codex persisted ACP thread row to verify AGY recycle leaves it intact.
+    let codex_thread_key =
+        "user-1::proj-agy-reauth::acopilot:generation:1::/tmp::codex::default::acopilot";
+    {
+        let conn = fixture.db.connect().expect("conn");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
+            rusqlite::params![ACP_THREAD_NAMESPACE, codex_thread_key, "codex-sess-keep"],
+        )
+        .expect("seed codex thread");
+    }
+
+    let persisted_thread_keys = || -> Vec<String> {
+        let conn = fixture.db.connect().expect("conn");
+        let mut stmt = conn
+            .prepare("SELECT key FROM kv_state WHERE namespace = ?1 ORDER BY key ASC")
+            .expect("stmt");
+        stmt.query_map([ACP_THREAD_NAMESPACE], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect keys")
+    };
+
+    // 1. Baseline AGY turn before logout/re-auth succeeds on host.user@example.com.
     let (outcome_1, events_1) = run_agy_turn(1, "agy-reauth-1", "before logout").await;
     assert!(outcome_1.ok, "baseline turn failed: {:?}", outcome_1.error);
+    let result_1 = events_1
+        .iter()
+        .find(|ev| ev["type"] == "result")
+        .cloned()
+        .expect("baseline result event");
+    assert_eq!(result_1["contextMode"], json!("fresh"));
     assert!(
-        events_1.iter().any(|ev| {
-            ev["type"] == "result"
-                && ev["output"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("before logout [via-mock-agy]")
-        }),
+        result_1["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("before logout [via-mock-agy]"),
         "missing expected baseline result: {events_1:?}"
     );
+    let thread_1 = result_1["threadId"]
+        .as_str()
+        .expect("baseline threadId")
+        .to_string();
+    assert!(
+        thread_1.starts_with("agy-sess-host.user@example.com-"),
+        "unexpected baseline threadId: {thread_1}"
+    );
+    assert_eq!(persisted_thread_keys().len(), 2);
 
-    // 2. Logout recycles live subprocesses and marks AGY unauthenticated (without poisoning runner).
+    // 2. Logout recycles live subprocesses, clears AGY persisted threads (preserving codex),
+    // and marks AGY unauthenticated without poisoning the runner.
     let (status, _) = authed_request(
         &fixture.app,
         "POST",
@@ -2743,6 +2823,11 @@ async fn agy_runner_remains_usable_after_logout_and_relogin() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        persisted_thread_keys(),
+        vec![codex_thread_key.to_string()],
+        "logout must clear AGY web_acp_thread rows while preserving codex rows"
+    );
     let err = fixture
         .registry
         .runner_for(AGY_DEFAULT_AGENT_ID)
@@ -2753,7 +2838,8 @@ async fn agy_runner_remains_usable_after_logout_and_relogin() {
         "expected sign-in error while logged out, got: {err}"
     );
 
-    // 3. Complete fresh OAuth login after logout -> subsequent turn must succeed (not turn_cancelled).
+    // 3. Complete fresh OAuth login as work.user@example.com -> subsequent turn must start a
+    // fresh session on the new account (not turn_cancelled and not stale cross-account resume).
     let (status, _) = authed_request(
         &fixture.app,
         "POST",
@@ -2786,18 +2872,31 @@ async fn agy_runner_remains_usable_after_logout_and_relogin() {
             .any(|ev| ev["type"] == "error" && ev["errorInfo"]["code"] == "turn_cancelled"),
         "unexpected turn_cancelled after login: {events_2:?}"
     );
+    let result_2 = events_2
+        .iter()
+        .find(|ev| ev["type"] == "result")
+        .cloned()
+        .expect("post-login result event");
+    assert_eq!(result_2["contextMode"], json!("fresh"));
     assert!(
-        events_2.iter().any(|ev| {
-            ev["type"] == "result"
-                && ev["output"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("after logout and login [via-mock-agy]")
-        }),
+        result_2["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("after logout and login [via-mock-agy]"),
         "missing expected post-login result: {events_2:?}"
     );
+    let thread_2 = result_2["threadId"]
+        .as_str()
+        .expect("post-login threadId")
+        .to_string();
+    assert_ne!(thread_2, thread_1);
+    assert!(
+        thread_2.starts_with("agy-sess-work.user@example.com-"),
+        "expected new account session after logout+login, got: {thread_2}"
+    );
 
-    // 4. In-place re-authentication (without prior logout) also recycles cleanly without breaking turns.
+    // 4. In-place re-authentication (without prior logout) also clears AGY persisted threads
+    // and starts a fresh subprocess/session cleanly.
     let (status, _) = authed_request(
         &fixture.app,
         "POST",
@@ -2817,6 +2916,11 @@ async fn agy_runner_remains_usable_after_logout_and_relogin() {
     .await;
     assert_eq!(status, StatusCode::OK, "{reauthed}");
     assert_eq!(reauthed["ready"], json!(true));
+    assert_eq!(
+        persisted_thread_keys(),
+        vec![codex_thread_key.to_string()],
+        "in-place re-auth must clear AGY web_acp_thread rows while preserving codex rows"
+    );
 
     let (outcome_3, events_3) = run_agy_turn(3, "agy-reauth-3", "after in-place reauth").await;
     assert!(
@@ -2824,15 +2928,26 @@ async fn agy_runner_remains_usable_after_logout_and_relogin() {
         "turn after in-place re-auth must succeed instead of turn_cancelled: {:?} events={events_3:?}",
         outcome_3.error
     );
+    let result_3 = events_3
+        .iter()
+        .find(|ev| ev["type"] == "result")
+        .cloned()
+        .expect("post-reauth result event");
+    assert_eq!(result_3["contextMode"], json!("fresh"));
     assert!(
-        events_3.iter().any(|ev| {
-            ev["type"] == "result"
-                && ev["output"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("after in-place reauth [via-mock-agy]")
-        }),
+        result_3["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("after in-place reauth [via-mock-agy]"),
         "missing expected post-reauth result: {events_3:?}"
+    );
+    let thread_3 = result_3["threadId"]
+        .as_str()
+        .expect("post-reauth threadId")
+        .to_string();
+    assert_ne!(
+        thread_3, thread_2,
+        "in-place re-auth must allocate a fresh session on a new subprocess"
     );
 
     fixture.registry.shutdown_all().await;
