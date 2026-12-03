@@ -1294,6 +1294,68 @@ def handle_prompt(req_id, session_id, prompt_text):
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
         return
 
+    if active_line == "silent_wait_for_active_bg_subagent":
+        # Emit an initial tool call completion so trailing_output stays 0, then stay silent
+        # longer than idle_timeout while SQLite background subagent progress keeps advancing.
+        send_update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-bg-progress",
+            "title": "Run invoke_subagent",
+            "kind": "other",
+            "status": "completed",
+        })
+        time.sleep(0.95)
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Background subagent finished."},
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if active_line == "agy_schedule_and_manage_task_wait":
+        send_update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-real-cmd",
+            "title": "Running command",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": {"CommandLine": "cargo test -p ads-acp"},
+        })
+        send_update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-sched-1",
+            "title": "Run schedule",
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": {"DurationSeconds": 1, "Prompt": "Check background task"},
+        })
+        send_update(session_id, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-sched-1",
+            "status": "completed",
+        })
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Waiting for timer..."},
+        })
+        # Sleep longer than both post_output_idle_timeout (180ms) and idle_timeout (300ms),
+        # while still within the 1s bounded schedule grace window.
+        time.sleep(0.50)
+        send_update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-mt-1",
+            "title": "Run manage_task",
+            "kind": "other",
+            "status": "completed",
+            "rawInput": {"Action": "status", "TaskId": "task-1"},
+        })
+        send_update(session_id, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Timer fired, done."},
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
     if active_line == "interim_output_bg_completes_mid_turn":
         send_update(session_id, {
             "sessionUpdate": "agent_message_chunk",
@@ -1936,6 +1998,205 @@ async fn post_output_silence_preserves_output_when_subprocess_ignores_cancel_and
             .iter()
             .any(|h| h.role == "ai" && h.text.contains("Output before hard hang")),
         "persisted history must retain streamed text on drain-timeout exit: {history:?}"
+    );
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn agy_schedule_tool_defers_watchdogs_and_suppresses_primary_command_cards_end_to_end() {
+    let temp = TempDir::new().expect("temp dir");
+    let script = write_post_output_mock(&temp, "mock_agy_schedule.py");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let db = StateDb::open(temp.path().join("state.db")).expect("db");
+
+    let driver: Arc<dyn AcpDriver> = Arc::new(AgyDriver::new(
+        AgyDriverConfig::default().with_binary(script.to_string_lossy().to_string()),
+    ));
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(driver)
+            .with_agent_id("agy")
+            .with_idle_timeout(Some(Duration::from_millis(300)))
+            .with_post_output_idle_timeout(Some(Duration::from_millis(180))),
+    );
+
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_h = Arc::clone(&events);
+    let out = runner
+        .run_lane_turn(
+            lane_turn(
+                33,
+                "cm-agy-sched-e2e",
+                "user-1::proj-1::agy-sched-e2e",
+                &workspace_str,
+                "agy_schedule_and_manage_task_wait",
+            ),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events_h.lock().expect("evs").push(ev);
+            })),
+        )
+        .await
+        .expect("run agy schedule wait turn");
+    assert!(
+        out.ok,
+        "non-daemon 1s schedule must defer both watchdogs end-to-end: {:?}",
+        out.error
+    );
+
+    let captured = events.lock().expect("evs").clone();
+    let primary_commands: Vec<&Value> = captured
+        .iter()
+        .filter(|ev| ev["type"] == "command")
+        .collect();
+    assert_eq!(
+        primary_commands.len(),
+        1,
+        "schedule and manage_task must not emit primary command cards: {primary_commands:?}"
+    );
+    assert_eq!(
+        primary_commands[0]["command"]["command"],
+        json!("cargo test -p ads-acp")
+    );
+    assert!(
+        captured.iter().any(|ev| {
+            ev["type"] == "result"
+                && ev["output"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Timer fired, done."))
+        }),
+        "turn must complete with post-wakeup output: {captured:?}"
+    );
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn inactivity_watchdog_defers_for_actively_progressing_background_subagent_end_to_end() {
+    let temp = TempDir::new().expect("temp dir");
+    let script = write_post_output_mock(&temp, "mock_bg_progress.py");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let db = StateDb::open(temp.path().join("state.db")).expect("db");
+
+    let lane_key = "user-1::proj-1::bg-progress-idle";
+    let cmid = "cm-bg-progress-idle";
+    let child_id = ads_state::subagent_chat_session_id(cmid, "sub-bg-progress");
+    let child_key = ads_state::logical_history_key("user-1", "proj-1", &child_id);
+    let start_ts = ads_contract::time::now_unix_millis();
+    {
+        let conn = db.connect().expect("conn");
+        ads_state::upsert_subagent_session(
+            &conn,
+            &ads_state::UpsertSubagentSession {
+                child_session_id: &child_id,
+                subagent_id: "sub-bg-progress",
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                parent_namespace: WEB_ACOPILOT_NAMESPACE,
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: lane_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: cmid,
+                child_history_key: &child_key,
+                role: "research",
+                title: "Long Running Reviewer",
+                prompt: "Audit thoroughly",
+                runtime_id: Some("agy"),
+                model_id: None,
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: start_ts,
+                completed_at: None,
+                elapsed_ms: None,
+                upstream_session_id: Some("conv-bg-progress"),
+                parent_upstream_session_id: None,
+                transcript_path: None,
+                background_async: true,
+                ingested_step_count: 0,
+                revision: 1,
+                updated_at: start_ts,
+            },
+        )
+        .expect("seed running bg subagent");
+    }
+
+    let driver: Arc<dyn AcpDriver> = Arc::new(GenericAcpDriver::new(
+        "mock-bg-progress",
+        script.to_string_lossy().to_string(),
+    ));
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(driver)
+            .with_agent_id("mock-bg-progress")
+            .with_idle_timeout(Some(Duration::from_millis(400)))
+            .with_post_output_idle_timeout(None),
+    );
+
+    let stop_hb = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_hb_worker = Arc::clone(&stop_hb);
+    let db_heartbeat = db.clone();
+    let child_id_hb = child_id.clone();
+    let progress_task = tokio::task::spawn_blocking(move || {
+        let conn = db_heartbeat.connect().expect("hb conn");
+        let mut step = 1i64;
+        while !stop_hb_worker.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(80));
+            if stop_hb_worker.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let now = ads_contract::time::now_unix_millis();
+            let _ = ads_state::update_synced_subagent_session(
+                &conn,
+                &ads_state::UpdateSyncedSubagentSession {
+                    auth_user_id: "user-1",
+                    session_id: "proj-1",
+                    child_session_id: &child_id_hb,
+                    model_id: Some("gemini-4"),
+                    reasoning_effort: None,
+                    transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                    status: "running",
+                    summary: Some("Working"),
+                    output: None,
+                    started_at: start_ts,
+                    completed_at: None,
+                    elapsed_ms: None,
+                    upstream_session_id: Some("conv-bg-progress"),
+                    parent_upstream_session_id: None,
+                    transcript_path: None,
+                    ingested_step_count: step,
+                    updated_at: now,
+                    clear_restart_error_summary: false,
+                },
+            );
+            step += 1;
+        }
+    });
+
+    let out = runner
+        .run_lane_turn(
+            lane_turn(
+                34,
+                cmid,
+                lane_key,
+                &workspace_str,
+                "silent_wait_for_active_bg_subagent",
+            ),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("run silent bg progress turn");
+    stop_hb.store(true, std::sync::atomic::Ordering::Release);
+    let _ = progress_task.await;
+    assert!(
+        out.ok,
+        "actively progressing background subagent must prevent inactivity timeout: {:?}",
+        out.error
     );
     runner.shutdown().await;
 }

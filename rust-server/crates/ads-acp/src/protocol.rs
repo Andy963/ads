@@ -767,6 +767,18 @@ pub struct ToolCallLocation {
     pub line: Option<u32>,
 }
 
+/// Internal `ToolCallInfo.extra` key set by driver normalization when a tool call
+/// should not emit a primary-lane `type: "command"` card (e.g. AGY `schedule` / `manage_task`).
+pub const TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD: &str = "_adsSuppressPrimaryCommandCard";
+/// Internal `ToolCallInfo.extra` key carrying bounded one-shot wait seconds from a succeeded
+/// non-daemon `schedule` call so `AcpTurnLiveness` can defer watchdog timeouts until wakeup.
+pub const TOOL_EXTRA_SCHEDULE_WAIT_SECONDS: &str = "_adsScheduleWaitSeconds";
+/// Internal `ToolCallInfo.extra` key set when a background task/schedule cancellation completes
+/// (e.g. `manage_task(Action="kill")`), signaling `AcpTurnLiveness` to clear pending wait grace.
+pub const TOOL_EXTRA_SCHEDULE_CANCELLED: &str = "_adsScheduleCancelled";
+/// Internal `ToolCallInfo.extra` key carrying optional structured detail for subagent tool cards.
+pub const TOOL_EXTRA_DETAIL: &str = "_adsToolDetail";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallInfo {

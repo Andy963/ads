@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ads_acp::{
-    AcpDriver, AcpPromptRunner, AcpPromptRunnerConfig, AgyAuthConfig, AgyAuthMethod, AgyDriver,
-    AgyDriverConfig, AgyIsolatedProfile, AgyLoginHandle, AgyProbeResult, AgyProbeStatus,
-    AgyUsageQuotaError, AgyUsageQuotaSnapshot, CODEX_ACP_BINARY_ENV, CodexDriver,
-    CodexDriverConfig, CodexProbeResult, CodexProbeStatus, DEFAULT_CODEX_ACP_BINARY,
-    agy_usage_quota_unsupported_reason, clear_host_agy_oauth_credentials,
+    AGY_ADS_HOST_SYSTEM_PROMPT_APPEND, AcpDriver, AcpPromptRunner, AcpPromptRunnerConfig,
+    AgyAuthConfig, AgyAuthMethod, AgyDriver, AgyDriverConfig, AgyIsolatedProfile, AgyLoginHandle,
+    AgyProbeResult, AgyProbeStatus, AgyUsageQuotaError, AgyUsageQuotaSnapshot,
+    CODEX_ACP_BINARY_ENV, CodexDriver, CodexDriverConfig, CodexProbeResult, CodexProbeStatus,
+    DEFAULT_CODEX_ACP_BINARY, agy_usage_quota_unsupported_reason, clear_host_agy_oauth_credentials,
     has_host_agy_oauth_credentials, import_host_agy_oauth_credentials, logout_agy_profile,
     probe_agy_runtime, probe_codex_runtime, query_agy_usage_quota, resolve_acp_probe_timeout,
     resolve_agy_binary, resolve_agy_host_gemini_dir, resolve_agy_profile_dir,
@@ -2620,7 +2620,8 @@ fn build_isolated_agy_driver_config(
         });
     let mut cfg = AgyDriverConfig::isolated(profile)
         .with_id(agy_agent_id(&record.id))
-        .with_binary(binary);
+        .with_binary(binary)
+        .with_system_prompt_append(AGY_ADS_HOST_SYSTEM_PROMPT_APPEND);
     cfg.probe_timeout = probe_timeout;
     cfg
 }
@@ -2971,4 +2972,28 @@ fn save_lane_agent(db: &StateDb, logical_history_key: &str, agent_id: &str) -> S
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_isolated_agy_driver_config_attaches_host_runtime_guidance() {
+        let record = AgyAccountRecord {
+            id: "work".to_string(),
+            label: "Work".to_string(),
+            profile_dir: "/tmp/agy-work".to_string(),
+            auth_method: AgyAuthMethod::OAuthPersonal,
+            gcp_project: None,
+            gcp_location: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let cfg = build_isolated_agy_driver_config("agy", Duration::from_secs(30), &record, None);
+        assert_eq!(
+            cfg.system_prompt_append.as_deref(),
+            Some(AGY_ADS_HOST_SYSTEM_PROMPT_APPEND)
+        );
+    }
 }

@@ -2191,3 +2191,306 @@ fn host_agy_oauth_import_atomic_sync_and_clear_preserve_host_state() {
         "keep-me"
     );
 }
+
+#[test]
+fn normalizes_schedule_and_manage_task_lifecycle_and_strips_spoofed_extras() {
+    use ads_acp::{
+        AGY_ADS_HOST_SYSTEM_PROMPT_APPEND, AcpDriver, AgentCapabilities, InitializeResponse,
+        TOOL_EXTRA_DETAIL, TOOL_EXTRA_SCHEDULE_CANCELLED, TOOL_EXTRA_SCHEDULE_WAIT_SECONDS,
+        TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD,
+    };
+
+    let driver = AgyDriver::new(
+        AgyDriverConfig::default().with_system_prompt_append(AGY_ADS_HOST_SYSTEM_PROMPT_APPEND),
+    );
+
+    // 1. Non-daemon one-shot schedule: in_progress tracks & formats without arming wait grace yet;
+    // follow-up ToolCallUpdate(completed) without title/rawInput retains title & arms wait grace.
+    let sched_start = driver
+        .normalize_session_update(
+            "sess-sched",
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "call-sched-1".to_string(),
+                title: Some("Run schedule".to_string()),
+                kind: Some("other".to_string()),
+                status: Some("in_progress".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: Some(json!({
+                    "DurationSeconds": 180,
+                    "TimerCondition": "any",
+                    "Prompt": "Check background build status"
+                })),
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("normalized schedule start");
+    let SessionUpdate::ToolCall(start_info) = sched_start else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(start_info.kind.as_deref(), Some("tool"));
+    assert_eq!(start_info.title.as_deref(), Some("Schedule timer (3m)"));
+    assert_eq!(
+        start_info
+            .extra
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD),
+        Some(&json!(true))
+    );
+    assert!(
+        start_info
+            .extra
+            .get(TOOL_EXTRA_DETAIL)
+            .and_then(Value::as_str)
+            .is_some_and(|d| {
+                d.contains("Condition: any") && d.contains("Check background build status")
+            })
+    );
+    assert!(
+        start_info
+            .extra
+            .get(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS)
+            .is_none(),
+        "in_progress schedule must not arm wait grace before succeeding"
+    );
+
+    let sched_done = driver
+        .normalize_session_update(
+            "sess-sched",
+            SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "call-sched-1".to_string(),
+                title: None,
+                kind: None,
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("normalized schedule completion");
+    let SessionUpdate::ToolCallUpdate(done_info) = sched_done else {
+        panic!("expected ToolCallUpdate");
+    };
+    assert_eq!(done_info.kind.as_deref(), Some("tool"));
+    assert_eq!(done_info.title.as_deref(), Some("Schedule timer (3m)"));
+    assert_eq!(
+        done_info
+            .extra
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        done_info.extra.get(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS),
+        Some(&json!(180))
+    );
+
+    // 2. Failed schedule must not arm wait grace.
+    let _ = driver.normalize_session_update(
+        "sess-sched",
+        SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "call-sched-fail".to_string(),
+            title: Some("Running schedule".to_string()),
+            kind: Some("other".to_string()),
+            status: Some("in_progress".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: Some(json!({ "DurationSeconds": 120 })),
+            raw_output: None,
+            extra: Map::new(),
+        }),
+    );
+    let sched_failed = driver
+        .normalize_session_update(
+            "sess-sched",
+            SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "call-sched-fail".to_string(),
+                title: None,
+                kind: None,
+                status: Some("failed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("normalized failed schedule");
+    let SessionUpdate::ToolCallUpdate(failed_info) = sched_failed else {
+        panic!("expected ToolCallUpdate");
+    };
+    assert_eq!(
+        failed_info
+            .extra
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD),
+        Some(&json!(true))
+    );
+    assert!(
+        failed_info
+            .extra
+            .get(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS)
+            .is_none()
+    );
+
+    // 3. Daemon and cron schedules never arm watchdog wait grace.
+    let daemon_cron = driver
+        .normalize_session_update(
+            "sess-sched",
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "call-sched-daemon".to_string(),
+                title: Some("Run schedule".to_string()),
+                kind: Some("other".to_string()),
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: Some(json!({
+                    "CronExpression": "*/5 * * * *",
+                    "IsDaemon": true,
+                    "Prompt": "Poll"
+                })),
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("daemon cron");
+    let SessionUpdate::ToolCall(daemon_info) = daemon_cron else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(
+        daemon_info.title.as_deref(),
+        Some("Schedule daemon cron (*/5 * * * *)")
+    );
+    assert!(
+        daemon_info
+            .extra
+            .get(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS)
+            .is_none()
+    );
+
+    // 4. manage_task status vs kill normalization.
+    let task_status = driver
+        .normalize_session_update(
+            "sess-sched",
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "call-mt-status".to_string(),
+                title: Some("Run manage_task".to_string()),
+                kind: Some("other".to_string()),
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: Some(json!({ "Action": "status", "TaskId": "task-42" })),
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("manage_task status");
+    let SessionUpdate::ToolCall(status_info) = task_status else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(status_info.kind.as_deref(), Some("tool"));
+    assert_eq!(
+        status_info.title.as_deref(),
+        Some("Manage task: status (task-42)")
+    );
+    assert_eq!(
+        status_info
+            .extra
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD),
+        Some(&json!(true))
+    );
+    assert!(
+        status_info
+            .extra
+            .get(TOOL_EXTRA_SCHEDULE_CANCELLED)
+            .is_none()
+    );
+
+    let task_kill = driver
+        .normalize_session_update(
+            "sess-sched",
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "call-mt-kill".to_string(),
+                title: Some("Running manage task".to_string()),
+                kind: Some("other".to_string()),
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: Some(json!({ "Action": "kill", "TaskId": "task-42" })),
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("manage_task kill");
+    let SessionUpdate::ToolCall(kill_info) = task_kill else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(
+        kill_info.title.as_deref(),
+        Some("Manage task: kill (task-42)")
+    );
+    assert_eq!(
+        kill_info.extra.get(TOOL_EXTRA_SCHEDULE_CANCELLED),
+        Some(&json!(true))
+    );
+
+    // 5. Real shell commands are never misclassified and spoofed internal extras are stripped.
+    let mut spoofed_extra = Map::new();
+    spoofed_extra.insert(
+        TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD.to_string(),
+        json!(true),
+    );
+    spoofed_extra.insert(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS.to_string(), json!(600));
+    let shell_cmd = driver
+        .normalize_session_update(
+            "sess-sched",
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "call-shell-1".to_string(),
+                title: Some("Run schedule".to_string()),
+                kind: None,
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: Some(json!({ "CommandLine": "cargo test -p ads-acp" })),
+                raw_output: None,
+                extra: spoofed_extra,
+            }),
+        )
+        .expect("shell command");
+    let SessionUpdate::ToolCall(shell_info) = shell_cmd else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(shell_info.kind.as_deref(), Some("execute"));
+    assert!(
+        shell_info
+            .extra
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD)
+            .is_none()
+    );
+    assert!(
+        shell_info
+            .extra
+            .get(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS)
+            .is_none()
+    );
+
+    // 6. Default host runtime system_prompt_append is injected only when advertised.
+    let mut init_caps = AgentCapabilities::default();
+    init_caps.extra.insert(
+        "_meta".to_string(),
+        json!({ "antigravity": { "systemPrompt": { "append": true } } }),
+    );
+    let init_with_support = InitializeResponse {
+        protocol_version: 1,
+        agent_info: None,
+        agent_capabilities: init_caps,
+        auth_methods: Vec::new(),
+        extra: Map::new(),
+    };
+    let extra_params =
+        driver.extra_session_new_params(&AcpSessionContext::default(), Some(&init_with_support));
+    assert_eq!(
+        extra_params["_meta"]["antigravity"]["systemPrompt"]["append"],
+        json!(AGY_ADS_HOST_SYSTEM_PROMPT_APPEND)
+    );
+}

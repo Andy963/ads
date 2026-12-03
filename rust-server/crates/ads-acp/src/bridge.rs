@@ -23,8 +23,8 @@ use crate::protocol::{
     AvailableCommand, CompactionUpdateInfo, ConfigOption, ConfigOptionsState, ContentBlock,
     PermissionOption, PermissionOptionKind, PermissionOutcome, PlanEntry, SessionInfoUpdateInfo,
     SessionMessageChunkInfo, SessionMessageInfo, SessionUpdate, SubagentSpawnedInfo,
-    SubagentStateUpdate, SubagentStateUpdateInfo, SubagentUpdateInfo, ToolCallInfo,
-    UsageUpdateInfo,
+    SubagentStateUpdate, SubagentStateUpdateInfo, SubagentUpdateInfo, TOOL_EXTRA_DETAIL,
+    TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD, ToolCallInfo, UsageUpdateInfo,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -599,7 +599,9 @@ impl AcpEventBridge {
                     is_update: false,
                     ts,
                 });
-                self.emit_tool_call_frame(&merged, ts);
+                if !is_suppressed_primary_tool_call(&merged) {
+                    self.emit_tool_call_frame(&merged, ts);
+                }
             }
             SessionUpdate::ToolCallUpdate(info) => {
                 self.mark_retry_unsafe();
@@ -610,7 +612,9 @@ impl AcpEventBridge {
                     is_update: true,
                     ts,
                 });
-                self.emit_tool_call_frame(&merged, ts);
+                if !is_suppressed_primary_tool_call(&merged) {
+                    self.emit_tool_call_frame(&merged, ts);
+                }
             }
             SessionUpdate::Plan { entries } => {
                 self.events.push(AcpStreamEvent::Plan {
@@ -1936,6 +1940,12 @@ impl AcpEventBridge {
                             let kind = merged.kind.as_deref().unwrap_or("tool");
                             let output = extract_subagent_output(&merged);
                             let exit_code = extract_tool_exit_code(&merged);
+                            let detail = merged
+                                .extra
+                                .get(TOOL_EXTRA_DETAIL)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty());
                             let mut command = Map::new();
                             command.insert("id".to_string(), json!(merged.tool_call_id));
                             command.insert("identity".to_string(), json!(merged.tool_call_id));
@@ -1943,6 +1953,9 @@ impl AcpEventBridge {
                             command.insert("title".to_string(), json!(title));
                             command.insert("kind".to_string(), json!(kind));
                             command.insert("status".to_string(), json!(normalized_status));
+                            if let Some(detail) = detail {
+                                command.insert("detail".to_string(), json!(detail));
+                            }
                             if let Some(code) = exit_code {
                                 command.insert("exit_code".to_string(), json!(code));
                             }
@@ -3371,6 +3384,15 @@ fn normalize_acp_step_status(raw: &str) -> &'static str {
     }
 }
 
+fn is_suppressed_primary_tool_call(tool_call: &ToolCallInfo) -> bool {
+    !is_subagent_tool_call(tool_call)
+        && tool_call
+            .extra
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD)
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
 fn is_subagent_tool_call(tool_call: &ToolCallInfo) -> bool {
     let matches_name = |raw: &str| {
         let lower = raw.trim().to_ascii_lowercase();
@@ -4325,5 +4347,175 @@ mod tests {
         );
         assert!(after_spawn["subagent"].get("output").is_none());
         assert!(after_spawn["subagent"].get("completedAt").is_none());
+    }
+
+    #[test]
+    fn suppresses_primary_command_cards_for_internal_scheduler_tools_while_preserving_child_cards()
+    {
+        let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        let ctx = PromptRunContext::new(Arc::new(move |payload: Value| {
+            sink.lock().expect("emitted").push(payload);
+        }));
+        let mut bridge = AcpEventBridge::new("msg-sched-ui", Some(ctx))
+            .with_parent_session_id("parent-sess-1")
+            .with_runtime_id("agy");
+
+        // 1. Real shell command emits a primary command frame.
+        bridge.handle_update(SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "call-real-cmd".to_string(),
+            title: Some("cargo test -p ads-acp".to_string()),
+            kind: Some("execute".to_string()),
+            status: Some("completed".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: Some(json!({ "CommandLine": "cargo test -p ads-acp" })),
+            raw_output: None,
+            extra: Map::new(),
+        }));
+
+        // 2. Pre-schedule prose followed by suppressed schedule & manage_task calls.
+        bridge.handle_update(SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Waiting on timer."),
+        });
+
+        let mut sched_extra = Map::new();
+        sched_extra.insert(
+            TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD.to_string(),
+            json!(true),
+        );
+        sched_extra.insert(
+            TOOL_EXTRA_DETAIL.to_string(),
+            json!("Prompt: Check background build"),
+        );
+        bridge.handle_update(SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "call-sched".to_string(),
+            title: Some("Schedule timer (1m)".to_string()),
+            kind: Some("tool".to_string()),
+            status: Some("in_progress".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: sched_extra,
+        }));
+        bridge.handle_update(SessionUpdate::ToolCallUpdate(ToolCallInfo {
+            tool_call_id: "call-sched".to_string(),
+            title: None,
+            kind: None,
+            status: Some("completed".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: Map::new(),
+        }));
+
+        let mut mt_extra = Map::new();
+        mt_extra.insert(
+            TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD.to_string(),
+            json!(true),
+        );
+        bridge.handle_update(SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "call-mt".to_string(),
+            title: Some("Manage task: status (task-1)".to_string()),
+            kind: Some("tool".to_string()),
+            status: Some("completed".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: mt_extra,
+        }));
+
+        // Post-wakeup prose starts a fresh assistant phase instead of gluing onto prior text.
+        bridge.handle_update(SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Build passed."),
+        });
+
+        // 3. Native child subagent session still renders formatted schedule tool card with detail.
+        bridge.handle_update(SessionUpdate::SubagentSpawned(SubagentSpawnedInfo {
+            subagent_session_id: "child-sess-1".to_string(),
+            name: Some("worker".to_string()),
+            task: Some("Run suite".to_string()),
+            capabilities: None,
+            extra: Map::new(),
+        }));
+        let mut child_sched_extra = Map::new();
+        child_sched_extra.insert(
+            TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD.to_string(),
+            json!(true),
+        );
+        child_sched_extra.insert(TOOL_EXTRA_DETAIL.to_string(), json!("Prompt: Check child"));
+        assert!(bridge.handle_child_session_update(
+            "child-sess-1",
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "child-sched-1".to_string(),
+                title: Some("Schedule timer (30s)".to_string()),
+                kind: Some("tool".to_string()),
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: child_sched_extra,
+            }),
+        ));
+
+        let frames = emitted.lock().expect("emitted").clone();
+        let primary_commands: Vec<&Value> =
+            frames.iter().filter(|f| f["type"] == "command").collect();
+        assert_eq!(
+            primary_commands.len(),
+            1,
+            "only the real shell command must emit a primary command card: {primary_commands:?}"
+        );
+        assert_eq!(
+            primary_commands[0]["command"]["command"],
+            "cargo test -p ads-acp"
+        );
+
+        // Pre-schedule text was sealed into phase 1; post-wakeup delta uses phase 2.
+        assert!(frames.iter().any(|f| {
+            f["type"] == "assistant_item"
+                && f["assistantItemId"] == "msg-sched-ui-assistant-1"
+                && f["assistantItemText"] == "Waiting on timer."
+        }));
+        assert!(frames.iter().any(|f| {
+            f["type"] == "delta"
+                && f["assistantItemId"] == "msg-sched-ui-assistant-2"
+                && f["delta"] == "Build passed."
+        }));
+
+        // Audit stream events still record all parent tool calls.
+        let recorded_tool_ids: Vec<&str> = bridge
+            .events()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpStreamEvent::ToolCall { tool_call, .. } => Some(tool_call.tool_call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(recorded_tool_ids.contains(&"call-sched"));
+        assert!(recorded_tool_ids.contains(&"call-mt"));
+
+        // Child subagent thread receives formatted tool card including detail.
+        let child_cmd = frames
+            .iter()
+            .find(|f| {
+                f["type"] == "subagent_child_event"
+                    && f["event"]["type"] == "command"
+                    && f["event"]["command"]["id"] == "child-sched-1"
+            })
+            .expect("child schedule tool card");
+        assert_eq!(child_cmd["event"]["command"]["kind"], "tool");
+        assert_eq!(
+            child_cmd["event"]["command"]["title"],
+            "Schedule timer (30s)"
+        );
+        assert_eq!(
+            child_cmd["event"]["command"]["detail"],
+            "Prompt: Check child"
+        );
     }
 }
