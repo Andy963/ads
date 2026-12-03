@@ -25,6 +25,7 @@ use crate::protocol::{
     FileSystemCapabilities, InitializeResponse, PlanEntry, SessionMode, SessionModeState,
     SessionUpdate, TOOL_EXTRA_DETAIL, TOOL_EXTRA_SCHEDULE_CANCELLED,
     TOOL_EXTRA_SCHEDULE_WAIT_SECONDS, TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD, ToolCallInfo,
+    is_success_tool_call_status, is_terminal_tool_call_status, strip_reserved_ads_tool_extras,
 };
 use crate::session::{AcpSession, AcpSessionConfig, DesiredConfigAlignment};
 
@@ -1543,6 +1544,11 @@ struct InternalSchedulerToolTracker {
 }
 
 impl InternalSchedulerToolTracker {
+    fn remove(&mut self, key: &str) {
+        self.active.remove(key);
+        self.order.retain(|existing| existing != key);
+    }
+
     fn track(
         &mut self,
         key: &str,
@@ -1553,7 +1559,8 @@ impl InternalSchedulerToolTracker {
         let resolved_kind =
             detected_kind.or_else(|| self.active.get(key).map(|entry| entry.kind))?;
 
-        let formatted = match (raw_input, self.active.get(key)) {
+        let non_empty_input = raw_input.filter(|args| !args.is_empty());
+        let formatted = match (non_empty_input, self.active.get(key)) {
             (Some(args), _) => format_agy_internal_tool(resolved_kind, args),
             (None, Some(existing)) => existing.formatted.clone(),
             (None, None) => format_agy_internal_tool(resolved_kind, &Map::new()),
@@ -1564,9 +1571,8 @@ impl InternalSchedulerToolTracker {
             formatted,
         };
 
-        if is_terminal_agy_tool_status(status) {
-            self.active.remove(key);
-            self.order.retain(|existing| existing != key);
+        if is_terminal_tool_call_status(status) {
+            self.remove(key);
         } else {
             let is_new = !self.active.contains_key(key);
             self.active.insert(key.to_string(), tracked.clone());
@@ -1634,17 +1640,49 @@ impl AgyDriver {
             .track(key, detected_kind, raw_input, status)
     }
 
+    fn remove_internal_scheduler_tool(&self, key: &str) {
+        self.internal_scheduler_tools
+            .lock()
+            .expect("internal scheduler tool lock")
+            .remove(key);
+    }
+
     fn normalize_tool_call(&self, session_id: &str, mut info: ToolCallInfo) -> ToolCallInfo {
         strip_reserved_ads_tool_extras(&mut info.extra);
-        let key = format!("{session_id}\0{}", info.tool_call_id);
+        let trimmed_id = info.tool_call_id.trim();
         let raw_input_obj = info.raw_input.as_ref().and_then(Value::as_object);
-        let detected_kind = detect_internal_scheduler_tool(&info, raw_input_obj);
-        let tracked = self.track_internal_scheduler_tool(
-            &key,
-            detected_kind,
+        let has_command_line = first_non_empty_str(
             raw_input_obj,
-            info.status.as_deref(),
-        );
+            &["CommandLine", "command_line", "commandLine", "command"],
+        )
+        .is_some();
+        let tracked = if has_command_line {
+            if !trimmed_id.is_empty() {
+                let key = format!("{session_id}\0{trimmed_id}");
+                self.remove_internal_scheduler_tool(&key);
+            }
+            None
+        } else {
+            let detected_kind = detect_internal_scheduler_tool(&info);
+            if trimmed_id.is_empty() {
+                // Never store or look up blank IDs in the tracker so malformed frames cannot collide.
+                detected_kind.map(|kind| TrackedInternalTool {
+                    kind,
+                    formatted: format_agy_internal_tool(
+                        kind,
+                        raw_input_obj.unwrap_or(&Map::new()),
+                    ),
+                })
+            } else {
+                let key = format!("{session_id}\0{trimmed_id}");
+                self.track_internal_scheduler_tool(
+                    &key,
+                    detected_kind,
+                    raw_input_obj,
+                    info.status.as_deref(),
+                )
+            }
+        };
         normalize_tool_call_info(&mut info);
         if let Some(tracked) = tracked {
             apply_internal_scheduler_tool(&mut info, &tracked);
@@ -2032,53 +2070,10 @@ fn is_manage_task_title(title: &str) -> bool {
     )
 }
 
-fn is_terminal_agy_tool_status(status: Option<&str>) -> bool {
-    let Some(status) = status.map(str::trim).filter(|value| !value.is_empty()) else {
-        return false;
-    };
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "completed"
-            | "done"
-            | "ok"
-            | "succeeded"
-            | "success"
-            | "failed"
-            | "error"
-            | "cancelled"
-            | "canceled"
-            | "declined"
-            | "rejected"
-    )
-}
-
-fn is_success_agy_tool_status(status: Option<&str>) -> bool {
-    let Some(status) = status.map(str::trim).filter(|value| !value.is_empty()) else {
-        return false;
-    };
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "completed" | "done" | "ok" | "succeeded" | "success"
-    )
-}
-
-fn strip_reserved_ads_tool_extras(extra: &mut Map<String, Value>) {
-    extra.remove(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD);
-    extra.remove(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS);
-    extra.remove(TOOL_EXTRA_SCHEDULE_CANCELLED);
-    extra.remove(TOOL_EXTRA_DETAIL);
-}
-
-fn detect_internal_scheduler_tool(
-    info: &ToolCallInfo,
-    raw_input: Option<&Map<String, Value>>,
-) -> Option<AgyInternalToolKind> {
-    let has_command_line = first_non_empty_str(
-        raw_input,
-        &["CommandLine", "command_line", "commandLine", "command"],
-    )
-    .is_some();
-    if has_command_line {
+fn detect_internal_scheduler_tool(info: &ToolCallInfo) -> Option<AgyInternalToolKind> {
+    if !info.kind.as_deref().is_none_or(|k| {
+        matches!(k.trim().to_ascii_lowercase().as_str(), "" | "other" | "tool")
+    }) {
         return None;
     }
     let title = info.title.as_deref()?;
@@ -2102,7 +2097,7 @@ fn apply_internal_scheduler_tool(info: &mut ToolCallInfo, tracked: &TrackedInter
         info.extra
             .insert(TOOL_EXTRA_DETAIL.to_string(), Value::String(detail.clone()));
     }
-    if is_success_agy_tool_status(info.status.as_deref()) {
+    if is_success_tool_call_status(info.status.as_deref()) {
         if let Some(wait_seconds) = tracked.formatted.wait_seconds {
             info.extra.insert(
                 TOOL_EXTRA_SCHEDULE_WAIT_SECONDS.to_string(),
@@ -2194,10 +2189,12 @@ pub(crate) fn format_agy_manage_task_tool(args: &Map<String, Value>) -> Formatte
     let input = first_agy_tool_arg_str(args, &["Input", "input"]);
 
     let title = match (action.as_deref(), task_id.as_deref()) {
-        (Some(act), Some(tid)) => {
-            format!("Manage task: {act} ({})", truncate_agy_tool_chars(tid, 48))
-        }
-        (Some(act), None) => format!("Manage task: {act}"),
+        (Some(act), Some(tid)) => format!(
+            "Manage task: {} ({})",
+            truncate_agy_tool_chars(act, 48),
+            truncate_agy_tool_chars(tid, 48)
+        ),
+        (Some(act), None) => format!("Manage task: {}", truncate_agy_tool_chars(act, 48)),
         (None, Some(tid)) => format!("Manage task ({})", truncate_agy_tool_chars(tid, 48)),
         (None, None) => "Manage task".to_string(),
     };

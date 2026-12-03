@@ -2493,4 +2493,185 @@ fn normalizes_schedule_and_manage_task_lifecycle_and_strips_spoofed_extras() {
         extra_params["_meta"]["antigravity"]["systemPrompt"]["append"],
         json!(AGY_ADS_HOST_SYSTEM_PROMPT_APPEND)
     );
+
+    // 7. Empty rawInput `{}` on ToolCallUpdate preserves cached schedule title/detail/wait_seconds.
+    let _ = driver.normalize_session_update(
+        "sess-edge",
+        SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "call-empty-obj".to_string(),
+            title: Some("Run schedule".to_string()),
+            kind: Some("other".to_string()),
+            status: Some("in_progress".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: Some(json!({ "DurationSeconds": 45, "Prompt": "Preserve me" })),
+            raw_output: None,
+            extra: Map::new(),
+        }),
+    );
+    let empty_obj_done = driver
+        .normalize_session_update(
+            "sess-edge",
+            SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "call-empty-obj".to_string(),
+                title: None,
+                kind: None,
+                status: Some("succeeded".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: Some(json!({})),
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("empty rawInput completion");
+    let SessionUpdate::ToolCallUpdate(empty_obj_info) = empty_obj_done else {
+        panic!("expected ToolCallUpdate");
+    };
+    assert_eq!(empty_obj_info.title.as_deref(), Some("Schedule timer (45s)"));
+    assert_eq!(
+        empty_obj_info.extra.get(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS),
+        Some(&json!(45))
+    );
+    assert_eq!(
+        empty_obj_info.extra.get(TOOL_EXTRA_DETAIL),
+        Some(&json!("Prompt: Preserve me"))
+    );
+
+    // 8. Blank tool_call_id never pollutes the tracker for subsequent blank-ID tools.
+    let _ = driver.normalize_session_update(
+        "sess-edge",
+        SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "   ".to_string(),
+            title: Some("Run schedule".to_string()),
+            kind: Some("other".to_string()),
+            status: Some("in_progress".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: Some(json!({ "DurationSeconds": 60 })),
+            raw_output: None,
+            extra: Map::new(),
+        }),
+    );
+    let blank_other = driver
+        .normalize_session_update(
+            "sess-edge",
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: " ".to_string(),
+                title: Some("Read Cargo.toml".to_string()),
+                kind: Some("read".to_string()),
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("blank regular tool");
+    let SessionUpdate::ToolCall(blank_other_info) = blank_other else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(blank_other_info.title.as_deref(), Some("Read Cargo.toml"));
+    assert!(
+        blank_other_info
+            .extra
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD)
+            .is_none()
+    );
+
+    // 9. kind="execute" is never misclassified, and late CommandLine evicts tracked entries.
+    let exec_sched = driver
+        .normalize_session_update(
+            "sess-edge",
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "call-exec-sched".to_string(),
+                title: Some("Run schedule".to_string()),
+                kind: Some("execute".to_string()),
+                status: Some("in_progress".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("execute kind");
+    let SessionUpdate::ToolCall(exec_sched_info) = exec_sched else {
+        panic!("expected ToolCall");
+    };
+    assert!(
+        exec_sched_info
+            .extra
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD)
+            .is_none()
+    );
+
+    let _ = driver.normalize_session_update(
+        "sess-edge",
+        SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "call-late-cmd".to_string(),
+            title: Some("Run schedule".to_string()),
+            kind: None,
+            status: Some("in_progress".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: Map::new(),
+        }),
+    );
+    let late_cmd = driver
+        .normalize_session_update(
+            "sess-edge",
+            SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "call-late-cmd".to_string(),
+                title: None,
+                kind: None,
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: Some(json!({ "CommandLine": "./scripts/schedule.sh" })),
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("late command line");
+    let SessionUpdate::ToolCallUpdate(late_cmd_info) = late_cmd else {
+        panic!("expected ToolCallUpdate");
+    };
+    assert_eq!(late_cmd_info.kind.as_deref(), Some("execute"));
+    assert_eq!(late_cmd_info.title.as_deref(), Some("./scripts/schedule.sh"));
+    assert!(
+        late_cmd_info
+            .extra
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD)
+            .is_none()
+    );
+
+    // 10. Oversized multi-line manage_task Action is bounded cleanly in title.
+    let huge_action = format!("{}\nsecond-line", "a".repeat(200));
+    let huge_mt = driver
+        .normalize_session_update(
+            "sess-edge",
+            SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: "call-huge-action".to_string(),
+                title: Some("Run manage_task".to_string()),
+                kind: Some("other".to_string()),
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: Some(json!({ "Action": huge_action, "TaskId": "t1" })),
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        )
+        .expect("huge action");
+    let SessionUpdate::ToolCall(huge_mt_info) = huge_mt else {
+        panic!("expected ToolCall");
+    };
+    let huge_title = huge_mt_info.title.as_deref().unwrap_or("");
+    assert!(huge_title.starts_with("Manage task: "));
+    assert!(!huge_title.contains('\n'));
+    assert!(huge_title.chars().count() < 100);
 }

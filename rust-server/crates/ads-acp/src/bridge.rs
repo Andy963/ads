@@ -599,9 +599,7 @@ impl AcpEventBridge {
                     is_update: false,
                     ts,
                 });
-                if !is_suppressed_primary_tool_call(&merged) {
-                    self.emit_tool_call_frame(&merged, ts);
-                }
+                self.emit_tool_call_frame(&merged, ts);
             }
             SessionUpdate::ToolCallUpdate(info) => {
                 self.mark_retry_unsafe();
@@ -612,9 +610,7 @@ impl AcpEventBridge {
                     is_update: true,
                     ts,
                 });
-                if !is_suppressed_primary_tool_call(&merged) {
-                    self.emit_tool_call_frame(&merged, ts);
-                }
+                self.emit_tool_call_frame(&merged, ts);
             }
             SessionUpdate::Plan { entries } => {
                 self.events.push(AcpStreamEvent::Plan {
@@ -2143,6 +2139,9 @@ impl AcpEventBridge {
             || is_subagent_tool_call(tool_call)
         {
             self.emit_subagent_frame(tool_call, ts);
+            return;
+        }
+        if is_suppressed_primary_tool_call(tool_call) {
             return;
         }
         let command_label = tool_call

@@ -20,7 +20,8 @@ use crate::protocol::{
     SessionResumeRequest, SessionResumeResponse, SessionSetConfigOptionRequest,
     SessionSetConfigOptionResponse, SessionSetModeRequest, SessionSetModeResponse, SessionUpdate,
     SessionUpdateNotification, StopReason, TOOL_EXTRA_SCHEDULE_CANCELLED,
-    TOOL_EXTRA_SCHEDULE_WAIT_SECONDS, UsageUpdateInfo,
+    TOOL_EXTRA_SCHEDULE_WAIT_SECONDS, UsageUpdateInfo, is_terminal_tool_call_status,
+    strip_reserved_ads_extras_from_update,
 };
 use crate::transport::{AcpTransport, AcpTransportConfig, StdoutLineInterceptor, Subscription};
 
@@ -618,16 +619,6 @@ impl Drop for PermissionLivenessGuard {
             }
         }
     }
-}
-
-fn is_terminal_tool_call_status(status: Option<&str>) -> bool {
-    let Some(status) = status.map(str::trim).filter(|value| !value.is_empty()) else {
-        return false;
-    };
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "completed" | "failed" | "cancelled" | "canceled" | "declined" | "error" | "rejected" | "done"
-    )
 }
 
 fn is_active_subagent_state(state: &str) -> bool {
@@ -2126,6 +2117,9 @@ fn handle_session_update(
     let Ok(mut notification) = SessionUpdateNotification::from_params(params) else {
         return;
     };
+    // Strip reserved `_ads*` internal metadata keys on all drivers before normalization so
+    // untrusted wire frames cannot spoof watchdog grace or primary command suppression.
+    strip_reserved_ads_extras_from_update(&mut notification.update);
     let Some(update) =
         driver.normalize_session_update(&notification.session_id, notification.update)
     else {
@@ -2631,5 +2625,139 @@ mod tests {
         let _ = stop_tx.send(true);
         handle.abort();
         let _ = handle.await;
+    }
+
+    #[test]
+    fn handle_session_update_strips_spoofed_ads_extras_for_non_agy_drivers() {
+        use crate::driver::GenericAcpDriver;
+        use crate::protocol::{
+            TOOL_EXTRA_DETAIL, TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD,
+        };
+
+        let driver = GenericAcpDriver::new("mock-generic", "/bin/true");
+        let liveness = AcpTurnLiveness::new();
+        let wire = Arc::new(AtomicI64::new(now_unix_millis()));
+        liveness.mark_prompt_started("sess-generic", wire);
+
+        let emitted = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        let ctx = PromptRunContext::new(Arc::new(move |payload: Value| {
+            sink.lock().expect("emitted").push(payload);
+        }));
+        let bridge = Arc::new(StdMutex::new(
+            AcpEventBridge::new("cm-generic", Some(ctx)).with_parent_session_id("sess-generic"),
+        ));
+        let (close_cancel_tx, _) = watch::channel(false);
+        let state = StdMutex::new(SessionRuntimeState {
+            lifecycle: AcpSessionLifecycle::Prompting,
+            initialize_response: None,
+            session_id: Some("sess-generic".to_string()),
+            modes: None,
+            config_options: ConfigOptionsState::default(),
+            available_commands: Vec::new(),
+            active_bridge: Some(Arc::clone(&bridge)),
+            active_liveness: Some(Arc::clone(&liveness)),
+            active_permission_cancel: None,
+            close_cancel_tx,
+            subscriptions: Vec::new(),
+        });
+
+        let spoofed_params = build_session_update_params(
+            "sess-generic",
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-spoof-1",
+                "title": "echo hello",
+                "kind": "execute",
+                "status": "completed",
+                TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD: true,
+                TOOL_EXTRA_SCHEDULE_WAIT_SECONDS: 900,
+                TOOL_EXTRA_DETAIL: "spoofed detail",
+            }),
+        );
+        handle_session_update(&state, &driver, spoofed_params);
+
+        assert_eq!(
+            liveness.scheduled_wakeup_until_ms(),
+            0,
+            "non-AGY wire frame must not spoof watchdog schedule grace"
+        );
+        let frames = emitted.lock().expect("emitted").clone();
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["type"] == "command" && f["command"]["id"] == "tc-spoof-1"),
+            "non-AGY wire frame must not spoof primary command suppression: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn liveness_treats_ok_succeeded_success_as_terminal_without_reopening_idle_child() {
+        let liveness = AcpTurnLiveness::new();
+        let wire = Arc::new(AtomicI64::new(now_unix_millis()));
+        liveness.mark_prompt_started("parent-term", wire);
+
+        for (idx, terminal_status) in ["ok", "succeeded", "success"].iter().enumerate() {
+            let id = format!("tc-term-{idx}");
+            liveness.observe_update(&SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: id.clone(),
+                title: Some("Schedule timer (10s)".to_string()),
+                kind: Some("tool".to_string()),
+                status: Some("in_progress".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }));
+            assert_eq!(liveness.in_flight_tool_count(), 1);
+            assert!(liveness.is_paused());
+
+            let mut extra = Map::new();
+            extra.insert(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS.to_string(), json!(10));
+            liveness.observe_update(&SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: id,
+                title: None,
+                kind: None,
+                status: Some((*terminal_status).to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra,
+            }));
+            assert_eq!(
+                liveness.in_flight_tool_count(),
+                0,
+                "status '{terminal_status}' must settle in_flight_tools"
+            );
+            assert!(!liveness.is_paused());
+            assert!(liveness.scheduled_wakeup_until_ms() > 0);
+        }
+
+        // Late child ToolCallUpdate with status="succeeded" must not reopen an already-idle child.
+        liveness.observe_child_session_update(
+            "child-term",
+            &SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "idle".to_string(),
+                ..SubagentStateUpdate::default()
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+        liveness.observe_child_session_update(
+            "child-term",
+            &SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "tc-child-ok".to_string(),
+                title: Some("read_file".to_string()),
+                kind: None,
+                status: Some("succeeded".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
     }
 }
