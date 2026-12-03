@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -89,6 +90,7 @@ pub struct SupervisedSessionRequest {
     pub env: HashMap<String, String>,
     pub preferred_session_id: Option<String>,
     pub prefer_load: bool,
+    pub expected_epoch: Option<u64>,
 }
 
 impl SupervisedSessionRequest {
@@ -101,6 +103,7 @@ impl SupervisedSessionRequest {
             env: HashMap::new(),
             preferred_session_id: None,
             prefer_load: false,
+            expected_epoch: None,
         }
     }
 
@@ -121,6 +124,11 @@ impl SupervisedSessionRequest {
 
     pub fn with_prefer_load(mut self, prefer_load: bool) -> Self {
         self.prefer_load = prefer_load;
+        self
+    }
+
+    pub fn with_expected_epoch(mut self, epoch: u64) -> Self {
+        self.expected_epoch = Some(epoch);
         self
     }
 }
@@ -164,10 +172,12 @@ impl Drop for InFlightGuard<'_> {
         if let Some(entry) = entries.get_mut(&self.session_key) {
             entry.in_flight = false;
             entry.last_active_at = Instant::now();
-            if self
-                .session
-                .as_ref()
-                .is_some_and(|session| session.is_closed())
+            if let Some(session) = self.session.as_ref()
+                && session.is_closed()
+                && entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, session))
             {
                 entry.session = None;
             }
@@ -182,6 +192,7 @@ pub struct AcpSessionSupervisor {
     permission_handler: Arc<dyn PermissionHandler>,
     config: AcpSupervisorConfig,
     entries: StdMutex<HashMap<String, ManagedSessionEntry>>,
+    epoch: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -203,6 +214,7 @@ impl AcpSessionSupervisor {
             permission_handler,
             config: config.clone(),
             entries: StdMutex::new(HashMap::new()),
+            epoch: AtomicU64::new(0),
             shutdown_tx,
         });
 
@@ -232,6 +244,10 @@ impl AcpSessionSupervisor {
         }
 
         supervisor
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     pub fn active_process_count(&self) -> usize {
@@ -311,8 +327,18 @@ impl AcpSessionSupervisor {
             return Err(AcpError::Cancelled);
         }
 
-        let (existing_live, saved_session_id) = {
+        let (existing_live, saved_session_id, turn_epoch) = {
             let mut entries = self.entries.lock().expect("supervisor entries lock");
+            if *self.shutdown_tx.borrow() {
+                return Err(AcpError::Cancelled);
+            }
+            let turn_epoch = self.epoch.load(Ordering::Acquire);
+            if session_request
+                .expected_epoch
+                .is_some_and(|expected| expected != turn_epoch)
+            {
+                return Err(AcpError::Cancelled);
+            }
             let entry = entries
                 .entry(session_key.clone())
                 .or_insert_with(ManagedSessionEntry::new);
@@ -325,7 +351,7 @@ impl AcpSessionSupervisor {
                 .acp_session_id
                 .clone()
                 .or_else(|| session_request.preferred_session_id.clone());
-            (existing, saved)
+            (existing, saved, turn_epoch)
         };
 
         // RAII guard ensures `in_flight` is cleared even if this future is cancelled/dropped.
@@ -343,19 +369,28 @@ impl AcpSessionSupervisor {
             }
         };
 
-        if *self.shutdown_tx.borrow() {
+        // Verify neither terminal shutdown nor a concurrent `recycle_all` occurred while
+        // spawning/attaching, under the same `entries` lock that `recycle_all` / `shutdown_all`
+        // use to advance state and drain sessions.
+        let cancelled_during_attach = {
+            let mut entries = self.entries.lock().expect("supervisor entries lock");
+            if *self.shutdown_tx.borrow() || self.epoch.load(Ordering::Acquire) != turn_epoch {
+                true
+            } else {
+                if let Some(entry) = entries.get_mut(&session_key) {
+                    entry.acp_session_id = session.session_id();
+                    entry.session = Some(Arc::clone(&session));
+                }
+                false
+            }
+        };
+
+        if cancelled_during_attach {
             session.shutdown().await;
             return Err(AcpError::Cancelled);
         }
 
         in_flight_guard.session = Some(Arc::clone(&session));
-        {
-            let mut entries = self.entries.lock().expect("supervisor entries lock");
-            if let Some(entry) = entries.get_mut(&session_key) {
-                entry.acp_session_id = session.session_id();
-                entry.session = Some(Arc::clone(&session));
-            }
-        }
 
         let prompt_request = build_prompt(attach_mode);
         let turn = session.prompt(prompt_request).await?;
@@ -472,10 +507,39 @@ impl AcpSessionSupervisor {
         }
     }
 
+    /// Atomically advances the recycle epoch, drains all currently live subprocesses, and
+    /// optionally clears cached session IDs without marking the supervisor terminally shut down.
+    /// Callers must await `session.shutdown().await` on every returned session.
+    pub(crate) fn begin_recycle_all(&self, clear_session_ids: bool) -> Vec<Arc<AcpSession>> {
+        let mut entries = self.entries.lock().expect("supervisor entries lock");
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        entries
+            .values_mut()
+            .filter_map(|entry| {
+                if clear_session_ids {
+                    entry.acp_session_id = None;
+                }
+                entry.session.take()
+            })
+            .collect()
+    }
+
+    /// Shuts down all currently live subprocesses (and optionally clears cached session IDs)
+    /// without marking the supervisor as terminally shut down. The background idle reaper
+    /// remains active and subsequent turns spawn fresh subprocesses cleanly.
+    pub async fn recycle_all(&self, clear_session_ids: bool) {
+        let sessions = self.begin_recycle_all(clear_session_ids);
+        for session in sessions {
+            session.shutdown().await;
+        }
+    }
+
+    /// Permanently shuts down the supervisor, stops its idle reaper, closes all live
+    /// subprocesses, and rejects all future turns with [`AcpError::Cancelled`].
     pub async fn shutdown_all(&self) {
-        let _ = self.shutdown_tx.send(true);
         let sessions: Vec<Arc<AcpSession>> = {
             let mut entries = self.entries.lock().expect("supervisor entries lock");
+            let _ = self.shutdown_tx.send(true);
             entries
                 .values_mut()
                 .filter_map(|entry| entry.session.take())

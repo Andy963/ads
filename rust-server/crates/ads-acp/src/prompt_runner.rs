@@ -150,6 +150,7 @@ pub struct AcpPromptRunner {
     config: AcpPromptRunnerConfig,
     workspace_supervisor: Arc<AcpSessionSupervisor>,
     active_turns: StdMutex<HashMap<LaneTurnKey, watch::Sender<bool>>>,
+    session_persist_lock: StdMutex<()>,
 }
 
 impl AcpPromptRunner {
@@ -164,6 +165,7 @@ impl AcpPromptRunner {
             config,
             workspace_supervisor,
             active_turns: StdMutex::new(HashMap::new()),
+            session_persist_lock: StdMutex::new(()),
         }
     }
 
@@ -175,8 +177,54 @@ impl AcpPromptRunner {
         self.config.account_id.as_deref()
     }
 
+    /// Cancels currently active turns, recycles all live ACP subprocesses, and clears both
+    /// in-memory and persisted SQLite (`web_acp_thread`) session IDs for this runner so
+    /// subsequent turns spawn fresh subprocesses with new sessions (for example after OAuth
+    /// sign-out or re-authentication). Unlike [`Self::shutdown`], the runner remains reusable.
+    pub async fn recycle(&self) {
+        self.cancel_active_turns();
+        let sessions = {
+            let _persist = self
+                .session_persist_lock
+                .lock()
+                .expect("acp session persist lock");
+            let sessions = self.workspace_supervisor.begin_recycle_all(true);
+            if let Err(error) = clear_acp_runner_session_states_with_retry(
+                &self.db,
+                self.config.driver.id(),
+                self.config.account_id.as_deref(),
+            ) {
+                eprintln!(
+                    "[ads-acp] failed to clear persisted ACP sessions on recycle for driver={} account={}: {error}",
+                    self.config.driver.id(),
+                    self.config.account_id.as_deref().unwrap_or("default"),
+                );
+            }
+            sessions
+        };
+        for session in sessions {
+            session.shutdown().await;
+        }
+    }
+
+    /// Permanently shuts down the runner, cancels active turns, stops its idle reaper, and
+    /// rejects all future turns. Intended only for server/registry teardown.
     pub async fn shutdown(&self) {
+        self.cancel_active_turns();
         self.workspace_supervisor.shutdown_all().await;
+    }
+
+    fn cancel_active_turns(&self) {
+        let active_cancels: Vec<watch::Sender<bool>> = self
+            .active_turns
+            .lock()
+            .expect("active acp turns")
+            .values()
+            .cloned()
+            .collect();
+        for cancel_tx in active_cancels {
+            let _ = cancel_tx.send(true);
+        }
     }
 
     fn history(&self, namespace: &str) -> HistoryStore {
@@ -436,13 +484,22 @@ impl AcpPromptRunner {
             self.config.driver.id(),
             self.config.account_id.as_deref(),
         );
-        let saved_acp_session_id = load_acp_session_id(&self.db, &storage_key)?;
+        let (saved_acp_session_id, turn_epoch) = {
+            let _persist = self
+                .session_persist_lock
+                .lock()
+                .expect("acp session persist lock");
+            let epoch = supervisor.epoch();
+            let saved = load_acp_session_id(&self.db, &storage_key)?;
+            (saved, epoch)
+        };
         let desired_mode = SessionMode::AcceptEdits;
 
         let mut session_req = SupervisedSessionRequest::new(
             storage_key.clone(),
             Path::new(&entry.workspace_root).to_path_buf(),
-        );
+        )
+        .with_expected_epoch(turn_epoch);
         if let Some(saved_id) = saved_acp_session_id.as_deref() {
             session_req = session_req.with_preferred_session_id(saved_id);
         }
@@ -491,7 +548,13 @@ impl AcpPromptRunner {
         };
 
         if !supervised.turn.session_id.trim().is_empty() {
-            save_acp_session_id(&self.db, &storage_key, &supervised.turn.session_id)?;
+            let _persist = self
+                .session_persist_lock
+                .lock()
+                .expect("acp session persist lock");
+            if supervisor.epoch() == turn_epoch {
+                save_acp_session_id(&self.db, &storage_key, &supervised.turn.session_id)?;
+            }
         }
 
         let mut accumulated_prose: Vec<String> = Vec::new();
@@ -1434,6 +1497,61 @@ fn clear_acp_session_state(db: &StateDb, key: &str) -> StateResult<()> {
         params![ACP_THREAD_NAMESPACE, key],
     )?;
     Ok(())
+}
+
+fn storage_key_matches_runner(key: &str, driver_id: &str, account_id: Option<&str>) -> bool {
+    let account = account_id.unwrap_or("default");
+    let acopilot_suffix = format!("::{driver_id}::{account}::acopilot");
+    let default_suffix = format!("::{driver_id}::{account}::default");
+    key.ends_with(&acopilot_suffix) || key.ends_with(&default_suffix)
+}
+
+fn clear_acp_runner_session_states(
+    db: &StateDb,
+    driver_id: &str,
+    account_id: Option<&str>,
+) -> StateResult<usize> {
+    let mut connection = db.connect()?;
+    let tx = connection.transaction()?;
+    let matching_keys: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT key FROM kv_state WHERE namespace = ?1")?;
+        let rows = stmt.query_map(params![ACP_THREAD_NAMESPACE], |row| row.get::<_, String>(0))?;
+        let mut keys = Vec::new();
+        for row in rows {
+            let key = row?;
+            if storage_key_matches_runner(&key, driver_id, account_id) {
+                keys.push(key);
+            }
+        }
+        keys
+    };
+    let mut deleted = 0usize;
+    for key in &matching_keys {
+        deleted += tx.execute(
+            "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+            params![ACP_THREAD_NAMESPACE, key],
+        )?;
+    }
+    tx.commit()?;
+    Ok(deleted)
+}
+
+fn clear_acp_runner_session_states_with_retry(
+    db: &StateDb,
+    driver_id: &str,
+    account_id: Option<&str>,
+) -> StateResult<usize> {
+    for delay_ms in [0u64, 10, 25, 60, 120] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match clear_acp_runner_session_states(db, driver_id, account_id) {
+            Ok(deleted) => return Ok(deleted),
+            Err(StateError::Sqlite(ref err)) if is_sqlite_busy(err) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    clear_acp_runner_session_states(db, driver_id, account_id)
 }
 
 fn resolve_acp_idle_timeout() -> Option<Duration> {

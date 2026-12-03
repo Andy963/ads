@@ -1043,11 +1043,11 @@ impl RuntimeRegistry {
             return Err(RuntimeApiError::BadRequest(error.to_string()));
         }
 
-        // Re-authenticating may bind a different Google account: recycle the live ACP runner
-        // and drop cached quota before probing the fresh host credentials.
+        // Re-authenticating may bind a different Google account: recycle live ACP subprocesses
+        // (without terminally shutting down the runner) and drop cached quota before probing.
         {
             let _mutation = self.mutation_lock.lock().await;
-            self.agy_runner.shutdown().await;
+            self.agy_runner.recycle().await;
             let db = self.db.clone();
             tokio::task::spawn_blocking(move || delete_default_agy_usage_quota(&db))
                 .await
@@ -1090,7 +1090,7 @@ impl RuntimeRegistry {
             state.generation = new_generation;
         }
 
-        self.agy_runner.shutdown().await;
+        self.agy_runner.recycle().await;
         let db = self.db.clone();
         let host_gemini_dir = self.host_gemini_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<(), RuntimeApiError> {
@@ -1124,6 +1124,9 @@ impl RuntimeRegistry {
                 state.usage_quota = None;
             }
         }
+        // Recycle once more after marking AuthenticationRequired so no subprocess that raced
+        // in while clearing host credentials remains cached.
+        self.agy_runner.recycle().await;
 
         self.broadcast_agents_snapshot();
         Ok(self.default_account_view().await)
