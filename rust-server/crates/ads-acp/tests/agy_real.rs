@@ -2642,11 +2642,12 @@ fn normalizes_schedule_and_manage_task_lifecycle_and_strips_spoofed_extras() {
     };
     assert_eq!(late_cmd_info.kind.as_deref(), Some("execute"));
     assert_eq!(late_cmd_info.title.as_deref(), Some("./scripts/schedule.sh"));
-    assert!(
+    assert_eq!(
         late_cmd_info
             .extra
-            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD)
-            .is_none()
+            .get(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD),
+        Some(&json!(false)),
+        "late CommandLine eviction must explicitly clear prior suppression in bridge merge"
     );
 
     // 10. Oversized multi-line manage_task Action is bounded cleanly in title.

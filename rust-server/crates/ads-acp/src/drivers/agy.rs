@@ -1544,9 +1544,12 @@ struct InternalSchedulerToolTracker {
 }
 
 impl InternalSchedulerToolTracker {
-    fn remove(&mut self, key: &str) {
-        self.active.remove(key);
-        self.order.retain(|existing| existing != key);
+    fn remove(&mut self, key: &str) -> bool {
+        let removed = self.active.remove(key).is_some();
+        if removed {
+            self.order.retain(|existing| existing != key);
+        }
+        removed
     }
 
     fn track(
@@ -1640,11 +1643,11 @@ impl AgyDriver {
             .track(key, detected_kind, raw_input, status)
     }
 
-    fn remove_internal_scheduler_tool(&self, key: &str) {
+    fn remove_internal_scheduler_tool(&self, key: &str) -> bool {
         self.internal_scheduler_tools
             .lock()
             .expect("internal scheduler tool lock")
-            .remove(key);
+            .remove(key)
     }
 
     fn normalize_tool_call(&self, session_id: &str, mut info: ToolCallInfo) -> ToolCallInfo {
@@ -1656,10 +1659,11 @@ impl AgyDriver {
             &["CommandLine", "command_line", "commandLine", "command"],
         )
         .is_some();
+        let mut clear_prior_suppression = false;
         let tracked = if has_command_line {
             if !trimmed_id.is_empty() {
                 let key = format!("{session_id}\0{trimmed_id}");
-                self.remove_internal_scheduler_tool(&key);
+                clear_prior_suppression = self.remove_internal_scheduler_tool(&key);
             }
             None
         } else {
@@ -1686,6 +1690,13 @@ impl AgyDriver {
         normalize_tool_call_info(&mut info);
         if let Some(tracked) = tracked {
             apply_internal_scheduler_tool(&mut info, &tracked);
+        } else if clear_prior_suppression {
+            // Explicitly clear suppression so `AcpEventBridge::merge_tool_call_into` overwrites
+            // any `true` flag recorded on an earlier frame that lacked `CommandLine`.
+            info.extra.insert(
+                TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD.to_string(),
+                json!(false),
+            );
         }
         info
     }
