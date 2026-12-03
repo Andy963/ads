@@ -144,6 +144,26 @@ async fn notes_crud_strict_project_isolation_and_user_isolation() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
+    let (status, _) = send(
+        &app.router,
+        "GET",
+        "/api/notes?all=true",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send(
+        &app.router,
+        "POST",
+        "/api/notes",
+        Some(&admin_cookie),
+        Some(json!({ "projectId": "   ", "content": "Missing project" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     let (status, note_a) = send(
         &app.router,
         "POST",
@@ -154,6 +174,10 @@ async fn notes_crud_strict_project_isolation_and_user_isolation() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{note_a}");
     let note_a_id = note_a["id"].as_str().expect("note a id").to_string();
+    let admin_user_id = note_a["authUserId"]
+        .as_str()
+        .expect("admin user id")
+        .to_string();
     assert_eq!(note_a["projectId"], json!("proj-a"));
     assert_eq!(note_a["isArchived"], json!(false));
 
@@ -178,6 +202,20 @@ async fn notes_crud_strict_project_isolation_and_user_isolation() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
+    // Seed a legacy archived row directly in SQLite to verify archived records stay hidden and immutable.
+    let archived_note_id = "note-legacy-archived";
+    app.auth
+        .db()
+        .connect()
+        .expect("state db connection")
+        .execute(
+            "INSERT INTO project_notes
+               (id, auth_user_id, project_id, content, is_archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, 1000, 1000)",
+            rusqlite::params![archived_note_id, admin_user_id, "proj-a", "Legacy archived"],
+        )
+        .expect("seed archived note");
+
     let (status, list_a) = send(
         &app.router,
         "GET",
@@ -190,24 +228,99 @@ async fn notes_crud_strict_project_isolation_and_user_isolation() {
     assert_eq!(list_a["notes"].as_array().expect("notes").len(), 1);
     assert_eq!(list_a["notes"][0]["id"], json!(note_a_id));
 
-    // Cross-project listing flags are ignored; results stay scoped to projectId.
-    let (status, list_a_with_all) = send(
+    // Cross-project and includeArchived query flags are ignored.
+    let (status, list_a_with_flags) = send(
         &app.router,
         "GET",
-        "/api/notes?projectId=proj-a&all=true",
+        "/api/notes?projectId=proj-a&all=true&includeArchived=true",
         Some(&admin_cookie),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(list_a_with_all["notes"].as_array().expect("notes").len(), 1);
-    assert_eq!(list_a_with_all["notes"][0]["id"], json!(note_a_id));
+    assert_eq!(
+        list_a_with_flags["notes"].as_array().expect("notes").len(),
+        1
+    );
+    assert_eq!(list_a_with_flags["notes"][0]["id"], json!(note_a_id));
 
-    // Archive-only PATCH requests are rejected because archive is no longer supported.
+    // Legacy archived rows cannot be patched or deleted through the active API.
+    let (status, _) = send(
+        &app.router,
+        "PATCH",
+        &format!("/api/notes/{archived_note_id}?projectId=proj-a"),
+        Some(&admin_cookie),
+        Some(json!({ "content": "Resurrected" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = send(
+        &app.router,
+        "DELETE",
+        &format!("/api/notes/{archived_note_id}?projectId=proj-a"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // PATCH and DELETE require projectId and enforce strict project isolation.
     let (status, _) = send(
         &app.router,
         "PATCH",
         &format!("/api/notes/{note_a_id}"),
+        Some(&admin_cookie),
+        Some(json!({ "content": "Missing project" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send(
+        &app.router,
+        "PATCH",
+        &format!("/api/notes/{note_a_id}?projectId=proj-a"),
+        Some(&admin_cookie),
+        Some(json!({ "projectId": "proj-b", "content": "Conflicting project" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send(
+        &app.router,
+        "PATCH",
+        &format!("/api/notes/{note_a_id}?projectId=proj-b"),
+        Some(&admin_cookie),
+        Some(json!({ "content": "Wrong project" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = send(
+        &app.router,
+        "DELETE",
+        &format!("/api/notes/{note_a_id}"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send(
+        &app.router,
+        "DELETE",
+        &format!("/api/notes/{note_a_id}?projectId=proj-b"),
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Archive-only and blank PATCH requests are rejected.
+    let (status, _) = send(
+        &app.router,
+        "PATCH",
+        &format!("/api/notes/{note_a_id}?projectId=proj-a"),
         Some(&admin_cookie),
         Some(json!({ "is_archived": true })),
     )
@@ -217,7 +330,7 @@ async fn notes_crud_strict_project_isolation_and_user_isolation() {
     let (status, _) = send(
         &app.router,
         "PATCH",
-        &format!("/api/notes/{note_a_id}"),
+        &format!("/api/notes/{note_a_id}?projectId=proj-a"),
         Some(&admin_cookie),
         Some(json!({ "content": "   " })),
     )
@@ -227,7 +340,7 @@ async fn notes_crud_strict_project_isolation_and_user_isolation() {
     let (status, updated) = send(
         &app.router,
         "PATCH",
-        &format!("/api/notes/{note_a_id}"),
+        &format!("/api/notes/{note_a_id}?projectId=proj-a"),
         Some(&admin_cookie),
         Some(json!({ "content": "Updated note content", "is_archived": true })),
     )
@@ -270,7 +383,7 @@ async fn notes_crud_strict_project_isolation_and_user_isolation() {
     let (status, _) = send(
         &app.router,
         "PATCH",
-        &format!("/api/notes/{note_b_id}"),
+        &format!("/api/notes/{note_b_id}?projectId=proj-b"),
         Some(&bob_cookie),
         Some(json!({ "content": "Hijacked" })),
     )
@@ -280,7 +393,7 @@ async fn notes_crud_strict_project_isolation_and_user_isolation() {
     let (status, _) = send(
         &app.router,
         "DELETE",
-        &format!("/api/notes/{note_b_id}"),
+        &format!("/api/notes/{note_b_id}?projectId=proj-b"),
         Some(&bob_cookie),
         None,
     )
@@ -290,7 +403,7 @@ async fn notes_crud_strict_project_isolation_and_user_isolation() {
     let (status, deleted) = send(
         &app.router,
         "DELETE",
-        &format!("/api/notes/{note_b_id}"),
+        &format!("/api/notes/{note_b_id}?projectId=proj-b"),
         Some(&admin_cookie),
         None,
     )

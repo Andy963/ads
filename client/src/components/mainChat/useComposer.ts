@@ -301,15 +301,14 @@ export function useMainChatComposer(params: {
     wrapMeasurer.dispose();
   });
 
-  const insertIntoComposer = async (text: string): Promise<void> => {
-    await insertTranscriptIntoTextarea(text, {
+  const insertIntoComposer = (text: string): (() => void) | void =>
+    insertTranscriptIntoTextarea(text, {
       getValue: () => input.value,
       setValue: (next) => {
         input.value = next;
       },
       getElement: () => inputEl.value,
     });
-  };
 
   const {
     recording,

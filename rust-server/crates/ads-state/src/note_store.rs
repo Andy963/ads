@@ -41,60 +41,22 @@ pub fn ensure_project_notes_table(connection: &Connection) -> StateResult<()> {
 pub fn list_project_notes(
     connection: &Connection,
     auth_user_id: &str,
-    project_id: Option<&str>,
-    include_archived: bool,
+    project_id: &str,
 ) -> StateResult<Vec<ProjectNote>> {
     let auth_user_id = auth_user_id.trim();
-    if auth_user_id.is_empty() {
+    let project_id = project_id.trim();
+    if auth_user_id.is_empty() || project_id.is_empty() {
         return Ok(Vec::new());
     }
-    let project_id = project_id.map(str::trim).filter(|value| !value.is_empty());
-    let rows = match (project_id, include_archived) {
-        (Some(project_id), true) => {
-            let mut statement = connection.prepare(
-                "SELECT id, auth_user_id, project_id, content, is_archived, created_at, updated_at
-                 FROM project_notes
-                 WHERE auth_user_id = ?1 AND project_id = ?2
-                 ORDER BY is_archived ASC, updated_at DESC, created_at DESC",
-            )?;
-            statement
-                .query_map(params![auth_user_id, project_id], map_project_note)?
-                .collect::<Result<Vec<_>, _>>()?
-        }
-        (Some(project_id), false) => {
-            let mut statement = connection.prepare(
-                "SELECT id, auth_user_id, project_id, content, is_archived, created_at, updated_at
-                 FROM project_notes
-                 WHERE auth_user_id = ?1 AND project_id = ?2 AND is_archived = 0
-                 ORDER BY updated_at DESC, created_at DESC",
-            )?;
-            statement
-                .query_map(params![auth_user_id, project_id], map_project_note)?
-                .collect::<Result<Vec<_>, _>>()?
-        }
-        (None, true) => {
-            let mut statement = connection.prepare(
-                "SELECT id, auth_user_id, project_id, content, is_archived, created_at, updated_at
-                 FROM project_notes
-                 WHERE auth_user_id = ?1
-                 ORDER BY is_archived ASC, updated_at DESC, created_at DESC",
-            )?;
-            statement
-                .query_map(params![auth_user_id], map_project_note)?
-                .collect::<Result<Vec<_>, _>>()?
-        }
-        (None, false) => {
-            let mut statement = connection.prepare(
-                "SELECT id, auth_user_id, project_id, content, is_archived, created_at, updated_at
-                 FROM project_notes
-                 WHERE auth_user_id = ?1 AND is_archived = 0
-                 ORDER BY updated_at DESC, created_at DESC",
-            )?;
-            statement
-                .query_map(params![auth_user_id], map_project_note)?
-                .collect::<Result<Vec<_>, _>>()?
-        }
-    };
+    let mut statement = connection.prepare(
+        "SELECT id, auth_user_id, project_id, content, is_archived, created_at, updated_at
+         FROM project_notes
+         WHERE auth_user_id = ?1 AND project_id = ?2 AND is_archived = 0
+         ORDER BY updated_at DESC, created_at DESC",
+    )?;
+    let rows = statement
+        .query_map(params![auth_user_id, project_id], map_project_note)?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
@@ -154,52 +116,46 @@ pub fn create_project_note(
 pub fn update_project_note(
     connection: &Connection,
     auth_user_id: &str,
+    project_id: &str,
     id: &str,
-    content: Option<&str>,
-    is_archived: Option<bool>,
+    content: &str,
     now: i64,
 ) -> StateResult<Option<ProjectNote>> {
     let auth_user_id = auth_user_id.trim();
+    let project_id = project_id.trim();
     let id = id.trim();
-    if auth_user_id.is_empty() || id.is_empty() {
+    if auth_user_id.is_empty() || project_id.is_empty() || id.is_empty() {
         return Ok(None);
     }
-    let Some(existing) = get_project_note(connection, auth_user_id, id)? else {
-        return Ok(None);
-    };
-    let next_content = match content {
-        Some(value) => normalize_note_content(value)?,
-        None => existing.content,
-    };
-    let next_archived = is_archived.unwrap_or(existing.is_archived);
-    connection.execute(
+    let next_content = normalize_note_content(content)?;
+    let changed = connection.execute(
         "UPDATE project_notes
-         SET content = ?1, is_archived = ?2, updated_at = ?3
-         WHERE id = ?4 AND auth_user_id = ?5",
-        params![
-            next_content,
-            i64::from(next_archived),
-            now,
-            id,
-            auth_user_id
-        ],
+         SET content = ?1, updated_at = ?2
+         WHERE id = ?3 AND auth_user_id = ?4 AND project_id = ?5 AND is_archived = 0",
+        params![next_content, now, id, auth_user_id, project_id],
     )?;
+    if changed == 0 {
+        return Ok(None);
+    }
     get_project_note(connection, auth_user_id, id)
 }
 
 pub fn delete_project_note(
     connection: &Connection,
     auth_user_id: &str,
+    project_id: &str,
     id: &str,
 ) -> StateResult<bool> {
     let auth_user_id = auth_user_id.trim();
+    let project_id = project_id.trim();
     let id = id.trim();
-    if auth_user_id.is_empty() || id.is_empty() {
+    if auth_user_id.is_empty() || project_id.is_empty() || id.is_empty() {
         return Ok(false);
     }
     let changed = connection.execute(
-        "DELETE FROM project_notes WHERE id = ?1 AND auth_user_id = ?2",
-        params![id, auth_user_id],
+        "DELETE FROM project_notes
+         WHERE id = ?1 AND auth_user_id = ?2 AND project_id = ?3 AND is_archived = 0",
+        params![id, auth_user_id, project_id],
     )?;
     Ok(changed > 0)
 }

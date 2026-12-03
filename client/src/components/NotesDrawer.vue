@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Close } from "@element-plus/icons-vue";
 
 import MarkdownContent from "./MarkdownContent.vue";
@@ -58,11 +58,30 @@ const copiedId = ref<string | null>(null);
 const busyNoteIds = ref<Set<string>>(new Set());
 const quickAddRef = ref<HTMLTextAreaElement | null>(null);
 
+let unmounted = false;
 let composing = false;
 let loadGeneration = 0;
+let submitSeq = 0;
+
+onBeforeUnmount(() => {
+  unmounted = true;
+});
 
 const normalizedProjectId = computed(() => String(props.projectId ?? "").trim());
 const displayProjectName = computed(() => String(props.projectName ?? "").trim());
+
+function noteUrl(noteId: string, projectId: string): string {
+  const params = new URLSearchParams({ projectId });
+  return `/api/notes/${encodeURIComponent(noteId)}?${params.toString()}`;
+}
+
+function setDraft(value: string): void {
+  draft.value = value;
+  const el = quickAddRef.value;
+  if (el && el.value !== value) {
+    el.value = value;
+  }
+}
 
 function formatRelativeTime(ts: number): string {
   if (!Number.isFinite(ts) || ts <= 0) return "";
@@ -94,8 +113,8 @@ function voiceBarStyle(level: number, index: number, total: number): Record<stri
 async function loadNotes(): Promise<void> {
   const generation = ++loadGeneration;
   const pid = normalizedProjectId.value;
+  notes.value = [];
   if (!pid) {
-    notes.value = [];
     loading.value = false;
     error.value = null;
     return;
@@ -105,13 +124,14 @@ async function loadNotes(): Promise<void> {
   try {
     const params = new URLSearchParams({ projectId: pid });
     const response = await props.api.get<{ notes?: ProjectNoteItem[] }>(`/api/notes?${params.toString()}`);
-    if (generation !== loadGeneration) return;
+    if (unmounted || generation !== loadGeneration) return;
     notes.value = Array.isArray(response?.notes) ? response.notes : [];
   } catch (err) {
-    if (generation !== loadGeneration) return;
+    if (unmounted || generation !== loadGeneration) return;
+    notes.value = [];
     error.value = err instanceof Error ? err.message : "加载闪念失败";
   } finally {
-    if (generation === loadGeneration) {
+    if (!unmounted && generation === loadGeneration) {
       loading.value = false;
     }
   }
@@ -132,15 +152,12 @@ const {
   isStartBlocked: () => submitting.value || !normalizedProjectId.value,
   isActive: () => props.active,
   getScope: () => normalizedProjectId.value,
-  onTranscript: async (text) => {
-    await insertTranscriptIntoTextarea(text, {
-      getValue: () => draft.value,
-      setValue: (next) => {
-        draft.value = next;
-      },
+  onTranscript: (text) =>
+    insertTranscriptIntoTextarea(text, {
+      getValue: () => quickAddRef.value?.value ?? draft.value,
+      setValue: setDraft,
       getElement: () => quickAddRef.value,
-    });
-  },
+    }),
   onSubmitAfterTranscribe: async () => {
     await addNote();
   },
@@ -148,9 +165,12 @@ const {
 
 async function addNote(): Promise<void> {
   if (recording.value || transcribing.value) return;
-  const content = draft.value.trim();
+  const el = quickAddRef.value;
+  if (composing) el?.blur();
+  const content = (el?.value ?? draft.value).trim();
   const pid = normalizedProjectId.value;
   if (!content || !pid || submitting.value) return;
+  const seq = ++submitSeq;
   submitting.value = true;
   error.value = null;
   try {
@@ -158,16 +178,20 @@ async function addNote(): Promise<void> {
       projectId: pid,
       content,
     });
-    if (normalizedProjectId.value === pid) {
-      notes.value = [created, ...notes.value];
-      draft.value = "";
-      await nextTick();
-      resizeQuickAdd();
-    }
+    if (unmounted || normalizedProjectId.value !== pid) return;
+    notes.value = [created, ...notes.value];
+    setDraft("");
+    composing = false;
+    await nextTick();
+    resizeQuickAdd();
   } catch (err) {
-    error.value = err instanceof Error ? err.message : "保存闪念失败";
+    if (!unmounted && normalizedProjectId.value === pid) {
+      error.value = err instanceof Error ? err.message : "保存闪念失败";
+    }
   } finally {
-    submitting.value = false;
+    if (!unmounted && seq === submitSeq) {
+      submitting.value = false;
+    }
   }
 }
 
@@ -179,12 +203,20 @@ function onSubmitBtnClick(): void {
   void addNote();
 }
 
+function onQuickAddInput(): void {
+  if (quickAddRef.value) {
+    draft.value = quickAddRef.value.value;
+  }
+  resizeQuickAdd();
+}
+
 function onCompositionStart(): void {
   composing = true;
 }
 
 function onCompositionEnd(): void {
   composing = false;
+  onQuickAddInput();
 }
 
 function onQuickAddKeydown(ev: KeyboardEvent): void {
@@ -205,24 +237,6 @@ function cancelEdit(): void {
   editDraft.value = "";
 }
 
-async function saveEdit(note: ProjectNoteItem): Promise<void> {
-  const nextContent = editDraft.value.trim();
-  if (!nextContent) {
-    error.value = "闪念内容不能为空";
-    return;
-  }
-  error.value = null;
-  try {
-    const updated = await props.api.patch<ProjectNoteItem>(`/api/notes/${encodeURIComponent(note.id)}`, {
-      content: nextContent,
-    });
-    notes.value = notes.value.map((item) => (item.id === note.id ? updated : item));
-    cancelEdit();
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : "更新闪念失败";
-  }
-}
-
 function setNoteBusy(id: string, busy: boolean): void {
   const next = new Set(busyNoteIds.value);
   if (busy) {
@@ -233,49 +247,105 @@ function setNoteBusy(id: string, busy: boolean): void {
   busyNoteIds.value = next;
 }
 
-async function deleteNote(note: ProjectNoteItem): Promise<void> {
-  if (busyNoteIds.value.has(note.id)) return;
+async function saveEdit(note: ProjectNoteItem): Promise<void> {
+  const pid = normalizedProjectId.value;
+  if (!pid || note.projectId !== pid || busyNoteIds.value.has(note.id)) return;
+  const nextContent = editDraft.value.trim();
+  if (!nextContent) {
+    error.value = "闪念内容不能为空";
+    return;
+  }
   error.value = null;
   setNoteBusy(note.id, true);
   try {
-    await props.api.delete(`/api/notes/${encodeURIComponent(note.id)}`);
+    const updated = await props.api.patch<ProjectNoteItem>(noteUrl(note.id, pid), {
+      content: nextContent,
+    });
+    if (unmounted || normalizedProjectId.value !== pid) return;
+    notes.value = notes.value.map((item) => (item.id === note.id ? updated : item));
+    if (editingId.value === note.id) cancelEdit();
+  } catch (err) {
+    if (!unmounted && normalizedProjectId.value === pid) {
+      error.value = err instanceof Error ? err.message : "更新闪念失败";
+    }
+  } finally {
+    if (!unmounted && normalizedProjectId.value === pid) {
+      setNoteBusy(note.id, false);
+    }
+  }
+}
+
+async function deleteNote(note: ProjectNoteItem): Promise<void> {
+  const pid = normalizedProjectId.value;
+  if (!pid || note.projectId !== pid || busyNoteIds.value.has(note.id)) return;
+  error.value = null;
+  setNoteBusy(note.id, true);
+  try {
+    await props.api.delete(noteUrl(note.id, pid));
+    if (unmounted || normalizedProjectId.value !== pid) return;
     notes.value = notes.value.filter((item) => item.id !== note.id);
     if (editingId.value === note.id) cancelEdit();
   } catch (err) {
-    error.value = err instanceof Error ? err.message : "删除闪念失败";
+    if (!unmounted && normalizedProjectId.value === pid) {
+      error.value = err instanceof Error ? err.message : "删除闪念失败";
+    }
   } finally {
-    setNoteBusy(note.id, false);
+    if (!unmounted && normalizedProjectId.value === pid) {
+      setNoteBusy(note.id, false);
+    }
   }
 }
 
 async function copyNote(note: ProjectNoteItem): Promise<void> {
   const ok = await copyTextToClipboard(note.content);
-  if (!ok) return;
+  if (!ok || unmounted) return;
   copiedId.value = note.id;
   setTimeout(() => {
-    if (copiedId.value === note.id) copiedId.value = null;
+    if (!unmounted && copiedId.value === note.id) copiedId.value = null;
   }, 1500);
 }
 
 async function promoteNote(note: ProjectNoteItem): Promise<void> {
-  if (busyNoteIds.value.has(note.id)) return;
+  const pid = normalizedProjectId.value;
+  if (!pid || note.projectId !== pid || busyNoteIds.value.has(note.id)) return;
   error.value = null;
   setNoteBusy(note.id, true);
   try {
-    await props.api.delete(`/api/notes/${encodeURIComponent(note.id)}`);
+    await props.api.delete(noteUrl(note.id, pid));
+    if (unmounted || normalizedProjectId.value !== pid) return;
     notes.value = notes.value.filter((item) => item.id !== note.id);
     if (editingId.value === note.id) cancelEdit();
-    emit("promote", note);
+    if (props.active) {
+      emit("promote", note);
+    }
   } catch (err) {
-    error.value = err instanceof Error ? err.message : "开启会话失败";
+    if (!unmounted && normalizedProjectId.value === pid) {
+      error.value = err instanceof Error ? err.message : "开启会话失败";
+    }
   } finally {
-    setNoteBusy(note.id, false);
+    if (!unmounted && normalizedProjectId.value === pid) {
+      setNoteBusy(note.id, false);
+    }
   }
 }
 
+watch([recording, transcribing], ([isRecording, isTranscribing]) => {
+  if (isRecording || isTranscribing) {
+    composing = false;
+  }
+});
+
 watch(normalizedProjectId, () => {
+  submitSeq += 1;
+  submitting.value = false;
+  composing = false;
+  setDraft("");
   cancelEdit();
+  busyNoteIds.value = new Set();
+  notes.value = [];
+  error.value = null;
   void loadNotes();
+  void nextTick().then(resizeQuickAdd);
 });
 
 watch(
@@ -358,14 +428,14 @@ onMounted(() => {
       <textarea
         v-show="!recording && !transcribing"
         ref="quickAddRef"
-        v-model="draft"
         class="notesComposerInput"
         rows="1"
         enterkeyhint="send"
         aria-label="记录闪念"
         placeholder="记录一个新想法..."
         data-testid="notes-quick-input"
-        @input="resizeQuickAdd"
+        @input="onQuickAddInput"
+        @change="onQuickAddInput"
         @compositionstart="onCompositionStart"
         @compositionend="onCompositionEnd"
         @keydown="onQuickAddKeydown"
@@ -463,8 +533,24 @@ onMounted(() => {
             @keydown.esc.stop="cancelEdit"
           />
           <div class="noteEditActions">
-            <button type="button" class="noteActionBtn noteActionBtn--primary" data-testid="note-save-edit-btn" @click="saveEdit(note)">保存</button>
-            <button type="button" class="noteActionBtn" data-testid="note-cancel-edit-btn" @click="cancelEdit">取消</button>
+            <button
+              type="button"
+              class="noteActionBtn noteActionBtn--primary"
+              :disabled="busyNoteIds.has(note.id)"
+              data-testid="note-save-edit-btn"
+              @click="saveEdit(note)"
+            >
+              保存
+            </button>
+            <button
+              type="button"
+              class="noteActionBtn"
+              :disabled="busyNoteIds.has(note.id)"
+              data-testid="note-cancel-edit-btn"
+              @click="cancelEdit"
+            >
+              取消
+            </button>
           </div>
         </div>
         <div
@@ -716,9 +802,11 @@ onMounted(() => {
 .voiceEqualizerBars {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 3px;
   height: 100%;
   max-width: 100%;
+  overflow: hidden;
 }
 .eqBar {
   width: 4px;

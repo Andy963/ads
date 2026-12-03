@@ -35,6 +35,15 @@ class FakeMediaRecorder {
   }
 }
 
+function parseNotePath(url: string): { id: string; projectId: string } {
+  const [path, query = ""] = url.split("?");
+  const params = new URLSearchParams(query);
+  return {
+    id: decodeURIComponent(path.split("/").pop() ?? ""),
+    projectId: (params.get("projectId") ?? "").trim(),
+  };
+}
+
 function createMockApi(initial: ProjectNoteItem[]) {
   let store = [...initial];
   let seq = initial.length;
@@ -62,7 +71,10 @@ function createMockApi(initial: ProjectNoteItem[]) {
       return created;
     }),
     patch: vi.fn(async (url: string, body: { content?: string }) => {
-      const id = decodeURIComponent(url.split("/").pop() ?? "");
+      const { id, projectId } = parseNotePath(url);
+      if (!projectId) throw new Error("projectId is required");
+      const existing = store.find((note) => note.id === id && note.projectId === projectId);
+      if (!existing) throw new Error("Note not found");
       store = store.map((note) =>
         note.id === id
           ? {
@@ -75,7 +87,10 @@ function createMockApi(initial: ProjectNoteItem[]) {
       return store.find((note) => note.id === id)!;
     }),
     delete: vi.fn(async (url: string) => {
-      const id = decodeURIComponent(url.split("/").pop() ?? "");
+      const { id, projectId } = parseNotePath(url);
+      if (!projectId) throw new Error("projectId is required");
+      const exists = store.some((note) => note.id === id && note.projectId === projectId);
+      if (!exists) throw new Error("Note not found");
       store = store.filter((note) => note.id !== id);
       return { success: true };
     }),
@@ -111,7 +126,7 @@ describe("NotesDrawer", () => {
     });
   });
 
-  it("enforces project isolation, removes search/archive, supports keyboard submit, edit, copy, promote auto-delete, and delete", async () => {
+  it("enforces project isolation, removes search/archive, supports keyboard/IME submit, edit, copy, promote auto-delete, and delete", async () => {
     const api = createMockApi([
       {
         id: "note-a",
@@ -153,7 +168,7 @@ describe("NotesDrawer", () => {
     expect(wrapper.get('[data-testid="note-card"]').text()).toContain("timeout");
     expect(wrapper.get('[data-testid="note-card"]').text()).not.toContain("Other project idea");
 
-    // Mobile enterkeyhint and keyboard submit semantics
+    // Mobile enterkeyhint and keyboard/IME submit semantics
     const input = wrapper.get('[data-testid="notes-quick-input"]');
     expect(input.attributes("enterkeyhint")).toBe("send");
 
@@ -163,9 +178,26 @@ describe("NotesDrawer", () => {
     expect(api.post).not.toHaveBeenCalled();
 
     await input.trigger("keydown", { key: "Enter", isComposing: true });
+    await input.trigger("keydown", { key: "Enter", keyCode: 229 });
     await flushPromises();
     expect(api.post).not.toHaveBeenCalled();
 
+    // During IME composition, Enter is ignored while submit button stays enabled and sends DOM value
+    await input.trigger("compositionstart");
+    await input.setValue("中文闪念");
+    await input.trigger("keydown", { key: "Enter" });
+    await flushPromises();
+    expect(api.post).not.toHaveBeenCalled();
+    expect(wrapper.get('[data-testid="notes-add-btn"]').attributes("disabled")).toBeUndefined();
+    await wrapper.get('[data-testid="notes-add-btn"]').trigger("click");
+    await flushPromises();
+    expect(api.post).toHaveBeenCalledWith("/api/notes", {
+      projectId: "proj-a",
+      content: "中文闪念",
+    });
+
+    // After composition ends (or submit resets composing), plain Enter submits normally
+    await input.trigger("compositionend");
     await input.setValue("Add quick notes shortcut");
     await input.trigger("keydown", { key: "Enter" });
     await flushPromises();
@@ -173,14 +205,14 @@ describe("NotesDrawer", () => {
       projectId: "proj-a",
       content: "Add quick notes shortcut",
     });
-    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(2);
+    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(3);
 
-    // Edit note
+    // Edit note passes projectId
     await wrapper.findAll('[data-testid="note-body"]')[0]!.trigger("click");
     await wrapper.get('[data-testid="note-edit-textarea"]').setValue("Add quick notes shortcut v2");
     await wrapper.get('[data-testid="note-save-edit-btn"]').trigger("click");
     await flushPromises();
-    expect(api.patch).toHaveBeenCalledWith("/api/notes/note-3", {
+    expect(api.patch).toHaveBeenCalledWith("/api/notes/note-4?projectId=proj-a", {
       content: "Add quick notes shortcut v2",
     });
 
@@ -189,22 +221,22 @@ describe("NotesDrawer", () => {
     await flushPromises();
     expect(wrapper.findAll('[data-testid="note-copy-btn"]')[0]!.text()).toBe("已复制");
 
-    // Promote auto-deletes the note and emits promote
+    // Promote auto-deletes the note with projectId and emits promote
     await wrapper.findAll('[data-testid="note-promote-btn"]')[0]!.trigger("click");
     await flushPromises();
-    expect(api.delete).toHaveBeenCalledWith("/api/notes/note-3");
+    expect(api.delete).toHaveBeenCalledWith("/api/notes/note-4?projectId=proj-a");
     expect(wrapper.emitted("promote")?.[0]?.[0]).toMatchObject({
-      id: "note-3",
+      id: "note-4",
       projectId: "proj-a",
       content: "Add quick notes shortcut v2",
     });
-    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(1);
+    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(2);
 
-    // Delete remaining note
+    // Delete note passes projectId
     await wrapper.findAll('[data-testid="note-delete-btn"]')[0]!.trigger("click");
     await flushPromises();
-    expect(api.delete).toHaveBeenCalledWith("/api/notes/note-a");
-    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(0);
+    expect(api.delete).toHaveBeenCalledWith("/api/notes/note-3?projectId=proj-a");
+    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(1);
 
     // Switching project loads only that project's notes
     await wrapper.setProps({ projectId: "proj-b", projectName: "study" });
@@ -214,6 +246,128 @@ describe("NotesDrawer", () => {
     expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(1);
     expect(wrapper.get('[data-testid="note-card"]').text()).toContain("Other project idea");
 
+    wrapper.unmount();
+  });
+
+  it("clears previous project notes and draft immediately on switch, and prevents stale promote emissions or failed delete promotion", async () => {
+    const pendingProjectB = Promise.withResolvers<{ notes: ProjectNoteItem[] }>();
+    const pendingDelete = Promise.withResolvers<{ success: boolean }>();
+    const api = {
+      get: vi.fn((url: string) => {
+        if (url.includes("projectId=proj-a")) {
+          return Promise.resolve({
+            notes: [
+              {
+                id: "note-a",
+                projectId: "proj-a",
+                content: "Project A secret",
+                isArchived: false,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+              },
+            ],
+          });
+        }
+        return pendingProjectB.promise;
+      }),
+      post: vi.fn(),
+      patch: vi.fn(),
+      delete: vi
+        .fn()
+        .mockRejectedValueOnce(new Error("delete failed"))
+        .mockReturnValueOnce(pendingDelete.promise),
+    };
+
+    const wrapper = mount(NotesDrawer, {
+      props: {
+        api,
+        projectId: "proj-a",
+        projectName: "ads",
+        active: true,
+      },
+    });
+    await flushPromises();
+    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(1);
+
+    // Failed delete on promote keeps card and does not emit promote
+    await wrapper.get('[data-testid="note-promote-btn"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(1);
+    expect(wrapper.emitted("promote")).toBeUndefined();
+    expect(wrapper.get('[data-testid="notes-error"]').text()).toContain("delete failed");
+
+    // Start draft and in-flight promote, then switch project before delete resolves
+    await wrapper.get('[data-testid="notes-quick-input"]').setValue("unsent proj-a draft");
+    await wrapper.get('[data-testid="note-promote-btn"]').trigger("click");
+    await wrapper.setProps({ projectId: "proj-b", projectName: "study" });
+    await nextTick();
+
+    // Old project notes and draft must clear immediately while proj-b load is still pending
+    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(0);
+    expect((wrapper.get('[data-testid="notes-quick-input"]').element as HTMLTextAreaElement).value).toBe("");
+
+    // Resolving the stale proj-a promote DELETE must not emit promote on proj-b
+    pendingDelete.resolve({ success: true });
+    await flushPromises();
+    expect(wrapper.emitted("promote")).toBeUndefined();
+
+    // Failing proj-b load keeps list empty (no proj-a fallback)
+    pendingProjectB.reject(new Error("load failed"));
+    await flushPromises();
+    expect(wrapper.findAll('[data-testid="note-card"]')).toHaveLength(0);
+    expect(wrapper.get('[data-testid="notes-error"]').text()).toContain("load failed");
+
+    wrapper.unmount();
+  });
+
+  it("locks concurrent edit saves and preserves editing of a different note", async () => {
+    const pendingPatch = Promise.withResolvers<ProjectNoteItem>();
+    const note1: ProjectNoteItem = {
+      id: "note-1",
+      projectId: "proj-a",
+      content: "First",
+      isArchived: false,
+      createdAt: Date.now() - 10_000,
+      updatedAt: Date.now() - 10_000,
+    };
+    const note2: ProjectNoteItem = {
+      id: "note-2",
+      projectId: "proj-a",
+      content: "Second",
+      isArchived: false,
+      createdAt: Date.now() - 20_000,
+      updatedAt: Date.now() - 20_000,
+    };
+    const api = {
+      get: vi.fn().mockResolvedValue({ notes: [note1, note2] }),
+      post: vi.fn(),
+      patch: vi.fn().mockReturnValue(pendingPatch.promise),
+      delete: vi.fn(),
+    };
+
+    const wrapper = mount(NotesDrawer, {
+      props: { api, projectId: "proj-a", projectName: "ads" },
+    });
+    await flushPromises();
+
+    await wrapper.findAll('[data-testid="note-body"]')[0]!.trigger("click");
+    await wrapper.get('[data-testid="note-edit-textarea"]').setValue("First updated");
+    await wrapper.get('[data-testid="note-save-edit-btn"]').trigger("click");
+    await nextTick();
+
+    // Save button and card actions are disabled while PATCH is in-flight
+    expect(wrapper.get('[data-testid="note-save-edit-btn"]').attributes("disabled")).toBeDefined();
+    expect(wrapper.findAll('[data-testid="note-promote-btn"]')[0]!.attributes("disabled")).toBeDefined();
+
+    // Switch to editing note-2 while note-1 PATCH is still pending
+    await wrapper.findAll('[data-testid="note-body"]')[0]!.trigger("click");
+    await wrapper.get('[data-testid="note-edit-textarea"]').setValue("Second draft");
+
+    pendingPatch.resolve({ ...note1, content: "First updated" });
+    await flushPromises();
+
+    // Completing note-1 save must not cancel editing of note-2
+    expect((wrapper.get('[data-testid="note-edit-textarea"]').element as HTMLTextAreaElement).value).toBe("Second draft");
     wrapper.unmount();
   });
 
@@ -245,6 +399,7 @@ describe("NotesDrawer", () => {
 
     const api = createMockApi([]);
     const wrapper = mount(NotesDrawer, {
+      attachTo: document.body,
       props: {
         api,
         projectId: "proj-a",
@@ -267,15 +422,17 @@ describe("NotesDrawer", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(trackStop).toHaveBeenCalledTimes(1);
 
-    // Start recording, stop to transcribe into draft
+    // Start recording, stop to transcribe into draft and restore focus on visible textarea
     await wrapper.get('[data-testid="notes-mic-btn"]').trigger("click");
     await flushPromises();
     await wrapper.get('[data-testid="notes-voice-stop-btn"]').trigger("click");
     await flushPromises();
     await nextTick();
 
+    const textareaEl = wrapper.get('[data-testid="notes-quick-input"]').element as HTMLTextAreaElement;
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect((wrapper.get('[data-testid="notes-quick-input"]').element as HTMLTextAreaElement).value).toBe("Voice note draft");
+    expect(textareaEl.value).toBe("Voice note draft");
+    expect(document.activeElement).toBe(textareaEl);
     expect(wrapper.get('[data-testid="notes-voice-status"]').text()).toContain("已追加语音文本");
     expect(api.post).not.toHaveBeenCalled();
 
@@ -296,39 +453,49 @@ describe("NotesDrawer", () => {
     wrapper.unmount();
   });
 
-  it("cancels active voice transcription when project changes or drawer becomes inactive", async () => {
+  it("cancels active voice transcription on project change, deactivation, and unmount", async () => {
     vi.stubGlobal("AudioContext", undefined);
-    const pending = Promise.withResolvers<Response>();
-    const fetchMock = vi.fn().mockReturnValue(pending.promise);
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    const api = createMockApi([]);
-    const wrapper = mount(NotesDrawer, {
-      props: {
-        api,
-        projectId: "proj-a",
-        projectName: "ads",
-        active: true,
-      },
-    });
-    await flushPromises();
+    for (const action of ["projectSwitch", "deactivate", "unmount"] as const) {
+      const pending = Promise.withResolvers<Response>();
+      const fetchMock = vi.fn().mockReturnValue(pending.promise);
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    await wrapper.get('[data-testid="notes-mic-btn"]').trigger("click");
-    await flushPromises();
-    await wrapper.get('[data-testid="notes-add-btn"]').trigger("click");
-    await flushPromises();
+      const api = createMockApi([]);
+      const wrapper = mount(NotesDrawer, {
+        props: {
+          api,
+          projectId: "proj-a",
+          projectName: "ads",
+          active: true,
+        },
+      });
+      await flushPromises();
 
-    const signal = fetchMock.mock.calls[0]?.[1]?.signal as AbortSignal;
-    expect(signal.aborted).toBe(false);
+      await wrapper.get('[data-testid="notes-mic-btn"]').trigger("click");
+      await flushPromises();
+      await wrapper.get('[data-testid="notes-add-btn"]').trigger("click");
+      await flushPromises();
 
-    await wrapper.setProps({ projectId: "proj-b" });
-    expect(signal.aborted).toBe(true);
+      const signal = fetchMock.mock.calls[0]?.[1]?.signal as AbortSignal;
+      expect(signal.aborted).toBe(false);
 
-    pending.resolve({ ok: true, json: async () => ({ ok: true, text: "stale voice text" }) } as Response);
-    await flushPromises();
-    expect(api.post).not.toHaveBeenCalled();
-    expect((wrapper.get('[data-testid="notes-quick-input"]').element as HTMLTextAreaElement).value).toBe("");
+      if (action === "projectSwitch") {
+        await wrapper.setProps({ projectId: "proj-b" });
+      } else if (action === "deactivate") {
+        await wrapper.setProps({ active: false });
+      } else {
+        wrapper.unmount();
+      }
+      expect(signal.aborted).toBe(true);
 
-    wrapper.unmount();
+      pending.resolve({ ok: true, json: async () => ({ ok: true, text: "stale voice text" }) } as Response);
+      await flushPromises();
+      expect(api.post).not.toHaveBeenCalled();
+      if (action !== "unmount") {
+        expect((wrapper.get('[data-testid="notes-quick-input"]').element as HTMLTextAreaElement).value).toBe("");
+        wrapper.unmount();
+      }
+    }
   });
 });

@@ -13,7 +13,7 @@ use crate::AppState;
 use crate::error::ApiError;
 
 #[derive(Debug, Deserialize)]
-pub(super) struct NotesListQuery {
+pub(super) struct NotesProjectQuery {
     #[serde(rename = "projectId", alias = "project_id")]
     project_id: Option<String>,
 }
@@ -33,25 +33,29 @@ struct CreateNoteRequest {
 
 #[derive(Debug, Deserialize)]
 struct UpdateNoteRequest {
+    #[serde(rename = "projectId", alias = "project_id")]
+    project_id: Option<String>,
     content: Option<String>,
+}
+
+fn require_project_id(raw: Option<String>) -> Result<String, ApiError> {
+    raw.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("projectId is required"))
 }
 
 pub(super) async fn list(
     State(state): State<AppState>,
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
-    Query(query): Query<NotesListQuery>,
+    Query(query): Query<NotesProjectQuery>,
 ) -> Result<Json<NotesListResponse>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
     let user_id = session.user.id;
-    let project_id = query
-        .project_id
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::bad_request("projectId is required"))?;
+    let project_id = require_project_id(query.project_id)?;
 
     let notes = run_db(state.auth.db().clone(), move |connection| {
-        list_project_notes(&connection, &user_id, Some(&project_id), false)
+        list_project_notes(&connection, &user_id, &project_id)
     })
     .await?;
 
@@ -87,10 +91,27 @@ pub(super) async fn update(
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(note_id): Path<String>,
+    Query(query): Query<NotesProjectQuery>,
     body: Request,
 ) -> Result<Json<ProjectNote>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<UpdateNoteRequest>(body, &state).await?;
+    let query_project_id = query
+        .project_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let body_project_id = request
+        .project_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let project_id = match (query_project_id, body_project_id) {
+        (Some(from_query), Some(from_body)) if from_query != from_body => {
+            return Err(ApiError::bad_request("Conflicting projectId values"));
+        }
+        (Some(from_query), _) => from_query,
+        (None, Some(from_body)) => from_body,
+        (None, None) => return Err(ApiError::bad_request("projectId is required")),
+    };
     let Some(content) = request.content else {
         return Err(ApiError::bad_request("Note content is required"));
     };
@@ -103,9 +124,9 @@ pub(super) async fn update(
         update_project_note(
             &connection,
             &user_id,
+            &project_id,
             &note_id,
-            Some(content.as_str()),
-            None,
+            content.as_str(),
             now,
         )
     })
@@ -121,11 +142,13 @@ pub(super) async fn delete(
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(note_id): Path<String>,
+    Query(query): Query<NotesProjectQuery>,
 ) -> Result<Json<SuccessResponse>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
+    let project_id = require_project_id(query.project_id)?;
     let user_id = session.user.id;
     let deleted = run_db(state.auth.db().clone(), move |connection| {
-        delete_project_note(&connection, &user_id, &note_id)
+        delete_project_note(&connection, &user_id, &project_id, &note_id)
     })
     .await?;
     if !deleted {

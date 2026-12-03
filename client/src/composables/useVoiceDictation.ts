@@ -26,7 +26,7 @@ export interface UseVoiceDictationOptions {
   isStartBlocked?: () => boolean;
   isActive?: () => boolean;
   getScope?: () => string | undefined;
-  onTranscript: (text: string) => Promise<void> | void;
+  onTranscript: (text: string) => Promise<(() => void) | void> | (() => void) | void;
   onSubmitAfterTranscribe?: () => Promise<void> | void;
 }
 
@@ -65,14 +65,14 @@ export function buildVoiceBarStyle(
   return style;
 }
 
-export async function insertTranscriptIntoTextarea(
+export function insertTranscriptIntoTextarea(
   text: string,
   options: {
     getValue: () => string;
     setValue: (next: string) => void;
     getElement: () => HTMLTextAreaElement | null;
   },
-): Promise<void> {
+): (() => void) | void {
   const normalized = String(text ?? "").trim();
   if (!normalized) return;
 
@@ -92,14 +92,17 @@ export async function insertTranscriptIntoTextarea(
   const needsSpacer = before && !/[\s\n]$/.test(before);
   const insert = `${needsSpacer ? "\n" : ""}${normalized}`;
   options.setValue(before + insert + after);
-  await nextTick();
-  try {
-    const pos = before.length + insert.length;
-    el.focus();
-    el.setSelectionRange(pos, pos);
-  } catch {
-    // ignore
-  }
+  const pos = before.length + insert.length;
+  return () => {
+    try {
+      const target = options.getElement();
+      if (!target || target.disabled) return;
+      target.focus();
+      target.setSelectionRange(pos, pos);
+    } catch {
+      // ignore
+    }
+  };
 }
 
 export function useVoiceDictation(options: UseVoiceDictationOptions) {
@@ -277,7 +280,7 @@ export function useVoiceDictation(options: UseVoiceDictationOptions) {
         submitAfterTranscribe = false;
         return;
       }
-      await options.onTranscript(text);
+      const restoreFocus = await options.onTranscript(text);
       if (!current()) return;
       transcribing.value = false;
       if (submitAfterTranscribe) {
@@ -293,6 +296,10 @@ export function useVoiceDictation(options: UseVoiceDictationOptions) {
           payload?.correction?.status === "failed" ? "已追加语音文本；纠错失败，已保留原文。" : "已追加语音文本",
           payload?.correction?.status === "failed" ? 5000 : 1200,
         );
+        if (typeof restoreFocus === "function") {
+          await nextTick();
+          if (current()) restoreFocus();
+        }
       }
     } catch (error) {
       if (!current()) return;

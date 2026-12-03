@@ -1221,6 +1221,7 @@ const DRAFT_STASH_KEY = "ADS_WEB_DRAFT_STASH";
 watch(accountGeneration, () => {
   subagentThread.closeSubagent();
   settingsOpen.value = false;
+  notesOpen.value = false;
   mobileDrawerSection.value = "projects";
   clearPendingAgyLoginView();
   closeMobileDrawer();
@@ -1235,6 +1236,7 @@ watch(
   (isLoggedIn) => {
     if (!isLoggedIn) {
       subagentThread.closeSubagent();
+      notesOpen.value = false;
       return;
     }
     if (!hasPendingAgyLoginView()) return;
@@ -1560,6 +1562,10 @@ function closeNotes(): void {
 }
 
 async function handlePromoteNote(note: { projectId: string; content: string }): Promise<void> {
+  const targetProjectId = String(note.projectId ?? "").trim();
+  if (!loggedIn.value || !targetProjectId || targetProjectId !== activeProjectId.value.trim()) {
+    return;
+  }
   notesOpen.value = false;
   subagentThread.closeSubagent();
   selectWorkspaceTab("acopilot");
@@ -2241,12 +2247,12 @@ const acopilotOperationalError = computed(() => loggedIn.value
       />
     </DraggableModal>
 
-    <DraggableModal v-if="notesOpen" card-variant="large" @close="closeNotes">
+    <DraggableModal v-if="notesOpen && loggedIn" card-variant="large" @close="closeNotes">
       <NotesDrawer
         :api="api"
         :project-id="activeProjectId"
         :project-name="activeProject?.name ?? ''"
-        :active="notesOpen"
+        :active="notesOpen && loggedIn"
         @close="closeNotes"
         @promote="handlePromoteNote($event)"
       />

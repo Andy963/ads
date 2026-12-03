@@ -13,10 +13,7 @@ import {
   readLatestPromptPreference,
   writeLatestPromptPreference,
 } from "../lib/preferencesStore";
-import {
-  VOICE_WAVEFORM_IDLE_LEVEL,
-  voiceWaveformBarOpacity,
-} from "../lib/voiceWaveform";
+import { buildVoiceBarStyle } from "../composables/useVoiceDictation";
 
 type PendingImagePreview = {
   key: string;
@@ -123,23 +120,8 @@ function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, n));
 }
 
-const VOICE_BAR_MIN_HEIGHT_PX = 8;
-const VOICE_BAR_MAX_HEIGHT_PX = 56;
-
-function voiceBarHeight(level: number): number {
-  const normalized = clamp((level - VOICE_WAVEFORM_IDLE_LEVEL) / (1 - VOICE_WAVEFORM_IDLE_LEVEL), 0, 1);
-  return VOICE_BAR_MIN_HEIGHT_PX + normalized * (VOICE_BAR_MAX_HEIGHT_PX - VOICE_BAR_MIN_HEIGHT_PX);
-}
-
 function voiceBarStyle(level: number, index: number, total: number): Record<string, string> {
-  const style: Record<string, string> = {
-    height: `${voiceBarHeight(level)}px`,
-    opacity: String(voiceWaveformBarOpacity(index, total)),
-  };
-  if (!voiceWaveformReactive.value) {
-    style.animationDelay = `${(index % 6) * 0.1}s`;
-  }
-  return style;
+  return buildVoiceBarStyle(level, index, total, voiceWaveformReactive.value);
 }
 
 const pendingImageViewerOpen = ref(false);
