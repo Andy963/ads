@@ -1515,11 +1515,19 @@ fn describe_agy_tool_call(
         "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" => {
             "edit"
         }
-        "run_command" | "manage_task" => "command",
+        "run_command" => "command",
         _ => "tool",
     };
 
     let (title, detail, patch) = match lower.as_str() {
+        "schedule" => {
+            let formatted = crate::drivers::agy::format_agy_schedule_tool(args);
+            (formatted.title, formatted.detail, None)
+        }
+        "manage_task" => {
+            let formatted = crate::drivers::agy::format_agy_manage_task_tool(args);
+            (formatted.title, formatted.detail, None)
+        }
         "run_command" => {
             let cmd = arg(&["CommandLine", "command_line", "command"]);
             let summary = arg(&["toolSummary", "summary"]);
@@ -2135,5 +2143,45 @@ mod tests {
         let serialized_patch = bounded_patch.to_string();
         assert!(serialized_patch.encode_utf16().count() <= MAX_HISTORY_JSON_UTF16_UNITS);
         assert!(serde_json::from_str::<Value>(&serialized_patch).is_ok());
+    }
+
+    #[test]
+    fn formats_schedule_and_manage_task_steps_as_tools_with_parameters() {
+        let mut sched_args = Map::new();
+        sched_args.insert("DurationSeconds".to_string(), json!("90"));
+        sched_args.insert("TimerCondition".to_string(), json!("\"any\""));
+        sched_args.insert("Prompt".to_string(), json!("\"Check test status\""));
+        let sched = describe_agy_tool_call("step-1", "schedule", &sched_args);
+        assert_eq!(sched.kind, "tool");
+        assert_eq!(sched.title, "Schedule timer (1m30s)");
+        assert!(sched.detail.as_deref().is_some_and(
+            |d| d.contains("Condition: any") && d.contains("Prompt: Check test status")
+        ));
+
+        let mut cron_args = Map::new();
+        cron_args.insert("CronExpression".to_string(), json!("\"*/10 * * * *\""));
+        cron_args.insert("IsDaemon".to_string(), json!("true"));
+        cron_args.insert("MaxIterations".to_string(), json!(5));
+        let cron = describe_agy_tool_call("step-2", "schedule", &cron_args);
+        assert_eq!(cron.kind, "tool");
+        assert_eq!(cron.title, "Schedule daemon cron (*/10 * * * *)");
+        assert_eq!(cron.detail.as_deref(), Some("Max iterations: 5"));
+
+        let mut mt_status_args = Map::new();
+        mt_status_args.insert("Action".to_string(), json!("\"status\""));
+        mt_status_args.insert("TaskId".to_string(), json!("\"task-42\""));
+        let mt_status = describe_agy_tool_call("step-3", "manage_task", &mt_status_args);
+        assert_eq!(mt_status.kind, "tool");
+        assert_eq!(mt_status.title, "Manage task: status (task-42)");
+        assert!(mt_status.detail.is_none());
+
+        let mut mt_input_args = Map::new();
+        mt_input_args.insert("Action".to_string(), json!("\"send_input\""));
+        mt_input_args.insert("TaskId".to_string(), json!("\"task-42\""));
+        mt_input_args.insert("Input".to_string(), json!("\"yes\\n\""));
+        let mt_input = describe_agy_tool_call("step-4", "manage_task", &mt_input_args);
+        assert_eq!(mt_input.kind, "tool");
+        assert_eq!(mt_input.title, "Manage task: send_input (task-42)");
+        assert_eq!(mt_input.detail.as_deref(), Some("Input: yes"));
     }
 }

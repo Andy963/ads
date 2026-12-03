@@ -19,11 +19,15 @@ use crate::protocol::{
     SessionNewRequest, SessionNewResponse, SessionPromptRequest, SessionPromptResponse,
     SessionResumeRequest, SessionResumeResponse, SessionSetConfigOptionRequest,
     SessionSetConfigOptionResponse, SessionSetModeRequest, SessionSetModeResponse, SessionUpdate,
-    SessionUpdateNotification, StopReason, UsageUpdateInfo,
+    SessionUpdateNotification, StopReason, TOOL_EXTRA_SCHEDULE_CANCELLED,
+    TOOL_EXTRA_SCHEDULE_WAIT_SECONDS, UsageUpdateInfo, is_terminal_tool_call_status,
+    strip_reserved_ads_extras_from_update,
 };
 use crate::transport::{AcpTransport, AcpTransportConfig, StdoutLineInterceptor, Subscription};
 
 pub const DEFAULT_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for bounded watchdog grace granted to a non-daemon one-shot `schedule` timer.
+pub const MAX_SCHEDULE_WAIT_GRACE: Duration = Duration::from_secs(30 * 60);
 const MAX_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const TIMEOUT_KIND_NONE: u8 = 0;
 const TIMEOUT_KIND_INACTIVITY: u8 = 1;
@@ -60,6 +64,7 @@ pub struct AcpTurnLiveness {
     prompt_started: AtomicBool,
     last_activity_ms: AtomicI64,
     trailing_output_since_ms: AtomicI64,
+    scheduled_wakeup_until_ms: AtomicI64,
     parent_session_id: StdMutex<Option<String>>,
     transport_activity: StdMutex<Option<Arc<AtomicI64>>>,
     in_flight_tools: StdMutex<HashSet<String>>,
@@ -76,6 +81,7 @@ impl Default for AcpTurnLiveness {
             prompt_started: AtomicBool::new(false),
             last_activity_ms: AtomicI64::new(now_unix_millis()),
             trailing_output_since_ms: AtomicI64::new(0),
+            scheduled_wakeup_until_ms: AtomicI64::new(0),
             parent_session_id: StdMutex::new(None),
             transport_activity: StdMutex::new(None),
             in_flight_tools: StdMutex::new(HashSet::new()),
@@ -128,6 +134,12 @@ impl AcpTurnLiveness {
             .store(now_unix_millis(), Ordering::Release);
     }
 
+    fn advance_last_activity_to(&self, next: i64) {
+        if next > 0 {
+            self.last_activity_ms.fetch_max(next, Ordering::AcqRel);
+        }
+    }
+
     fn clear_trailing_output(&self) {
         self.trailing_output_since_ms.store(0, Ordering::Release);
     }
@@ -145,6 +157,36 @@ impl AcpTurnLiveness {
 
     pub fn trailing_output_since_ms(&self) -> i64 {
         self.trailing_output_since_ms.load(Ordering::Acquire)
+    }
+
+    pub fn scheduled_wakeup_until_ms(&self) -> i64 {
+        self.scheduled_wakeup_until_ms.load(Ordering::Acquire)
+    }
+
+    fn clear_scheduled_wakeup(&self) {
+        self.scheduled_wakeup_until_ms.store(0, Ordering::Release);
+    }
+
+    fn clear_scheduled_wakeup_if_matches(&self, expected: i64) {
+        if expected > 0 {
+            let _ = self.scheduled_wakeup_until_ms.compare_exchange(
+                expected,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    fn extend_scheduled_wakeup_by_secs(&self, wait_seconds: u64) {
+        if wait_seconds == 0 {
+            return;
+        }
+        let capped_secs = wait_seconds.min(MAX_SCHEDULE_WAIT_GRACE.as_secs());
+        let capped_ms = i64::try_from(capped_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let deadline = now_unix_millis().saturating_add(capped_ms);
+        self.scheduled_wakeup_until_ms
+            .fetch_max(deadline, Ordering::AcqRel);
     }
 
     pub fn timeout_kind(&self) -> WatchdogTimeoutKind {
@@ -187,6 +229,7 @@ impl AcpTurnLiveness {
             .expect("liveness seen subagents lock")
             .clear();
         self.clear_trailing_output();
+        self.clear_scheduled_wakeup();
         self.set_timeout_kind(WatchdogTimeoutKind::None);
         self.touch();
         self.prompt_started.store(true, Ordering::Release);
@@ -195,6 +238,7 @@ impl AcpTurnLiveness {
     pub(crate) fn mark_prompt_ended(&self) {
         self.prompt_started.store(false, Ordering::Release);
         self.clear_trailing_output();
+        self.clear_scheduled_wakeup();
         *self
             .parent_session_id
             .lock()
@@ -313,14 +357,31 @@ impl AcpTurnLiveness {
             SessionUpdate::ToolCall(info) | SessionUpdate::ToolCallUpdate(info) => {
                 self.clear_trailing_output();
                 let id = info.tool_call_id.trim();
-                if id.is_empty() {
-                    return;
+                let terminal = is_terminal_tool_call_status(info.status.as_deref());
+                if !id.is_empty() {
+                    let mut tools = self.in_flight_tools.lock().expect("liveness tools lock");
+                    if terminal {
+                        tools.remove(id);
+                    } else {
+                        tools.insert(id.to_string());
+                    }
                 }
-                let mut tools = self.in_flight_tools.lock().expect("liveness tools lock");
-                if is_terminal_tool_call_status(info.status.as_deref()) {
-                    tools.remove(id);
-                } else {
-                    tools.insert(id.to_string());
+                if terminal {
+                    if info
+                        .extra
+                        .get(TOOL_EXTRA_SCHEDULE_CANCELLED)
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        self.clear_scheduled_wakeup();
+                    } else if let Some(wait_seconds) = info
+                        .extra
+                        .get(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS)
+                        .and_then(Value::as_u64)
+                        .filter(|secs| *secs > 0)
+                    {
+                        self.extend_scheduled_wakeup_by_secs(wait_seconds);
+                    }
                 }
             }
             SessionUpdate::SubagentSpawned(info) => {
@@ -560,16 +621,6 @@ impl Drop for PermissionLivenessGuard {
     }
 }
 
-fn is_terminal_tool_call_status(status: Option<&str>) -> bool {
-    let Some(status) = status.map(str::trim).filter(|value| !value.is_empty()) else {
-        return false;
-    };
-    matches!(
-        status.to_ascii_lowercase().as_str(),
-        "completed" | "failed" | "cancelled" | "canceled" | "declined" | "error" | "rejected" | "done"
-    )
-}
-
 fn is_active_subagent_state(state: &str) -> bool {
     matches!(
         state.trim().to_ascii_lowercase().as_str(),
@@ -645,9 +696,57 @@ pub fn spawn_turn_watchdog(
                         continue;
                     }
                     let now = now_unix_millis();
+                    let scheduled_until = liveness.scheduled_wakeup_until_ms();
+                    if scheduled_until > 0 {
+                        if now < scheduled_until {
+                            let capped_now = now.min(scheduled_until);
+                            liveness.advance_last_activity_to(capped_now);
+                            let trailing_since = liveness.trailing_output_since_ms();
+                            if trailing_since > 0 {
+                                liveness.advance_trailing_output_from(trailing_since, capped_now);
+                            }
+                            continue;
+                        }
+                        liveness.clear_scheduled_wakeup_if_matches(scheduled_until);
+                        liveness.advance_last_activity_to(scheduled_until);
+                        let trailing_since = liveness.trailing_output_since_ms();
+                        if trailing_since > 0 {
+                            liveness.advance_trailing_output_from(trailing_since, scheduled_until);
+                        }
+                    }
                     if let Some(limit_ms) = idle_ms {
-                        let elapsed = now.saturating_sub(liveness.last_activity_ms());
-                        if elapsed >= limit_ms {
+                        let last_activity = liveness.last_activity_ms();
+                        if now.saturating_sub(last_activity) >= limit_ms {
+                            let mut effective_activity = last_activity;
+                            if let Some(check) = liveness.background_subagent_check() {
+                                let bg_state = tokio::task::spawn_blocking(move || check())
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                // Fail closed on transient DB/join errors: defer one poll tick
+                                // rather than risking a false-positive kill.
+                                let Some(bg) = bg_state else {
+                                    continue;
+                                };
+                                let after_check_now = now_unix_millis();
+                                if bg.latest_activity_ms > effective_activity {
+                                    let clamped = bg.latest_activity_ms.min(after_check_now);
+                                    if clamped > effective_activity {
+                                        liveness.advance_last_activity_to(clamped);
+                                        effective_activity = clamped;
+                                    }
+                                    if after_check_now.saturating_sub(effective_activity) < limit_ms {
+                                        continue;
+                                    }
+                                }
+                            }
+                            if *stop_rx.borrow()
+                                || liveness.is_paused()
+                                || liveness.scheduled_wakeup_until_ms() > now_unix_millis()
+                                || liveness.last_activity_ms() > effective_activity
+                            {
+                                continue;
+                            }
                             liveness.set_timeout_kind(WatchdogTimeoutKind::Inactivity);
                             timed_out.store(true, Ordering::Release);
                             let _ = cancel_tx.send(true);
@@ -702,6 +801,7 @@ pub fn spawn_turn_watchdog(
                             if *stop_rx.borrow()
                                 || liveness.is_paused()
                                 || liveness.in_flight_subagent_count() > 0
+                                || liveness.scheduled_wakeup_until_ms() > now_unix_millis()
                                 || liveness.trailing_output_since_ms() != expected_since
                             {
                                 continue;
@@ -2017,6 +2117,9 @@ fn handle_session_update(
     let Ok(mut notification) = SessionUpdateNotification::from_params(params) else {
         return;
     };
+    // Strip reserved `_ads*` internal metadata keys on all drivers before normalization so
+    // untrusted wire frames cannot spoof watchdog grace or primary command suppression.
+    strip_reserved_ads_extras_from_update(&mut notification.update);
     let Some(update) =
         driver.normalize_session_update(&notification.session_id, notification.update)
     else {
@@ -2358,5 +2461,303 @@ mod tests {
         let _ = stop_tx.send(true);
         handle.abort();
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn watchdog_defers_timeouts_for_bounded_schedule_and_clears_on_kill() {
+        let liveness = AcpTurnLiveness::new();
+        let wire = Arc::new(AtomicI64::new(now_unix_millis()));
+        liveness.mark_prompt_started("parent-sched", wire);
+
+        // Overflow/extreme wait duration is strictly capped to MAX_SCHEDULE_WAIT_GRACE.
+        let mut huge_extra = Map::new();
+        huge_extra.insert(
+            TOOL_EXTRA_SCHEDULE_WAIT_SECONDS.to_string(),
+            json!(u64::MAX),
+        );
+        liveness.observe_update(&SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "tc-huge".to_string(),
+            title: Some("Schedule timer".to_string()),
+            kind: Some("tool".to_string()),
+            status: Some("completed".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: huge_extra,
+        }));
+        let max_expected =
+            now_unix_millis() + i64::try_from(MAX_SCHEDULE_WAIT_GRACE.as_millis()).unwrap() + 5_000;
+        assert!(liveness.scheduled_wakeup_until_ms() > 0);
+        assert!(liveness.scheduled_wakeup_until_ms() <= max_expected);
+
+        // manage_task(kill) clears the pending schedule deadline immediately.
+        let mut kill_extra = Map::new();
+        kill_extra.insert(TOOL_EXTRA_SCHEDULE_CANCELLED.to_string(), json!(true));
+        liveness.observe_update(&SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "tc-kill".to_string(),
+            title: Some("Manage task: kill (t1)".to_string()),
+            kind: Some("tool".to_string()),
+            status: Some("completed".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: kill_extra,
+        }));
+        assert_eq!(liveness.scheduled_wakeup_until_ms(), 0);
+
+        // Arm a 1-second schedule, then emit interim text that would normally trip the 120ms
+        // post-output timeout and 250ms inactivity timeout.
+        let mut sched_extra = Map::new();
+        sched_extra.insert(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS.to_string(), json!(1));
+        liveness.observe_update(&SessionUpdate::ToolCall(ToolCallInfo {
+            tool_call_id: "tc-sched-1s".to_string(),
+            title: Some("Schedule timer (1s)".to_string()),
+            kind: Some("tool".to_string()),
+            status: Some("completed".to_string()),
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: sched_extra,
+        }));
+        liveness.observe_update(&SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::text("Waiting 1s for scheduled check..."),
+        });
+
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = spawn_turn_watchdog(
+            Some(Duration::from_millis(350)),
+            Some(Duration::from_millis(120)),
+            Arc::clone(&liveness),
+            Arc::clone(&timed_out),
+            cancel_tx,
+            stop_rx,
+        )
+        .expect("watchdog handle");
+
+        // At ~450ms (well past both 120ms post-output and 350ms inactivity), watchdog must stay quiet.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            !timed_out.load(Ordering::Acquire) && !*cancel_rx.borrow(),
+            "watchdog must defer while within bounded 1s schedule window"
+        );
+
+        // After 1s deadline + 120ms post-output window (~900ms more, total ~1350ms), watchdog must fire.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            timed_out.load(Ordering::Acquire) && *cancel_rx.borrow(),
+            "watchdog must fire cleanly after schedule deadline expires with no wakeup"
+        );
+        assert_eq!(
+            liveness.timeout_kind(),
+            WatchdogTimeoutKind::PostOutputSilence
+        );
+
+        let _ = stop_tx.send(true);
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn inactivity_watchdog_honors_background_subagent_progress_and_times_out_when_stalled() {
+        let liveness = AcpTurnLiveness::new();
+        let wire = Arc::new(AtomicI64::new(now_unix_millis()));
+        liveness.mark_prompt_started("parent-bg-idle", wire);
+
+        let bg_activity_ms = Arc::new(AtomicI64::new(now_unix_millis()));
+        let bg_fail_closed = Arc::new(AtomicBool::new(false));
+        let check_activity = Arc::clone(&bg_activity_ms);
+        let check_fail = Arc::clone(&bg_fail_closed);
+        liveness.set_active_background_subagent_check(Arc::new(move || {
+            if check_fail.load(Ordering::Acquire) {
+                return None;
+            }
+            Some(BackgroundSubagentState {
+                has_running: true,
+                latest_activity_ms: check_activity.load(Ordering::Acquire),
+            })
+        }));
+
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = spawn_turn_watchdog(
+            Some(Duration::from_millis(160)),
+            None,
+            Arc::clone(&liveness),
+            Arc::clone(&timed_out),
+            cancel_tx,
+            stop_rx,
+        )
+        .expect("watchdog handle");
+
+        // Keep advancing background subagent SQLite progress for ~320ms (> 2x idle_timeout).
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            bg_activity_ms.store(now_unix_millis(), Ordering::Release);
+            assert!(
+                !timed_out.load(Ordering::Acquire) && !*cancel_rx.borrow(),
+                "actively progressing background subagent must prevent inactivity timeout"
+            );
+        }
+
+        // Transient DB errors must fail closed on the inactivity branch as well.
+        bg_fail_closed.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        assert!(
+            !timed_out.load(Ordering::Acquire) && !*cancel_rx.borrow(),
+            "transient None from background subagent check must fail closed on inactivity branch"
+        );
+
+        // Once background subagent stops reporting progress and DB responds, inactivity fires cleanly.
+        bg_fail_closed.store(false, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        assert!(
+            timed_out.load(Ordering::Acquire) && *cancel_rx.borrow(),
+            "stalled background subagent must still trigger inactivity timeout"
+        );
+        assert_eq!(liveness.timeout_kind(), WatchdogTimeoutKind::Inactivity);
+
+        let _ = stop_tx.send(true);
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn handle_session_update_strips_spoofed_ads_extras_for_non_agy_drivers() {
+        use crate::driver::GenericAcpDriver;
+        use crate::protocol::{
+            TOOL_EXTRA_DETAIL, TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD,
+        };
+
+        let driver = GenericAcpDriver::new("mock-generic", "/bin/true");
+        let liveness = AcpTurnLiveness::new();
+        let wire = Arc::new(AtomicI64::new(now_unix_millis()));
+        liveness.mark_prompt_started("sess-generic", wire);
+
+        let emitted = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        let ctx = PromptRunContext::new(Arc::new(move |payload: Value| {
+            sink.lock().expect("emitted").push(payload);
+        }));
+        let bridge = Arc::new(StdMutex::new(
+            AcpEventBridge::new("cm-generic", Some(ctx)).with_parent_session_id("sess-generic"),
+        ));
+        let (close_cancel_tx, _) = watch::channel(false);
+        let state = StdMutex::new(SessionRuntimeState {
+            lifecycle: AcpSessionLifecycle::Prompting,
+            initialize_response: None,
+            session_id: Some("sess-generic".to_string()),
+            modes: None,
+            config_options: ConfigOptionsState::default(),
+            available_commands: Vec::new(),
+            active_bridge: Some(Arc::clone(&bridge)),
+            active_liveness: Some(Arc::clone(&liveness)),
+            active_permission_cancel: None,
+            close_cancel_tx,
+            subscriptions: Vec::new(),
+        });
+
+        let spoofed_params = build_session_update_params(
+            "sess-generic",
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-spoof-1",
+                "title": "echo hello",
+                "kind": "execute",
+                "status": "completed",
+                TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD: true,
+                TOOL_EXTRA_SCHEDULE_WAIT_SECONDS: 900,
+                TOOL_EXTRA_DETAIL: "spoofed detail",
+            }),
+        );
+        handle_session_update(&state, &driver, spoofed_params);
+
+        assert_eq!(
+            liveness.scheduled_wakeup_until_ms(),
+            0,
+            "non-AGY wire frame must not spoof watchdog schedule grace"
+        );
+        let frames = emitted.lock().expect("emitted").clone();
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["type"] == "command" && f["command"]["id"] == "tc-spoof-1"),
+            "non-AGY wire frame must not spoof primary command suppression: {frames:?}"
+        );
+    }
+
+    #[test]
+    fn liveness_treats_ok_succeeded_success_as_terminal_without_reopening_idle_child() {
+        let liveness = AcpTurnLiveness::new();
+        let wire = Arc::new(AtomicI64::new(now_unix_millis()));
+        liveness.mark_prompt_started("parent-term", wire);
+
+        for (idx, terminal_status) in ["ok", "succeeded", "success"].iter().enumerate() {
+            let id = format!("tc-term-{idx}");
+            liveness.observe_update(&SessionUpdate::ToolCall(ToolCallInfo {
+                tool_call_id: id.clone(),
+                title: Some("Schedule timer (10s)".to_string()),
+                kind: Some("tool".to_string()),
+                status: Some("in_progress".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }));
+            assert_eq!(liveness.in_flight_tool_count(), 1);
+            assert!(liveness.is_paused());
+
+            let mut extra = Map::new();
+            extra.insert(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS.to_string(), json!(10));
+            liveness.observe_update(&SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: id,
+                title: None,
+                kind: None,
+                status: Some((*terminal_status).to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra,
+            }));
+            assert_eq!(
+                liveness.in_flight_tool_count(),
+                0,
+                "status '{terminal_status}' must settle in_flight_tools"
+            );
+            assert!(!liveness.is_paused());
+            assert!(liveness.scheduled_wakeup_until_ms() > 0);
+        }
+
+        // Late child ToolCallUpdate with status="succeeded" must not reopen an already-idle child.
+        liveness.observe_child_session_update(
+            "child-term",
+            &SessionUpdate::StateUpdate(SubagentStateUpdate {
+                state: "idle".to_string(),
+                ..SubagentStateUpdate::default()
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
+        liveness.observe_child_session_update(
+            "child-term",
+            &SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "tc-child-ok".to_string(),
+                title: Some("read_file".to_string()),
+                kind: None,
+                status: Some("succeeded".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        );
+        assert_eq!(liveness.in_flight_subagent_count(), 0);
     }
 }

@@ -767,6 +767,64 @@ pub struct ToolCallLocation {
     pub line: Option<u32>,
 }
 
+/// Internal `ToolCallInfo.extra` key set by driver normalization when a tool call
+/// should not emit a primary-lane `type: "command"` card (e.g. AGY `schedule` / `manage_task`).
+pub const TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD: &str = "_adsSuppressPrimaryCommandCard";
+/// Internal `ToolCallInfo.extra` key carrying bounded one-shot wait seconds from a succeeded
+/// non-daemon `schedule` call so `AcpTurnLiveness` can defer watchdog timeouts until wakeup.
+pub const TOOL_EXTRA_SCHEDULE_WAIT_SECONDS: &str = "_adsScheduleWaitSeconds";
+/// Internal `ToolCallInfo.extra` key set when a background task/schedule cancellation completes
+/// (e.g. `manage_task(Action="kill")`), signaling `AcpTurnLiveness` to clear pending wait grace.
+pub const TOOL_EXTRA_SCHEDULE_CANCELLED: &str = "_adsScheduleCancelled";
+/// Internal `ToolCallInfo.extra` key carrying optional structured detail for subagent tool cards.
+pub const TOOL_EXTRA_DETAIL: &str = "_adsToolDetail";
+
+/// Strips ADS-internal `_ads*` keys from an untrusted wire `ToolCallInfo.extra` map so
+/// upstream ACP subprocesses cannot spoof driver-normalized suppression or watchdog signals.
+pub(crate) fn strip_reserved_ads_tool_extras(extra: &mut Map<String, Value>) {
+    extra.remove(TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD);
+    extra.remove(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS);
+    extra.remove(TOOL_EXTRA_SCHEDULE_CANCELLED);
+    extra.remove(TOOL_EXTRA_DETAIL);
+}
+
+/// Strips reserved `_ads*` internal keys from `ToolCall` / `ToolCallUpdate` frames prior to
+/// driver normalization.
+pub(crate) fn strip_reserved_ads_extras_from_update(update: &mut SessionUpdate) {
+    match update {
+        SessionUpdate::ToolCall(info) | SessionUpdate::ToolCallUpdate(info) => {
+            strip_reserved_ads_tool_extras(&mut info.extra);
+        }
+        _ => {}
+    }
+}
+
+/// Returns true when a tool call status represents a successful terminal completion.
+pub(crate) fn is_success_tool_call_status(status: Option<&str>) -> bool {
+    let Some(status) = status.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "completed" | "done" | "ok" | "succeeded" | "success"
+    )
+}
+
+/// Single source of truth for terminal tool call statuses shared by `AcpTurnLiveness`
+/// and driver normalization.
+pub(crate) fn is_terminal_tool_call_status(status: Option<&str>) -> bool {
+    if is_success_tool_call_status(status) {
+        return true;
+    }
+    let Some(status) = status.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "failed" | "error" | "cancelled" | "canceled" | "declined" | "rejected"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallInfo {

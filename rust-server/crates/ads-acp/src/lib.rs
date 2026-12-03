@@ -25,16 +25,17 @@ pub use bridge::{
 };
 pub use driver::{AcpDriver, AcpLaunchContext, AcpLaunchSpec, AcpSessionContext, GenericAcpDriver};
 pub use drivers::{
-    ACP_PROBE_TIMEOUT_ENV, AGENT_PROBE_TIMEOUT_ENV, AGY_APP_DATA_DIR_NAME, AGY_AUTH_STDOUT_PREFIX,
-    AGY_BINARY_ENV, AGY_CODE_REDIRECT_URI, AGY_DRIVER_ID, AGY_HOST_CLI_DIR_NAME,
-    AGY_NO_BROWSER_PREFIX, AgyAuthConfig, AgyAuthMethod, AgyAuthUrlKind, AgyAuthorizationUrl,
-    AgyDriver, AgyDriverConfig, AgyIsolatedProfile, AgyLoginHandle, AgyProbeCache, AgyProbeResult,
-    AgyProbeStatus, AgyProfileMode, AgyUsageQuotaBucket, AgyUsageQuotaError, AgyUsageQuotaGroup,
-    AgyUsageQuotaSnapshot, CODEX_ACP_BINARY_ENV, CODEX_DRIVER_ID, CodexDriver, CodexDriverConfig,
-    CodexProbeCache, CodexProbeResult, CodexProbeStatus, DEFAULT_ACP_PROBE_TIMEOUT,
-    DEFAULT_AGY_BINARY, DEFAULT_AGY_PROBE_TTL, DEFAULT_CODEX_ACP_BINARY, DEFAULT_CODEX_PROBE_TTL,
-    PreparedAgyProfile, agy_usage_quota_unsupported_reason, build_agy_launch_spec,
-    build_codex_launch_spec, clear_host_agy_oauth_credentials, extract_agy_tier_from_session_extra,
+    ACP_PROBE_TIMEOUT_ENV, AGENT_PROBE_TIMEOUT_ENV, AGY_ADS_HOST_SYSTEM_PROMPT_APPEND,
+    AGY_APP_DATA_DIR_NAME, AGY_AUTH_STDOUT_PREFIX, AGY_BINARY_ENV, AGY_CODE_REDIRECT_URI,
+    AGY_DRIVER_ID, AGY_HOST_CLI_DIR_NAME, AGY_NO_BROWSER_PREFIX, AgyAuthConfig, AgyAuthMethod,
+    AgyAuthUrlKind, AgyAuthorizationUrl, AgyDriver, AgyDriverConfig, AgyIsolatedProfile,
+    AgyLoginHandle, AgyProbeCache, AgyProbeResult, AgyProbeStatus, AgyProfileMode,
+    AgyUsageQuotaBucket, AgyUsageQuotaError, AgyUsageQuotaGroup, AgyUsageQuotaSnapshot,
+    CODEX_ACP_BINARY_ENV, CODEX_DRIVER_ID, CodexDriver, CodexDriverConfig, CodexProbeCache,
+    CodexProbeResult, CodexProbeStatus, DEFAULT_ACP_PROBE_TIMEOUT, DEFAULT_AGY_BINARY,
+    DEFAULT_AGY_PROBE_TTL, DEFAULT_CODEX_ACP_BINARY, DEFAULT_CODEX_PROBE_TTL, PreparedAgyProfile,
+    agy_usage_quota_unsupported_reason, build_agy_launch_spec, build_codex_launch_spec,
+    clear_host_agy_oauth_credentials, extract_agy_tier_from_session_extra,
     has_host_agy_oauth_credentials, import_host_agy_oauth_credentials, logout_agy_profile,
     normalize_agy_tier, parse_agy_authorization_url, parse_agy_usage_quota_json,
     prepare_agy_isolated_profile, probe_agy_runtime, probe_codex_runtime, query_agy_usage_quota,
@@ -61,14 +62,16 @@ pub use protocol::{
     SessionResumeResponse, SessionSetConfigOptionRequest, SessionSetConfigOptionResponse,
     SessionSetModeRequest, SessionSetModeResponse, SessionUpdate, SessionUpdateNotification,
     StopReason, SubagentSpawnedInfo, SubagentStateUpdate, SubagentStateUpdateInfo,
-    SubagentUpdateInfo, ToolCallInfo, ToolCallLocation, UsageUpdateInfo,
+    SubagentUpdateInfo, TOOL_EXTRA_DETAIL, TOOL_EXTRA_SCHEDULE_CANCELLED,
+    TOOL_EXTRA_SCHEDULE_WAIT_SECONDS, TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD, ToolCallInfo,
+    ToolCallLocation, UsageUpdateInfo,
 };
 pub use session::{
     AcpPromptRequest, AcpSession, AcpSessionConfig, AcpSessionLifecycle, AcpTurnLiveness,
     AcpTurnResult, ActiveSubagentCheck, BackgroundSubagentState, ConfigAlignmentReport,
     DEFAULT_CANCEL_DRAIN_TIMEOUT, DesiredConfigAlignment, LoadedSessionResult,
-    PermissionLivenessGuard, WatchdogTimeoutKind, build_session_update_params,
-    spawn_inactivity_watchdog, spawn_turn_watchdog,
+    MAX_SCHEDULE_WAIT_GRACE, PermissionLivenessGuard, WatchdogTimeoutKind,
+    build_session_update_params, spawn_inactivity_watchdog, spawn_turn_watchdog,
 };
 pub use supervisor::{
     ACP_SESSION_IDLE_TTL_ENV, AcpSessionSupervisor, AcpSupervisorConfig, DEFAULT_IDLE_TTL,

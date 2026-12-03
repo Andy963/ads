@@ -23,7 +23,9 @@ use crate::error::{AcpError, AcpResult};
 use crate::protocol::{
     AuthMethod, ClientCapabilities, ConfigOption, ConfigOptionValue, ConfigOptionsState,
     FileSystemCapabilities, InitializeResponse, PlanEntry, SessionMode, SessionModeState,
-    SessionUpdate, ToolCallInfo,
+    SessionUpdate, TOOL_EXTRA_DETAIL, TOOL_EXTRA_SCHEDULE_CANCELLED,
+    TOOL_EXTRA_SCHEDULE_WAIT_SECONDS, TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD, ToolCallInfo,
+    is_success_tool_call_status, is_terminal_tool_call_status, strip_reserved_ads_tool_extras,
 };
 use crate::session::{AcpSession, AcpSessionConfig, DesiredConfigAlignment};
 
@@ -35,6 +37,14 @@ pub const AGY_HOST_CLI_DIR_NAME: &str = "antigravity-cli";
 pub const AGY_AUTH_STDOUT_PREFIX: &str = "Open the following link to authenticate the ACP server: ";
 pub const AGY_NO_BROWSER_PREFIX: &str = "No browser is available here";
 pub const AGY_CODE_REDIRECT_URI: &str = "https://antigravity.google/oauth-callback";
+/// Default host-environment guidance appended to Antigravity ACP sessions managed by ADS.
+pub const AGY_ADS_HOST_SYSTEM_PROMPT_APPEND: &str = concat!(
+    "Host runtime note (ADS ACP): ",
+    "This session runs inside a single-turn ACP host whose idle subprocesses are reclaimed after inactivity. ",
+    "Do not create out-of-turn daemon schedules (schedule with IsDaemon=true); ",
+    "for recurring or persisted background jobs, ask the user to configure ADS's built-in Scheduler. ",
+    "When waiting for subagents or async commands within a turn, avoid tight manage_task polling loops."
+);
 pub const DEFAULT_AGY_PROBE_TTL: Duration = Duration::from_secs(300);
 pub const AGENT_PROBE_TIMEOUT_ENV: &str = "ADS_AGENT_PROBE_TIMEOUT_MS";
 pub const ACP_PROBE_TIMEOUT_ENV: &str = "ADS_ACP_PROBE_TIMEOUT_MS";
@@ -1507,9 +1517,88 @@ impl UpdateStepsTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgyInternalToolKind {
+    Schedule,
+    ManageTask,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FormattedAgySchedulerTool {
+    pub title: String,
+    pub detail: Option<String>,
+    pub wait_seconds: Option<u64>,
+    pub cancels_schedule: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedInternalTool {
+    kind: AgyInternalToolKind,
+    formatted: FormattedAgySchedulerTool,
+}
+
+#[derive(Default)]
+struct InternalSchedulerToolTracker {
+    order: VecDeque<String>,
+    active: HashMap<String, TrackedInternalTool>,
+}
+
+impl InternalSchedulerToolTracker {
+    fn remove(&mut self, key: &str) -> bool {
+        let removed = self.active.remove(key).is_some();
+        if removed {
+            self.order.retain(|existing| existing != key);
+        }
+        removed
+    }
+
+    fn track(
+        &mut self,
+        key: &str,
+        detected_kind: Option<AgyInternalToolKind>,
+        raw_input: Option<&Map<String, Value>>,
+        status: Option<&str>,
+    ) -> Option<TrackedInternalTool> {
+        let resolved_kind =
+            detected_kind.or_else(|| self.active.get(key).map(|entry| entry.kind))?;
+
+        let non_empty_input = raw_input.filter(|args| !args.is_empty());
+        let formatted = match (non_empty_input, self.active.get(key)) {
+            (Some(args), _) => format_agy_internal_tool(resolved_kind, args),
+            (None, Some(existing)) => existing.formatted.clone(),
+            (None, None) => format_agy_internal_tool(resolved_kind, &Map::new()),
+        };
+
+        let tracked = TrackedInternalTool {
+            kind: resolved_kind,
+            formatted,
+        };
+
+        if is_terminal_tool_call_status(status) {
+            self.remove(key);
+        } else {
+            let is_new = !self.active.contains_key(key);
+            self.active.insert(key.to_string(), tracked.clone());
+            if is_new {
+                self.order.push_back(key.to_string());
+                while self.active.len() > MAX_UPDATE_STEPS_TRACKED {
+                    if let Some(oldest) = self.order.pop_front() {
+                        self.active.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Some(tracked)
+    }
+}
+
 pub struct AgyDriver {
     config: AgyDriverConfig,
     update_steps_calls: StdMutex<UpdateStepsTracker>,
+    internal_scheduler_tools: StdMutex<InternalSchedulerToolTracker>,
 }
 
 impl AgyDriver {
@@ -1517,6 +1606,7 @@ impl AgyDriver {
         Self {
             config,
             update_steps_calls: StdMutex::new(UpdateStepsTracker::default()),
+            internal_scheduler_tools: StdMutex::new(InternalSchedulerToolTracker::default()),
         }
     }
 
@@ -1538,6 +1628,77 @@ impl AgyDriver {
             .lock()
             .expect("update_steps lock")
             .track(key, status, is_update_steps_title)
+    }
+
+    fn track_internal_scheduler_tool(
+        &self,
+        key: &str,
+        detected_kind: Option<AgyInternalToolKind>,
+        raw_input: Option<&Map<String, Value>>,
+        status: Option<&str>,
+    ) -> Option<TrackedInternalTool> {
+        self.internal_scheduler_tools
+            .lock()
+            .expect("internal scheduler tool lock")
+            .track(key, detected_kind, raw_input, status)
+    }
+
+    fn remove_internal_scheduler_tool(&self, key: &str) -> bool {
+        self.internal_scheduler_tools
+            .lock()
+            .expect("internal scheduler tool lock")
+            .remove(key)
+    }
+
+    fn normalize_tool_call(&self, session_id: &str, mut info: ToolCallInfo) -> ToolCallInfo {
+        strip_reserved_ads_tool_extras(&mut info.extra);
+        let trimmed_id = info.tool_call_id.trim();
+        let raw_input_obj = info.raw_input.as_ref().and_then(Value::as_object);
+        let has_command_line = first_non_empty_str(
+            raw_input_obj,
+            &["CommandLine", "command_line", "commandLine", "command"],
+        )
+        .is_some();
+        let mut clear_prior_suppression = false;
+        let tracked = if has_command_line {
+            if !trimmed_id.is_empty() {
+                let key = format!("{session_id}\0{trimmed_id}");
+                clear_prior_suppression = self.remove_internal_scheduler_tool(&key);
+            }
+            None
+        } else {
+            let detected_kind = detect_internal_scheduler_tool(&info);
+            if trimmed_id.is_empty() {
+                // Never store or look up blank IDs in the tracker so malformed frames cannot collide.
+                detected_kind.map(|kind| TrackedInternalTool {
+                    kind,
+                    formatted: format_agy_internal_tool(
+                        kind,
+                        raw_input_obj.unwrap_or(&Map::new()),
+                    ),
+                })
+            } else {
+                let key = format!("{session_id}\0{trimmed_id}");
+                self.track_internal_scheduler_tool(
+                    &key,
+                    detected_kind,
+                    raw_input_obj,
+                    info.status.as_deref(),
+                )
+            }
+        };
+        normalize_tool_call_info(&mut info);
+        if let Some(tracked) = tracked {
+            apply_internal_scheduler_tool(&mut info, &tracked);
+        } else if clear_prior_suppression {
+            // Explicitly clear suppression so `AcpEventBridge::merge_tool_call_into` overwrites
+            // any `true` flag recorded on an earlier frame that lacked `CommandLine`.
+            info.extra.insert(
+                TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD.to_string(),
+                json!(false),
+            );
+        }
+        info
     }
 }
 
@@ -1779,7 +1940,7 @@ impl AcpDriver for AgyDriver {
         update: SessionUpdate,
     ) -> Option<SessionUpdate> {
         match update {
-            SessionUpdate::ToolCall(mut info) => {
+            SessionUpdate::ToolCall(info) => {
                 let is_update_steps = info.title.as_deref().is_some_and(is_update_steps_title)
                     && info.kind.as_deref().is_none_or(|k| k == "other");
                 let key = format!("{session_id}\0{}", info.tool_call_id);
@@ -1787,10 +1948,10 @@ impl AcpDriver for AgyDriver {
                     return extract_plan_entries(info.raw_input.as_ref())
                         .map(|entries| SessionUpdate::Plan { entries });
                 }
-                normalize_tool_call_info(&mut info);
+                let info = self.normalize_tool_call(session_id, info);
                 Some(SessionUpdate::ToolCall(info))
             }
-            SessionUpdate::ToolCallUpdate(mut info) => {
+            SessionUpdate::ToolCallUpdate(info) => {
                 let is_update_steps = info.title.as_deref().is_some_and(is_update_steps_title)
                     && info.kind.as_deref().is_none_or(|k| k == "other");
                 let key = format!("{session_id}\0{}", info.tool_call_id);
@@ -1798,7 +1959,7 @@ impl AcpDriver for AgyDriver {
                     return extract_plan_entries(info.raw_input.as_ref())
                         .map(|entries| SessionUpdate::Plan { entries });
                 }
-                normalize_tool_call_info(&mut info);
+                let info = self.normalize_tool_call(session_id, info);
                 Some(SessionUpdate::ToolCallUpdate(info))
             }
             other => Some(other),
@@ -1899,6 +2060,266 @@ fn coerce_agy_mode(
 
 fn is_update_steps_title(title: &str) -> bool {
     matches!(title.trim(), "Run update_steps" | "Running update_steps")
+}
+
+fn is_schedule_title(title: &str) -> bool {
+    matches!(
+        title.trim().to_ascii_lowercase().as_str(),
+        "run schedule" | "running schedule" | "schedule"
+    )
+}
+
+fn is_manage_task_title(title: &str) -> bool {
+    matches!(
+        title.trim().to_ascii_lowercase().as_str(),
+        "run manage_task"
+            | "running manage_task"
+            | "manage_task"
+            | "run manage task"
+            | "running manage task"
+            | "manage task"
+    )
+}
+
+fn detect_internal_scheduler_tool(info: &ToolCallInfo) -> Option<AgyInternalToolKind> {
+    if !info.kind.as_deref().is_none_or(|k| {
+        matches!(k.trim().to_ascii_lowercase().as_str(), "" | "other" | "tool")
+    }) {
+        return None;
+    }
+    let title = info.title.as_deref()?;
+    if is_schedule_title(title) {
+        Some(AgyInternalToolKind::Schedule)
+    } else if is_manage_task_title(title) {
+        Some(AgyInternalToolKind::ManageTask)
+    } else {
+        None
+    }
+}
+
+fn apply_internal_scheduler_tool(info: &mut ToolCallInfo, tracked: &TrackedInternalTool) {
+    info.kind = Some("tool".to_string());
+    info.title = Some(tracked.formatted.title.clone());
+    info.extra.insert(
+        TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD.to_string(),
+        json!(true),
+    );
+    if let Some(detail) = tracked.formatted.detail.as_ref() {
+        info.extra
+            .insert(TOOL_EXTRA_DETAIL.to_string(), Value::String(detail.clone()));
+    }
+    if is_success_tool_call_status(info.status.as_deref()) {
+        if let Some(wait_seconds) = tracked.formatted.wait_seconds {
+            info.extra.insert(
+                TOOL_EXTRA_SCHEDULE_WAIT_SECONDS.to_string(),
+                json!(wait_seconds),
+            );
+        }
+        if tracked.formatted.cancels_schedule {
+            info.extra
+                .insert(TOOL_EXTRA_SCHEDULE_CANCELLED.to_string(), json!(true));
+        }
+    }
+}
+
+fn format_agy_internal_tool(
+    kind: AgyInternalToolKind,
+    args: &Map<String, Value>,
+) -> FormattedAgySchedulerTool {
+    match kind {
+        AgyInternalToolKind::Schedule => format_agy_schedule_tool(args),
+        AgyInternalToolKind::ManageTask => format_agy_manage_task_tool(args),
+    }
+}
+
+pub(crate) fn format_agy_schedule_tool(args: &Map<String, Value>) -> FormattedAgySchedulerTool {
+    let duration_secs = parse_agy_tool_arg_u64(
+        args,
+        &["DurationSeconds", "duration_seconds", "durationSeconds"],
+    );
+    let cron = first_agy_tool_arg_str(
+        args,
+        &["CronExpression", "cron_expression", "cronExpression"],
+    );
+    let prompt = first_agy_tool_arg_str(args, &["Prompt", "prompt"]);
+    let timer_cond = first_agy_tool_arg_str(
+        args,
+        &["TimerCondition", "timer_condition", "timerCondition"],
+    );
+    let is_daemon =
+        parse_agy_tool_arg_bool(args, &["IsDaemon", "is_daemon", "isDaemon"]).unwrap_or(false);
+    let max_iter =
+        parse_agy_tool_arg_u64(args, &["MaxIterations", "max_iterations", "maxIterations"]);
+
+    let title = if let Some(secs) = duration_secs.filter(|_| cron.is_none()) {
+        let dur = format_compact_seconds(secs);
+        if is_daemon {
+            format!("Schedule daemon timer ({dur})")
+        } else {
+            format!("Schedule timer ({dur})")
+        }
+    } else if let Some(expr) = cron.as_deref() {
+        let compact_expr = truncate_agy_tool_chars(expr, 64);
+        if is_daemon {
+            format!("Schedule daemon cron ({compact_expr})")
+        } else {
+            format!("Schedule cron ({compact_expr})")
+        }
+    } else if is_daemon {
+        "Schedule daemon".to_string()
+    } else {
+        "Schedule".to_string()
+    };
+
+    let mut detail_parts = Vec::new();
+    if let Some(cond) = timer_cond {
+        detail_parts.push(format!("Condition: {}", truncate_agy_tool_chars(&cond, 80)));
+    }
+    if let Some(max) = max_iter {
+        detail_parts.push(format!("Max iterations: {max}"));
+    }
+    if let Some(p) = prompt {
+        detail_parts.push(format!("Prompt: {}", truncate_agy_tool_chars(&p, 200)));
+    }
+    let detail = (!detail_parts.is_empty()).then(|| detail_parts.join("\n"));
+
+    let wait_seconds = (!is_daemon && cron.is_none())
+        .then_some(duration_secs)
+        .flatten();
+    FormattedAgySchedulerTool {
+        title,
+        detail,
+        wait_seconds,
+        cancels_schedule: false,
+    }
+}
+
+pub(crate) fn format_agy_manage_task_tool(args: &Map<String, Value>) -> FormattedAgySchedulerTool {
+    let action = first_agy_tool_arg_str(args, &["Action", "action"]);
+    let task_id = first_agy_tool_arg_str(args, &["TaskId", "task_id", "taskId"]);
+    let input = first_agy_tool_arg_str(args, &["Input", "input"]);
+
+    let title = match (action.as_deref(), task_id.as_deref()) {
+        (Some(act), Some(tid)) => format!(
+            "Manage task: {} ({})",
+            truncate_agy_tool_chars(act, 48),
+            truncate_agy_tool_chars(tid, 48)
+        ),
+        (Some(act), None) => format!("Manage task: {}", truncate_agy_tool_chars(act, 48)),
+        (None, Some(tid)) => format!("Manage task ({})", truncate_agy_tool_chars(tid, 48)),
+        (None, None) => "Manage task".to_string(),
+    };
+    let detail = input.map(|val| format!("Input: {}", truncate_agy_tool_chars(&val, 200)));
+    let cancels_schedule = action
+        .as_deref()
+        .is_some_and(|act| act.eq_ignore_ascii_case("kill"));
+
+    FormattedAgySchedulerTool {
+        title,
+        detail,
+        wait_seconds: None,
+        cancels_schedule,
+    }
+}
+
+fn unwrap_agy_tool_arg_str(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+                serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| s.clone())
+            } else {
+                s.clone()
+            }
+        }
+        Value::Number(num) => num.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        _ => return None,
+    };
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn first_agy_tool_arg_str(args: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| args.get(*key).and_then(unwrap_agy_tool_arg_str))
+}
+
+fn parse_agy_tool_arg_u64(args: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        let Some(value) = args.get(*key) else {
+            continue;
+        };
+        if let Some(num) = value.as_u64() {
+            return (num > 0).then_some(num);
+        }
+        if let Some(text) = unwrap_agy_tool_arg_str(value)
+            && let Ok(parsed) = text.parse::<u64>()
+        {
+            return (parsed > 0).then_some(parsed);
+        }
+    }
+    None
+}
+
+fn parse_agy_tool_arg_bool(args: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    for key in keys {
+        let Some(value) = args.get(*key) else {
+            continue;
+        };
+        if let Some(flag) = value.as_bool() {
+            return Some(flag);
+        }
+        if let Some(text) = unwrap_agy_tool_arg_str(value) {
+            if text.eq_ignore_ascii_case("true") {
+                return Some(true);
+            }
+            if text.eq_ignore_ascii_case("false") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+fn format_compact_seconds(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m{rem}s")
+        }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        let rem = secs % 60;
+        match (mins, rem) {
+            (0, 0) => format!("{hours}h"),
+            (m, 0) => format!("{hours}h{m}m"),
+            (0, r) => format!("{hours}h{r}s"),
+            (m, r) => format!("{hours}h{m}m{r}s"),
+        }
+    }
+}
+
+fn truncate_agy_tool_chars(text: &str, max_chars: usize) -> String {
+    let single_line = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = single_line.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
 }
 
 fn is_generic_command_title(title: &str) -> bool {
