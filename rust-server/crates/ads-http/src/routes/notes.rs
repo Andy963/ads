@@ -16,9 +16,6 @@ use crate::error::ApiError;
 pub(super) struct NotesListQuery {
     #[serde(rename = "projectId", alias = "project_id")]
     project_id: Option<String>,
-    all: Option<String>,
-    #[serde(rename = "includeArchived", alias = "include_archived")]
-    include_archived: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -37,15 +34,6 @@ struct CreateNoteRequest {
 #[derive(Debug, Deserialize)]
 struct UpdateNoteRequest {
     content: Option<String>,
-    #[serde(rename = "isArchived", alias = "is_archived")]
-    is_archived: Option<bool>,
-}
-
-fn parse_bool_query(value: Option<&str>) -> bool {
-    matches!(
-        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("1" | "true" | "yes")
-    )
 }
 
 pub(super) async fn list(
@@ -56,24 +44,14 @@ pub(super) async fn list(
 ) -> Result<Json<NotesListResponse>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
     let user_id = session.user.id;
-    let all = parse_bool_query(query.all.as_deref());
-    let include_archived = parse_bool_query(query.include_archived.as_deref());
-    let project_id = if all {
-        None
-    } else {
-        query
-            .project_id
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
+    let project_id = query
+        .project_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::bad_request("projectId is required"))?;
 
     let notes = run_db(state.auth.db().clone(), move |connection| {
-        list_project_notes(
-            &connection,
-            &user_id,
-            project_id.as_deref(),
-            include_archived,
-        )
+        list_project_notes(&connection, &user_id, Some(&project_id), false)
     })
     .await?;
 
@@ -113,12 +91,10 @@ pub(super) async fn update(
 ) -> Result<Json<ProjectNote>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<UpdateNoteRequest>(body, &state).await?;
-    if request.content.is_none() && request.is_archived.is_none() {
-        return Err(ApiError::bad_request("No note fields provided to update"));
-    }
-    if let Some(content) = request.content.as_deref()
-        && content.trim().is_empty()
-    {
+    let Some(content) = request.content else {
+        return Err(ApiError::bad_request("Note content is required"));
+    };
+    if content.trim().is_empty() {
         return Err(ApiError::bad_request("Note content cannot be empty"));
     }
     let user_id = session.user.id;
@@ -128,8 +104,8 @@ pub(super) async fn update(
             &connection,
             &user_id,
             &note_id,
-            request.content.as_deref(),
-            request.is_archived,
+            Some(content.as_str()),
+            None,
             now,
         )
     })

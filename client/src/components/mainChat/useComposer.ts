@@ -2,35 +2,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
 import type { IncomingImage } from "./types";
 import { autosizeTextarea, createTextareaWrapMeasurer } from "../../lib/textarea_autosize";
-import {
-  computeVoiceWaveformRms,
-  createIdleVoiceWaveformLevels,
-  pushVoiceWaveformLevel,
-  VoiceWaveformEnvelope,
-  VOICE_WAVEFORM_BAR_COUNT,
-  VOICE_WAVEFORM_SAMPLE_INTERVAL_MS,
-} from "../../lib/voiceWaveform";
-
-type VoiceStatusKind = "idle" | "recording" | "transcribing" | "error" | "ok";
-type TranscriptionResponse = { ok?: boolean; text?: string; error?: string; message?: string; correction?: { status: string; warning?: string } };
+import { insertTranscriptIntoTextarea, useVoiceDictation } from "../../composables/useVoiceDictation";
 
 const COMPOSER_MIN_ROWS = 1;
 const COMPOSER_MAX_ROWS = 5;
-
-function pickRecorderMime(): string {
-  if (typeof MediaRecorder === "undefined") return "";
-  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/ogg", "audio/mp4"];
-  for (const mime of candidates) {
-    try {
-      if (MediaRecorder.isTypeSupported(mime)) {
-        return mime;
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return "";
-}
 
 async function blobToDataUrl(blob: Blob): Promise<string> {
   return await new Promise<string>((resolve, reject) => {
@@ -316,149 +291,6 @@ export function useMainChatComposer(params: {
     resizeComposer();
   });
 
-  const recording = ref(false);
-  const transcribing = ref(false);
-  const voiceStatusKind = ref<VoiceStatusKind>("idle");
-  const voiceStatusMessage = ref("");
-  const voiceWaveformLevels = ref(createIdleVoiceWaveformLevels());
-  const voiceWaveformReactive = ref(false);
-  let voiceGeneration = 0;
-  let microphonePending = false;
-  let transcriptionController: AbortController | null = null;
-  let sendAfterTranscribe = false;
-  let voiceToastTimer: ReturnType<typeof setTimeout> | null = null;
-
-  let recorder: MediaRecorder | null = null;
-  let recorderStream: MediaStream | null = null;
-  let recorderMime = "";
-  let recorderChunks: Blob[] = [];
-  let voiceAudioContext: AudioContext | null = null;
-  let voiceAnalyser: AnalyserNode | null = null;
-  let voiceSource: MediaStreamAudioSourceNode | null = null;
-  let voiceAnalysisFrame: number | null = null;
-
-  const stopVoiceAnalysis = (): void => {
-    if (voiceAnalysisFrame !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
-      try {
-        window.cancelAnimationFrame(voiceAnalysisFrame);
-      } catch {
-        // ignore
-      }
-    }
-    voiceAnalysisFrame = null;
-    voiceWaveformReactive.value = false;
-    voiceWaveformLevels.value = createIdleVoiceWaveformLevels();
-
-    try {
-      voiceSource?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      voiceAnalyser?.disconnect();
-    } catch {
-      // ignore
-    }
-    voiceSource = null;
-    voiceAnalyser = null;
-
-    const context = voiceAudioContext;
-    voiceAudioContext = null;
-    if (context) {
-      try {
-        void context.close().catch(() => undefined);
-      } catch {
-        // ignore
-      }
-    }
-  };
-
-  const startVoiceAnalysis = (stream: MediaStream): void => {
-    stopVoiceAnalysis();
-    if (typeof window === "undefined" || typeof window.AudioContext !== "function" || typeof window.requestAnimationFrame !== "function") {
-      return;
-    }
-
-    try {
-      const context = new window.AudioContext();
-      const analyser = context.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.65;
-      const source = context.createMediaStreamSource(stream);
-      source.connect(analyser);
-
-      voiceAudioContext = context;
-      voiceAnalyser = analyser;
-      voiceSource = source;
-      voiceWaveformReactive.value = true;
-      const samples = new Uint8Array(analyser.fftSize);
-      const envelope = new VoiceWaveformEnvelope();
-      let history = createIdleVoiceWaveformLevels(VOICE_WAVEFORM_BAR_COUNT);
-      let lastSampleAt = Number.NEGATIVE_INFINITY;
-
-      const sampleFrame = (timestamp: number): void => {
-        if (voiceAudioContext !== context || voiceAnalyser !== analyser) return;
-        if (timestamp - lastSampleAt >= VOICE_WAVEFORM_SAMPLE_INTERVAL_MS) {
-          lastSampleAt = timestamp;
-          analyser.getByteTimeDomainData(samples);
-          const level = envelope.push(computeVoiceWaveformRms(samples));
-          history = pushVoiceWaveformLevel(history, level, VOICE_WAVEFORM_BAR_COUNT);
-          voiceWaveformLevels.value = history;
-        }
-        voiceAnalysisFrame = window.requestAnimationFrame(sampleFrame);
-      };
-
-      void context.resume().catch(() => undefined);
-      voiceAnalysisFrame = window.requestAnimationFrame(sampleFrame);
-    } catch {
-      stopVoiceAnalysis();
-    }
-  };
-
-  const clearVoiceToast = (): void => {
-    if (voiceToastTimer) {
-      clearTimeout(voiceToastTimer);
-      voiceToastTimer = null;
-    }
-  };
-
-  const setVoiceStatus = (kind: VoiceStatusKind, message: string, autoClearMs?: number): void => {
-    clearVoiceToast();
-    voiceStatusKind.value = kind;
-    voiceStatusMessage.value = message;
-    if (kind === "idle" || !message) {
-      voiceStatusKind.value = "idle";
-      voiceStatusMessage.value = "";
-      return;
-    }
-    if (autoClearMs && autoClearMs > 0) {
-      voiceToastTimer = setTimeout(() => {
-        if (voiceStatusKind.value === kind && voiceStatusMessage.value === message) {
-          voiceStatusKind.value = "idle";
-          voiceStatusMessage.value = "";
-        }
-        voiceToastTimer = null;
-      }, autoClearMs);
-    }
-  };
-
-  const cleanupRecorder = (): void => {
-    stopVoiceAnalysis();
-    if (recorderStream) {
-      for (const track of recorderStream.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // ignore
-        }
-      }
-    }
-    recorderStream = null;
-    recorder = null;
-    recorderChunks = [];
-    recorderMime = "";
-  };
-
   onBeforeUnmount(() => {
     window.removeEventListener("resize", onWindowResize);
     window.removeEventListener("pageshow", onWindowResize);
@@ -470,204 +302,33 @@ export function useMainChatComposer(params: {
   });
 
   const insertIntoComposer = async (text: string): Promise<void> => {
-    const normalized = String(text ?? "").trim();
-    if (!normalized) return;
-
-    const el = inputEl.value;
-    if (!el) {
-      const prefix = input.value.trim() ? `${input.value}\n` : input.value;
-      input.value = `${prefix}${normalized}`;
-      return;
-    }
-
-    const current = input.value;
-    const start = typeof el.selectionStart === "number" ? el.selectionStart : current.length;
-    const end = typeof el.selectionEnd === "number" ? el.selectionEnd : start;
-    const before = current.slice(0, start);
-    const after = current.slice(end);
-    const needsSpacer = before && !/[\s\n]$/.test(before);
-    const insert = `${needsSpacer ? "\n" : ""}${normalized}`;
-    input.value = before + insert + after;
-    await nextTick();
-    try {
-      const pos = before.length + insert.length;
-      el.focus();
-      el.setSelectionRange(pos, pos);
-    } catch {
-      // ignore
-    }
+    await insertTranscriptIntoTextarea(text, {
+      getValue: () => input.value,
+      setValue: (next) => {
+        input.value = next;
+      },
+      getElement: () => inputEl.value,
+    });
   };
 
-  const transcribeAudio = async (blob: Blob, generation: number): Promise<void> => {
-    if (generation !== voiceGeneration) return;
-    transcriptionController?.abort();
-    const controller = new AbortController();
-    transcriptionController = controller;
-    const current = () => generation === voiceGeneration && !controller.signal.aborted;
-    transcribing.value = true;
-    setVoiceStatus("idle", "");
-    try {
-      const headers: Record<string, string> = {};
-      const token = params.getApiToken().trim();
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
-      }
-      headers["Content-Type"] = blob.type || "application/octet-stream";
-
-      const res = await fetch("/api/audio/transcriptions", { method: "POST", headers, body: blob, signal: controller.signal });
-      const payload = (await res.json().catch(() => null)) as TranscriptionResponse | null;
-      if (!current()) return;
-      if (!res.ok) {
-        const message = String(payload?.error ?? payload?.message ?? `HTTP ${res.status}`).trim();
-        throw new Error(message || `HTTP ${res.status}`);
-      }
-
-      const text = String(payload?.text ?? "").trim();
-      if (!text) {
-        setVoiceStatus("error", "未识别到文本", 3500);
-        sendAfterTranscribe = false;
-        return;
-      }
-      await insertIntoComposer(text);
-      if (!current()) return;
-      transcribing.value = false;
-      if (sendAfterTranscribe) {
-        sendAfterTranscribe = false;
-        await nextTick();
-        if (current()) send();
-        if (current() && payload?.correction?.status === "failed") {
-          setVoiceStatus("ok", "纠错失败，已保留原始转写。", 5000);
-        }
-      } else {
-        setVoiceStatus("ok", payload?.correction?.status === "failed" ? "已追加语音文本；纠错失败，已保留原文。" : "已追加语音文本", payload?.correction?.status === "failed" ? 5000 : 1200);
-      }
-    } catch (error) {
-      if (!current()) return;
-      sendAfterTranscribe = false;
-      const raw = error instanceof Error ? error.message : String(error);
-      const lowered = raw.trim().toLowerCase();
-      const message =
-        lowered.includes("fetch failed") || lowered.includes("failed to fetch") ? "语音识别上游连接失败（检查网络/KEY）" : raw;
-      setVoiceStatus("error", message || "语音识别失败", 4000);
-    } finally {
-      if (transcriptionController === controller) {
-        transcriptionController = null;
-        transcribing.value = false;
-      }
-    }
-  };
-
-  const startRecording = async (): Promise<void> => {
-    const micSupported =
-      typeof navigator !== "undefined" && !!navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined";
-    if (!micSupported) {
-      setVoiceStatus("error", "当前浏览器不支持录音", 3500);
-      return;
-    }
-    if (params.isBusy() || params.isInputLocked?.() || params.isVoiceInputActive?.() === false || transcribing.value || recording.value || microphonePending) {
-      return;
-    }
-    const generation = ++voiceGeneration;
-    microphonePending = true;
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (generation !== voiceGeneration || params.isInputLocked?.() || params.isBusy()) {
-        for (const track of stream.getTracks()) track.stop();
-        return;
-      }
-      cleanupRecorder();
-      sendAfterTranscribe = false;
-      recorderStream = stream;
-      recorderChunks = [];
-      recorderMime = pickRecorderMime();
-      recorder = new MediaRecorder(stream, recorderMime ? { mimeType: recorderMime } : undefined);
-
-      recorder.ondataavailable = (ev) => {
-        if (generation !== voiceGeneration) return;
-        if (ev.data && ev.data.size > 0) {
-          recorderChunks.push(ev.data);
-        }
-      };
-      recorder.onerror = () => {
-        if (generation !== voiceGeneration) return;
-        cancelRecording();
-        setVoiceStatus("error", "录音失败", 3500);
-      };
-      recorder.onstop = () => {
-        if (generation !== voiceGeneration) return;
-        const type = recorderMime || recorder?.mimeType || recorderChunks[0]?.type || "audio/webm";
-        const blob = new Blob(recorderChunks, { type });
-        cleanupRecorder();
-        void transcribeAudio(blob, generation);
-      };
-
-      recorder.start();
-      recording.value = true;
-      startVoiceAnalysis(stream);
-      setVoiceStatus("idle", "");
-    } catch (error) {
-      if (generation !== voiceGeneration) return;
-      recording.value = false;
-      cleanupRecorder();
-      const message = error instanceof Error ? error.message : String(error);
-      setVoiceStatus("error", `无法访问麦克风：${message}`, 4500);
-    } finally {
-      if (generation === voiceGeneration) microphonePending = false;
-    }
-  };
-
-  const stopRecording = (): void => {
-    if (!recording.value) return;
-    recording.value = false;
-    transcribing.value = true;
-    setVoiceStatus("idle", "");
-    stopVoiceAnalysis();
-    try {
-      recorder?.stop();
-    } catch {
-      cleanupRecorder();
-      transcribing.value = false;
-      setVoiceStatus("error", "停止录音失败", 3500);
-    }
-  };
-
-  const toggleRecording = async (): Promise<void> => {
-    if (recording.value) {
-      stopRecording();
-      return;
-    }
-    await startRecording();
-  };
-
-  const cancelRecording = (): void => {
-    voiceGeneration += 1;
-    microphonePending = false;
-    transcriptionController?.abort();
-    transcriptionController = null;
-    sendAfterTranscribe = false;
-    recording.value = false;
-    transcribing.value = false;
-    stopVoiceAnalysis();
-    try {
-      recorder?.stop();
-    } catch {
-      // ignore error during stop
-    }
-    cleanupRecorder();
-    recorderChunks = [];
-    setVoiceStatus("idle", "");
-  };
-
-  watch(() => params.getDraftScope?.(), () => cancelRecording(), { flush: "sync" });
-  watch(() => params.isVoiceInputActive?.(), (active) => { if (active === false) cancelRecording(); }, { flush: "sync" });
-
-  const stopAndSend = (): void => {
-    if (!recording.value && !transcribing.value) return;
-    sendAfterTranscribe = true;
-    if (recording.value) {
-      stopRecording();
-    }
-  };
+  const {
+    recording,
+    transcribing,
+    voiceStatusKind,
+    voiceStatusMessage,
+    voiceWaveformLevels,
+    voiceWaveformReactive,
+    toggleRecording,
+    cancelRecording,
+    stopAndSubmit: stopAndSend,
+  } = useVoiceDictation({
+    getApiToken: () => params.getApiToken(),
+    isStartBlocked: () => params.isBusy() || Boolean(params.isInputLocked?.()),
+    isActive: () => params.isVoiceInputActive?.() !== false,
+    getScope: () => params.getDraftScope?.(),
+    onTranscript: insertIntoComposer,
+    onSubmitAfterTranscribe: () => send(),
+  });
 
   const send = (): void => {
     if (recording.value || transcribing.value || params.isInputLocked?.()) return;
@@ -884,11 +545,6 @@ export function useMainChatComposer(params: {
     }
     target.value = "";
   };
-
-  onBeforeUnmount(() => {
-    cancelRecording();
-    clearVoiceToast();
-  });
 
   return {
     input,

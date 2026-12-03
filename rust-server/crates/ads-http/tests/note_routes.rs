@@ -127,9 +127,22 @@ async fn notes_routes_require_authentication() {
 }
 
 #[tokio::test]
-async fn notes_crud_filtering_archiving_and_user_isolation() {
+async fn notes_crud_strict_project_isolation_and_user_isolation() {
     let app = test_app();
     let admin_cookie = login(&app.router, "admin", "secret-password").await;
+
+    let (status, _) = send(&app.router, "GET", "/api/notes", Some(&admin_cookie), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send(
+        &app.router,
+        "GET",
+        "/api/notes?projectId=%20%20",
+        Some(&admin_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let (status, note_a) = send(
         &app.router,
@@ -177,7 +190,8 @@ async fn notes_crud_filtering_archiving_and_user_isolation() {
     assert_eq!(list_a["notes"].as_array().expect("notes").len(), 1);
     assert_eq!(list_a["notes"][0]["id"], json!(note_a_id));
 
-    let (status, list_all) = send(
+    // Cross-project listing flags are ignored; results stay scoped to projectId.
+    let (status, list_a_with_all) = send(
         &app.router,
         "GET",
         "/api/notes?projectId=proj-a&all=true",
@@ -186,7 +200,29 @@ async fn notes_crud_filtering_archiving_and_user_isolation() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(list_all["notes"].as_array().expect("notes").len(), 2);
+    assert_eq!(list_a_with_all["notes"].as_array().expect("notes").len(), 1);
+    assert_eq!(list_a_with_all["notes"][0]["id"], json!(note_a_id));
+
+    // Archive-only PATCH requests are rejected because archive is no longer supported.
+    let (status, _) = send(
+        &app.router,
+        "PATCH",
+        &format!("/api/notes/{note_a_id}"),
+        Some(&admin_cookie),
+        Some(json!({ "is_archived": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = send(
+        &app.router,
+        "PATCH",
+        &format!("/api/notes/{note_a_id}"),
+        Some(&admin_cookie),
+        Some(json!({ "content": "   " })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let (status, updated) = send(
         &app.router,
@@ -198,7 +234,7 @@ async fn notes_crud_filtering_archiving_and_user_isolation() {
     .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["content"], json!("Updated note content"));
-    assert_eq!(updated["isArchived"], json!(true));
+    assert_eq!(updated["isArchived"], json!(false));
 
     let (status, active_only) = send(
         &app.router,
@@ -209,18 +245,7 @@ async fn notes_crud_filtering_archiving_and_user_isolation() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(active_only["notes"].as_array().expect("notes").len(), 0);
-
-    let (status, with_archived) = send(
-        &app.router,
-        "GET",
-        "/api/notes?projectId=proj-a&includeArchived=true",
-        Some(&admin_cookie),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(with_archived["notes"].as_array().expect("notes").len(), 1);
+    assert_eq!(active_only["notes"].as_array().expect("notes").len(), 1);
 
     ads_state::insert_user(
         app.auth.db(),
@@ -234,7 +259,7 @@ async fn notes_crud_filtering_archiving_and_user_isolation() {
     let (status, bob_list) = send(
         &app.router,
         "GET",
-        "/api/notes?all=true&includeArchived=true",
+        "/api/notes?projectId=proj-a",
         Some(&bob_cookie),
         None,
     )

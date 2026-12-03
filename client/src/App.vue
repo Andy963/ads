@@ -1562,15 +1562,6 @@ function closeNotes(): void {
 async function handlePromoteNote(note: { projectId: string; content: string }): Promise<void> {
   notesOpen.value = false;
   subagentThread.closeSubagent();
-  const targetProjectId = String(note.projectId ?? "").trim();
-  if (
-    targetProjectId &&
-    targetProjectId !== activeProjectId.value &&
-    projects.value.some((project) => project.id === targetProjectId)
-  ) {
-    selectProject(targetProjectId);
-    await nextTick();
-  }
   selectWorkspaceTab("acopilot");
   await nextTick();
   startNewAcopilotSession();
@@ -2165,7 +2156,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 :viewport-scope-key="acopilotViewportScopeKey"
                 :draft="acopilotComposerDraft"
                 :latest-prompt-key="acopilotChatKey"
-                :voice-input-active="activeWorkspaceTab === 'acopilot' && !subagentThread.isOpen.value && loggedIn && !settingsOpen && !mobileDrawerOpen"
+                :voice-input-active="activeWorkspaceTab === 'acopilot' && !subagentThread.isOpen.value && loggedIn && !settingsOpen && !mobileDrawerOpen && !notesOpen"
                 :queued-prompts="acopilotQueuedPrompts"
                 :pending-images="acopilotPendingImages"
                 :connected="acopilotReady"
@@ -2254,7 +2245,8 @@ const acopilotOperationalError = computed(() => loggedIn.value
       <NotesDrawer
         :api="api"
         :project-id="activeProjectId"
-        :projects="projects"
+        :project-name="activeProject?.name ?? ''"
+        :active="notesOpen"
         @close="closeNotes"
         @promote="handlePromoteNote($event)"
       />
