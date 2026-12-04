@@ -699,6 +699,89 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     wrapper.unmount();
   });
 
+  it("updates displayed account email and emits changed when /usage detects external drift", async () => {
+    const accounts: AgyAccountView[] = [
+      {
+        id: "default",
+        agentId: "agy",
+        label: "old@example.com",
+        authMethod: "oauth-personal",
+        ready: true,
+        status: "ready",
+        version: "1.5.18",
+        accountEmail: "old@example.com",
+        tier: "Pro",
+        error: null,
+        modelCount: 2,
+        loginPending: false,
+        authorizationUrl: null,
+        usageQuota: null,
+      },
+    ];
+    const api = {
+      get: vi.fn(async (url: string) => {
+        if (url === "/api/runtimes") {
+          return {
+            activeAgentId: "agy",
+            agents: [
+              { id: "native", name: "Native", kind: "native", ready: true },
+              { id: "agy", name: "Antigravity", kind: "agy", ready: true, version: "1.5.18" },
+            ],
+          };
+        }
+        if (url === "/api/runtimes/agy/accounts") return structuredClone(accounts);
+        return [];
+      }),
+      post: vi.fn(async (url: string) => {
+        if (url === "/api/runtimes/agy/usage") {
+          const updated: AgyAccountView = {
+            ...structuredClone(accounts[0]),
+            label: "new@example.com",
+            accountEmail: "new@example.com",
+            tier: null,
+            usageQuota: {
+              queriedAt: 1_795_905_000_000,
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    {
+                      id: "gemini-5h",
+                      name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remainingFraction: 0.9,
+                      remainingPercent: 90,
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+          accounts[0] = structuredClone(updated);
+          return updated;
+        }
+        return {};
+      }),
+      patch: vi.fn(async () => ({})),
+      put: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({})),
+    };
+
+    const wrapper = mount(ModelManager, {
+      props: { api: api as any, agent: "agy", initialSection: "runtimes" },
+    });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("old@example.com");
+    await wrapper.get('[data-testid="agy-usage-query-active"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("new@example.com");
+    expect(wrapper.emitted("changed")?.length).toBe(1);
+
+    wrapper.unmount();
+  });
+
   it("resets Copy sign-in link feedback after 2s and surfaces clipboard errors cleanly", async () => {
     const authUrl = "https://accounts.google.com/o/oauth2/auth?response_type=code&state=copy-err";
     const api = {

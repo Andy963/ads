@@ -228,6 +228,13 @@ async function queryUsage(target?: AgyAccountView): Promise<void> {
             props.activeAgentId?.trim() ? { activeAgentId: props.activeAgentId.trim() } : {},
           );
       account.value = updated;
+      if (
+        updated.accountEmail !== current.accountEmail ||
+        updated.status !== current.status ||
+        updated.ready !== current.ready
+      ) {
+        emit("changed");
+      }
       notice.value = `Updated 5h & weekly quota for "${accountDisplayName(updated)}".`;
     } catch (err) {
       await load().catch(() => {});

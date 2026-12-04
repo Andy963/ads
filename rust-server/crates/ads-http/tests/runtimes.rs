@@ -2952,3 +2952,193 @@ async fn agy_runner_remains_usable_after_logout_and_relogin() {
 
     fixture.registry.shutdown_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_usage_and_refresh_sync_external_host_credential_drift() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
+
+    let usage_counter = dir.path().join("usage-counter.txt");
+    let usage_mode = dir.path().join("usage-mode.txt");
+    let host_gemini_dir = dir.path().join("host-gemini");
+    seed_host_agy_credentials(&host_gemini_dir, "first.user@example.com", "first-tok");
+    let mock_agy = write_mock_agy_usage_script(dir.path(), &usage_counter, &usage_mode);
+
+    let mut reg_cfg =
+        RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    reg_cfg.preferred_default_agent_id = NATIVE_AGENT_ID.to_string();
+    reg_cfg.codex_acp_binary = dir
+        .path()
+        .join("missing-codex")
+        .to_string_lossy()
+        .to_string();
+    reg_cfg.agy_binary = mock_agy.to_string_lossy().to_string();
+    reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+    reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir.clone());
+    let registry = RuntimeRegistry::new(reg_cfg);
+
+    let mut origins = HashSet::new();
+    origins.insert("http://localhost".to_string());
+    let app = build_router(
+        Arc::clone(&auth),
+        RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![workspace.clone()],
+            origins,
+            Arc::clone(&workspace_db),
+            workspace,
+        )
+        .with_workspace_state_dir(state_dir)
+        .with_runtime_registry(Arc::clone(&registry)),
+    );
+    let cookie = login_cookie(&app).await;
+
+    registry.probe_all().await;
+    let (status, initial_accounts) =
+        authed_request(&app, "GET", "/api/runtimes/agy/accounts", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        initial_accounts[0]["accountEmail"],
+        json!("first.user@example.com")
+    );
+
+    // 1. External CLI process overwrites the host OAuth token with another account.
+    seed_host_agy_credentials(&host_gemini_dir, "second.user@example.com", "second-tok");
+
+    // Query usage must sync probe.account_email and label to the on-disk account.
+    let (status, updated) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["accountEmail"], json!("second.user@example.com"));
+    assert_eq!(updated["label"], json!("second.user@example.com"));
+    assert!(updated["usageQuota"].is_object());
+
+    let (status, runtimes_snap) = authed_request(&app, "GET", "/api/runtimes", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let agy_agent = runtimes_snap["agents"]
+        .as_array()
+        .expect("agents")
+        .iter()
+        .find(|agent| agent["id"] == AGY_DEFAULT_AGENT_ID)
+        .cloned()
+        .expect("agy agent");
+    assert_eq!(agy_agent["accountEmail"], json!("second.user@example.com"));
+
+    // 2. Race during an in-flight /usage query (host file switched mid-flight) returns 409 Conflict
+    // and does not persist stale quota under the newer account.
+    let started_gate = dir.path().join("drift-gate-started.txt");
+    let release_gate = dir.path().join("drift-gate-release.txt");
+    fs::write(
+        &usage_mode,
+        format!("gate:{}:{}", started_gate.display(), release_gate.display()),
+    )
+    .expect("set gate mode");
+
+    let app_for_inflight = app.clone();
+    let cookie_for_inflight = cookie.clone();
+    let inflight = tokio::spawn(async move {
+        authed_request(
+            &app_for_inflight,
+            "POST",
+            "/api/runtimes/agy/usage",
+            &cookie_for_inflight,
+            None,
+        )
+        .await
+    });
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !started_gate.exists() && std::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started_gate.exists(), "gated /usage subprocess must start");
+    seed_host_agy_credentials(&host_gemini_dir, "third.user@example.com", "third-tok");
+    fs::write(&release_gate, "go\n").expect("release gate");
+    let (race_status, _) = inflight.await.expect("join inflight");
+    assert_eq!(race_status, StatusCode::CONFLICT);
+    fs::write(&usage_mode, "ok").expect("reset usage mode");
+
+    let (status, post_race) =
+        authed_request(&app, "GET", "/api/runtimes/agy/accounts", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(post_race[0]["accountEmail"], json!("third.user@example.com"));
+    assert!(
+        post_race[0].get("usageQuota").is_none(),
+        "mid-flight account drift must invalidate stale quota: {post_race}"
+    );
+
+    // Populate quota for third.user, then verify refresh detects external switch and clears quota.
+    let (status, third_usage) =
+        authed_request(&app, "POST", "/api/runtimes/agy/usage", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{third_usage}");
+    assert!(third_usage["usageQuota"].is_object());
+
+    seed_host_agy_credentials(&host_gemini_dir, "fourth.user@example.com", "fourth-tok");
+    let (status, refreshed) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/refresh",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_eq!(refreshed["accountEmail"], json!("fourth.user@example.com"));
+    assert!(
+        refreshed.get("usageQuota").is_none(),
+        "refresh observing external account switch must clear prior account quota"
+    );
+
+    // 3. External sign-out while /usage returns auth_required transitions state to authentication_required.
+    let _ = fs::remove_file(
+        host_gemini_dir
+            .join(AGY_HOST_CLI_DIR_NAME)
+            .join("antigravity-oauth-token"),
+    );
+    fs::write(&usage_mode, "auth_required").expect("set auth_required");
+    let (status, _) = authed_request(&app, "POST", "/api/runtimes/agy/usage", &cookie, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let (status, signed_out_accounts) =
+        authed_request(&app, "GET", "/api/runtimes/agy/accounts", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(signed_out_accounts[0]["ready"], json!(false));
+    assert_eq!(
+        signed_out_accounts[0]["status"],
+        json!("authentication_required")
+    );
+    assert!(signed_out_accounts[0].get("accountEmail").is_none());
+
+    registry.shutdown_all().await;
+}
