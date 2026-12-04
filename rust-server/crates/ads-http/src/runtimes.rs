@@ -11,8 +11,8 @@ use ads_acp::{
     AgyProbeStatus, AgyUsageQuotaError, AgyUsageQuotaSnapshot, CODEX_ACP_BINARY_ENV, CodexDriver,
     CodexDriverConfig, CodexProbeResult, CodexProbeStatus, DEFAULT_CODEX_ACP_BINARY,
     clear_host_agy_oauth_credentials, probe_agy_runtime, probe_codex_runtime,
-    query_agy_usage_quota, resolve_acp_probe_timeout, resolve_agy_binary, resolve_agy_data_dirs,
-    resolve_agy_host_gemini_dir, resolve_codex_acp_binary, start_agy_login,
+    query_agy_usage_quota, read_agy_profile_email, resolve_acp_probe_timeout, resolve_agy_binary,
+    resolve_agy_data_dirs, resolve_agy_host_gemini_dir, resolve_codex_acp_binary, start_agy_login,
     validate_agy_login_response,
 };
 use ads_contract::models::ModelConfig;
@@ -1107,20 +1107,10 @@ impl RuntimeRegistry {
         {
             let mut state = self.agy_state.write().expect("agy state write lock");
             if state.generation == new_generation {
-                state.probe = AgyProbeResult {
-                    status: AgyProbeStatus::AuthenticationRequired,
-                    binary_path: state.probe.binary_path.clone(),
-                    version: state.probe.version.clone(),
-                    account_email: None,
-                    tier: None,
-                    auth_methods: state.probe.auth_methods.clone(),
-                    models: Vec::new(),
-                    thought_levels: Vec::new(),
-                    modes: None,
-                    config_options: Vec::new(),
-                    message: Some("Signed out. Sign in with Google OAuth to use Antigravity.".to_string()),
-                    probed_at_ms: now_unix_millis(),
-                };
+                state.probe = signed_out_agy_probe(
+                    &state.probe,
+                    "Signed out. Sign in with Google OAuth to use Antigravity.".to_string(),
+                );
                 state.usage_quota = None;
             }
         }
@@ -1154,6 +1144,12 @@ impl RuntimeRegistry {
             ));
         }
 
+        let driver_cfg_before = self.agy_driver_config.clone();
+        let disk_email_before =
+            tokio::task::spawn_blocking(move || read_agy_profile_email(&driver_cfg_before))
+                .await
+                .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+
         let snapshot = match query_agy_usage_quota(
             &self.agy_driver_config,
             &self.default_workspace_root,
@@ -1165,18 +1161,37 @@ impl RuntimeRegistry {
                 return Err(RuntimeApiError::BadRequest(message));
             }
             Err(AgyUsageQuotaError::AuthenticationRequired(message)) => {
-                let _mutation = self.mutation_lock.lock().await;
-                if self.agy_state.read().expect("agy state read lock").generation
-                    == captured_generation
+                let mut should_broadcast = false;
                 {
-                    let db = self.db.clone();
-                    let _ =
-                        tokio::task::spawn_blocking(move || delete_default_agy_usage_quota(&db))
-                            .await;
-                    let mut state = self.agy_state.write().expect("agy state write lock");
-                    if state.generation == captured_generation {
-                        state.usage_quota = None;
+                    let _mutation = self.mutation_lock.lock().await;
+                    let should_reset_probe = {
+                        let state = self.agy_state.read().expect("agy state read lock");
+                        state.generation == captured_generation
+                            && state.probe.status != AgyProbeStatus::AuthenticationRequired
+                    };
+                    if should_reset_probe {
+                        self.agy_runner.recycle().await;
                     }
+                    if self.agy_state.read().expect("agy state read lock").generation
+                        == captured_generation
+                    {
+                        let db = self.db.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            delete_default_agy_usage_quota(&db)
+                        })
+                        .await;
+                        let mut state = self.agy_state.write().expect("agy state write lock");
+                        if state.generation == captured_generation {
+                            state.usage_quota = None;
+                            if state.probe.status != AgyProbeStatus::AuthenticationRequired {
+                                state.probe = signed_out_agy_probe(&state.probe, message.clone());
+                                should_broadcast = true;
+                            }
+                        }
+                    }
+                }
+                if should_broadcast {
+                    self.broadcast_agents_snapshot();
                 }
                 return Err(RuntimeApiError::Unavailable(message));
             }
@@ -1190,15 +1205,66 @@ impl RuntimeRegistry {
             }
         };
 
+        let mut should_broadcast = false;
+        let mut needs_probe_refresh = false;
         {
             let _mutation = self.mutation_lock.lock().await;
-            if self.agy_state.read().expect("agy state read lock").generation != captured_generation
-            {
+            let (prev_email, prev_status) = {
+                let state = self.agy_state.read().expect("agy state read lock");
+                if state.generation != captured_generation {
+                    return Err(RuntimeApiError::Conflict(
+                        "Antigravity account state changed while querying usage. Please try again."
+                            .to_string(),
+                    ));
+                }
+                (state.probe.account_email.clone(), state.probe.status)
+            };
+
+            let driver_cfg_after = self.agy_driver_config.clone();
+            let disk_email_after =
+                tokio::task::spawn_blocking(move || read_agy_profile_email(&driver_cfg_after))
+                    .await
+                    .map_err(|error| RuntimeApiError::Internal(error.to_string()))?;
+
+            let raced_on_disk =
+                emails_differ(disk_email_before.as_deref(), disk_email_after.as_deref())
+                    || (disk_email_before.is_some() && disk_email_after.is_none());
+            let switched_from_cached =
+                emails_differ(prev_email.as_deref(), disk_email_after.as_deref());
+
+            if raced_on_disk || switched_from_cached {
+                self.agy_runner.recycle().await;
+            }
+
+            if raced_on_disk {
+                let db = self.db.clone();
+                tokio::task::spawn_blocking(move || delete_default_agy_usage_quota(&db))
+                    .await
+                    .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
+                {
+                    let mut state = self.agy_state.write().expect("agy state write lock");
+                    if state.generation != captured_generation {
+                        return Err(RuntimeApiError::Conflict(
+                            "Antigravity account state changed while querying usage. Please try again."
+                                .to_string(),
+                        ));
+                    }
+                    state.usage_quota = None;
+                    if let Some(email) = disk_email_after {
+                        state.probe.account_email = Some(email);
+                        state.probe.tier = None;
+                        should_broadcast = true;
+                    }
+                }
+                if should_broadcast {
+                    self.broadcast_agents_snapshot();
+                }
                 return Err(RuntimeApiError::Conflict(
                     "Antigravity account state changed while querying usage. Please try again."
                         .to_string(),
                 ));
             }
+
             let db = self.db.clone();
             let snapshot_for_db = snapshot.clone();
             tokio::task::spawn_blocking(move || {
@@ -1207,9 +1273,36 @@ impl RuntimeRegistry {
             .await
             .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
             let mut state = self.agy_state.write().expect("agy state write lock");
-            if state.generation == captured_generation {
-                state.usage_quota = Some(snapshot);
+            if state.generation != captured_generation {
+                return Err(RuntimeApiError::Conflict(
+                    "Antigravity account state changed while querying usage. Please try again."
+                        .to_string(),
+                ));
             }
+            state.usage_quota = Some(snapshot);
+            if let Some(email) = disk_email_after
+                && state
+                    .probe
+                    .account_email
+                    .as_deref()
+                    .is_none_or(|prev| !prev.trim().eq_ignore_ascii_case(email.trim()))
+            {
+                state.probe.account_email = Some(email);
+                if switched_from_cached {
+                    state.probe.tier = None;
+                }
+                should_broadcast = true;
+            }
+            if prev_status == AgyProbeStatus::AuthenticationRequired {
+                needs_probe_refresh = true;
+            }
+        }
+        if should_broadcast {
+            self.broadcast_agents_snapshot();
+        }
+        if needs_probe_refresh {
+            drop(_usage_guard);
+            return self.refresh_agy_account(AGY_DEFAULT_ACCOUNT_ID).await;
         }
 
         Ok(self.default_account_view().await)
@@ -1227,9 +1320,34 @@ impl RuntimeRegistry {
             probe_agy_runtime(&self.agy_driver_config, &self.default_workspace_root).await
         };
         {
-            let mut state = self.agy_state.write().expect("agy state write lock");
-            if state.generation == captured_generation {
-                state.probe = probe;
+            let _mutation = self.mutation_lock.lock().await;
+            let (still_valid, prev_email, prev_status) = {
+                let state = self.agy_state.read().expect("agy state read lock");
+                (
+                    state.generation == captured_generation,
+                    state.probe.account_email.clone(),
+                    state.probe.status,
+                )
+            };
+            if still_valid {
+                let account_switched =
+                    emails_differ(prev_email.as_deref(), probe.account_email.as_deref());
+                let signed_out = prev_status == AgyProbeStatus::Ready
+                    && probe.status == AgyProbeStatus::AuthenticationRequired;
+                if account_switched || signed_out {
+                    self.agy_runner.recycle().await;
+                    let db = self.db.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || delete_default_agy_usage_quota(&db))
+                            .await;
+                }
+                let mut state = self.agy_state.write().expect("agy state write lock");
+                if state.generation == captured_generation {
+                    if account_switched || signed_out {
+                        state.usage_quota = None;
+                    }
+                    state.probe = probe;
+                }
             }
         }
         self.broadcast_agents_snapshot();
@@ -1290,6 +1408,30 @@ fn validate_single_account_id(raw: &str) -> Result<(), RuntimeApiError> {
         Err(RuntimeApiError::NotFound(format!(
             "Unknown Antigravity account '{trimmed}'."
         )))
+    }
+}
+
+fn emails_differ(prev: Option<&str>, next: Option<&str>) -> bool {
+    match (prev, next) {
+        (Some(a), Some(b)) => !a.trim().eq_ignore_ascii_case(b.trim()),
+        _ => false,
+    }
+}
+
+fn signed_out_agy_probe(prev: &AgyProbeResult, message: String) -> AgyProbeResult {
+    AgyProbeResult {
+        status: AgyProbeStatus::AuthenticationRequired,
+        binary_path: prev.binary_path.clone(),
+        version: prev.version.clone(),
+        account_email: None,
+        tier: None,
+        auth_methods: prev.auth_methods.clone(),
+        models: Vec::new(),
+        thought_levels: Vec::new(),
+        modes: None,
+        config_options: Vec::new(),
+        message: Some(message),
+        probed_at_ms: now_unix_millis(),
     }
 }
 
