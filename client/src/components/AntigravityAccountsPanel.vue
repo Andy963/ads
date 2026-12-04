@@ -13,13 +13,12 @@ import { clearPendingAgyLoginView, markPendingAgyLoginView } from "../lib/agyPen
 import { copyTextToClipboard } from "../lib/clipboard";
 import SettingsSheet from "./SettingsSheet.vue";
 
-const props = defineProps<{ api: ApiClient; activeAgentId?: string | null }>();
+const props = defineProps<{ api: ApiClient }>();
 const emit = defineEmits<{ (e: "changed"): void }>();
 
 const runtimes = ref<RuntimeAgentDescriptor[]>([]);
 const account = ref<AgyAccountView | null>(null);
 const busy = ref(false);
-const queryingUsage = ref(false);
 const error = ref("");
 const notice = ref("");
 const copied = ref(false);
@@ -212,26 +211,18 @@ async function refreshAccount(target: AgyAccountView): Promise<void> {
   });
 }
 
-async function queryUsage(target?: AgyAccountView): Promise<void> {
-  const current = target ?? account.value;
-  if (!current) return;
+async function queryUsage(target: AgyAccountView): Promise<void> {
   await perform(async () => {
-    queryingUsage.value = true;
     try {
-      const updated = target
-        ? await props.api.post<AgyAccountView>(
-            `/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}/usage`,
-            {},
-          )
-        : await props.api.post<AgyAccountView>(
-            "/api/runtimes/agy/usage",
-            props.activeAgentId?.trim() ? { activeAgentId: props.activeAgentId.trim() } : {},
-          );
+      const updated = await props.api.post<AgyAccountView>(
+        `/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}/usage`,
+        {},
+      );
       account.value = updated;
       if (
-        updated.accountEmail !== current.accountEmail ||
-        updated.status !== current.status ||
-        updated.ready !== current.ready
+        updated.accountEmail !== target.accountEmail ||
+        updated.status !== target.status ||
+        updated.ready !== target.ready
       ) {
         emit("changed");
       }
@@ -239,8 +230,6 @@ async function queryUsage(target?: AgyAccountView): Promise<void> {
     } catch (err) {
       await load().catch(() => {});
       throw err;
-    } finally {
-      queryingUsage.value = false;
     }
   });
 }
@@ -417,18 +406,7 @@ onBeforeUnmount(() => {
     </article>
 
     <article v-if="account" class="settingsBlock" data-testid="agy-accounts-block">
-      <div class="agySectionHeader">
-        <h2 class="settingsBlockTitle">Antigravity account</h2>
-        <button
-          type="button"
-          class="agyActionBtn agyHeaderActionBtn"
-          data-testid="agy-usage-query-active"
-          :disabled="busy || account.status === 'binary_not_found'"
-          @click="queryUsage()"
-        >
-          {{ queryingUsage ? "Querying…" : "Query usage" }}
-        </button>
-      </div>
+      <h2 class="settingsBlockTitle">Antigravity account</h2>
       <div class="settingsList">
         <div class="agyAccountCard" :data-testid="`agy-account-row-${account.id}`">
           <div
@@ -708,22 +686,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
   background: rgba(0, 122, 255, 0.12);
   color: var(--settings-tint);
-}
-.agySectionHeader {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-.agySectionHeader .settingsBlockTitle {
-  margin: 0;
-}
-.agyActionBtn.agyHeaderActionBtn {
-  min-height: 28px;
-  padding: 4px 10px;
-  font-size: 12px;
-  white-space: nowrap;
 }
 .agyActionBtn:disabled {
   opacity: 0.45;

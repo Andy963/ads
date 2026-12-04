@@ -596,37 +596,6 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
         return [];
       }),
       post: vi.fn(async (url: string) => {
-        if (url === "/api/runtimes/agy/usage") {
-          const updated = structuredClone(accounts[0]);
-          updated.usageQuota = {
-            queriedAt: 1_795_901_000_000,
-            groups: [
-              {
-                name: "Gemini Models",
-                buckets: [
-                  {
-                    id: "gemini-5h",
-                    name: "Five Hour Limit Remaining",
-                    window: "5h",
-                    remainingFraction: 0.52,
-                    remainingPercent: 52,
-                    resetTime: "2026-11-30T05:00:00Z",
-                  },
-                  {
-                    id: "gemini-weekly",
-                    name: "Weekly Limit Remaining",
-                    window: "weekly",
-                    remainingFraction: 0.81,
-                    remainingPercent: 81,
-                    resetTime: "2026-12-06T11:09:12Z",
-                  },
-                ],
-              },
-            ],
-          };
-          accounts[0] = structuredClone(updated);
-          return updated;
-        }
         if (url === "/api/runtimes/agy/accounts/default/usage") {
           const updated = structuredClone(accounts[0]);
           updated.usageQuota = {
@@ -671,6 +640,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     await flushPromises();
 
     expect(api.post).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="agy-usage-query-active"]').exists()).toBe(false);
     const quotaBox = wrapper.get('[data-testid="agy-usage-quota-default"]');
     expect(quotaBox.text()).toContain("Gemini Models");
     expect(quotaBox.text()).toContain("5h remaining");
@@ -680,12 +650,6 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(quotaBox.text()).toContain("Last checked");
     expect(quotaBox.text().toLowerCase()).not.toContain("token");
     expect(quotaBox.text()).not.toContain("$");
-
-    await wrapper.get('[data-testid="agy-usage-query-active"]').trigger("click");
-    await flushPromises();
-    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/usage", { activeAgentId: "agy" });
-    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("52%");
-    expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("81%");
 
     await wrapper.get('[data-testid="agy-account-actions-default"]').trigger("click");
     await flushPromises();
@@ -733,7 +697,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
         return [];
       }),
       post: vi.fn(async (url: string) => {
-        if (url === "/api/runtimes/agy/usage") {
+        if (url === "/api/runtimes/agy/accounts/default/usage") {
           const updated: AgyAccountView = {
             ...structuredClone(accounts[0]),
             label: "new@example.com",
@@ -773,9 +737,12 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain("old@example.com");
-    await wrapper.get('[data-testid="agy-usage-query-active"]').trigger("click");
+    await wrapper.get('[data-testid="agy-account-actions-default"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="agy-usage-query-default"]').trigger("click");
     await flushPromises();
 
+    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/default/usage", {});
     expect(wrapper.text()).toContain("new@example.com");
     expect(wrapper.emitted("changed")?.length).toBe(1);
 
