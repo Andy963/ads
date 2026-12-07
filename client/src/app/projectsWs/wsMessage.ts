@@ -545,14 +545,18 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
   rt.inputLocked ??= { value: false };
   rt.laneStatus ??= { value: null };
   rt.retiredExecuteKeys ??= new Set<string>();
-  const refreshUnavailableModel = (message: string): void => {
+  const refreshUnavailableModel = (
+    message: string,
+    options?: { retryPromptHint?: boolean },
+  ): void => {
     if (!refreshModelPreferences) return;
+    const retrySuffix = options?.retryPromptHint === false ? "" : "请重新发送。";
     void refreshModelPreferences(rt)
       .then((next) => {
         if (!next || rt.turnInFlight) return;
         rt.laneStatus.value = {
           kind: "error",
-          message: `${message}\n\n已切换到可用模型：${next.label}。请重新发送。`,
+          message: `${message}\n\n已切换到可用模型：${next.label}。${retrySuffix}`,
         };
       })
       .catch(() => undefined);
@@ -1748,15 +1752,17 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           tier?: string;
         }>;
 
+      const previousActiveAgentId = String(rt.activeAgentId.value ?? "").trim();
       rt.availableAgents.value = agents;
+      let fellBackLocally = false;
       if (activeAgentId) {
         rt.activeAgentId.value = activeAgentId;
       } else {
-        const currentActiveAgentId = String(rt.activeAgentId.value ?? "").trim();
-        const currentReady = Boolean(currentActiveAgentId) && agents.some((agent) => agent.id === currentActiveAgentId && agent.ready);
+        const currentReady = Boolean(previousActiveAgentId) && agents.some((agent) => agent.id === previousActiveAgentId && agent.ready);
         const readyFallback = agents.find((agent) => agent.ready)?.id ?? "";
         if (readyFallback && !currentReady) {
           rt.activeAgentId.value = readyFallback;
+          fellBackLocally = Boolean(previousActiveAgentId) && readyFallback !== previousActiveAgentId;
         }
       }
 
@@ -1765,11 +1771,32 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         clearThreadWarningIfCurrent(threadId);
         rt.activeThreadId.value = threadId || null;
       }
+      const nextActiveAgentId = String(rt.activeAgentId.value ?? "").trim();
+      if (fellBackLocally && nextActiveAgentId) {
+        // Keep the server connection's active runtime aligned before any
+        // downstream selector watcher issues a model_override for the fallback.
+        wsInstance.send("set_agent", { agentId: nextActiveAgentId });
+      }
       if (
         String(rec.effectiveModel ?? "").trim() ||
         String(rec.effectiveModelReasoningEffort ?? "").trim()
       ) {
         applyEffectiveState(rec);
+      } else if (previousActiveAgentId && nextActiveAgentId && nextActiveAgentId !== previousActiveAgentId) {
+        const sessionId = String(rt.projectSessionId ?? "").trim();
+        const chatSessionId = String(rt.chatSessionId ?? "").trim() || "main";
+        if (sessionId && rt.modelId) {
+          const storedModelId = readModelIdPreference(sessionId, chatSessionId, nextActiveAgentId);
+          if (storedModelId !== null) {
+            rt.modelId.value = normalizeModelId(storedModelId);
+          }
+        }
+        if (sessionId && rt.modelReasoningEffort) {
+          const storedEffort = readReasoningEffortPreference(sessionId, preferenceLane, nextActiveAgentId, chatSessionId);
+          if (storedEffort !== null) {
+            rt.modelReasoningEffort.value = normalizeReasoningEffort(storedEffort);
+          }
+        }
       }
       return;
     }
@@ -3162,7 +3189,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
             ? (msg.errorInfo as { code?: string })
             : undefined;
           if (failureInfo?.code === "conversation_model_unavailable") {
-            refreshUnavailableModel(output || "Model switch failed.");
+            refreshUnavailableModel(output || "Model switch failed.", { retryPromptHint: false });
           }
         }
         return;

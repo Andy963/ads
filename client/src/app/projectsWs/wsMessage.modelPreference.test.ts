@@ -18,18 +18,19 @@ function setup(options: {
   chatSessionId?: string;
   preferenceLane?: "actions" | "acopilot";
   refreshModelPreferences?: (rt: ProjectRuntime) => Promise<{ modelId: string; label: string } | null>;
-} = {}): { rt: ProjectRuntime; handler: (msg: unknown) => void } {
+} = {}): { rt: ProjectRuntime; handler: (msg: unknown) => void; send: ReturnType<typeof vi.fn> } {
   const ctx = createAppContext();
   const chat = createChatActions(ctx as AppContext);
   const rt = options.preferenceLane === "actions" ? ctx.getRuntime("default") : ctx.getAcopilotRuntime("default");
   rt.projectSessionId = "default";
   rt.chatSessionId = options.chatSessionId ?? (options.preferenceLane === "actions" ? "main" : "advisor");
+  const send = vi.fn();
   const handler = createWsMessageHandler({
     projects: ctx.projects,
     pid: "default",
     rt,
     preferenceLane: options.preferenceLane,
-    wsInstance: { send: vi.fn() },
+    wsInstance: { send },
     maxTurnCommands: 64,
     randomId: ctx.randomId,
     updateProject: vi.fn(),
@@ -53,7 +54,7 @@ function setup(options: {
     upsertStreamingDelta: chat.upsertStreamingDelta,
     replaceStreamingText: chat.replaceStreamingText,
   });
-  return { rt, handler };
+  return { rt, handler, send };
 }
 
 function welcomeFrame(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -205,8 +206,82 @@ describe("wsMessage applyEffectiveState model preference guard", () => {
 
     await vi.waitFor(() => {
       expect(refreshModelPreferences).toHaveBeenCalledWith(rt);
-      expect(rt.laneStatus.value?.message).toContain("Fallback Model");
+      expect(rt.laneStatus.value?.message).toContain("已切换到可用模型：Fallback Model。请重新发送。");
     });
+  });
+
+  it("omits the prompt retry hint when a model_override fails with conversation_model_unavailable", async () => {
+    const refreshModelPreferences = vi.fn().mockResolvedValue({
+      modelId: "model-native-1",
+      label: "gpt-5.6-luna",
+    });
+    const { rt, handler } = setup({ refreshModelPreferences });
+    rt.modelId.value = "removed-model";
+
+    handler({
+      type: "result",
+      ok: false,
+      kind: "model_override",
+      output: "Model 'removed-model' is not available for runtime 'native'.",
+      errorInfo: {
+        code: "conversation_model_unavailable",
+        retryable: false,
+        needsReset: false,
+        requestedModel: "removed-model",
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(refreshModelPreferences).toHaveBeenCalledWith(rt);
+      expect(rt.laneStatus.value?.message).toContain("已切换到可用模型：gpt-5.6-luna。");
+      expect(rt.laneStatus.value?.message).not.toContain("请重新发送");
+    });
+  });
+
+  it("applies server-reconciled fallback agent and effective model on agents broadcast without error status", () => {
+    const { rt, handler, send } = setup();
+    rt.activeAgentId.value = "agy";
+    rt.modelId.value = "gemini-4-hydrogen";
+    writeModelPreference("default", "advisor", "native", { modelId: "model-native-saved", effort: "medium" });
+
+    handler({
+      type: "agents",
+      activeAgentId: "native",
+      effectiveModel: "model-native-default",
+      effectiveModelReasoningEffort: "high",
+      agents: [
+        { id: "native", name: "Native", ready: true },
+        { id: "agy", name: "Antigravity", ready: false, error: "Signed out." },
+      ],
+    });
+
+    expect(rt.activeAgentId.value).toBe("native");
+    expect(rt.modelId.value).toBe("model-native-saved");
+    expect(rt.modelReasoningEffort.value).toBe("medium");
+    expect(rt.laneStatus.value).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("syncs set_agent and restores fallback model preference when an agents broadcast omits activeAgentId", () => {
+    const { rt, handler, send } = setup();
+    rt.activeAgentId.value = "agy";
+    rt.modelId.value = "gemini-4-hydrogen";
+    rt.modelReasoningEffort.value = "xhigh";
+    writeModelPreference("default", "advisor", "native", { modelId: "model-native-saved" });
+    writeReasoningEffortPreference("default", "acopilot", "native", "low");
+
+    handler({
+      type: "agents",
+      agents: [
+        { id: "native", name: "Native", ready: true },
+        { id: "agy", name: "Antigravity", ready: false, error: "Signed out." },
+      ],
+    });
+
+    expect(rt.activeAgentId.value).toBe("native");
+    expect(rt.modelId.value).toBe("model-native-saved");
+    expect(rt.modelReasoningEffort.value).toBe("low");
+    expect(send).toHaveBeenCalledWith("set_agent", { agentId: "native" });
   });
 
   it("welcome scopes the stored preference lookup to the payload's active agent", () => {
