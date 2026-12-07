@@ -394,6 +394,8 @@ struct SubagentTrackState {
     model: Option<String>,
     reasoning_effort: Option<String>,
     steps: Vec<Value>,
+    step_count: usize,
+    seen_step_ids: HashSet<String>,
     started_at: i64,
     revision: i64,
     transcript_mode: &'static str,
@@ -971,6 +973,8 @@ impl AcpEventBridge {
                 model: None,
                 reasoning_effort: None,
                 steps: Vec::new(),
+                step_count: 0,
+                seen_step_ids: HashSet::new(),
                 started_at: ts,
                 revision: 0,
                 transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
@@ -2009,6 +2013,8 @@ impl AcpEventBridge {
                             };
                             upsert_card_step(
                                 &mut state.steps,
+                                &mut state.seen_step_ids,
+                                &mut state.step_count,
                                 &merged.tool_call_id,
                                 kind,
                                 title,
@@ -2300,6 +2306,7 @@ impl AcpEventBridge {
                 .or_else(|| output.as_deref().and_then(build_subagent_card_summary))
         };
         let steps = extract_subagent_steps(tool_call);
+        let explicit_step_count = extract_subagent_step_count(tool_call);
 
         let is_new_entry = !self.subagents.contains_key(&tool_call.tool_call_id);
         let mut mark_ambiguous = false;
@@ -2337,7 +2344,9 @@ impl AcpEventBridge {
                     read_only,
                     model: model.clone(),
                     reasoning_effort: None,
-                    steps: steps.clone(),
+                    steps: Vec::new(),
+                    step_count: 0,
+                    seen_step_ids: HashSet::new(),
                     started_at: ts,
                     revision: 0,
                     transcript_mode: if background_async && discovered_transcript_path.is_some() {
@@ -2385,8 +2394,8 @@ impl AcpEventBridge {
             if model.is_some() {
                 state.model = model.clone();
             }
-            if !steps.is_empty() {
-                state.steps = steps.clone();
+            if !steps.is_empty() || explicit_step_count > 0 {
+                merge_snapshot_card_steps(state, &steps, explicit_step_count);
             }
             if state.transcript_path.is_none() && discovered_transcript_path.is_some() {
                 state.transcript_path = discovered_transcript_path.clone();
@@ -2982,6 +2991,8 @@ fn build_parent_subagent_payload(
         let bounded_output: String = o.chars().take(4_000).collect();
         subagent.insert("output".to_string(), json!(bounded_output));
     }
+    let effective_step_count = state.step_count.max(state.steps.len());
+    subagent.insert("stepCount".to_string(), json!(effective_step_count));
     subagent.insert("steps".to_string(), json!(state.steps));
 
     // Internal linkage metadata consumed by `ads-http` persistence & background transcript sync
@@ -3070,14 +3081,47 @@ fn extract_state_error_message(error: Option<&Value>) -> Option<String> {
     }
 }
 
+fn merge_snapshot_card_steps(
+    state: &mut SubagentTrackState,
+    steps: &[Value],
+    explicit_step_count: usize,
+) {
+    for step in steps {
+        if let Some(step_id) = step
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            if state.seen_step_ids.insert(step_id.to_string()) {
+                state.step_count += 1;
+            }
+        }
+    }
+    state.step_count = state
+        .step_count
+        .max(state.seen_step_ids.len())
+        .max(steps.len())
+        .max(explicit_step_count);
+    if !steps.is_empty() {
+        let skip = steps.len().saturating_sub(MAX_ACP_SUBAGENT_CARD_STEPS);
+        state.steps = steps[skip..].to_vec();
+    }
+}
+
 fn upsert_card_step(
     steps: &mut Vec<Value>,
+    seen_step_ids: &mut HashSet<String>,
+    step_count: &mut usize,
     step_id: &str,
     kind: &str,
     title: &str,
     status: &str,
     exit_code: Option<i64>,
 ) {
+    if !step_id.is_empty() && seen_step_ids.insert(step_id.to_string()) {
+        *step_count += 1;
+    }
     let mut entry = Map::new();
     entry.insert("id".to_string(), json!(step_id));
     entry.insert("kind".to_string(), json!(kind));
@@ -3092,6 +3136,7 @@ fn upsert_card_step(
         .find(|item| item.get("id").and_then(Value::as_str) == Some(step_id))
     {
         *existing = val;
+        *step_count = (*step_count).max(steps.len());
         return;
     }
     steps.push(val);
@@ -3099,6 +3144,7 @@ fn upsert_card_step(
         let excess = steps.len() - MAX_ACP_SUBAGENT_CARD_STEPS;
         steps.drain(0..excess);
     }
+    *step_count = (*step_count).max(steps.len());
 }
 
 fn extract_diff_patch_from_tool_call(tool_call: &ToolCallInfo) -> Option<Value> {
@@ -3508,6 +3554,23 @@ fn extract_subagent_steps(tool_call: &ToolCallInfo) -> Vec<Value> {
         .or_else(|| tool_call.extra.get("steps"))
         .and_then(Value::as_array);
     steps.cloned().unwrap_or_default()
+}
+
+fn extract_subagent_step_count(tool_call: &ToolCallInfo) -> usize {
+    tool_call
+        .raw_output
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("stepCount").or_else(|| obj.get("step_count")))
+        .or_else(|| {
+            tool_call
+                .extra
+                .get("stepCount")
+                .or_else(|| tool_call.extra.get("step_count"))
+        })
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(0)
 }
 
 fn truncate_bridge_chars(text: &str, max_chars: usize) -> String {
@@ -4516,5 +4579,85 @@ mod tests {
             child_cmd["event"]["command"]["detail"],
             "Prompt: Check child"
         );
+    }
+
+    #[test]
+    fn subagent_card_tracks_true_step_count_past_64_without_double_counting_updates() {
+        let emitted = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = Arc::clone(&emitted);
+        let ctx = PromptRunContext::new(Arc::new(move |payload| {
+            sink.lock().expect("emitted").push(payload);
+        }));
+        let mut bridge = AcpEventBridge::new("msg-step-count", Some(ctx));
+
+        bridge.handle_update(SessionUpdate::SubagentSpawned(SubagentSpawnedInfo {
+            subagent_session_id: "upstream-child-80".to_string(),
+            name: Some("Deep repository audit".to_string()),
+            task: Some("Audit all crates".to_string()),
+            capabilities: None,
+            extra: Map::new(),
+        }));
+
+        // Emit 80 distinct tool calls (in_progress -> completed) plus a late completion
+        // update for step 0 after it has already been drained from the 64-entry card window.
+        for idx in 0..80usize {
+            let call_id = format!("step-{idx}");
+            assert!(bridge.handle_child_session_update(
+                "upstream-child-80",
+                SessionUpdate::ToolCall(ToolCallInfo {
+                    tool_call_id: call_id.clone(),
+                    title: Some(format!("Read file {idx}")),
+                    kind: Some("read".to_string()),
+                    status: Some("in_progress".to_string()),
+                    content: Vec::new(),
+                    locations: Vec::new(),
+                    raw_input: None,
+                    raw_output: None,
+                    extra: Map::new(),
+                }),
+            ));
+            assert!(bridge.handle_child_session_update(
+                "upstream-child-80",
+                SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                    tool_call_id: call_id,
+                    title: None,
+                    kind: None,
+                    status: Some("completed".to_string()),
+                    content: Vec::new(),
+                    locations: Vec::new(),
+                    raw_input: None,
+                    raw_output: None,
+                    extra: Map::new(),
+                }),
+            ));
+        }
+
+        // Late update on an already-drained step ID must not increment stepCount past 80.
+        assert!(bridge.handle_child_session_update(
+            "upstream-child-80",
+            SessionUpdate::ToolCallUpdate(ToolCallInfo {
+                tool_call_id: "step-0".to_string(),
+                title: Some("Read file 0 (late update)".to_string()),
+                kind: Some("read".to_string()),
+                status: Some("completed".to_string()),
+                content: Vec::new(),
+                locations: Vec::new(),
+                raw_input: None,
+                raw_output: None,
+                extra: Map::new(),
+            }),
+        ));
+
+        let frames = emitted.lock().expect("emitted");
+        let last_card = frames
+            .iter()
+            .rev()
+            .find(|f| f["type"] == "subagent")
+            .expect("parent subagent card");
+        let card_steps = last_card["subagent"]["steps"]
+            .as_array()
+            .expect("card steps array");
+        assert_eq!(card_steps.len(), MAX_ACP_SUBAGENT_CARD_STEPS);
+        assert_eq!(last_card["subagent"]["stepCount"], json!(80));
     }
 }

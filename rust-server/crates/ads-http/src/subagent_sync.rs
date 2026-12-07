@@ -640,7 +640,7 @@ async fn sync_child_once_locked(
                 },
             ) {
                 Ok(Some(saved)) => {
-                    let card = build_public_subagent_card_json(&saved, &synced.card_steps);
+                    let card = build_public_subagent_card_json(&saved, &synced.card_steps, synced.card_step_count);
                     broadcasts.push(persist_subagent_parent_snapshot_on_conn(
                         &mut conn,
                         &parent_turn,
@@ -705,7 +705,7 @@ async fn sync_child_once_locked(
                     },
                 ) {
                     Ok(Some(saved)) => {
-                        let card = build_public_subagent_card_json(&saved, &synced.card_steps);
+                        let card = build_public_subagent_card_json(&saved, &synced.card_steps, synced.card_step_count);
                         broadcasts.push(persist_subagent_parent_snapshot_on_conn(
                             &mut conn,
                             &parent_turn,
@@ -726,10 +726,11 @@ async fn sync_child_once_locked(
 
         // Running AGY subagent: emit live parent card update when model, mode, steps, or active tool changed.
         let fp = format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}",
             synced.latest_model.as_deref().unwrap_or(""),
             synced.active_step_summary.as_deref().unwrap_or(""),
             synced.card_steps.len(),
+            synced.card_step_count,
             synced.new_ingested_step_count
         );
         let metadata_changed = next_fingerprint.as_deref() != Some(fp.as_str())
@@ -770,7 +771,7 @@ async fn sync_child_once_locked(
                 },
             ) {
                 Ok(Some(saved)) => {
-                    let card = build_public_subagent_card_json(&saved, &synced.card_steps);
+                    let card = build_public_subagent_card_json(&saved, &synced.card_steps, synced.card_step_count);
                     broadcasts.push(persist_subagent_parent_snapshot_on_conn(
                         &mut conn,
                         &parent_turn,
@@ -815,7 +816,11 @@ async fn sync_child_once_locked(
     outcome
 }
 
-fn build_public_subagent_card_json(record: &SubagentSessionRecord, steps: &[Value]) -> Value {
+fn build_public_subagent_card_json(
+    record: &SubagentSessionRecord,
+    steps: &[Value],
+    step_count: usize,
+) -> Value {
     let mut obj = Map::new();
     obj.insert("id".to_string(), json!(record.subagent_id));
     obj.insert("childSessionId".to_string(), json!(record.child_session_id));
@@ -849,6 +854,7 @@ fn build_public_subagent_card_json(record: &SubagentSessionRecord, steps: &[Valu
     if let Some(output) = record.output.as_deref() {
         obj.insert("output".to_string(), json!(output));
     }
+    obj.insert("stepCount".to_string(), json!(step_count.max(steps.len())));
     obj.insert("steps".to_string(), json!(steps));
     sanitize_subagent_card_for_history(&obj)
 }

@@ -238,6 +238,49 @@ describe("SubagentCard click-through entry and legacy fallback", () => {
     expect(wrapper.emitted("openSubagent")).toEqual([[subagent]]);
     wrapper.unmount();
   });
+
+  it("displays true cumulative stepCount above 64 and falls back to steps.length for legacy cards", () => {
+    const boundedSteps = Array.from({ length: 64 }, (_, idx) => ({
+      id: `step-${idx + 16}`,
+      kind: "read",
+      title: `Read file ${idx + 16}`,
+      status: "completed" as const,
+    }));
+    const wrapper = mount(SubagentCard, {
+      props: {
+        subagent: sampleSubagent({
+          steps: boundedSteps,
+          stepCount: 80,
+        }),
+      },
+    });
+    expect(wrapper.find("[data-testid='subagent-step-count']").text()).toBe("80 步");
+    wrapper.unmount();
+
+    // Preserves stepCount even when oversized card sanitization empties steps[].
+    const trimmedWrapper = mount(SubagentCard, {
+      props: {
+        subagent: sampleSubagent({
+          steps: [],
+          stepCount: 95,
+        }),
+      },
+    });
+    expect(trimmedWrapper.find("[data-testid='subagent-step-count']").text()).toBe("95 步");
+    trimmedWrapper.unmount();
+
+    // Legacy card without stepCount falls back to steps.length.
+    const legacyWrapper = mount(SubagentCard, {
+      props: {
+        subagent: sampleSubagent({
+          childSessionId: undefined,
+          stepCount: undefined,
+        }),
+      },
+    });
+    expect(legacyWrapper.find("[data-testid='subagent-step-count']").text()).toBe("2 步");
+    legacyWrapper.unmount();
+  });
 });
 
 describe("wsMessage subagent streaming and history hydration", () => {
@@ -355,7 +398,7 @@ describe("wsMessage subagent streaming and history hydration", () => {
     });
     expect(rt.messages.value).toHaveLength(2);
 
-    // 5. History hydration restores childSessionId, readOnly, transcriptMode on a fresh reload
+    // 5. History hydration restores childSessionId, readOnly, transcriptMode, and stepCount on a fresh reload
     rt.messages.value = [];
     const persisted = sampleSubagent({
       id: "subagent-hist-1",
@@ -363,6 +406,7 @@ describe("wsMessage subagent streaming and history hydration", () => {
       transcriptMode: "acp_bridged",
       readOnly: false,
       title: "Persisted ACP audit",
+      stepCount: 80,
     });
     handler({
       type: "history",
@@ -381,5 +425,24 @@ describe("wsMessage subagent streaming and history hydration", () => {
     expect(card?.subagent?.childSessionId).toBe("subagent-aaaaaaaaaaaaaaaaaaaa");
     expect(card?.subagent?.transcriptMode).toBe("acp_bridged");
     expect(card?.subagent?.readOnly).toBe(false);
+    expect(card?.subagent?.stepCount).toBe(80);
+
+    // 6. Live partial metadata update without stepCount preserves previously recorded stepCount
+    handler({
+      type: "subagent",
+      revision: 4,
+      metadataOnly: true,
+      ts: 1_700_000_017_000,
+      subagent: {
+        id: "subagent-hist-1",
+        childSessionId: "subagent-aaaaaaaaaaaaaaaaaaaa",
+        role: "research",
+        title: "Persisted ACP audit",
+        status: "completed",
+        steps: [],
+      },
+    });
+    const updatedCard = rt.messages.value.find((m) => m.kind === "subagent");
+    expect(updatedCard?.subagent?.stepCount).toBe(80);
   });
 });

@@ -1058,6 +1058,12 @@ export function useSubagentThread(options?: {
     if (!wasRunning && !matchTerminal && nextRevision <= currentRevision) return;
 
     const reopenedToRunning = !wasRunning && !matchTerminal;
+    const mergedSteps = match.steps.length > 0 ? match.steps : current.steps;
+    const hasExplicitStepCount =
+      match.stepCount !== undefined || current.stepCount !== undefined;
+    const mergedStepCount = hasExplicitStepCount
+      ? Math.max(match.stepCount ?? 0, current.stepCount ?? 0, mergedSteps.length)
+      : undefined;
     const merged: SubagentCardData = {
       ...current,
       ...match,
@@ -1072,7 +1078,8 @@ export function useSubagentThread(options?: {
       elapsedMs: reopenedToRunning ? undefined : (match.elapsedMs ?? current.elapsedMs),
       summary: reopenedToRunning ? match.summary : (match.summary ?? current.summary),
       output: reopenedToRunning ? match.output : (match.output ?? current.output),
-      steps: match.steps.length > 0 ? match.steps : current.steps,
+      steps: mergedSteps,
+      ...(mergedStepCount !== undefined ? { stepCount: mergedStepCount } : {}),
       revision: Math.max(currentRevision, nextRevision) || undefined,
     };
 
@@ -1090,6 +1097,7 @@ export function useSubagentThread(options?: {
       merged.completedAt !== current.completedAt ||
       merged.elapsedMs !== current.elapsedMs ||
       merged.revision !== current.revision ||
+      merged.stepCount !== current.stepCount ||
       (merged.steps?.length ?? 0) !== (current.steps?.length ?? 0);
     if (!changed) return;
 

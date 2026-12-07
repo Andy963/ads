@@ -2547,7 +2547,7 @@ fn finalize_parent_turn_running_subagents(
         .collect();
     ws.subagent_sync().cancel_for_keys(&finalized_keys);
 
-    let existing_steps_by_kind: HashMap<String, Value> = if finalized.is_empty() {
+    let existing_step_state_by_kind: HashMap<String, (Value, usize)> = if finalized.is_empty() {
         HashMap::new()
     } else {
         HistoryStore::new(
@@ -2565,7 +2565,15 @@ fn finalize_parent_turn_running_subagents(
             }
             let parsed = serde_json::from_str::<Value>(&entry.text).ok()?;
             let steps = parsed.get("steps")?.as_array()?;
-            Some((kind, Value::Array(steps.clone())))
+            let explicit_count = parsed
+                .get("stepCount")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            Some((
+                kind,
+                (Value::Array(steps.clone()), explicit_count.max(steps.len())),
+            ))
         })
         .collect()
     };
@@ -2635,10 +2643,13 @@ fn finalize_parent_turn_running_subagents(
             parent_card_map.insert("output".to_string(), json!(output));
         }
         let card_kind = format!("subagent:{}", record.child_session_id);
-        let preserved_steps = existing_steps_by_kind
+        let (preserved_steps, preserved_step_count) = existing_step_state_by_kind
             .get(&card_kind)
             .cloned()
-            .unwrap_or_else(|| json!([]));
+            .unwrap_or_else(|| (json!([]), 0));
+        if preserved_step_count > 0 {
+            parent_card_map.insert("stepCount".to_string(), json!(preserved_step_count));
+        }
         parent_card_map.insert("steps".to_string(), preserved_steps);
         let sanitized_card = sanitize_subagent_card_for_history(&parent_card_map);
         broadcasts.push(persist_subagent_parent_snapshot_on_conn(
@@ -3397,10 +3408,25 @@ pub(crate) fn sanitize_subagent_card_for_history(subagent: &Map<String, Value>) 
             json!(truncate_chars_compact(output, output_cap)),
         );
     }
+    let explicit_step_count = clean
+        .get("stepCount")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(0);
+    let raw_steps_len = clean
+        .get("steps")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let true_step_count = explicit_step_count.max(raw_steps_len);
+    if true_step_count > 0 || clean.contains_key("stepCount") {
+        clean.insert("stepCount".to_string(), json!(true_step_count));
+    }
+
     if has_child_thread && let Some(steps) = clean.get("steps").and_then(Value::as_array) {
+        let skip = steps.len().saturating_sub(64);
         let compact_steps: Vec<Value> = steps
             .iter()
-            .take(64)
+            .skip(skip)
             .filter_map(|step| {
                 let obj = step.as_object()?;
                 let mut compact = Map::new();
@@ -8197,5 +8223,42 @@ mod tests {
                 .and_then(Value::as_i64),
             Some(last_seq)
         );
+    }
+
+    #[test]
+    fn sanitize_subagent_card_preserves_true_step_count_across_cap_and_size_fallback() {
+        let raw_steps: Vec<Value> = (0..80usize)
+            .map(|idx| {
+                json!({
+                    "id": format!("step-{idx}"),
+                    "kind": "read",
+                    "title": format!("Read file {idx}"),
+                    "status": "completed",
+                })
+            })
+            .collect();
+        let mut card = Map::new();
+        card.insert("id".to_string(), json!("sub-80"));
+        card.insert("childSessionId".to_string(), json!("subagent-child-80"));
+        card.insert("steps".to_string(), Value::Array(raw_steps));
+
+        let sanitized = sanitize_subagent_card_for_history(&card);
+        let steps = sanitized["steps"].as_array().expect("sanitized steps");
+        assert_eq!(steps.len(), 64);
+        assert_eq!(steps[0]["id"], json!("step-16"));
+        assert_eq!(steps[63]["id"], json!("step-79"));
+        assert_eq!(sanitized["stepCount"], json!(80));
+
+        // Explicit higher stepCount survives both normal compaction and 56 KiB overflow fallback.
+        let mut oversized = Map::new();
+        oversized.insert("id".to_string(), json!("sub-huge"));
+        oversized.insert("childSessionId".to_string(), json!("subagent-child-huge"));
+        oversized.insert("stepCount".to_string(), json!(95));
+        oversized.insert("steps".to_string(), json!([]));
+        oversized.insert("extraBlob".to_string(), json!("x".repeat(60_000)));
+
+        let fallback = sanitize_subagent_card_for_history(&oversized);
+        assert_eq!(fallback["steps"], json!([]));
+        assert_eq!(fallback["stepCount"], json!(95));
     }
 }
