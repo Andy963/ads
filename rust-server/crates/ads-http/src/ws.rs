@@ -241,6 +241,7 @@ enum ControlEvent {
         generation: i64,
     },
     Frame(Value),
+    AgentsSnapshot(Value),
     LaneFrame {
         chat_session_id: String,
         generation: i64,
@@ -499,7 +500,7 @@ impl WebSocketHub {
                             sender: connection.sender.clone(),
                             overflow_notify: connection.overflow_notify.clone(),
                         },
-                        ControlEvent::Frame(frame.clone()),
+                        ControlEvent::AgentsSnapshot(frame.clone()),
                     )
                 })
                 .collect()
@@ -1654,6 +1655,15 @@ async fn serve(
                         lane_socket.rebind(&connection.lane.chat_session_id);
                     }
                     ControlEvent::Frame(frame) => {
+                        let mut lane_socket =
+                            LaneSocket::new(&mut socket, meta, Some(overflow_rx.clone()));
+                        if !send_json(&mut lane_socket, frame).await {
+                            break;
+                        }
+                    }
+                    ControlEvent::AgentsSnapshot(frame) => {
+                        let frame =
+                            reconcile_agents_broadcast_for_connection(connection, frame).await;
                         let mut lane_socket =
                             LaneSocket::new(&mut socket, meta, Some(overflow_rx.clone()));
                         if !send_json(&mut lane_socket, frame).await {
@@ -4544,7 +4554,7 @@ async fn handle_model_override(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
-    let build_failure = |message: String, requested: &str| {
+    let build_failure = |code: &str, message: String, requested: &str| {
         let mut frame = Map::new();
         frame.insert("type".to_string(), json!("result"));
         frame.insert("ok".to_string(), json!(false));
@@ -4553,7 +4563,7 @@ async fn handle_model_override(
         frame.insert(
             "errorInfo".to_string(),
             json!({
-                "code": "conversation_model_unavailable",
+                "code": code,
                 "retryable": false,
                 "needsReset": false,
                 "requestedModel": requested,
@@ -4569,7 +4579,11 @@ async fn handle_model_override(
     if requested_model.is_empty() || requested_model.eq_ignore_ascii_case("auto") {
         return send_json(
             socket,
-            build_failure("Model selection is required.".to_string(), &requested_model),
+            build_failure(
+                "conversation_model_unavailable",
+                "Model selection is required.".to_string(),
+                &requested_model,
+            ),
         )
         .await;
     }
@@ -4587,6 +4601,7 @@ async fn handle_model_override(
                 return send_json(
                     socket,
                     build_failure(
+                        "conversation_model_unavailable",
                         format!("Unsupported reasoning effort '{raw}'."),
                         &requested_model,
                     ),
@@ -4597,9 +4612,31 @@ async fn handle_model_override(
         None => "high".to_string(),
     };
 
+    let agent_id = if let Some(registry) = connection.state.runtime_registry.as_ref() {
+        if registry.is_agent_ready(&connection.active_agent_id).is_ok() {
+            registry
+                .resolve_runtime_agent_id(&connection.active_agent_id)
+                .unwrap_or_else(|| connection.active_agent_id.clone())
+        } else {
+            let fallback = registry.default_active_agent_id();
+            if let Err(message) = registry.is_agent_ready(&fallback) {
+                return send_json(
+                    socket,
+                    build_failure("runtime_unavailable", message, &requested_model),
+                )
+                .await;
+            }
+            if fallback != connection.active_agent_id {
+                connection.active_agent_id = fallback.clone();
+            }
+            fallback
+        }
+    } else {
+        connection.active_agent_id.clone()
+    };
+
     let db = connection.state.auth.db().clone();
     let registry = connection.state.runtime_registry.clone();
-    let agent_id = connection.active_agent_id.clone();
     let model_for_lookup = requested_model.clone();
     let resolved = tokio::task::spawn_blocking(move || {
         let conn = db.connect().map_err(|error| error.to_string())?;
@@ -4656,15 +4693,65 @@ async fn handle_model_override(
             }
             send_json(socket, Value::Object(frame)).await
         }
-        Ok(Err(message)) => send_json(socket, build_failure(message, &requested_model)).await,
+        Ok(Err(message)) => {
+            send_json(
+                socket,
+                build_failure("conversation_model_unavailable", message, &requested_model),
+            )
+            .await
+        }
         Err(error) => {
             send_json(
                 socket,
-                build_failure(format!("Model switch failed: {error}"), &requested_model),
+                build_failure(
+                    "conversation_model_unavailable",
+                    format!("Model switch failed: {error}"),
+                    &requested_model,
+                ),
             )
             .await
         }
     }
+}
+
+async fn reconcile_agents_broadcast_for_connection(
+    connection: &mut ConnectionContext<'_>,
+    mut frame: Value,
+) -> Value {
+    let Some(registry) = connection.state.runtime_registry.as_ref() else {
+        return frame;
+    };
+    if registry.is_agent_ready(&connection.active_agent_id).is_ok() {
+        return frame;
+    }
+    let fallback = registry.default_active_agent_id();
+    if registry.is_agent_ready(&fallback).is_err() || fallback == connection.active_agent_id {
+        return frame;
+    }
+    connection.active_agent_id = fallback.clone();
+    let db = connection.state.auth.db().clone();
+    let registry = Arc::clone(registry);
+    let agent_for_model = fallback.clone();
+    let default_model = tokio::task::spawn_blocking(move || {
+        let conn = db.connect().ok()?;
+        initialize_model_services(&conn).ok()?;
+        registry
+            .default_catalog_model_for_agent(&conn, &agent_for_model)
+            .ok()
+            .flatten()
+            .map(|(id, _)| id)
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(map) = frame.as_object_mut() {
+        map.insert("activeAgentId".to_string(), json!(fallback));
+        if let Some(model_id) = default_model {
+            map.insert("effectiveModel".to_string(), json!(model_id));
+            map.insert("effectiveModelReasoningEffort".to_string(), json!("high"));
+        }
+    }
+    frame
 }
 
 async fn handle_command_message(

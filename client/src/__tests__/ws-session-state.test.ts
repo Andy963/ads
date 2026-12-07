@@ -33,7 +33,7 @@ describe("ws session state", () => {
       };
     }
 
-    function createHandler(rt: any) {
+    function createHandler(rt: any, send: ReturnType<typeof vi.fn> = vi.fn()) {
       const randomId = (() => {
         let n = 0;
         return (prefix: string) => `${prefix}-${++n}`;
@@ -43,7 +43,7 @@ describe("ws session state", () => {
         projects: { value: [] },
         pid: "default",
         rt,
-        wsInstance: { send: vi.fn() },
+        wsInstance: { send },
         maxTurnCommands: 64,
         randomId,
 
@@ -107,7 +107,8 @@ describe("ws session state", () => {
 
     it("falls back to the first ready agent when the active agent is omitted or unavailable", () => {
       const rt = createRuntime();
-      const handler = createHandler(rt);
+      const send = vi.fn();
+      const handler = createHandler(rt, send);
 
       handler({
         type: "agents",
@@ -118,6 +119,7 @@ describe("ws session state", () => {
       });
 
       expect(rt.activeAgentId.value).toBe("claude");
+      expect(send).not.toHaveBeenCalled();
 
       rt.activeAgentId.value = "codex";
       handler({
@@ -129,6 +131,7 @@ describe("ws session state", () => {
       });
 
       expect(rt.activeAgentId.value).toBe("claude");
+      expect(send).toHaveBeenCalledWith("set_agent", { agentId: "claude" });
     });
 
     it("ignores persisted agent snapshots replayed from the sync log", () => {

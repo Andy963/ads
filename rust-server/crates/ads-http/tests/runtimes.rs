@@ -3142,3 +3142,210 @@ async fn agy_usage_and_refresh_sync_external_host_credential_drift() {
 
     registry.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn agy_logout_reconciles_active_ws_agent_and_model_override_to_ready_fallback() {
+    let fixture = build_runtime_fixture();
+    fixture.registry.probe_all().await;
+    let cookie = login_cookie(&fixture.app).await;
+
+    // Seed a Native provider-backed conversation model with a generated `model-<uuid>` ID.
+    let (status, provider) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-providers",
+        &cookie,
+        Some(json!({
+            "name": "NativeOpenAI",
+            "baseUrl": "https://api.example.com/v1",
+            "wireApi": "responses",
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{provider}");
+    let provider_id = provider["id"].as_str().expect("provider id").to_string();
+
+    let (status, native_model) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-configs",
+        &cookie,
+        Some(json!({
+            "modelId": "gpt-5.6-luna",
+            "displayName": "gpt-5.6-luna",
+            "provider": "NativeOpenAI",
+            "providerId": provider_id,
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{native_model}");
+    let native_model_id = native_model["id"]
+        .as_str()
+        .expect("native model id")
+        .to_string();
+    assert!(
+        native_model_id.starts_with("model-"),
+        "expected generated catalog UUID id, got {native_model_id}"
+    );
+
+    let (status, service_res) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/model-services/conversation",
+        &cookie,
+        Some(json!({
+            "modelIds": [native_model_id],
+            "defaultModelId": native_model_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{service_res}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let app = fixture.app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Connect a multiplexed WS with two lanes: `actions` (switches to `agy`) and `acopilot` (stays on `native`).
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("ws://{addr}/ws"))
+        .header(header::HOST, addr.to_string())
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "ads-session.agy-logout-mux, ads-chat.main, ads-chat.acopilot",
+        )
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, "http://localhost")
+        .body(())
+        .expect("mux ws req");
+    let (mut mux_ws, _) = connect_async(req).await.expect("mux ws connect");
+
+    let mut initial_agents = 0;
+    while initial_agents < 2 {
+        let frame = recv_json_frame(&mut mux_ws).await;
+        if frame["type"] == "agents" {
+            initial_agents += 1;
+        }
+    }
+
+    // Switch only the `actions` lane to `agy`.
+    mux_ws
+        .send(Message::Text(
+            json!({
+                "lane": "actions",
+                "type": "set_agent",
+                "payload": { "agentId": AGY_DEFAULT_AGENT_ID }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send set_agent agy");
+    let mut switched_to_agy = false;
+    for _ in 0..10 {
+        let frame = recv_json_frame(&mut mux_ws).await;
+        if frame["type"] == "agents"
+            && frame["lane"] == "actions"
+            && frame["activeAgentId"] == AGY_DEFAULT_AGENT_ID
+        {
+            switched_to_agy = true;
+            break;
+        }
+    }
+    assert!(switched_to_agy, "actions lane must switch to agy");
+
+    // Sign out of AGY while `actions` is active on `agy` and `acopilot` is active on `native`.
+    let (status, logged_out) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/logout",
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{logged_out}");
+    assert_eq!(logged_out["ready"], json!(false));
+
+    let mut actions_broadcast: Option<Value> = None;
+    let mut acopilot_broadcast: Option<Value> = None;
+    for _ in 0..10 {
+        let frame = recv_json_frame(&mut mux_ws).await;
+        if frame["type"] != "agents" {
+            continue;
+        }
+        match frame.get("lane").and_then(Value::as_str) {
+            Some("actions") => actions_broadcast = Some(frame),
+            Some("acopilot") => acopilot_broadcast = Some(frame),
+            _ => {}
+        }
+        if actions_broadcast.is_some() && acopilot_broadcast.is_some() {
+            break;
+        }
+    }
+
+    let actions_frame = actions_broadcast.expect("actions lane must receive logout agents frame");
+    assert_eq!(actions_frame["activeAgentId"], json!(NATIVE_AGENT_ID));
+    assert_eq!(actions_frame["effectiveModel"], json!(native_model_id));
+    assert_eq!(
+        actions_frame["effectiveModelReasoningEffort"],
+        json!("high")
+    );
+    let actions_agy = actions_frame["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
+        .expect("agy entry");
+    assert_eq!(actions_agy["ready"], json!(false));
+
+    let acopilot_frame =
+        acopilot_broadcast.expect("acopilot lane must receive logout agents frame");
+    assert!(
+        acopilot_frame.get("activeAgentId").is_none(),
+        "lane already on ready native must keep omitting activeAgentId: {acopilot_frame}"
+    );
+
+    // Sending model_override for the Native model on `actions` without an explicit set_agent must succeed.
+    mux_ws
+        .send(Message::Text(
+            json!({
+                "lane": "actions",
+                "type": "model_override",
+                "client_message_id": "cm-override-after-logout",
+                "payload": {
+                    "model": native_model_id,
+                    "model_reasoning_effort": "high"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send model_override");
+
+    let mut override_result: Option<Value> = None;
+    for _ in 0..10 {
+        let frame = recv_json_frame(&mut mux_ws).await;
+        if frame["type"] == "result" && frame["kind"] == "model_override" {
+            override_result = Some(frame);
+            break;
+        }
+    }
+    let override_result = override_result.expect("expected model_override result frame");
+    assert_eq!(override_result["ok"], json!(true), "{override_result}");
+    assert_eq!(override_result["activeAgentId"], json!(NATIVE_AGENT_ID));
+    assert_eq!(override_result["model"], json!(native_model_id));
+
+    drop(mux_ws);
+    server.abort();
+    fixture.registry.shutdown_all().await;
+}
