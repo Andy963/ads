@@ -10,6 +10,12 @@ import type { ChatItem, SubagentCardData } from "../app/controllerTypes";
 import { PATCH_DIFF_FALLBACK_KEY, splitUnifiedDiffByPath } from "../lib/patchDiff";
 import { normalizeTurnSemanticOrder } from "../lib/chat_sync";
 import { TURN_FAILURE_CARD_PREFIX, turnFailureCardId } from "../lib/turnFailure";
+import {
+  distillExecuteCommand,
+  extractExecuteExitCode,
+  unwrapExecuteCommand,
+  type DistilledExecuteCommand,
+} from "../lib/executeCommandDisplay";
 import { formatTurnTimingLabel } from "../lib/workDuration";
 
 const LIVE_STEP_MESSAGE_ID = "live-step";
@@ -20,74 +26,34 @@ function userMessageText(content: string): string {
   return content.replace(MARKDOWN_IMAGE_RE, "").trim();
 }
 
-function parseShellWords(command: string): string[] | null {
-  const words: string[] = [];
-  let word = "";
-  let quote: "'" | '"' | null = null;
-  let started = false;
+type ExecuteRowDisplay = {
+  raw: string;
+  distilled: DistilledExecuteCommand;
+  exitCode: number | null;
+  commandCount: number;
+  multiCommandSummary: boolean;
+  transitionKey: string;
+};
 
-  for (let index = 0; index < command.length; index += 1) {
-    const character = command[index] ?? "";
-
-    if (quote === "'") {
-      if (character === "'") quote = null;
-      else word += character;
-      continue;
-    }
-
-    if (quote === '"') {
-      if (character === '"') {
-        quote = null;
-      } else if (character === "\\") {
-        const next = command[index + 1];
-        if (next === "\n") {
-          index += 1;
-        } else if (next && ['"', "\\", "$", "`"].includes(next)) {
-          word += next;
-          index += 1;
-        } else {
-          word += character;
-        }
-      } else {
-        word += character;
-      }
-      continue;
-    }
-
-    if (character === "\\") {
-      const next = command[index + 1];
-      if (!next) return null;
-      if (next !== "\n") word += next;
-      started = true;
-      index += 1;
-    } else if (character === "'" || character === '"') {
-      quote = character;
-      started = true;
-    } else if (/\s/.test(character)) {
-      if (started) {
-        words.push(word);
-        word = "";
-        started = false;
-      }
-    } else {
-      word += character;
-      started = true;
-    }
-  }
-
-  if (quote) return null;
-  if (started) words.push(word);
-  return words;
+function getExecuteRowDisplay(message: RenderMessage): ExecuteRowDisplay {
+  const raw = unwrapExecuteCommand(message.command);
+  const distilled = distillExecuteCommand(message.command);
+  const exitCode = extractExecuteExitCode(message.fullContent ?? message.content);
+  const commandCount =
+    typeof message.commandsTotal === "number" && Number.isFinite(message.commandsTotal) && message.commandsTotal > 0
+      ? Math.floor(message.commandsTotal)
+      : 0;
+  const multiCommandSummary = !message.streaming && exitCode === null && commandCount > 1;
+  const transitionKey = message.streaming
+    ? `run:${distilled.verb}:${distilled.target}`
+    : multiCommandSummary
+      ? `done:count:${commandCount}`
+      : `done:${distilled.verb}:${distilled.target}:${exitCode ?? 0}`;
+  return { raw, distilled, exitCode, commandCount, multiCommandSummary, transitionKey };
 }
 
-function formatExecuteCommandForDisplay(command: unknown): string {
-  const rawCommand = String(command ?? "");
-  const words = parseShellWords(rawCommand);
-  if (!words || words.length !== 3) return rawCommand;
-
-  const executable = words[0]?.split("/").at(-1);
-  if (executable !== "bash" || !["-lc", "-c"].includes(words[1] ?? "")) return rawCommand;
-  return words[2] ?? rawCommand;
+function executeDisplayFor(message: RenderMessage): ExecuteRowDisplay {
+  return executeDisplayByMessageId.value.get(message.id) ?? getExecuteRowDisplay(message);
 }
 
 function userMessageAttachments(content: string): Array<{ alt: string; url: string }> {
@@ -150,16 +116,10 @@ function openMessageImageViewer(attachments: Array<{ alt: string; url: string }>
   messageImageViewerOpen.value = true;
 }
 const messageListEl = ref<HTMLElement | null>(null);
-const overflowingExecuteCommandIds = ref<Set<string>>(new Set());
-const executeMarqueeDurations = ref<Map<string, string>>(new Map());
-let executeCommandResizeObserver: ResizeObserver | null = null;
 
 const INITIAL_MESSAGE_WINDOW = 30;
 const EARLIER_MESSAGE_PAGE_SIZE = 20;
 const CHAT_TOP_THRESHOLD_PX = 240;
-const EXECUTE_MARQUEE_GAP_PX = 32;
-const EXECUTE_MARQUEE_SPEED_PX_PER_SECOND = 50;
-const EXECUTE_MARQUEE_MIN_DURATION_SECONDS = 8;
 
 const loadedStart = ref(0);
 const loadingEarlierMessages = ref(false);
@@ -397,92 +357,15 @@ const loadedMessages = computed<RenderMessage[]>(() =>
 
 const hasEarlierMessages = computed(() => loadedStart.value > 0);
 
-// Only the execute row can enter or leave the marquee state, so the layout
-// pass is keyed on it instead of the whole transcript, which changes on every
-// streamed token and would force a synchronous reflow per chunk.
-const executeCommandSignature = computed(() =>
-  renderMessages.value
-    .filter((message) => message.kind === "execute")
-    .map((message) => `${String(message.id ?? "").trim()}:${formatExecuteCommandForDisplay(message.command)}:${message.streaming ? 1 : 0}`)
-    .join("|"),
-);
-
-function isExecuteCommandOverflowing(messageId: unknown): boolean {
-  const key = String(messageId ?? "").trim();
-  return Boolean(key && overflowingExecuteCommandIds.value.has(key));
-}
-
-function executeMarqueeDuration(textWidth: number): string {
-  const duration = Math.max(
-    EXECUTE_MARQUEE_MIN_DURATION_SECONDS,
-    (textWidth + EXECUTE_MARQUEE_GAP_PX) / EXECUTE_MARQUEE_SPEED_PX_PER_SECOND,
-  );
-  return `${duration}s`;
-}
-
-function executeCommandTrackStyle(messageId: unknown): Record<string, string> | undefined {
-  const key = String(messageId ?? "").trim();
-  const duration = executeMarqueeDurations.value.get(key);
-  return duration ? { "--execute-marquee-duration": duration } : undefined;
-}
-
-function updateExecuteCommandOverflow(): void {
-  const root = messageListEl.value;
-  if (!root) return;
-
-  const next = new Set<string>();
-  const nextDurations = new Map<string, string>();
-  root.querySelectorAll<HTMLElement>(".execute-block .execute-cmd").forEach((commandEl) => {
-    const messageId = String(commandEl.dataset.messageId ?? "").trim();
-    const textEl = commandEl.querySelector<HTMLElement>(".execute-cmd-copy");
-    if (!messageId || !textEl) return;
-
-    const containerWidth = commandEl.clientWidth || commandEl.getBoundingClientRect().width;
-    const textWidth = Math.max(textEl.scrollWidth, textEl.getBoundingClientRect().width);
-    if (containerWidth > 0 && textWidth > containerWidth + 0.5) {
-      next.add(messageId);
-      nextDurations.set(messageId, executeMarqueeDuration(textWidth));
+const executeDisplayByMessageId = computed(() => {
+  const map = new Map<string, ExecuteRowDisplay>();
+  for (const message of loadedMessages.value) {
+    if (message.kind === "execute") {
+      map.set(message.id, getExecuteRowDisplay(message));
     }
-  });
-
-  const current = overflowingExecuteCommandIds.value;
-  const currentDurations = executeMarqueeDurations.value;
-  if (
-    current.size === next.size &&
-    [...current].every((id) => next.has(id)) &&
-    currentDurations.size === nextDurations.size &&
-    [...currentDurations].every(([id, duration]) => nextDurations.get(id) === duration)
-  ) return;
-  overflowingExecuteCommandIds.value = next;
-  executeMarqueeDurations.value = nextDurations;
-}
-
-function observeExecuteCommandSizes(): void {
-  executeCommandResizeObserver?.disconnect();
-  executeCommandResizeObserver = null;
-
-  if (typeof ResizeObserver === "undefined") return;
-  const commandElements = messageListEl.value?.querySelectorAll<HTMLElement>(
-    ".execute-block .execute-cmd",
-  );
-  if (!commandElements?.length) return;
-
-  executeCommandResizeObserver = new ResizeObserver(() => {
-    updateExecuteCommandOverflow();
-  });
-  commandElements.forEach((element) => {
-    executeCommandResizeObserver?.observe(element);
-    const copy = element.querySelector<HTMLElement>(".execute-cmd-copy");
-    if (copy) executeCommandResizeObserver?.observe(copy);
-  });
-}
-
-function refreshExecuteCommandLayout(): void {
-  void nextTick().then(() => {
-    updateExecuteCommandOverflow();
-    observeExecuteCommandSizes();
-  });
-}
+  }
+  return map;
+});
 
 function isNearTop(): boolean {
   const root = messageScrollRoot;
@@ -624,14 +507,8 @@ function turnDurationLabel(message: RenderMessage): string {
 onMounted(() => {
   messageScrollRoot = (messageListEl.value?.closest(".chat") as HTMLElement | null) ?? messageListEl.value?.parentElement ?? null;
   observeEarlierMessagesSentinel();
-  refreshExecuteCommandLayout();
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", handleWorkDurationVisibilityChange);
-  }
-  if (typeof document !== "undefined" && "fonts" in document) {
-    void document.fonts.ready.then(() => {
-      refreshExecuteCommandLayout();
-    });
   }
 });
 
@@ -642,12 +519,8 @@ onBeforeUnmount(() => {
   }
   earlierMessagesObserver?.disconnect();
   earlierMessagesObserver = null;
-  executeCommandResizeObserver?.disconnect();
-  executeCommandResizeObserver = null;
   messageScrollRoot = null;
 });
-
-watch([executeCommandSignature, loadedStart], refreshExecuteCommandLayout, { flush: "post" });
 
 defineExpose({ loadEarlierMessages });
 
@@ -1053,26 +926,69 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
           </div>
         </div>
         </div>
-        <div v-else-if="m.kind === 'execute'" :class="['bubble', 'bubble--compact', 'execute-block', { 'execute-block--running': m.streaming }]">
+        <div
+          v-else-if="m.kind === 'execute'"
+          :class="[
+            'bubble',
+            'bubble--compact',
+            'execute-block',
+            m.streaming
+              ? 'execute-block--running'
+              : executeDisplayFor(m).exitCode !== null
+                ? 'execute-block--failed'
+                : 'execute-block--done',
+          ]"
+        >
         <div class="execute-header">
           <div class="execute-left">
-            <span class="prompt-tag">&gt;_</span>
+            <span
+              v-if="m.streaming"
+              class="execute-spinner"
+              role="status"
+              aria-label="Running..."
+              data-testid="execute-spinner"
+            >
+              <span class="execute-spinner-strip" aria-hidden="true">⠋&#10;⠙&#10;⠹&#10;⠸&#10;⠼&#10;⠴&#10;⠦&#10;⠧&#10;⠇&#10;⠏</span>
+            </span>
+            <span
+              v-else-if="executeDisplayFor(m).exitCode !== null"
+              class="execute-status-icon execute-status-icon--failed"
+              aria-hidden="true"
+            >×</span>
+            <span
+              v-else
+              class="execute-status-icon execute-status-icon--done"
+              aria-hidden="true"
+            >✓</span>
             <div
               class="execute-cmd"
-              :class="{ 'execute-cmd--overflowing': isExecuteCommandOverflowing(m.id) }"
               :data-message-id="m.id"
-              :title="formatExecuteCommandForDisplay(m.command)"
+              :title="executeDisplayFor(m).raw"
             >
-              <div :key="formatExecuteCommandForDisplay(m.command)" class="execute-cmd-track" :style="executeCommandTrackStyle(m.id)">
-                <span class="execute-cmd-copy">{{ formatExecuteCommandForDisplay(m.command) }}</span>
-                <span v-if="isExecuteCommandOverflowing(m.id)" class="execute-cmd-copy" aria-hidden="true">{{ formatExecuteCommandForDisplay(m.command) }}</span>
-              </div>
+              <span
+                :key="executeDisplayFor(m).transitionKey"
+                class="execute-cmd-line"
+                :class="{ 'execute-cmd-line--summary': !m.streaming }"
+              >
+                <template v-if="executeDisplayFor(m).multiCommandSummary">
+                  <span class="execute-cmd-summary">Ran {{ executeDisplayFor(m).commandCount }} commands</span>
+                </template>
+                <template v-else>
+                  <span class="execute-cmd-verb">{{ executeDisplayFor(m).distilled.verb }}</span>
+                  <template v-if="executeDisplayFor(m).distilled.target">
+                    {{ " " }}<span class="execute-cmd-target">{{ executeDisplayFor(m).distilled.target }}</span>
+                  </template>
+                </template>
+                <template v-if="!m.streaming && executeDisplayFor(m).exitCode !== null">
+                  {{ " " }}<span class="execute-exit-badge" data-testid="execute-exit-badge">exit {{ executeDisplayFor(m).exitCode }}</span>
+                </template>
+              </span>
             </div>
-            <span v-if="m.streaming" class="executeLoadingDots" aria-label="Running...">
-              <span class="executeLoadingDot"></span>
-              <span class="executeLoadingDot"></span>
-              <span class="executeLoadingDot"></span>
-            </span>
+            <span
+              v-if="m.streaming && executeDisplayFor(m).commandCount > 1"
+              class="execute-step-index"
+              data-testid="execute-step-index"
+            >#{{ executeDisplayFor(m).commandCount }}</span>
           </div>
         </div>
         </div>
@@ -1425,66 +1341,139 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   overflow: hidden;
 }
 
-.execute-left .prompt-tag {
+.execute-spinner {
+  display: inline-block;
+  width: 1ch;
+  height: 1.25em;
+  line-height: 1.25em;
+  overflow: hidden;
   flex: 0 0 auto;
-  white-space: nowrap;
+  color: var(--accent, #0969da);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.execute-spinner-strip {
+  display: block;
+  white-space: pre;
+  line-height: 1.25em;
+  animation: execute-braille-spin 0.85s steps(10, end) infinite;
+  will-change: transform;
+}
+
+@keyframes execute-braille-spin {
+  from {
+    transform: translateY(0);
+  }
+
+  to {
+    transform: translateY(-12.5em);
+  }
+}
+
+.execute-status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1ch;
+  flex: 0 0 auto;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.execute-status-icon--done {
+  color: #16a34a;
+}
+
+.execute-status-icon--failed {
+  color: #b91c1c;
 }
 
 .execute-cmd {
-  display: block;
-  color: #0f172a;
-  font-size: 14px;
+  display: flex;
+  align-items: baseline;
+  font-size: 13px;
+  line-height: 1.4;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   flex: 1 1 0;
   width: 0;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   text-align: left;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
 }
 
-.execute-cmd-track {
-  display: inline;
-}
-
-.execute-cmd-copy {
-  display: inline-block;
-  width: max-content;
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-.execute-cmd--overflowing {
-  text-overflow: clip;
-}
-
-.execute-cmd--overflowing .execute-cmd-track {
-  --execute-marquee-gap: 32px;
-  --execute-marquee-gap-half: 16px;
+.execute-cmd-line {
   display: inline-flex;
-  width: max-content;
-  gap: var(--execute-marquee-gap);
-  animation: execute-command-marquee var(--execute-marquee-duration, 20s) linear infinite;
-  will-change: transform;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+  animation: execute-line-enter 160ms ease-out;
 }
 
-@keyframes execute-command-marquee {
+@keyframes execute-line-enter {
   from {
-    transform: translateX(0);
+    opacity: 0;
+    transform: translateY(4px);
   }
 
   to {
-    transform: translateX(calc(-50% - var(--execute-marquee-gap-half)));
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 
-/* Command scrolling exposes otherwise clipped content. Keep this functional
-   motion without changing the global reduced-motion policy for other UI. */
+.execute-cmd-verb {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.execute-block--done .execute-cmd-verb {
+  color: #475569;
+  font-weight: 500;
+}
+
+.execute-block--failed .execute-cmd-verb {
+  color: #991b1b;
+  font-weight: 600;
+}
+
+.execute-cmd-target {
+  color: #64748b;
+}
+
+.execute-cmd-summary {
+  color: #64748b;
+  font-weight: 500;
+}
+
+.execute-exit-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #b91c1c;
+  background: rgba(185, 28, 28, 0.08);
+}
+
+.execute-step-index {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .execute-cmd--overflowing .execute-cmd-track {
-    animation-duration: var(--execute-marquee-duration, 20s) !important;
-    animation-iteration-count: infinite !important;
+  .execute-spinner-strip,
+  .execute-cmd-line {
+    animation: none;
   }
 }
 
@@ -2316,43 +2305,6 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   animation: actionSpin 0.8s linear infinite;
   margin-left: 6px;
   vertical-align: middle;
-}
-
-.executeLoadingDots {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 3px;
-  margin-left: 6px;
-}
-
-.executeLoadingDot {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--accent, #0969da);
-  animation: executeDotPulse 1.2s ease-in-out infinite;
-}
-
-.executeLoadingDot:nth-child(2) {
-  animation-delay: 0.15s;
-}
-
-.executeLoadingDot:nth-child(3) {
-  animation-delay: 0.3s;
-}
-
-@keyframes executeDotPulse {
-  0%,
-  60%,
-  100% {
-    opacity: 0.3;
-    transform: scale(0.85);
-  }
-  30% {
-    opacity: 1;
-    transform: scale(1);
-  }
 }
 
 @media (max-width: 900px) {

@@ -100,7 +100,7 @@ describe("command activity origin rendering", () => {
         }
         if (frame.type === "command") {
           expect(list.findAll(".execute-block")).toHaveLength(1);
-          expect(list.get(".execute-cmd").text()).toBe(frame.command!.command);
+          expect(list.get(".execute-cmd").attributes("title")).toBe(frame.command!.command);
           expect(list.get(".execute-block").classes().includes("execute-block--running"))
             .toBe(frame.command!.status === "in_progress");
           if (frame.command!.status === "in_progress") renderedCommands.push(frame.command!.command);

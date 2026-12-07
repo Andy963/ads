@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { mount } from "@vue/test-utils";
 
 import MainChat from "../components/MainChat.vue";
@@ -46,7 +46,7 @@ describe("chat execute stacking and command collapse", () => {
     wrapper.unmount();
   });
 
-  it("renders the unwrapped command without any copy button or output", async () => {
+  it("renders the distilled command without any copy button, marquee, or output", async () => {
     const rawCommand = `/bin/bash -lc 'cmd-1'`;
     const message = { id: "e-1", role: "system", kind: "execute", content: "out-1", command: rawCommand } as const;
     const wrapper = mount(MainChatMessageList, {
@@ -74,7 +74,8 @@ describe("chat execute stacking and command collapse", () => {
     expect(wrapper.get(".execute-cmd").text()).toBe("cmd-1");
     expect(wrapper.get(".execute-cmd").attributes("title")).toBe("cmd-1");
     expect(message.command).toBe(rawCommand);
-    expect(wrapper.findAll(".execute-cmd-copy")).toHaveLength(1);
+    expect(wrapper.find(".execute-cmd-track").exists()).toBe(false);
+    expect(wrapper.find(".execute-cmd-copy").exists()).toBe(false);
     expect(wrapper.get(".execute-block").findAll("button")).toHaveLength(0);
     expect(wrapper.find(".execute-output").exists()).toBe(false);
     expect(wrapper.text()).not.toContain("out-1");
@@ -84,11 +85,16 @@ describe("chat execute stacking and command collapse", () => {
     await wrapper.setProps({ messages: [{ ...message, command: quotedInvocation }] });
     await settleUi(wrapper);
 
-    expect(wrapper.get(".execute-cmd").text()).toBe('cd /workspace && echo "ready"');
+    expect(wrapper.get(".execute-cmd").attributes("title")).toBe('cd /workspace && echo "ready"');
+    expect(wrapper.get(".execute-cmd-verb").text()).toBe("echo");
+    expect(wrapper.get(".execute-cmd-target").text()).toBe("ready");
+
     const command = "/bin/bash ./scripts/check.sh";
     await wrapper.setProps({ messages: [{ ...message, command }] });
     await settleUi(wrapper);
-    expect(wrapper.get(".execute-cmd").text()).toBe(command);
+    expect(wrapper.get(".execute-cmd").attributes("title")).toBe(command);
+    expect(wrapper.get(".execute-cmd-verb").text()).toBe("bash");
+    expect(wrapper.get(".execute-cmd-target").text()).toBe("./scripts/check.sh");
 
     wrapper.unmount();
   });
@@ -131,11 +137,19 @@ describe("chat execute stacking and command collapse", () => {
     wrapper.unmount();
   });
 
-  it("detects clipped text from its scroll width even after the command completes", async () => {
+  it("renders semantic CLI line with braille spinner while running and converges to quiet summary on completion", async () => {
     const wrapper = mount(MainChatMessageList, {
       props: {
         messages: [
-          { id: "e-done", role: "system", kind: "execute", content: "out", command: "completed long command" },
+          {
+            id: "exec:latest",
+            role: "system",
+            kind: "execute",
+            content: "",
+            command: "cargo test --manifest-path rust-server/Cargo.toml -p ads-http --test runtimes -- --nocapture",
+            commandsTotal: 4,
+            streaming: true,
+          },
         ],
         copiedMessageId: null,
         formatMessageTs: () => "",
@@ -151,75 +165,58 @@ describe("chat execute stacking and command collapse", () => {
           MarkdownContent: true,
           ChatFilePreviewModal: true,
         },
-      },
-      attachTo: document.body,
-    });
-
-    const commands = wrapper.findAll(".execute-cmd");
-    expect(commands).toHaveLength(1);
-    expect(wrapper.get(".execute-block").classes()).not.toContain("execute-block--running");
-    Object.defineProperty(commands[0].element, "clientWidth", { configurable: true, value: 100 });
-    Object.defineProperty(commands[0].get(".execute-cmd-copy").element, "scrollWidth", { configurable: true, value: 200 });
-    vi.spyOn(commands[0].get(".execute-cmd-copy").element, "getBoundingClientRect").mockReturnValue({
-      width: 100,
-    } as DOMRect);
-
-    await settleUi(wrapper);
-
-    expect(commands[0].classes()).toContain("execute-cmd--overflowing");
-    expect(wrapper.findAll(".execute-cmd-copy")).toHaveLength(2);
-    expect(wrapper.get(".execute-cmd-track").element.getAttribute("style")).toContain("--execute-marquee-duration: 8s");
-
-    wrapper.unmount();
-  });
-
-  it("scales marquee duration with the measured command width", async () => {
-    const wrapper = mount(MainChatMessageList, {
-      props: {
-        messages: [{ id: "e-long", role: "system", kind: "execute", content: "out", command: "long command" }],
-        copiedMessageId: null,
-        formatMessageTs: () => "",
-        liveStepExpanded: false,
-        liveStepHasOverflow: false,
-        liveStepCanToggleExpanded: false,
-        liveStepOutlineItems: [],
-        liveStepOutlineHiddenCount: 0,
-        liveStepCollapsedTrivialOutline: false,
       },
       attachTo: document.body,
     });
 
     try {
-      const command = wrapper.get(".execute-cmd");
-      const copy = command.get(".execute-cmd-copy");
-      Object.defineProperty(command.element, "clientWidth", { configurable: true, value: 100 });
-      Object.defineProperty(copy.element, "scrollWidth", { configurable: true, value: 1000 });
-      vi.spyOn(copy.element, "getBoundingClientRect").mockReturnValue({ width: 100 } as DOMRect);
-
       await settleUi(wrapper);
-
-      expect(command.classes()).toContain("execute-cmd--overflowing");
-      expect(command.get(".execute-cmd-track").element.getAttribute("style")).toContain("--execute-marquee-duration: 20.64s");
+      expect(wrapper.get(".execute-block").classes()).toContain("execute-block--running");
+      expect(wrapper.find('[data-testid="execute-spinner"]').exists()).toBe(true);
+      expect(wrapper.get(".execute-cmd-verb").text()).toBe("cargo test");
+      expect(wrapper.get(".execute-cmd-target").text()).toBe("ads-http · runtimes");
+      expect(wrapper.get('[data-testid="execute-step-index"]').text()).toBe("#4");
+      expect(wrapper.find(".execute-cmd--overflowing").exists()).toBe(false);
+      expect(wrapper.find(".execute-cmd-track").exists()).toBe(false);
 
       await wrapper.setProps({
-        messages: [{ id: "e-long", role: "system", kind: "execute", content: "out", command: "a much longer command" }],
+        messages: [
+          {
+            id: "exec:latest",
+            role: "system",
+            kind: "execute",
+            content: "ok",
+            command: "cargo test --manifest-path rust-server/Cargo.toml -p ads-http --test runtimes -- --nocapture",
+            commandsTotal: 4,
+            streaming: false,
+          },
+        ],
       });
-      const nextCopy = command.get(".execute-cmd-copy");
-      Object.defineProperty(nextCopy.element, "scrollWidth", { configurable: true, value: 2000 });
-      vi.spyOn(nextCopy.element, "getBoundingClientRect").mockReturnValue({ width: 100 } as DOMRect);
       await settleUi(wrapper);
 
-      expect(command.get(".execute-cmd-track").element.getAttribute("style")).toContain("--execute-marquee-duration: 40.64s");
+      expect(wrapper.get(".execute-block").classes()).toContain("execute-block--done");
+      expect(wrapper.find('[data-testid="execute-spinner"]').exists()).toBe(false);
+      expect(wrapper.get(".execute-status-icon--done").text()).toBe("✓");
+      expect(wrapper.get(".execute-cmd").text()).toBe("Ran 4 commands");
+      expect(wrapper.find('[data-testid="execute-step-index"]').exists()).toBe(false);
     } finally {
       wrapper.unmount();
     }
   });
 
-  it("does not mark a completed command that fits", async () => {
+  it("shows failed status and exit badge when a completed command ends with a non-zero exit code", async () => {
     const wrapper = mount(MainChatMessageList, {
       props: {
         messages: [
-          { id: "e-done", role: "system", kind: "execute", content: "out", command: "short" },
+          {
+            id: "exec:fail",
+            role: "system",
+            kind: "execute",
+            content: "error\n[exit code 101]",
+            command: "cargo test --manifest-path rust-server/Cargo.toml -p ads-http",
+            commandsTotal: 3,
+            streaming: false,
+          },
         ],
         copiedMessageId: null,
         formatMessageTs: () => "",
@@ -239,70 +236,20 @@ describe("chat execute stacking and command collapse", () => {
       attachTo: document.body,
     });
 
-    const commands = wrapper.findAll(".execute-cmd");
-    Object.defineProperty(commands[0].element, "clientWidth", { configurable: true, value: 100 });
-    vi.spyOn(commands[0].get(".execute-cmd-copy").element, "getBoundingClientRect").mockReturnValue({
-      width: 80,
-    } as DOMRect);
-
-    await settleUi(wrapper);
-
-    expect(commands[0].classes()).not.toContain("execute-cmd--overflowing");
-
-    wrapper.unmount();
+    try {
+      await settleUi(wrapper);
+      expect(wrapper.get(".execute-block").classes()).toContain("execute-block--failed");
+      expect(wrapper.get(".execute-status-icon--failed").text()).toBe("×");
+      expect(wrapper.get(".execute-cmd-verb").text()).toBe("cargo test");
+      expect(wrapper.get(".execute-cmd-target").text()).toBe("ads-http");
+      expect(wrapper.get('[data-testid="execute-exit-badge"]').text()).toBe("exit 101");
+    } finally {
+      wrapper.unmount();
+    }
   });
 
-  it("does not remeasure the running command while assistant text streams", async () => {
-    const wrapper = mount(MainChatMessageList, {
-      props: {
-        messages: [
-          { id: "e-long", role: "system", kind: "execute", content: "out", command: "long command", streaming: true },
-          { id: "a-1", role: "assistant", kind: "text", content: "partial", streaming: true },
-        ],
-        copiedMessageId: null,
-        formatMessageTs: () => "",
-        liveStepExpanded: false,
-        liveStepHasOverflow: false,
-        liveStepCanToggleExpanded: false,
-        liveStepOutlineItems: [],
-        liveStepOutlineHiddenCount: 0,
-        liveStepCollapsedTrivialOutline: false,
-      },
-      global: {
-        stubs: {
-          MarkdownContent: true,
-          ChatFilePreviewModal: true,
-        },
-      },
-      attachTo: document.body,
-    });
-
-    const command = wrapper.get(".execute-cmd");
-    Object.defineProperty(command.element, "clientWidth", { configurable: true, value: 100 });
-    const measure = vi
-      .spyOn(command.get(".execute-cmd-copy").element, "getBoundingClientRect")
-      .mockReturnValue({ width: 200 } as DOMRect);
-
-    await settleUi(wrapper);
-    const callsAfterMount = measure.mock.calls.length;
-    expect(callsAfterMount).toBeGreaterThan(0);
-
-    await wrapper.setProps({
-      messages: [
-        { id: "e-long", role: "system", kind: "execute", content: "out", command: "long command", streaming: true },
-        { id: "a-1", role: "assistant", kind: "text", content: "partial answer with more tokens", streaming: true },
-      ],
-    });
-    await settleUi(wrapper);
-
-    expect(measure.mock.calls.length).toBe(callsAfterMount);
-    expect(command.classes()).toContain("execute-cmd--overflowing");
-
-    wrapper.unmount();
-  });
-
-  it("preserves the scrolling track on completion but replaces it when the command changes", async () => {
-    const message = { id: "exec:latest", role: "system" as const, kind: "execute" as const, content: "", command: "first long command", streaming: true };
+  it("replaces the keyed CLI line element when the command changes without any ResizeObserver", async () => {
+    const message = { id: "exec:latest", role: "system" as const, kind: "execute" as const, content: "", command: "npm --prefix client run lint", streaming: true };
     const wrapper = mount(MainChatMessageList, {
       props: {
         messages: [message],
@@ -318,21 +265,15 @@ describe("chat execute stacking and command collapse", () => {
       attachTo: document.body,
     });
     try {
-      const command = wrapper.get(".execute-cmd");
-      Object.defineProperty(command.element, "clientWidth", { configurable: true, value: 100 });
-      vi.spyOn(command.get(".execute-cmd-copy").element, "getBoundingClientRect").mockReturnValue({ width: 300 } as DOMRect);
       await settleUi(wrapper);
-      const runningTrack = command.get(".execute-cmd-track").element;
-      expect(command.classes()).toContain("execute-cmd--overflowing");
+      const firstLineEl = wrapper.get(".execute-cmd-line").element;
+      expect(wrapper.get(".execute-cmd-verb").text()).toBe("npm lint");
 
-      await wrapper.setProps({ messages: [{ ...message, streaming: false }] });
+      await wrapper.setProps({ messages: [{ ...message, command: "npm --prefix client run build" }] });
       await settleUi(wrapper);
-      expect(command.get(".execute-cmd-track").element).toBe(runningTrack);
-      expect(command.classes()).toContain("execute-cmd--overflowing");
-
-      await wrapper.setProps({ messages: [{ ...message, command: "next long command" }] });
-      expect(command.get(".execute-cmd-track").element).not.toBe(runningTrack);
-      expect(command.attributes("title")).toBe("next long command");
+      expect(wrapper.get(".execute-cmd-line").element).not.toBe(firstLineEl);
+      expect(wrapper.get(".execute-cmd-verb").text()).toBe("npm build");
+      expect(wrapper.get(".execute-cmd").attributes("title")).toBe("npm --prefix client run build");
     } finally {
       wrapper.unmount();
     }
@@ -373,7 +314,7 @@ describe("chat execute stacking and command collapse", () => {
     await settleUi(wrapper);
 
     expect(wrapper.get(".execute-cmd").text()).toBe("git log");
-    expect(wrapper.find(".executeLoadingDots").exists()).toBe(true);
+    expect(wrapper.find('[data-testid="execute-spinner"]').exists()).toBe(true);
     expect(wrapper.find(".execute-output").exists()).toBe(false);
     expect(wrapper.find(".execute-more").exists()).toBe(false);
     expect(wrapper.text()).not.toContain("line 1");
@@ -381,7 +322,8 @@ describe("chat execute stacking and command collapse", () => {
     await wrapper.setProps({ messages: [{ id: "e-long", role: "system", kind: "execute", content: `${longOutput}\nlast line`, command: "git log", streaming: false }] });
     await settleUi(wrapper);
     expect(wrapper.get(".execute-cmd").text()).toBe("git log");
-    expect(wrapper.find(".executeLoadingDots").exists()).toBe(false);
+    expect(wrapper.find('[data-testid="execute-spinner"]').exists()).toBe(false);
+    expect(wrapper.get(".execute-status-icon--done").text()).toBe("✓");
     expect(wrapper.find(".execute-output").exists()).toBe(false);
     expect(wrapper.find(".execute-more").exists()).toBe(false);
     expect(wrapper.text()).not.toContain("last line");
@@ -453,7 +395,7 @@ describe("chat execute stacking and command collapse", () => {
 
     const left = wrapper.find(".execute-left");
     expect(left.exists()).toBe(true);
-    expect(left.find(".prompt-tag").exists()).toBe(true);
+    expect(left.find('[data-testid="execute-spinner"]').exists()).toBe(true);
     expect(left.find(".execute-cmd").exists()).toBe(true);
     expect(left.find(".execute-cmd").text()).toContain("cmd-3");
 
