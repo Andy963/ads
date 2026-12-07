@@ -268,9 +268,9 @@ describe("Issue #129: Visible execution contract, command ordering, and lane par
 
     await wrapper.vm.$nextTick();
 
-    const loadingDots = wrapper.find(".executeLoadingDots");
-    expect(loadingDots.exists()).toBe(true);
-    expect(loadingDots.findAll(".executeLoadingDot")).toHaveLength(3);
+    const spinner = wrapper.find('[data-testid="execute-spinner"]');
+    expect(spinner.exists()).toBe(true);
+    expect(spinner.find(".execute-spinner-strip").exists()).toBe(true);
 
     // When command completes streaming
     await wrapper.setProps({
@@ -281,7 +281,8 @@ describe("Issue #129: Visible execution contract, command ordering, and lane par
     });
     await wrapper.vm.$nextTick();
 
-    expect(wrapper.find(".executeLoadingDots").exists()).toBe(false);
+    expect(wrapper.find('[data-testid="execute-spinner"]').exists()).toBe(false);
+    expect(wrapper.find(".execute-status-icon--done").exists()).toBe(true);
     wrapper.unmount();
   });
 });
