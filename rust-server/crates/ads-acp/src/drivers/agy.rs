@@ -44,7 +44,8 @@ pub const AGY_ADS_HOST_SYSTEM_PROMPT_APPEND: &str = concat!(
     "This session runs inside a single-turn ACP host whose idle subprocesses are reclaimed after inactivity. ",
     "Do not create out-of-turn daemon schedules (schedule with IsDaemon=true); ",
     "for recurring or persisted background jobs, ask the user to configure ADS's built-in Scheduler. ",
-    "When waiting for subagents or async commands within a turn, avoid tight manage_task polling loops."
+    "When waiting for subagents or async commands within a turn, avoid tight manage_task polling loops. ",
+    "ADS Web does not open file:// links; do not format file references as file:// URLs, and use short filenames (or minimal relative paths only when needed for disambiguation)."
 );
 pub const DEFAULT_AGY_PROBE_TTL: Duration = Duration::from_secs(300);
 pub const AGENT_PROBE_TIMEOUT_ENV: &str = "ADS_AGENT_PROBE_TIMEOUT_MS";

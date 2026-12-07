@@ -217,6 +217,45 @@ watch(
   white-space: nowrap;
 }
 
+.md :deep(.md-file-ref) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: -2px;
+  max-width: 100%;
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: #0e7490;
+  cursor: default;
+}
+
+.md :deep(.md-file-ref-icon) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.md :deep(.md-file-ref-svg) {
+  display: block;
+}
+
+.md :deep(.md-file-ref-name) {
+  overflow-wrap: anywhere;
+}
+
+.md :deep(.md-file-ref-line) {
+  color: #0e7490;
+  white-space: nowrap;
+}
+
+.md.inverted :deep(.md-file-ref),
+.md.inverted :deep(.md-file-ref-line) {
+  color: #a5f3fc;
+}
+
 .md :deep(.md-diffstat-add) {
   color: #16a34a;
   font-weight: 700;

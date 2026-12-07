@@ -1,6 +1,14 @@
 import MarkdownIt from "markdown-it";
 
 import { hljs, normalizeLang } from "./highlight";
+import {
+  BARE_FILE_URL_GLOBAL_RE,
+  TRAILING_PUNCT_RE,
+  matchFileRefAt,
+  parseFileUrlRef,
+  renderFileRefHtml,
+  type ParsedFileRef,
+} from "./fileRef";
 import { extractPatchFilePaths, formatCollapsedFileList, isPatchLike } from "./patch";
 
 function escapeHtml(text: string): string {
@@ -77,6 +85,79 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   }
   return defaultLinkOpenRenderer(tokens, idx, options, env, self);
 };
+
+md.inline.ruler.before("link", "file_ref", (state, silent) => {
+  const matched = matchFileRefAt(state.src, state.pos);
+  if (!matched) return false;
+  if (silent) return true;
+
+  const token = state.push("file_ref", "", 0);
+  token.meta = matched.ref;
+  state.pos += matched.length;
+  return true;
+});
+
+md.renderer.rules.file_ref = (tokens, idx) => {
+  const ref = tokens[idx]?.meta as ParsedFileRef | undefined;
+  return ref ? renderFileRefHtml(ref) : "";
+};
+
+md.core.ruler.after("linkify", "file_ref_bare", (state) => {
+  for (const blockToken of state.tokens) {
+    if (blockToken.type !== "inline" || !blockToken.children?.length) continue;
+    let inLink = 0;
+    let changed = false;
+    const nextChildren: typeof blockToken.children = [];
+
+    for (const token of blockToken.children) {
+      if (token.type === "link_open") {
+        inLink += 1;
+        nextChildren.push(token);
+        continue;
+      }
+      if (token.type === "link_close") {
+        inLink = Math.max(0, inLink - 1);
+        nextChildren.push(token);
+        continue;
+      }
+      if (inLink > 0 || token.type !== "text" || !/file:\/\//i.test(token.content)) {
+        nextChildren.push(token);
+        continue;
+      }
+
+      BARE_FILE_URL_GLOBAL_RE.lastIndex = 0;
+      let lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = BARE_FILE_URL_GLOBAL_RE.exec(token.content)) !== null) {
+        const rawMatch = match[0];
+        const cleaned = rawMatch.replace(TRAILING_PUNCT_RE, "");
+        const ref = parseFileUrlRef(cleaned);
+        if (!ref) continue;
+
+        changed = true;
+        if (match.index > lastIndex) {
+          const textToken = new state.Token("text", "", 0);
+          textToken.content = token.content.slice(lastIndex, match.index);
+          nextChildren.push(textToken);
+        }
+        const refToken = new state.Token("file_ref", "", 0);
+        refToken.meta = ref;
+        nextChildren.push(refToken);
+        lastIndex = match.index + cleaned.length;
+      }
+
+      if (lastIndex < token.content.length) {
+        const tailToken = new state.Token("text", "", 0);
+        tailToken.content = token.content.slice(lastIndex);
+        nextChildren.push(tailToken);
+      }
+    }
+
+    if (changed) {
+      blockToken.children = nextChildren;
+    }
+  }
+});
 
 md.inline.ruler.before("text", "diffstat", (state, silent) => {
   const pos = state.pos;

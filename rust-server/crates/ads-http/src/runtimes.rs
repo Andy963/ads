@@ -2042,5 +2042,9 @@ mod tests {
             cfg.system_prompt_append.as_deref(),
             Some(AGY_ADS_HOST_SYSTEM_PROMPT_APPEND)
         );
+        assert!(
+            AGY_ADS_HOST_SYSTEM_PROMPT_APPEND.contains("file://"),
+            "host prompt should instruct agy not to emit file:// links in ADS Web"
+        );
     }
 }
