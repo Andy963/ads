@@ -682,5 +682,34 @@ describe("useSubagentThread and SubagentThreadView", () => {
     expect(controller.busy.value).toBe(true);
     expect(controller.activeSubagent.value?.status).toBe("running");
     expect(connectCount).toBe(2);
+
+    // Syncing parent card with stepCount > 64 updates activeSubagent monotonically even when steps[] stays at 64.
+    const cappedSteps = Array.from({ length: 64 }, (_, idx) => ({
+      id: `step-${idx}`,
+      kind: "read",
+      title: `Read ${idx}`,
+      status: "completed" as const,
+    }));
+    controller.syncFromParentMessages([
+      {
+        id: "subagent:subagent-11223344556677889900",
+        role: "system",
+        kind: "subagent",
+        content: "Running follow-up",
+        subagent: makeCard({ status: "running", revision: 5, steps: cappedSteps, stepCount: 72 }),
+      },
+    ]);
+    expect(controller.activeSubagent.value?.stepCount).toBe(72);
+
+    controller.syncFromParentMessages([
+      {
+        id: "subagent:subagent-11223344556677889900",
+        role: "system",
+        kind: "subagent",
+        content: "Running follow-up",
+        subagent: makeCard({ status: "running", revision: 6, steps: cappedSteps, stepCount: 80 }),
+      },
+    ]);
+    expect(controller.activeSubagent.value?.stepCount).toBe(80);
   });
 });

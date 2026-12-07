@@ -248,6 +248,12 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
         })
     : [];
 
+  const rawStepCount =
+    typeof obj.stepCount === "number" && Number.isFinite(obj.stepCount) && obj.stepCount >= 0
+      ? Math.floor(obj.stepCount)
+      : undefined;
+  const stepCount = rawStepCount !== undefined ? Math.max(rawStepCount, steps.length) : undefined;
+
   return {
     id,
     ...(childSessionId ? { childSessionId } : {}),
@@ -266,6 +272,7 @@ function parseSubagentCardData(raw: unknown, revision?: number): SubagentCardDat
     ...(summary !== undefined ? { summary } : {}),
     ...(output !== undefined ? { output } : {}),
     steps,
+    ...(stepCount !== undefined ? { stepCount } : {}),
     ...(typeof revision === "number" && Number.isFinite(revision) ? { revision } : {}),
   };
 }
@@ -1944,6 +1951,14 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           const prevSub = refreshed[refreshedIndex]?.subagent;
           const reopenedToRunning =
             prevSub !== undefined && prevSub.status !== "running" && subagent.status === "running";
+          const mergedSteps = prevSub
+            ? (subagent.steps.length > 0 ? subagent.steps : prevSub.steps)
+            : subagent.steps;
+          const hasExplicitStepCount =
+            subagent.stepCount !== undefined || prevSub?.stepCount !== undefined;
+          const mergedStepCount = hasExplicitStepCount
+            ? Math.max(subagent.stepCount ?? 0, prevSub?.stepCount ?? 0, mergedSteps.length)
+            : undefined;
           const mergedSub: SubagentCardData = prevSub
             ? {
                 ...prevSub,
@@ -1959,7 +1974,8 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
                 elapsedMs: reopenedToRunning ? undefined : (subagent.elapsedMs ?? prevSub.elapsedMs),
                 summary: reopenedToRunning ? subagent.summary : (subagent.summary ?? prevSub.summary),
                 output: reopenedToRunning ? subagent.output : (subagent.output ?? prevSub.output),
-                steps: subagent.steps.length > 0 ? subagent.steps : prevSub.steps,
+                steps: mergedSteps,
+                ...(mergedStepCount !== undefined ? { stepCount: mergedStepCount } : {}),
               }
             : subagent;
           const next = refreshed.slice();

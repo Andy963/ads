@@ -165,6 +165,7 @@ export type SubagentCardData = {
   summary?: string;
   output?: string;
   steps: SubagentStep[];
+  stepCount?: number;
   revision?: number;
 };
 

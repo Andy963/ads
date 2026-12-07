@@ -82,6 +82,7 @@ pub struct AgyTranscriptSyncResult {
     pub card_summary: Option<String>,
     pub active_step_summary: Option<String>,
     pub card_steps: Vec<Value>,
+    pub card_step_count: usize,
     pub terminal_status: Option<&'static str>,
     pub awaiting_transcript_flush: bool,
     pub trailing_running_step_key: Option<String>,
@@ -916,6 +917,7 @@ pub fn sync_agy_transcript(
     let child_cmid = format!("subagent:{subagent_id}");
     let normalized_initial_prompt = normalize_prompt_needle(initial_prompt);
     let mut pending_tools: VecDeque<PendingToolCall> = VecDeque::new();
+    let mut seen_card_step_ids: HashSet<String> = HashSet::new();
     let mut latest_send_message_report: Option<String> = None;
     let mut latest_assistant_content: Option<String> = None;
     let mut persisted_until = already_ingested_steps.max(0);
@@ -1153,6 +1155,8 @@ pub fn sync_agy_transcript(
                     }
                     push_agy_card_step(
                         &mut result.card_steps,
+                        &mut seen_card_step_ids,
+                        &mut result.card_step_count,
                         &pending.step_id,
                         &pending.kind,
                         &pending.title,
@@ -1226,6 +1230,8 @@ pub fn sync_agy_transcript(
                     }
                     push_agy_card_step(
                         &mut result.card_steps,
+                        &mut seen_card_step_ids,
+                        &mut result.card_step_count,
                         &pending.step_id,
                         &pending.kind,
                         &pending.title,
@@ -1729,14 +1735,20 @@ fn extract_agy_exit_code(cleaned_output: &str) -> Option<i64> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_agy_card_step(
     steps: &mut Vec<Value>,
+    seen_step_ids: &mut HashSet<String>,
+    card_step_count: &mut usize,
     step_id: &str,
     kind: &str,
     title: &str,
     status: &str,
     exit_code: Option<i64>,
 ) {
+    if !step_id.is_empty() && seen_step_ids.insert(step_id.to_string()) {
+        *card_step_count += 1;
+    }
     let mut entry = Map::new();
     entry.insert("id".to_string(), json!(step_id));
     entry.insert("kind".to_string(), json!(kind));
@@ -1751,6 +1763,7 @@ fn push_agy_card_step(
         .find(|item| item.get("id").and_then(Value::as_str) == Some(step_id))
     {
         *existing = val;
+        *card_step_count = (*card_step_count).max(steps.len());
         return;
     }
     steps.push(val);
@@ -1758,6 +1771,7 @@ fn push_agy_card_step(
         let excess = steps.len() - MAX_AGY_CARD_STEPS;
         steps.drain(0..excess);
     }
+    *card_step_count = (*card_step_count).max(steps.len());
 }
 
 fn truncate_agy_chars(text: &str, max_chars: usize) -> String {
@@ -2183,5 +2197,77 @@ mod tests {
         assert_eq!(mt_input.kind, "tool");
         assert_eq!(mt_input.title, "Manage task: send_input (task-42)");
         assert_eq!(mt_input.detail.as_deref(), Some("Input: yes"));
+    }
+
+    #[test]
+    fn tracks_true_card_step_count_beyond_64_while_bounding_card_steps() {
+        let dir = tempdir().expect("tempdir");
+        let acp_dir = dir.path().join("antigravity-acp");
+        let conv_id = "conv-80-steps";
+        let transcript = agy_transcript_path_for(&acp_dir, conv_id).expect("path");
+        fs::create_dir_all(transcript.parent().expect("logs dir")).expect("mkdir");
+
+        let mut lines: Vec<String> = Vec::new();
+        lines.push(
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-07T08:00:00Z",
+                "content": "Inspect 80 files"
+            })
+            .to_string(),
+        );
+        let mut step_index = 1i64;
+        for idx in 0..80usize {
+            lines.push(
+                json!({
+                    "step_index": step_index,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-07T08:00:01Z",
+                    "model": "gemini-3-pro",
+                    "tool_calls": [
+                        {
+                            "name": "read_file",
+                            "args": { "Path": format!("/tmp/file_{idx}.rs") }
+                        }
+                    ]
+                })
+                .to_string(),
+            );
+            step_index += 1;
+            lines.push(
+                json!({
+                    "step_index": step_index,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-07T08:00:02Z",
+                    "content": "ok"
+                })
+                .to_string(),
+            );
+            step_index += 1;
+        }
+        fs::write(&transcript, format!("{}\n", lines.join("\n"))).expect("write transcript");
+
+        let synced = sync_agy_transcript(
+            &transcript,
+            Some(&acp_dir),
+            Some(conv_id),
+            "sub-80",
+            "subagent-80",
+            "Inspect 80 files",
+            0,
+            None,
+            false,
+        );
+
+        assert_eq!(synced.card_steps.len(), MAX_AGY_CARD_STEPS);
+        assert_eq!(synced.card_step_count, 80);
+        assert_eq!(
+            synced.card_steps.last().and_then(|s| s.get("title")).and_then(Value::as_str),
+            Some("Read file_79.rs")
+        );
     }
 }

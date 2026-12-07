@@ -23,6 +23,7 @@ use crate::{
 };
 
 const MAX_SUBAGENT_ROUNDS: usize = 16;
+const MAX_SUBAGENT_CARD_STEPS: usize = 64;
 const MAX_SUBAGENT_STEP_OUTPUT_CHARS: usize = 8_192;
 const MAX_SUBAGENT_SUMMARY_CHARS: usize = 200;
 const MAX_SUBAGENT_PATCH_DIFF_CHARS: usize = 24_000;
@@ -143,7 +144,9 @@ impl<'a> SubagentProgressEmitter<'a> {
         if let Some(output) = output.map(str::trim).filter(|v| !v.is_empty()) {
             subagent.insert("output".to_string(), json!(output));
         }
-        subagent.insert("steps".to_string(), json!(self.steps));
+        let (step_count, bounded_steps) = bounded_subagent_card_steps(&self.steps);
+        subagent.insert("stepCount".to_string(), json!(step_count));
+        subagent.insert("steps".to_string(), json!(bounded_steps));
 
         self.ctx.prompt_context.emit(json!({
             "type": "subagent",
@@ -1151,6 +1154,12 @@ fn redact_streaming_snapshot(snapshot: &str, secret: &str) -> String {
     redacted
 }
 
+fn bounded_subagent_card_steps(steps: &[SubagentStepRecord]) -> (usize, &[SubagentStepRecord]) {
+    let total = steps.len();
+    let start = total.saturating_sub(MAX_SUBAGENT_CARD_STEPS);
+    (total, &steps[start..])
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1171,5 +1180,28 @@ mod tests {
         assert_eq!(chunk2, "token=[REDACTED] ok");
         assert!(chunk2.starts_with(&chunk1));
         assert_eq!(&chunk2[chunk1.len()..], "[REDACTED] ok");
+    }
+
+    #[test]
+    fn bounded_subagent_card_steps_keeps_latest_64_and_preserves_true_count() {
+        let steps: Vec<SubagentStepRecord> = (0..80usize)
+            .map(|idx| SubagentStepRecord {
+                id: format!("step-{idx}"),
+                kind: "read".to_string(),
+                title: format!("Read {idx}"),
+                status: "completed".to_string(),
+                detail: None,
+                output: None,
+                exit_code: None,
+                started_at: 1_000 + idx as i64,
+                completed_at: Some(1_100 + idx as i64),
+            })
+            .collect();
+
+        let (count, bounded) = bounded_subagent_card_steps(&steps);
+        assert_eq!(count, 80);
+        assert_eq!(bounded.len(), MAX_SUBAGENT_CARD_STEPS);
+        assert_eq!(bounded.first().map(|s| s.id.as_str()), Some("step-16"));
+        assert_eq!(bounded.last().map(|s| s.id.as_str()), Some("step-79"));
     }
 }

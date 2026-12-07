@@ -145,6 +145,16 @@ const modelBadge = computed(() => {
 
 const steps = computed<SubagentStep[]>(() => (Array.isArray(props.subagent.steps) ? props.subagent.steps : []));
 
+const stepCount = computed(() => {
+  const explicit =
+    typeof props.subagent.stepCount === "number" &&
+    Number.isFinite(props.subagent.stepCount) &&
+    props.subagent.stepCount > 0
+      ? Math.floor(props.subagent.stepCount)
+      : 0;
+  return Math.max(explicit, steps.value.length);
+});
+
 const promptText = computed(() => String(props.subagent.prompt ?? "").trim());
 
 const outputContent = computed(() => {
@@ -327,7 +337,7 @@ function chevronPath(open: boolean): string {
         <span v-if="!collapsedPreview" class="subagentPreviewText subagentPreviewText--muted">
           {{ isRunning ? "正在独立子会话中执行…" : "查看完整独立子会话记录" }}
         </span>
-        <span v-if="steps.length > 0" class="subagentStepCountBadge">{{ steps.length }} 步</span>
+        <span v-if="stepCount > 0" class="subagentStepCountBadge" data-testid="subagent-step-count">{{ stepCount }} 步</span>
         <span class="subagentOpenCta" data-testid="subagent-open-cta">
           查看子会话
           <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -367,9 +377,9 @@ function chevronPath(open: boolean): string {
         </span>
       </button>
 
-      <div v-if="!legacyExpanded && (collapsedPreview || steps.length > 0)" class="subagentCollapsedPreview">
+      <div v-if="!legacyExpanded && (collapsedPreview || stepCount > 0)" class="subagentCollapsedPreview">
         <span v-if="collapsedPreview" class="subagentPreviewText" :title="collapsedPreview">{{ collapsedPreview }}</span>
-        <span v-if="steps.length > 0" class="subagentStepCountBadge">{{ steps.length }} 步</span>
+        <span v-if="stepCount > 0" class="subagentStepCountBadge" data-testid="subagent-step-count">{{ stepCount }} 步</span>
       </div>
 
       <div v-if="legacyExpanded" class="subagentCardBody" data-testid="subagent-card-body">
