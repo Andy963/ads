@@ -66,8 +66,9 @@ export function useComposerActionMenu(root: Ref<HTMLElement | null>, isLocked: (
   }
 
   function onPointerDown(event: Event): void {
+    if (!open.value) return;
     const target = event.target;
-    if (target instanceof Node && (root.value?.contains(target) || menu.value?.contains(target))) return;
+    if (target instanceof Node && (trigger.value?.contains(target) || menu.value?.contains(target))) return;
     close();
   }
 
@@ -94,7 +95,7 @@ export function useComposerActionMenu(root: Ref<HTMLElement | null>, isLocked: (
   }, { flush: "post" });
 
   onMounted(() => {
-    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeydown);
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("resize", schedulePosition, { passive: true });
@@ -106,7 +107,7 @@ export function useComposerActionMenu(root: Ref<HTMLElement | null>, isLocked: (
   onBeforeUnmount(() => {
     observer?.disconnect();
     if (frame !== null) window.cancelAnimationFrame(frame);
-    document.removeEventListener("pointerdown", onPointerDown);
+    document.removeEventListener("pointerdown", onPointerDown, true);
     document.removeEventListener("keydown", onKeydown);
     document.removeEventListener("visibilitychange", onVisibilityChange);
     window.removeEventListener("resize", schedulePosition);

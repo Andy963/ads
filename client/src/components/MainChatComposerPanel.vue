@@ -401,6 +401,10 @@ const canRestoreLatestPrompt = computed(
   () => !props.inputLocked && !input.value.trim() && Boolean(latestPrompt.value.trim()),
 );
 
+watch(actionMenuOpen, (isOpen) => {
+  if (!isOpen) releaseActionMenuSelection();
+});
+
 watch(
   () => Boolean(props.inputLocked),
   (locked) => {

@@ -194,6 +194,31 @@ describe("MainChat prompt tools", () => {
     document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     await nextTick();
     expect(toggle.attributes("aria-expanded")).toBe("false");
+
+    // Tapping inside the composer area outside the trigger/menu (e.g. textarea or composer container) dismisses immediately.
+    await openActionSheet(wrapper);
+    wrapper.get("textarea.composer-input").element.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    await nextTick();
+    expect(toggle.attributes("aria-expanded")).toBe("false");
+
+    await openActionSheet(wrapper);
+    wrapper.get(".composer").element.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    await nextTick();
+    expect(toggle.attributes("aria-expanded")).toBe("false");
+
+    // Capture-phase dismissal still triggers even when an outside element stops pointerdown propagation.
+    const stopper = document.createElement("button");
+    stopper.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+    document.body.appendChild(stopper);
+    try {
+      await openActionSheet(wrapper);
+      stopper.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+      await nextTick();
+      expect(toggle.attributes("aria-expanded")).toBe("false");
+    } finally {
+      stopper.remove();
+    }
+
     await openActionSheet(wrapper);
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await nextTick();
