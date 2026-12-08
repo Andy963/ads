@@ -369,9 +369,14 @@ const canChangeModel = computed(() => {
 
 const modelActionSummary = computed(() => {
   if (!props.connected) return "未连接";
-  const label = modelSelectorsRef.value?.capsuleLabel;
-  if (!label || label === "No models") return "无可用模型";
-  return label;
+  const summary = modelSelectorsRef.value?.activeModelSummary;
+  if (!summary) return "无可用模型";
+  return summary;
+});
+
+const composerPlaceholder = computed(() => {
+  if (!props.connected) return "Message...";
+  return modelSelectorsRef.value?.activeModelSummary || "Message...";
 });
 
 function openModelPickerFromActionMenu(): void {
@@ -685,7 +690,7 @@ onBeforeUnmount(() => {
           rows="1"
           class="composer-input"
           aria-label="Message"
-          placeholder="Message..."
+          :placeholder="composerPlaceholder"
           title="Enter to send, Shift+Enter for a new line. Paste images to attach."
           @input="onInput"
           @change="onInput"
@@ -1700,6 +1705,9 @@ onBeforeUnmount(() => {
 
 .composer-input::placeholder {
   color: var(--muted-2, #94a3b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .composer-input:focus {
