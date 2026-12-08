@@ -120,7 +120,95 @@ describe("composer model controls", () => {
     await wrapper.vm.$nextTick();
     const summary = document.body.querySelector('[data-testid="action-model-summary"]');
     expect(summary?.textContent).toBe("无可用模型");
+    expect(wrapper.get("textarea.composer-input").attributes("placeholder")).toBe("Message...");
     wrapper.unmount();
     document.body.innerHTML = "";
+  });
+
+  it("shows active provider/runtime, model, and effort in the composer placeholder without opening the menu", async () => {
+    const nativeModel: ModelConfig = {
+      id: "m-native",
+      modelId: "gpt-5",
+      displayName: "GPT-5",
+      provider: "OpenAI",
+      providerId: "prov-openai",
+      isEnabled: true,
+      isDefault: true,
+      configJson: { reasoningEfforts: ["medium", "high"] },
+    };
+    const agyModel: ModelConfig = {
+      id: "m-agy",
+      modelId: "gemini-4-neon",
+      displayName: "Gemini 4 Neon",
+      provider: "antigravity",
+      isEnabled: true,
+      isDefault: true,
+      configJson: { allowedAgents: ["agy"], reasoningEfforts: ["high", "xhigh"] },
+    };
+    const codexModel: ModelConfig = {
+      id: "m-codex",
+      modelId: "o4-mini",
+      displayName: "o4-mini",
+      provider: "codex",
+      isEnabled: true,
+      isDefault: true,
+      configJson: { allowedAgents: ["codex"], reasoningEfforts: ["off"] },
+    };
+
+    const wrapper = mount(MainChatComposerPanel, {
+      props: {
+        queuedPrompts: [],
+        pendingImages: [],
+        connected: true,
+        busy: false,
+        agents: [
+          { id: "native", name: "Native", ready: true },
+          { id: "agy", name: "Antigravity", ready: true },
+          { id: "codex", name: "Codex", ready: true },
+        ],
+        activeAgentId: "agy",
+        models: [nativeModel, agyModel, codexModel],
+        modelId: "m-agy",
+        modelReasoningEffort: "xhigh",
+      },
+    });
+    await wrapper.vm.$nextTick();
+
+    const textarea = wrapper.get("textarea.composer-input");
+    expect(textarea.attributes("placeholder")).toBe("Antigravity · Gemini 4 Neon · XHigh");
+
+    // Native runtime displays the configured provider name instead of generic "Native".
+    await wrapper.setProps({ activeAgentId: "native", modelId: "m-native", modelReasoningEffort: "high" });
+    await wrapper.vm.$nextTick();
+    expect(textarea.attributes("placeholder")).toBe("OpenAI · GPT-5 · High");
+
+    // Models with reasoning disabled omit the effort suffix.
+    await wrapper.setProps({ activeAgentId: "codex", modelId: "m-codex", modelReasoningEffort: "off" });
+    await wrapper.vm.$nextTick();
+    expect(textarea.attributes("placeholder")).toBe("Codex · o4-mini");
+
+    // Busy state keeps the active model visible in the placeholder.
+    await wrapper.setProps({ busy: true });
+    await wrapper.vm.$nextTick();
+    expect(textarea.attributes("placeholder")).toBe("Codex · o4-mini");
+
+    // Disconnected state falls back to the neutral placeholder.
+    await wrapper.setProps({ connected: false, busy: false });
+    await wrapper.vm.$nextTick();
+    expect(textarea.attributes("placeholder")).toBe("Message...");
+
+    // Single-runtime setup still includes the runtime prefix.
+    await wrapper.setProps({
+      connected: true,
+      agents: [{ id: "codex", name: "Codex", ready: true }],
+      activeAgentId: "codex",
+      models: [model()],
+      modelId: "m1",
+      modelReasoningEffort: "medium",
+    });
+    await wrapper.vm.$nextTick();
+    expect(textarea.attributes("placeholder")).toBe("Codex · Model One · Med");
+
+    wrapper.unmount();
   });
 });

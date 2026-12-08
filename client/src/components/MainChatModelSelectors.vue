@@ -241,15 +241,36 @@ const canOpenPicker = computed(() =>
   canChange.value && (compatibleModelOptions.value.length > 0 || hasMultipleAgents.value),
 );
 
-const capsuleLabel = computed(() => {
-  const agentPrefix = hasMultipleAgents.value && activeAgent.value ? `${runtimeBadgeLabel(activeAgent.value)} · ` : "";
-  if (!compatibleModelOptions.value.length) return `${agentPrefix}No models`;
-  const name = selectedModelLabel.value;
-  if (!reasoningEffortOptions.value.length || (reasoningEffortOptions.value.length === 1 && (reasoningEffortOptions.value[0] === "none" || reasoningEffortOptions.value[0] === "off"))) {
-    return `${agentPrefix}${name}`;
+const activeProviderLabel = computed(() => {
+  const modelProvider = String(selectedModel.value?.provider ?? "").trim();
+  if (selectedAgentId.value === "native") {
+    return modelProvider || runtimeBadgeLabel(activeAgent.value);
   }
-  const effort = REASONING_EFFORT_SHORT_LABELS[reasoningEffortValue.value] || REASONING_EFFORT_LABELS[reasoningEffortValue.value] || reasoningEffortValue.value;
-  return `${agentPrefix}${name} · ${effort}`;
+  return runtimeBadgeLabel(activeAgent.value) || modelProvider;
+});
+
+const activeModelSummary = computed(() => {
+  if (!compatibleModelOptions.value.length) return "";
+  const parts: string[] = [];
+  if (activeProviderLabel.value) parts.push(activeProviderLabel.value);
+  parts.push(selectedModelLabel.value);
+  if (
+    reasoningEffortOptions.value.length > 0 &&
+    !(reasoningEffortOptions.value.length === 1 && (reasoningEffortOptions.value[0] === "none" || reasoningEffortOptions.value[0] === "off"))
+  ) {
+    const effort =
+      REASONING_EFFORT_SHORT_LABELS[reasoningEffortValue.value] ||
+      REASONING_EFFORT_LABELS[reasoningEffortValue.value] ||
+      reasoningEffortValue.value;
+    if (effort) parts.push(effort);
+  }
+  return parts.join(" · ");
+});
+
+const capsuleLabel = computed(() => {
+  if (activeModelSummary.value) return activeModelSummary.value;
+  const agentPrefix = hasMultipleAgents.value && activeAgent.value ? `${runtimeBadgeLabel(activeAgent.value)} · ` : "";
+  return `${agentPrefix}No models`;
 });
 
 const displayEfforts = computed(() => reasoningEffortOptions.value.map(id => ({
@@ -294,6 +315,8 @@ defineExpose({
   togglePicker,
   pickerOpen,
   selectedModelLabel,
+  activeProviderLabel,
+  activeModelSummary,
   reasoningEffortValue,
   capsuleLabel,
   canChange,
