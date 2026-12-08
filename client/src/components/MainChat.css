@@ -31,7 +31,7 @@
   min-height: 0;
   position: relative;
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.55) transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
   touch-action: pan-y;
 }
 
@@ -40,7 +40,7 @@
 }
 
 .chat::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.5);
+  background: var(--scrollbar-thumb);
   border-radius: 999px;
 }
 
@@ -51,9 +51,9 @@
 .threadWarningBanner {
   flex: 0 0 auto;
   padding: 8px 16px;
-  background: #fff7ed;
-  border-bottom: 1px solid rgba(251, 146, 60, 0.3);
-  color: #c2410c;
+  background: var(--orange-banner-bg);
+  border-bottom: 1px solid var(--orange-banner-border);
+  color: var(--orange-banner-text);
   font-size: 12px;
   line-height: 1.4;
   word-break: break-word;
@@ -63,7 +63,7 @@
   /* The advisor pane sits in the middle column; keep its scrollbar visually light. */
   scrollbar-gutter: stable;
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.75) transparent;
+  scrollbar-color: var(--scrollbar-thumb-strong) transparent;
 }
 
 .chatHost--advisor .chat::-webkit-scrollbar {
@@ -71,7 +71,7 @@
 }
 
 .chatHost--advisor .chat::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.7);
+  background: var(--scrollbar-thumb-strong);
   border-radius: 999px;
 }
 
@@ -87,11 +87,11 @@
   height: 44px;
   display: grid;
   place-items: center;
-  border: 1px solid rgba(148, 163, 184, 0.4);
+  border: 1px solid var(--border-strong);
   border-radius: 50%;
-  background: var(--app-bg, #ffffff);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
-  color: #475569;
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  color: var(--text-secondary);
   cursor: pointer;
   padding: 10px;
   touch-action: manipulation;
@@ -99,7 +99,7 @@
 }
 
 .scrollToBottom:hover {
-  color: #0f172a;
+  color: var(--text-strong);
 }
 
 @media (max-width: 900px) {

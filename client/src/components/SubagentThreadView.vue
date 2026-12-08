@@ -228,7 +228,7 @@ const modelBadge = computed(() => {
   min-width: 0;
   width: 100%;
   height: 100%;
-  background: var(--bg, #ffffff);
+  background: var(--app-bg);
 }
 
 .subagentThreadHeader {
@@ -236,8 +236,8 @@ const modelBadge = computed(() => {
   align-items: center;
   gap: 10px;
   padding: 10px 14px;
-  border-bottom: 1px solid var(--border, #e2e8f0);
-  background: rgba(248, 250, 252, 0.92);
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-header-translucent);
   flex: 0 0 auto;
   min-width: 0;
   flex-wrap: wrap;
@@ -249,9 +249,9 @@ const modelBadge = computed(() => {
   gap: 4px;
   padding: 5px 10px;
   border-radius: 8px;
-  border: 1px solid var(--border, #cbd5e1);
-  background: #ffffff;
-  color: #0f172a;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-strong);
   font: inherit;
   font-size: 12.5px;
   font-weight: 600;
@@ -261,8 +261,8 @@ const modelBadge = computed(() => {
 }
 
 .subagentBackBtn:hover {
-  background: #f1f5f9;
-  border-color: #94a3b8;
+  background: var(--hover-bg);
+  border-color: var(--border-strong);
 }
 
 .subagentBreadcrumb {
@@ -274,7 +274,7 @@ const modelBadge = computed(() => {
 }
 
 .subagentBreadcrumbSep {
-  color: #94a3b8;
+  color: var(--muted-2);
   flex: 0 0 auto;
 }
 
@@ -282,8 +282,8 @@ const modelBadge = computed(() => {
   flex: 0 0 auto;
   font-size: 11px;
   font-weight: 700;
-  color: #334155;
-  background: #e2e8f0;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
   border-radius: 999px;
   padding: 2px 8px;
   white-space: nowrap;
@@ -292,7 +292,7 @@ const modelBadge = computed(() => {
 .subagentThreadTitle {
   font-size: 13.5px;
   font-weight: 650;
-  color: #0f172a;
+  color: var(--text-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -311,9 +311,9 @@ const modelBadge = computed(() => {
 .subagentHeaderModel {
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  color: #475569;
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
+  color: var(--text-secondary);
+  background: var(--surface);
+  border: 1px solid var(--border);
   border-radius: 6px;
   padding: 2px 6px;
   max-width: 180px;
@@ -325,23 +325,23 @@ const modelBadge = computed(() => {
 .subagentHeaderPill {
   font-size: 11px;
   font-weight: 600;
-  color: #475569;
-  background: #f1f5f9;
-  border: 1px solid #e2e8f0;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
   border-radius: 999px;
   padding: 1px 8px;
   white-space: nowrap;
 }
 
 .subagentHeaderPill--snapshot {
-  color: #9a3412;
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(245, 158, 11, 0.34);
+  color: var(--orange-banner-text);
+  background: var(--warning-bg-soft);
+  border-color: var(--warning-border-soft);
 }
 
 .subagentHeaderDuration {
   font-size: 12px;
-  color: #64748b;
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -358,23 +358,23 @@ const modelBadge = computed(() => {
 }
 
 .subagentHeaderStatus--running {
-  background: rgba(9, 105, 218, 0.12);
-  color: #0969da;
+  background: var(--accent-soft);
+  color: var(--github-accent);
 }
 
 .subagentHeaderStatus--completed {
-  background: rgba(26, 127, 55, 0.12);
-  color: #1a7f37;
+  background: var(--success-bg-soft);
+  color: var(--success-text);
 }
 
 .subagentHeaderStatus--failed {
-  background: rgba(207, 34, 46, 0.12);
-  color: #cf222e;
+  background: var(--danger-bg-muted);
+  color: var(--danger-text);
 }
 
 .subagentHeaderStatus--cancelled {
-  background: rgba(100, 116, 139, 0.14);
-  color: #475569;
+  background: var(--neutral-badge-bg);
+  color: var(--neutral-badge-fg);
 }
 
 .subagentHeaderPulse {
@@ -402,23 +402,23 @@ const modelBadge = computed(() => {
 }
 
 .subagentBanner--snapshot {
-  background: rgba(254, 243, 199, 0.65);
-  color: #92400e;
-  border-bottom: 1px solid rgba(245, 158, 11, 0.28);
+  background: var(--warning-bg-soft);
+  color: var(--warning-text);
+  border-bottom: 1px solid var(--warning-border-soft);
 }
 
 .subagentBanner--error {
-  background: rgba(254, 226, 226, 0.85);
-  color: #991b1b;
-  border-bottom: 1px solid rgba(239, 68, 68, 0.28);
+  background: var(--danger-bg-soft);
+  color: var(--danger-text-strong);
+  border-bottom: 1px solid var(--danger-border-soft);
 }
 
 .subagentRetryBtn {
   padding: 3px 10px;
   border-radius: 6px;
-  border: 1px solid rgba(153, 27, 27, 0.35);
-  background: #ffffff;
-  color: #991b1b;
+  border: 1px solid var(--danger-border-soft);
+  background: var(--surface);
+  color: var(--danger-text-strong);
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -437,7 +437,7 @@ const modelBadge = computed(() => {
   padding: 28px 16px;
   text-align: center;
   font-size: 13px;
-  color: #64748b;
+  color: var(--muted);
 }
 
 .subagentReadonlyFooter {
@@ -446,9 +446,9 @@ const modelBadge = computed(() => {
   justify-content: center;
   gap: 7px;
   padding: 8px 14px;
-  border-top: 1px solid var(--border, #e2e8f0);
-  background: rgba(248, 250, 252, 0.88);
-  color: #64748b;
+  border-top: 1px solid var(--border);
+  background: var(--surface-header-translucent);
+  color: var(--muted);
   font-size: 12px;
   flex: 0 0 auto;
 }
@@ -457,12 +457,12 @@ const modelBadge = computed(() => {
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: #94a3b8;
+  background: var(--muted-2);
   flex: 0 0 auto;
 }
 
 .subagentFooterDot--live {
-  background: #0969da;
+  background: var(--github-accent);
   animation: subagentThreadPulse 1.4s ease-in-out infinite;
 }
 </style>

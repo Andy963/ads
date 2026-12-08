@@ -477,9 +477,9 @@ defineExpose({
   gap: 5px;
   height: 28px;
   padding: 0 10px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--capsule-border);
   border-radius: 9px;
-  background: rgba(255, 255, 255, 0.42);
+  background: var(--capsule-bg);
   color: var(--text);
   font-size: 13px;
   font-weight: 600;
@@ -487,7 +487,7 @@ defineExpose({
   cursor: pointer;
   width: 100%;
   min-width: 0;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: var(--shadow-sm);
   transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease, transform 0.12s ease;
   white-space: nowrap;
 }
@@ -507,7 +507,7 @@ defineExpose({
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 6px;
-  background: rgba(15, 23, 42, 0.07);
+  background: var(--capsule-agent-bg);
   color: var(--text);
 }
 
@@ -517,26 +517,26 @@ defineExpose({
   border-radius: 6px;
   font-size: 11px;
   font-weight: 600;
-  background: rgba(0, 122, 255, 0.12);
-  color: var(--settings-tint, #007aff);
+  background: var(--accent-soft);
+  color: var(--settings-tint, var(--accent));
 }
 
 .modelCapsuleEffort { flex: 0 0 auto; font-size: 11px; opacity: .8; }
 
 .modelCapsule:hover:not(:disabled) {
-  border-color: rgba(15, 23, 42, 0.12);
+  border-color: var(--border-strong);
   background-color: var(--surface);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.06);
+  box-shadow: var(--shadow-md);
 }
 
 .modelCapsule:active:not(:disabled) {
   transform: translateY(1px);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: var(--shadow-sm);
 }
 
 .modelCapsule:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.18), 0 1px 3px rgba(15, 23, 42, 0.12);
+  box-shadow: 0 0 0 3px var(--focus-ring), var(--shadow-md);
 }
 
 .modelCapsule--disabled {

@@ -242,9 +242,8 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
-  color-scheme: light;
   background:
-    radial-gradient(720px 360px at 50% 24%, rgba(37, 99, 235, 0.07), transparent 70%),
+    radial-gradient(720px 360px at 50% 24%, var(--accent-soft-subtle), transparent 70%),
     var(--app-bg);
   color: var(--text);
 }
@@ -327,7 +326,7 @@ input::placeholder {
 input:focus {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 input:-webkit-autofill,
 input:-webkit-autofill:hover,
@@ -392,7 +391,7 @@ input:-webkit-autofill:focus {
   transform: scale(0.98);
 }
 .submit-btn:disabled {
-  background: #93c5fd;
+  background: var(--submit-disabled-bg);
   cursor: not-allowed;
   box-shadow: none;
 }
@@ -416,8 +415,8 @@ input:-webkit-autofill:focus {
   gap: 8px;
   padding: 10px 12px;
   border-radius: var(--radius-sm);
-  border: 1px solid rgba(239, 68, 68, 0.25);
-  background: rgba(239, 68, 68, 0.07);
+  border: 1px solid var(--danger-border-soft);
+  background: var(--danger-bg-muted);
   color: var(--danger-2);
   font-size: 13px;
   line-height: 1.5;
@@ -470,7 +469,7 @@ code {
 }
 .skel {
   border-radius: var(--radius-sm);
-  background: linear-gradient(90deg, var(--surface-2) 25%, #eef2f6 50%, var(--surface-2) 75%);
+  background: linear-gradient(90deg, var(--surface-2) 25%, var(--skeleton-shimmer) 50%, var(--surface-2) 75%);
   background-size: 200% 100%;
   animation: shimmer 1.4s infinite;
 }

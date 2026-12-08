@@ -45,11 +45,19 @@ import {
   Clock,
 } from "@element-plus/icons-vue";
 import { isLaneConnected } from "./lib/laneConnectionStatus";
-import { t } from "./lib/i18n";
+import { t, type MessageKey } from "./lib/i18n";
+import { useTheme, type ThemePreference } from "./lib/theme";
 import { RECONNECT_BUSY_MESSAGE } from "./app/projectsWs/reconnectNotice";
 import { resolveLaneConnectionPhase, type LaneConnectionPhase } from "./lib/laneConnectionPhase";
 import { clearPendingAgyLoginView, hasPendingAgyLoginView } from "./lib/agyPendingLogin";
 import type { LaneStatus, ProjectRuntime, SubagentCardData } from "./app/controllerTypes";
+const { preference: themePreference, setPreference: setThemePreference } = useTheme();
+const themeOptions: ReadonlyArray<{ id: ThemePreference; labelKey: MessageKey }> = [
+  { id: "system", labelKey: "theme.system" },
+  { id: "light", labelKey: "theme.light" },
+  { id: "dark", labelKey: "theme.dark" },
+];
+
 const {
   loggedIn,
   cachedTranscriptAvailable,
@@ -2048,8 +2056,37 @@ const acopilotOperationalError = computed(() => loggedIn.value
             </div>
         </div>
         <footer class="drawerFooter" data-testid="drawer-footer">
-          <span class="drawerBrandTitle">ADS</span>
-          <span class="drawerBrandVersion">v{{ appVersion }}</span>
+          <div class="drawerBrand">
+            <span class="drawerBrandTitle">ADS</span>
+            <span class="drawerBrandVersion">v{{ appVersion }}</span>
+          </div>
+          <div class="themeSegmented" role="radiogroup" :aria-label="t('theme.label')" data-testid="theme-switcher">
+            <button
+              v-for="opt in themeOptions"
+              :key="opt.id"
+              type="button"
+              role="radio"
+              class="themeOption"
+              :class="{ active: themePreference === opt.id }"
+              :aria-checked="themePreference === opt.id"
+              :aria-label="t(opt.labelKey)"
+              :title="t(opt.labelKey)"
+              :data-testid="`theme-option-${opt.id}`"
+              @click="setThemePreference(opt.id)"
+            >
+              <svg v-if="opt.id === 'system'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="12" rx="2" />
+                <path d="M8 20h8M12 16v4" />
+              </svg>
+              <svg v-else-if="opt.id === 'light'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+              </svg>
+              <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z" />
+              </svg>
+            </button>
+          </div>
         </footer>
         </aside>
       </Transition>

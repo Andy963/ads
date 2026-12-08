@@ -105,20 +105,20 @@ onMounted(() => {
 
 .fixtureHeader {
   padding: 12px 14px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.35);
-  background: white;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
 }
 
 .fixtureTitle {
   font-size: 14px;
   font-weight: 800;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 
 .fixtureHint {
   margin-top: 4px;
   font-size: 12px;
-  color: #64748b;
+  color: var(--muted);
 }
 
 .fixtureCheck {
@@ -128,16 +128,16 @@ onMounted(() => {
   align-items: center;
   padding: 6px 10px;
   border-radius: 999px;
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(15, 23, 42, 0.03);
+  border: 1px solid var(--border);
+  background: var(--hover-subtle);
   font-size: 12px;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 
 .fixtureCheck[data-ok="false"] {
-  border-color: rgba(239, 68, 68, 0.35);
-  background: rgba(239, 68, 68, 0.08);
-  color: #b91c1c;
+  border-color: var(--danger-border-soft);
+  background: var(--danger-bg-muted);
+  color: var(--danger-text);
 }
 
 .fixtureCheckLabel {
@@ -154,7 +154,7 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   font-size: 12px;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 
 .fixtureDebugToggle input {
@@ -168,10 +168,10 @@ onMounted(() => {
   overflow: auto;
   padding: 10px 12px;
   border-radius: 12px;
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(15, 23, 42, 0.03);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
   font-size: 11px;
-  color: #0f172a;
+  color: var(--text-strong);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 </style>

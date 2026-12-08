@@ -441,10 +441,10 @@ onBeforeUnmount(() => {
 .managerHeader h2 { margin: 0; font-size: 17px; font-weight: 600; }
 .settingsTabs { display: flex; gap: 2px; flex: 0 0 auto; margin: 12px 16px; padding: 3px; border-radius: 9px; background: var(--segmented-bg); }
 .settingsTabs button { flex: 1; min-height: 36px; border: 0; background: none; color: inherit; font-size: 14px; border-radius: 7px; }
-.settingsTabs .active { background: white; box-shadow: 0 1px 3px #0002; }
+.settingsTabs .active { background: var(--segmented-thumb); box-shadow: var(--shadow-sm); }
 .settingsDestinations { display: flex; flex: 0 0 auto; padding: 4px 16px; gap: 6px; background: var(--settings-surface); }
 .settingsDestinations button { display: flex; align-items: center; justify-content: center; gap: 8px; flex: 1; min-width: 0; min-height: 48px; padding: 4px; border: 0; border-radius: 8px; background: none; font-size: 14px; color: var(--settings-secondary); }
-.settingsDestinations button.active { color: var(--settings-tint); background: #007aff0b; }
+.settingsDestinations button.active { color: var(--settings-tint); background: var(--accent-soft-subtle); }
 .settingsDestinations svg { width: 22px; height: 22px; flex: 0 0 auto; }
 .settingsBody { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scroll-padding-block: 16px; padding: 16px 24px 28px; }
 .destinationHeader { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -452,9 +452,9 @@ onBeforeUnmount(() => {
 .introduction { margin: 10px 0 0; }
 .providerHeading { display: flex; align-items: center; justify-content: space-between; padding-left: 16px; }
 .providerHeading .settingsBlockTitle { margin: 0; flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.providerSymbol { display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 32px; border-radius: 8px; background: #e8f1ff; color: var(--settings-tint); font-size: 17px; font-weight: 600; }
+.providerSymbol { display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 32px; border-radius: 8px; background: var(--selection-bg); color: var(--settings-tint); font-size: 17px; font-weight: 600; }
 .connectionStatus { font-size: 12px; color: var(--settings-secondary); }
-.connectionStatus.ready { color: #248a3d; }
+.connectionStatus.ready { color: var(--success-ios); }
 .emptyProviders { padding: 48px 16px; text-align: center; }
 .emptyProviders h2 { font-size: 22px; }
 .emptyProviders p { color: var(--settings-secondary); margin-bottom: 24px; }
@@ -465,7 +465,7 @@ onBeforeUnmount(() => {
   .settingsBody :deep(.settingsRow) { min-height: 48px; padding: 10px 12px; }
   .introduction { margin-top: 4px; }
   .emptyProviders { padding: 28px 12px; }
-  .settingsDestinations { order: 2; gap: 0; padding: 4px 4px max(5px, var(--app-safe-bottom, env(safe-area-inset-bottom, 0px))); border-top: .5px solid var(--settings-separator); background: #f9f9fbed; }
+  .settingsDestinations { order: 2; gap: 0; padding: 4px 4px max(5px, var(--app-safe-bottom, env(safe-area-inset-bottom, 0px))); border-top: .5px solid var(--settings-separator); background: var(--settings-tabbar-bg); }
   .settingsDestinations button { flex-direction: column; gap: 3px; min-height: 50px; font-size: 10px; border-radius: 0; }
   .settingsDestinations button.active { background: none; }
   .settingsDestinations svg { width: 24px; height: 24px; }

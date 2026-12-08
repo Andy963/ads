@@ -276,7 +276,7 @@ onBeforeUnmount(() => {
   display: grid;
   place-items: center;
   padding: 18px;
-  background: rgba(15, 23, 42, 0.18);
+  background: var(--overlay-backdrop-light);
   z-index: 9999;
 }
 
@@ -291,7 +291,7 @@ onBeforeUnmount(() => {
   border-radius: 16px;
   background: var(--surface);
   border: 1px solid var(--border);
-  box-shadow: 0 24px 70px rgba(15, 23, 42, 0.22);
+  box-shadow: var(--shadow-xl);
   padding: 18px 18px 16px 18px;
   will-change: transform;
 }
@@ -317,7 +317,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   border-radius: 20px;
   padding: 0;
-  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.12);
+  box-shadow: var(--shadow-lg);
 }
 
 .draggableCard.large.resizableCard {

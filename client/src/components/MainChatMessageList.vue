@@ -1231,7 +1231,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 .chat-empty {
   padding: 18px;
   text-align: center;
-  color: #94a3b8;
+  color: var(--muted-2);
   font-size: 14px;
 }
 
@@ -1274,7 +1274,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .turnDurationRow--failed {
-  color: #b91c1c;
+  color: var(--danger-text);
 }
 
 .turnDurationDot {
@@ -1316,7 +1316,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   border-radius: 12px;
   padding: 8px 14px;
   border: 1px solid var(--github-border);
-  background: rgba(255, 255, 255, 0.96);
+  background: var(--surface-translucent);
 }
 
 .execute-block {
@@ -1393,11 +1393,11 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .execute-status-icon--done {
-  color: #16a34a;
+  color: var(--success);
 }
 
 .execute-status-icon--failed {
-  color: #b91c1c;
+  color: var(--danger-text);
 }
 
 .execute-cmd {
@@ -1438,26 +1438,26 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .execute-cmd-verb {
-  color: #0f172a;
+  color: var(--text-strong);
   font-weight: 600;
 }
 
 .execute-block--done .execute-cmd-verb {
-  color: #475569;
+  color: var(--text-secondary);
   font-weight: 500;
 }
 
 .execute-block--failed .execute-cmd-verb {
-  color: #991b1b;
+  color: var(--danger-text-strong);
   font-weight: 600;
 }
 
 .execute-cmd-target {
-  color: #64748b;
+  color: var(--muted);
 }
 
 .execute-cmd-summary {
-  color: #64748b;
+  color: var(--muted);
   font-weight: 500;
 }
 
@@ -1468,14 +1468,14 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   border-radius: 4px;
   font-size: 11px;
   font-weight: 600;
-  color: #b91c1c;
-  background: rgba(185, 28, 28, 0.08);
+  color: var(--danger-text);
+  background: var(--danger-bg-muted);
 }
 
 .execute-step-index {
   flex: 0 0 auto;
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--muted-2);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -1528,40 +1528,40 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
   font-weight: 800;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 
 .patchCardMeta {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
-  color: #64748b;
+  color: var(--muted);
   white-space: nowrap;
 }
 
 .patchCardMeta :deep(.patchCardStatAdd) {
-  color: #16a34a;
+  color: var(--success);
   font-weight: 800;
 }
 
 .patchCardMeta :deep(.patchCardStatDel) {
-  color: #b91c1c;
+  color: var(--danger-text);
   font-weight: 800;
 }
 
 .patchCardMeta :deep(.patchCardStatBinary) {
-  color: #64748b;
+  color: var(--muted);
   font-weight: 700;
 }
 
 .patchCardMetaExtra {
-  color: #64748b;
+  color: var(--muted);
 }
 
 .patchCardToggle {
   flex: 0 0 auto;
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(255, 255, 255, 0.92);
-  color: #0f172a;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-translucent);
+  color: var(--text-strong);
   border-radius: 999px;
   padding: 4px 10px;
   font-size: 12px;
@@ -1571,7 +1571,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .patchCardToggle:hover {
-  background: #ffffff;
+  background: var(--surface-elevated);
 }
 
 .patchCardBody {
@@ -1595,24 +1595,24 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .patchCardDiff :deep(.patchCardDiffLine--add) {
-  color: #15803d;
+  color: var(--success-text);
 }
 
 .patchCardDiff :deep(.patchCardDiffLine--del) {
-  color: #b91c1c;
+  color: var(--danger-text);
 }
 
 .patchCardDiff :deep(.patchCardDiffLine--meta) {
-  color: #64748b;
+  color: var(--muted);
 }
 
 .patchCardDiff :deep(.patchCardDiffLine--hunk) {
-  color: #7c3aed;
+  color: var(--diff-hunk-color);
 }
 
 .patchCardNote {
   font-size: 12px;
-  color: #64748b;
+  color: var(--muted);
 }
 
 .foldedPatch {
@@ -1643,13 +1643,13 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   place-items: center;
   border: none;
   background: transparent;
-  color: #64748b;
+  color: var(--muted);
   cursor: inherit;
   padding: 0;
 }
 
 .command-tree-header:hover .command-caret {
-  color: #0f172a;
+  color: var(--text-strong);
 }
 
 .prompt-tag {
@@ -1661,7 +1661,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .command-count {
-  color: #94a3b8;
+  color: var(--muted-2);
   font-size: 12px;
   margin-left: 0;
 }
@@ -1680,7 +1680,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .command-tree-branch {
-  color: #94a3b8;
+  color: var(--muted-2);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 14px;
   user-select: none;
@@ -1688,7 +1688,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .command-cmd {
-  color: #64748b;
+  color: var(--muted);
   font-size: 14px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   white-space: pre-wrap;
@@ -1730,13 +1730,13 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   border: none;
   border-radius: 999px;
   background: transparent;
-  color: #b91c1c;
+  color: var(--danger-text);
   cursor: pointer;
 }
 
 .turnFailureRetryBtn:hover {
-  background: rgba(220, 38, 38, 0.12);
-  color: #991b1b;
+  background: var(--danger-bg-muted);
+  color: var(--danger-text-strong);
 }
 
 .retryBadge {
@@ -1748,9 +1748,9 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   padding: 0 7px;
   box-sizing: border-box;
   border-radius: 999px;
-  background: rgba(251, 146, 60, 0.16);
-  border: 1px solid rgba(251, 146, 60, 0.42);
-  color: #9a3412;
+  background: var(--orange-banner-bg);
+  border: 1px solid var(--orange-banner-border);
+  color: var(--orange-banner-text);
   font-size: 12px;
   font-weight: 600;
   line-height: 18px;
@@ -1780,7 +1780,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   box-sizing: border-box;
   border: none;
   background: transparent;
-  color: #64748b;
+  color: var(--muted);
   border-radius: 0;
   cursor: pointer;
   display: grid;
@@ -1788,14 +1788,14 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .msgCopyBtn:hover {
-  color: #0f172a;
+  color: var(--text-strong);
 }
 
 .msgTime {
   font-size: 12px;
   line-height: 1;
   padding: 2px;
-  color: #94a3b8;
+  color: var(--muted-2);
   white-space: nowrap;
   user-select: none;
 }
@@ -1808,9 +1808,13 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   padding: 9px 14px;
   border: none;
   border-radius: 18px 18px 4px 18px;
-  background: rgba(37, 99, 235, 0.1);
-  color: #0f172a;
+  background: var(--bubble-user-bg);
+  color: var(--bubble-user-fg);
   overflow: visible;
+}
+
+.msg[data-role="user"] .bubble :deep(.md) {
+  color: inherit;
 }
 
 .msg[data-role="assistant"] .bubble {
@@ -1819,11 +1823,11 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   min-width: 0;
   box-sizing: border-box;
   padding: 10px 16px 24px;
-  border: 1px solid rgba(192, 132, 252, 0.45);
+  border: 1px solid var(--bubble-tint-purple-border);
   border-radius: 18px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
-  background: #FAF5FF;
-  color: #581c87;
+  box-shadow: var(--shadow-sm);
+  background: var(--bubble-tint-purple-bg);
+  color: var(--bubble-tint-purple-fg);
   overflow: visible;
 }
 
@@ -1832,33 +1836,33 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .msg[data-role="assistant"][data-tint="purple"] .bubble {
-  background: #FAF5FF;
-  border: 1px solid rgba(192, 132, 252, 0.45);
-  color: #581c87;
+  background: var(--bubble-tint-purple-bg);
+  border: 1px solid var(--bubble-tint-purple-border);
+  color: var(--bubble-tint-purple-fg);
 }
 
 .msg[data-role="assistant"][data-tint="blue"] .bubble {
-  background: #F0F9FF;
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  color: #0c4a6e;
+  background: var(--bubble-tint-blue-bg);
+  border: 1px solid var(--bubble-tint-blue-border);
+  color: var(--bubble-tint-blue-fg);
 }
 
 .msg[data-role="assistant"][data-tint="green"] .bubble {
-  background: #F0FDF4;
-  border: 1px solid rgba(74, 222, 128, 0.45);
-  color: #14532d;
+  background: var(--bubble-tint-green-bg);
+  border: 1px solid var(--bubble-tint-green-border);
+  color: var(--bubble-tint-green-fg);
 }
 
 .msg[data-role="assistant"][data-tint="amber"] .bubble {
-  background: #FFFBEB;
-  border: 1px solid rgba(251, 191, 36, 0.45);
-  color: #78350f;
+  background: var(--bubble-tint-amber-bg);
+  border: 1px solid var(--bubble-tint-amber-border);
+  color: var(--bubble-tint-amber-fg);
 }
 
 .msg[data-role="assistant"][data-tint="pink"] .bubble {
-  background: #FDF2F8;
-  border: 1px solid rgba(244, 114, 182, 0.4);
-  color: #831843;
+  background: var(--bubble-tint-pink-bg);
+  border: 1px solid var(--bubble-tint-pink-border);
+  color: var(--bubble-tint-pink-fg);
 }
 
 .msg[data-id="live-step"] .bubble {
@@ -1881,19 +1885,19 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 .msg[data-role="system"] .bubble {
   padding: 10px 14px;
   border-radius: 12px;
-  border: 1px solid rgba(208, 215, 222, 0.95);
-  background: rgba(246, 248, 250, 0.96);
+  border: 1px solid var(--bubble-system-border);
+  background: var(--bubble-system-bg);
 }
 
 .agentHandoffCard {
   width: min(760px, 100%);
   box-sizing: border-box;
   padding: 14px 16px;
-  border: 1px solid rgba(99, 102, 241, 0.38);
+  border: 1px solid var(--handoff-border);
   border-radius: 14px;
-  background: linear-gradient(135deg, rgba(238, 242, 255, 0.98), rgba(250, 245, 255, 0.98));
-  color: #312e81;
-  box-shadow: 0 4px 16px rgba(79, 70, 229, 0.08);
+  background: var(--handoff-bg);
+  color: var(--handoff-fg);
+  box-shadow: var(--handoff-shadow);
 }
 
 .agentHandoffHeader {
@@ -1907,36 +1911,36 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.02em;
-  color: #4338ca;
+  color: var(--handoff-route);
 }
 
 .agentHandoffStatus {
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(79, 70, 229, 0.1);
-  color: #4338ca;
+  background: var(--handoff-status-bg);
+  color: var(--handoff-route);
   font-size: 11px;
   font-weight: 650;
 }
 
 .agentHandoffCard[data-status="running"] .agentHandoffStatus {
-  background: rgba(14, 116, 144, 0.12);
-  color: #0e7490;
+  background: var(--handoff-running-bg);
+  color: var(--handoff-running-fg);
 }
 
 .agentHandoffCard[data-status="delivered"] .agentHandoffStatus {
-  background: rgba(22, 101, 52, 0.12);
-  color: #166534;
+  background: var(--success-bg-soft);
+  color: var(--success-text);
 }
 
 .agentHandoffCard[data-status="failed"] .agentHandoffStatus {
-  background: rgba(185, 28, 28, 0.12);
-  color: #b91c1c;
+  background: var(--danger-bg-muted);
+  color: var(--danger-text);
 }
 
 .agentHandoffCard[data-status="superseded"] .agentHandoffStatus {
-  background: rgba(100, 116, 139, 0.14);
-  color: #475569;
+  background: var(--neutral-badge-bg);
+  color: var(--neutral-badge-fg);
 }
 
 .agentHandoffTitle {
@@ -1953,20 +1957,20 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 
 .agentHandoffIssue {
   margin-top: 2px;
-  color: #4f46e5;
+  color: var(--handoff-issue);
   font-size: 12px;
 }
 
 .agentHandoffMeta {
   margin-top: 6px;
-  color: #64748b;
+  color: var(--muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
 }
 
 .agentHandoffBody {
   margin-top: 10px;
-  color: #3730a3;
+  color: var(--handoff-body);
   font-size: 13px;
   line-height: 1.55;
 }
@@ -1975,18 +1979,18 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   margin-top: 8px;
   padding: 8px 10px;
   border-radius: 8px;
-  background: rgba(254, 226, 226, 0.8);
-  color: #991b1b;
+  background: var(--danger-bg-soft);
+  color: var(--danger-text-strong);
   font-size: 12px;
 }
 
 .agentHandoffRetry {
   margin-top: 10px;
   padding: 5px 10px;
-  border: 1px solid rgba(185, 28, 28, 0.35);
+  border: 1px solid var(--danger-border-soft);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.8);
-  color: #991b1b;
+  background: var(--surface-translucent);
+  color: var(--danger-text-strong);
   font-size: 12px;
   font-weight: 650;
   cursor: pointer;
@@ -1994,11 +1998,15 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 
 .msg[data-kind="error"] .bubble {
   padding: 10px 14px 22px;
-  border: 1px solid rgba(251, 146, 60, 0.55);
-  border-color: rgba(251, 146, 60, 0.55);
+  border: 1px solid var(--orange-banner-border);
+  border-color: var(--orange-banner-border);
   border-radius: 12px;
-  background: rgba(255, 247, 237, 0.96);
-  color: #7c2d12;
+  background: var(--orange-banner-bg);
+  color: var(--orange-error-fg);
+}
+
+.msg[data-kind="error"] .bubble :deep(.md) {
+  color: inherit;
 }
 
 .msg[data-kind="execute"] .bubble {
@@ -2009,7 +2017,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   padding: 10px 14px;
   border: none;
   border-radius: 12px;
-  background: #f8fafc;
+  background: var(--bubble-execute-bg);
   overflow: hidden;
 }
 
@@ -2048,10 +2056,10 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   width: 80px;
   height: 80px;
   border-radius: 8px;
-  border: 1px solid rgba(226, 232, 240, 0.8);
+  border: 1px solid var(--border-subtle);
   overflow: hidden;
   padding: 0;
-  background: rgba(15, 23, 42, 0.04);
+  background: var(--hover-subtle);
   cursor: pointer;
   display: block;
   transition: transform 0.12s ease, box-shadow 0.12s ease;
@@ -2066,12 +2074,12 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 
 .msgAttachmentThumb:hover {
   transform: scale(1.02);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  box-shadow: var(--shadow-md);
 }
 
 .msgAttachmentThumb:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .msgAttachmentImg {
@@ -2083,7 +2091,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 
 .thoughtCard {
   border-left: 3px solid #8b5cf6;
-  background: rgba(248, 250, 252, 0.94);
+  background: var(--surface-subtle);
 }
 
 .thoughtCardHeader {
@@ -2097,7 +2105,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   text-align: left;
   cursor: pointer;
   font-size: 13px;
-  color: #475569;
+  color: var(--text-secondary);
 }
 
 .thoughtCardSummary {
@@ -2107,7 +2115,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
-  color: #64748b;
+  color: var(--muted);
 }
 
 .thoughtCardToggleText {
@@ -2122,7 +2130,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   padding-top: 8px;
   border-top: 1px dashed var(--github-border);
   font-size: 13px;
-  color: #334155;
+  color: var(--text-secondary);
 }
 
 .msg[data-id="live-step"] .liveStepBody {
@@ -2157,7 +2165,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .msg[data-id="live-step"] .liveStepOutlineBullet {
-  color: rgba(15, 23, 42, 0.55);
+  color: var(--live-step-outline-bullet);
   flex: 0 0 auto;
 }
 
@@ -2165,13 +2173,13 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: rgba(15, 23, 42, 0.82);
+  color: var(--live-step-outline-text);
   font-weight: 700;
   min-width: 0;
 }
 
 .msg[data-id="live-step"] .liveStepOutlineMore {
-  color: rgba(15, 23, 42, 0.6);
+  color: var(--live-step-outline-more);
   font-size: 12px;
   font-weight: 650;
   white-space: nowrap;
@@ -2202,7 +2210,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   right: 0;
   bottom: 0;
   height: 1.6em;
-  background: linear-gradient(to bottom, rgba(246, 248, 250, 0), rgba(255, 255, 255, 0.96));
+  background: linear-gradient(to bottom, var(--live-step-fade-from), var(--live-step-fade-to));
   pointer-events: none;
 }
 
@@ -2214,7 +2222,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 
 .msg[data-id="live-step"] .liveStepToggleBtn {
   border: 1px solid var(--github-border);
-  background: rgba(246, 248, 250, 0.98);
+  background: var(--live-step-btn-bg);
   color: var(--github-muted);
   border-radius: 999px;
   padding: 4px 10px;
@@ -2225,12 +2233,12 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .msg[data-id="live-step"] .liveStepToggleBtn:hover {
-  background: rgba(234, 238, 242, 0.98);
+  background: var(--live-step-btn-hover-bg);
   color: var(--github-text);
 }
 
 .msg[data-kind="command"] .bubble {
-  background: rgba(255, 255, 255, 0.96);
+  background: var(--surface-translucent);
   border-color: var(--github-border);
 }
 
@@ -2240,7 +2248,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 13px;
   line-height: 1;
-  color: #94a3b8;
+  color: var(--muted-2);
 }
 
 .thinkingLabel {
@@ -2285,9 +2293,9 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  color: #b45309;
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.3);
+  color: var(--warning);
+  background: var(--warning-bg-soft);
+  border: 1px solid var(--warning-border-soft);
   border-radius: 9999px;
   margin: 0 12px;
   white-space: nowrap;
@@ -2335,8 +2343,8 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   width: 100%;
   max-width: 100%;
   border-radius: 10px;
-  border: 1px solid rgba(139, 92, 246, 0.24);
-  background: rgba(245, 243, 255, 0.65);
+  border: 1px solid var(--thought-card-border);
+  background: var(--thought-card-bg);
   overflow: hidden;
   box-sizing: border-box;
 }
@@ -2349,7 +2357,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   padding: 7px 11px;
   border: 0;
   background: transparent;
-  color: #5b21b6;
+  color: var(--thought-card-fg);
   font: inherit;
   font-size: 12px;
   font-weight: 650;
@@ -2358,7 +2366,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .subagentThoughtHeader:hover {
-  background: rgba(139, 92, 246, 0.08);
+  background: rgba(139, 92, 246, 0.1);
 }
 
 .subagentThoughtLabel {
@@ -2370,39 +2378,39 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   flex: 1 1 auto;
   min-width: 0;
   font-weight: 450;
-  color: #6b21a8;
-  opacity: 0.72;
+  color: var(--thought-card-preview);
+  opacity: 0.78;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .subagentThoughtBody {
-  border-top: 1px solid rgba(139, 92, 246, 0.16);
+  border-top: 1px solid var(--thought-card-border);
   padding: 9px 12px;
   font-size: 13px;
   line-height: 1.55;
-  color: #3b3556;
-  background: rgba(255, 255, 255, 0.72);
+  color: var(--thought-card-body-fg);
+  background: var(--thought-card-body-bg);
 }
 
 .subagentToolCard {
   width: 100%;
   max-width: 100%;
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: #ffffff;
+  background: var(--surface);
   overflow: hidden;
   box-sizing: border-box;
 }
 
 .subagentToolCard--running,
 .subagentToolCard--in_progress {
-  border-color: rgba(9, 105, 218, 0.35);
+  border-color: var(--accent-border-soft);
 }
 
 .subagentToolCard--failed {
-  border-color: rgba(207, 34, 46, 0.34);
+  border-color: var(--danger-border-soft);
 }
 
 .subagentToolHeader {
@@ -2415,7 +2423,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   background: transparent;
   font: inherit;
   font-size: 12.5px;
-  color: #0f172a;
+  color: var(--text-strong);
   text-align: left;
   cursor: pointer;
   min-width: 0;
@@ -2426,7 +2434,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .subagentToolCard--expandable .subagentToolHeader:hover {
-  background: rgba(15, 23, 42, 0.025);
+  background: var(--hover-subtle);
 }
 
 .subagentToolChevron {
@@ -2435,7 +2443,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #64748b;
+  color: var(--muted);
   flex: 0 0 auto;
 }
 
@@ -2445,8 +2453,8 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.03em;
-  color: #475569;
-  background: #f1f5f9;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
   border-radius: 4px;
   padding: 1px 6px;
 }
@@ -2456,7 +2464,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   min-width: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
-  color: #0f172a;
+  color: var(--text-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2479,24 +2487,24 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 .subagentToolBadge--running {
-  background: rgba(9, 105, 218, 0.12);
-  color: #0969da;
+  background: var(--accent-soft);
+  color: var(--github-accent);
 }
 
 .subagentToolBadge--ok {
-  background: rgba(26, 127, 55, 0.12);
-  color: #1a7f37;
+  background: var(--success-bg-soft);
+  color: var(--success-text);
 }
 
 .subagentToolBadge--failed {
-  background: rgba(207, 34, 46, 0.12);
-  color: #cf222e;
+  background: var(--danger-bg-muted);
+  color: var(--danger-text);
 }
 
 .subagentToolBody {
-  border-top: 1px solid #f1f5f9;
+  border-top: 1px solid var(--border-subtle);
   padding: 8px 11px 10px;
-  background: #f8fafc;
+  background: var(--surface-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2504,7 +2512,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 
 .subagentToolDetail {
   font-size: 12px;
-  color: #475569;
+  color: var(--text-secondary);
   word-break: break-word;
 }
 
@@ -2512,8 +2520,8 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   margin: 0;
   padding: 8px 10px;
   border-radius: 6px;
-  background: #0f172a;
-  color: #e2e8f0;
+  background: var(--terminal-bg);
+  color: var(--terminal-fg);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11.5px;
   line-height: 1.45;

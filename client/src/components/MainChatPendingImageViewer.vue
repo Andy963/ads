@@ -56,7 +56,7 @@ const emit = defineEmits<{
   border: 1px solid var(--border);
   background: var(--surface);
   overflow: hidden;
-  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.12);
+  box-shadow: var(--shadow-lg);
 }
 
 .attachmentsViewerHeader {
@@ -70,7 +70,7 @@ const emit = defineEmits<{
 
 .attachmentsViewerTitle {
   font-size: 12px;
-  color: #64748b;
+  color: var(--muted);
   font-weight: 700;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -79,9 +79,9 @@ const emit = defineEmits<{
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  border: 1px solid rgba(226, 232, 240, 0.9);
-  background: rgba(15, 23, 42, 0.04);
-  color: #64748b;
+  border: 1px solid var(--border-subtle);
+  background: var(--hover-subtle);
+  color: var(--muted);
   cursor: pointer;
   display: grid;
   place-items: center;
@@ -89,8 +89,8 @@ const emit = defineEmits<{
 }
 
 .attachmentsViewerClose:hover {
-  color: #0f172a;
-  background: rgba(15, 23, 42, 0.06);
+  color: var(--text-strong);
+  background: var(--hover-press);
 }
 
 .attachmentsViewerBody {
@@ -119,7 +119,7 @@ const emit = defineEmits<{
   max-height: min(76vh, calc(var(--ads-visual-viewport-height, 100dvh) - 96px));
   object-fit: contain;
   border-radius: 8px;
-  border: 1px solid rgba(226, 232, 240, 0.9);
-  background: #fff;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
 }
 </style>

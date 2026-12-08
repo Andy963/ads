@@ -1,25 +1,147 @@
 :root {
+  color-scheme: light;
+
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", ui-sans-serif, system-ui, Roboto, "Helvetica Neue", Arial,
     "Noto Sans", "Liberation Sans", sans-serif;
   --font-mono: "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 
+  /* Core iOS Light surface & typography tokens */
   --app-bg: #f2f2f7;
+  --bg: var(--app-bg);
   --surface: #ffffff;
   --surface-2: #f2f2f7;
+  --surface-3: rgba(148, 163, 184, 0.25);
+  --surface-3-hover: rgba(148, 163, 184, 0.4);
+  --surface-translucent: rgba(255, 255, 255, 0.96);
+  --surface-subtle: #f8fafc;
+  --surface-muted: #f1f5f9;
+  --surface-elevated: #ffffff;
+  --surface-header-translucent: rgba(248, 250, 252, 0.92);
   --border: #3c3c4321;
+  --border-subtle: rgba(226, 232, 240, 0.9);
+  --border-strong: rgba(148, 163, 184, 0.45);
   --text: #1c1c1e;
+  --text-strong: #0f172a;
+  --text-secondary: #475569;
   --muted: #6c6c70;
+  --text-muted: var(--muted);
   --muted-2: #8e8e93;
+  --chevron-color: #c4c4c6;
   --segmented-bg: #e3e3e8;
+  --segmented-thumb: #ffffff;
   --selection-bg: #e8f1ff;
   --hover-bg: #e5e5ea;
+  --hover-subtle: rgba(15, 23, 42, 0.04);
+  --hover-press: rgba(15, 23, 42, 0.06);
   --focus-ring: rgba(0, 122, 255, 0.18);
 
+  /* Brand & semantic status tokens */
   --accent: #007aff;
+  --primary: var(--accent);
   --accent-2: #0062cc;
+  --accent-soft: rgba(0, 122, 255, 0.12);
+  --accent-soft-subtle: rgba(0, 122, 255, 0.06);
+  --accent-text: #1d4ed8;
+  --accent-bg-soft: rgba(239, 246, 255, 0.96);
+  --accent-border-soft: rgba(96, 165, 250, 0.45);
   --danger: #d70015;
   --danger-2: #dc2626;
+  --danger-text: #b91c1c;
+  --danger-text-strong: #991b1b;
+  --danger-bg-soft: rgba(254, 242, 242, 0.96);
+  --danger-bg-muted: rgba(239, 68, 68, 0.08);
+  --danger-border-soft: rgba(248, 113, 113, 0.45);
+  --success: #16a34a;
+  --success-text: #15803d;
+  --success-ios: #248a3d;
+  --success-bg-soft: rgba(26, 127, 55, 0.12);
+  --success-border-soft: rgba(26, 127, 55, 0.32);
+  --warning: #b45309;
+  --warning-text: #92400e;
+  --warning-bg-soft: #fffbeb;
+  --warning-border-soft: rgba(251, 191, 36, 0.45);
+  --orange-banner-bg: #fff7ed;
+  --orange-banner-border: rgba(251, 146, 60, 0.42);
+  --orange-banner-text: #9a3412;
+  --orange-error-fg: #7c2d12;
+  --neutral-badge-bg: rgba(100, 116, 139, 0.14);
+  --neutral-badge-fg: #475569;
 
+  /* Controls, overlays & scrollbars */
+  --switch-off-bg: #e9e9eb;
+  --switch-on-bg: #34c759;
+  --slider-track-bg: #d1d1d6;
+  --slider-tick-bg: #c7c7cc;
+  --settings-tabbar-bg: rgba(249, 249, 251, 0.93);
+  --submit-disabled-bg: #93c5fd;
+  --skeleton-shimmer: #eef2f6;
+  --overlay-backdrop: rgba(15, 23, 42, 0.34);
+  --overlay-backdrop-strong: rgba(15, 23, 42, 0.55);
+  --overlay-backdrop-light: rgba(15, 23, 42, 0.18);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.5);
+  --scrollbar-thumb-strong: rgba(148, 163, 184, 0.72);
+  --scrollbar-track: rgba(148, 163, 184, 0.12);
+  --remove-chip-bg: rgba(254, 202, 202, 0.55);
+  --remove-chip-bg-hover: rgba(254, 202, 202, 0.85);
+  --remove-chip-fg: rgba(185, 28, 28, 0.95);
+  --drag-handle-bg: rgba(226, 232, 240, 0.8);
+  --drag-handle-fg: rgba(100, 116, 139, 0.95);
+  --capsule-bg: rgba(255, 255, 255, 0.42);
+  --capsule-border: rgba(15, 23, 42, 0.08);
+  --capsule-agent-bg: rgba(15, 23, 42, 0.07);
+
+  /* Chat bubbles & 5-color assistant tints */
+  --bubble-user-bg: rgba(37, 99, 235, 0.1);
+  --bubble-user-fg: #0f172a;
+  --bubble-tint-purple-bg: #faf5ff;
+  --bubble-tint-purple-border: rgba(192, 132, 252, 0.45);
+  --bubble-tint-purple-fg: #581c87;
+  --bubble-tint-blue-bg: #f0f9ff;
+  --bubble-tint-blue-border: rgba(56, 189, 248, 0.45);
+  --bubble-tint-blue-fg: #0c4a6e;
+  --bubble-tint-green-bg: #f0fdf4;
+  --bubble-tint-green-border: rgba(74, 222, 128, 0.45);
+  --bubble-tint-green-fg: #14532d;
+  --bubble-tint-amber-bg: #fffbeb;
+  --bubble-tint-amber-border: rgba(251, 191, 36, 0.45);
+  --bubble-tint-amber-fg: #78350f;
+  --bubble-tint-pink-bg: #fdf2f8;
+  --bubble-tint-pink-border: rgba(244, 114, 182, 0.4);
+  --bubble-tint-pink-fg: #831843;
+
+  --bubble-system-bg: rgba(246, 248, 250, 0.96);
+  --bubble-system-border: rgba(208, 215, 222, 0.95);
+  --bubble-execute-bg: #f8fafc;
+  --live-step-outline-bullet: rgba(15, 23, 42, 0.55);
+  --live-step-outline-text: rgba(15, 23, 42, 0.82);
+  --live-step-outline-more: rgba(15, 23, 42, 0.6);
+  --live-step-fade-from: rgba(242, 242, 247, 0);
+  --live-step-fade-to: rgba(242, 242, 247, 0.96);
+  --live-step-btn-bg: rgba(246, 248, 250, 0.98);
+  --live-step-btn-hover-bg: rgba(234, 238, 242, 0.98);
+
+  --thought-card-bg: rgba(245, 243, 255, 0.65);
+  --thought-card-border: rgba(139, 92, 246, 0.24);
+  --thought-card-fg: #5b21b6;
+  --thought-card-preview: #6b21a8;
+  --thought-card-body-bg: rgba(255, 255, 255, 0.72);
+  --thought-card-body-fg: #3b3556;
+
+  --handoff-bg: linear-gradient(135deg, rgba(238, 242, 255, 0.98), rgba(250, 245, 255, 0.98));
+  --handoff-border: rgba(99, 102, 241, 0.38);
+  --handoff-fg: #312e81;
+  --handoff-route: #4338ca;
+  --handoff-status-bg: rgba(79, 70, 229, 0.1);
+  --handoff-issue: #4f46e5;
+  --handoff-body: #3730a3;
+  --handoff-shadow: 0 4px 16px rgba(79, 70, 229, 0.08);
+  --handoff-running-bg: rgba(14, 116, 144, 0.12);
+  --handoff-running-fg: #0e7490;
+
+  --terminal-bg: #0f172a;
+  --terminal-fg: #e2e8f0;
+
+  /* GitHub Light markdown & syntax tokens */
   --github-canvas: #f6f8fa;
   --github-canvas-subtle: #f6f8fa;
   --github-surface: #ffffff;
@@ -32,11 +154,214 @@
   --github-accent-subtle: rgba(9, 105, 218, 0.08);
   --github-code-bg: #f6f8fa;
   --github-code-header: #eef2f6;
+  --github-table-stripe: rgba(246, 248, 250, 0.72);
+  --md-inline-code-bg: rgba(175, 184, 193, 0.2);
+  --md-inline-code-border: rgba(208, 215, 222, 0.7);
+  --md-inline-code-fg: #24292f;
+  --md-codeblock-inset: rgba(255, 255, 255, 0.7);
+  --md-codecopy-bg: rgba(255, 255, 255, 0.92);
+  --md-codecopy-bg-hover: #ffffff;
+  --file-ref-color: #0e7490;
+  --diff-hunk-color: #7c3aed;
+
+  --hljs-keyword: #cf222e;
+  --hljs-string: #0a3069;
+  --hljs-comment: #6e7781;
+  --hljs-number: #0550ae;
+  --hljs-attr: #0550ae;
+  --hljs-builtin: #8250df;
+  --hljs-addition-fg: #116329;
+  --hljs-addition-bg: rgba(46, 160, 67, 0.14);
+  --hljs-deletion-fg: #cf222e;
+  --hljs-deletion-bg: rgba(248, 81, 73, 0.14);
+  --hljs-meta: #953800;
 
   --radius-sm: 10px;
   --radius: 12px;
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
   --shadow-md: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-lg: 0 18px 42px rgba(15, 23, 42, 0.18);
+  --shadow-xl: 0 24px 70px rgba(15, 23, 42, 0.22);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Core iOS Dark layered charcoal surface & typography tokens */
+  --app-bg: #111215;
+  --bg: var(--app-bg);
+  --surface: #1c1c1e;
+  --surface-2: #252529;
+  --surface-3: rgba(148, 163, 184, 0.24);
+  --surface-3-hover: rgba(148, 163, 184, 0.36);
+  --surface-translucent: rgba(28, 28, 30, 0.94);
+  --surface-subtle: #17181d;
+  --surface-muted: #24252c;
+  --surface-elevated: #2c2c31;
+  --surface-header-translucent: rgba(24, 24, 28, 0.94);
+  --border: rgba(255, 255, 255, 0.12);
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.2);
+  --text: #f2f2f7;
+  --text-strong: #f8fafc;
+  --text-secondary: #c4c4cc;
+  --muted: #98989f;
+  --text-muted: var(--muted);
+  --muted-2: #787880;
+  --chevron-color: #63636a;
+  --segmented-bg: #232328;
+  --segmented-thumb: #3a3a41;
+  --selection-bg: rgba(10, 132, 255, 0.22);
+  --hover-bg: rgba(255, 255, 255, 0.08);
+  --hover-subtle: rgba(255, 255, 255, 0.05);
+  --hover-press: rgba(255, 255, 255, 0.09);
+  --focus-ring: rgba(10, 132, 255, 0.34);
+
+  /* Brand & semantic status tokens */
+  --accent: #0a84ff;
+  --primary: var(--accent);
+  --accent-2: #409cff;
+  --accent-soft: rgba(10, 132, 255, 0.2);
+  --accent-soft-subtle: rgba(10, 132, 255, 0.14);
+  --accent-text: #60a5fa;
+  --accent-bg-soft: rgba(37, 99, 235, 0.18);
+  --accent-border-soft: rgba(96, 165, 250, 0.38);
+  --danger: #ff453a;
+  --danger-2: #f87171;
+  --danger-text: #fca5a5;
+  --danger-text-strong: #fecaca;
+  --danger-bg-soft: rgba(239, 68, 68, 0.16);
+  --danger-bg-muted: rgba(239, 68, 68, 0.14);
+  --danger-border-soft: rgba(248, 113, 113, 0.38);
+  --success: #30d158;
+  --success-text: #4ade80;
+  --success-ios: #30d158;
+  --success-bg-soft: rgba(48, 209, 88, 0.16);
+  --success-border-soft: rgba(74, 222, 128, 0.34);
+  --warning: #fbbf24;
+  --warning-text: #fcd34d;
+  --warning-bg-soft: rgba(245, 158, 11, 0.15);
+  --warning-border-soft: rgba(251, 191, 36, 0.36);
+  --orange-banner-bg: rgba(251, 146, 60, 0.14);
+  --orange-banner-border: rgba(251, 146, 60, 0.38);
+  --orange-banner-text: #fdba74;
+  --orange-error-fg: #fed7aa;
+  --neutral-badge-bg: rgba(148, 163, 184, 0.18);
+  --neutral-badge-fg: #cbd5e1;
+
+  /* Controls, overlays & scrollbars */
+  --switch-off-bg: #39393d;
+  --switch-on-bg: #30d158;
+  --slider-track-bg: #3a3a40;
+  --slider-tick-bg: #52525b;
+  --settings-tabbar-bg: rgba(28, 28, 30, 0.94);
+  --submit-disabled-bg: rgba(10, 132, 255, 0.32);
+  --skeleton-shimmer: #303036;
+  --overlay-backdrop: rgba(0, 0, 0, 0.62);
+  --overlay-backdrop-strong: rgba(0, 0, 0, 0.72);
+  --overlay-backdrop-light: rgba(0, 0, 0, 0.56);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.32);
+  --scrollbar-thumb-strong: rgba(148, 163, 184, 0.48);
+  --scrollbar-track: rgba(255, 255, 255, 0.05);
+  --remove-chip-bg: rgba(239, 68, 68, 0.22);
+  --remove-chip-bg-hover: rgba(239, 68, 68, 0.34);
+  --remove-chip-fg: #fca5a5;
+  --drag-handle-bg: rgba(255, 255, 255, 0.1);
+  --drag-handle-fg: #a1a1aa;
+  --capsule-bg: rgba(255, 255, 255, 0.08);
+  --capsule-border: rgba(255, 255, 255, 0.1);
+  --capsule-agent-bg: rgba(255, 255, 255, 0.12);
+
+  /* Chat bubbles & 5-color assistant tints */
+  --bubble-user-bg: rgba(10, 132, 255, 0.24);
+  --bubble-user-fg: #eef6ff;
+  --bubble-tint-purple-bg: rgba(168, 85, 247, 0.13);
+  --bubble-tint-purple-border: rgba(192, 132, 252, 0.32);
+  --bubble-tint-purple-fg: #f3e8ff;
+  --bubble-tint-blue-bg: rgba(56, 189, 248, 0.12);
+  --bubble-tint-blue-border: rgba(56, 189, 248, 0.3);
+  --bubble-tint-blue-fg: #e0f2fe;
+  --bubble-tint-green-bg: rgba(74, 222, 128, 0.11);
+  --bubble-tint-green-border: rgba(74, 222, 128, 0.28);
+  --bubble-tint-green-fg: #dcfce7;
+  --bubble-tint-amber-bg: rgba(251, 191, 36, 0.11);
+  --bubble-tint-amber-border: rgba(251, 191, 36, 0.28);
+  --bubble-tint-amber-fg: #fef3c7;
+  --bubble-tint-pink-bg: rgba(244, 114, 182, 0.12);
+  --bubble-tint-pink-border: rgba(244, 114, 182, 0.3);
+  --bubble-tint-pink-fg: #fce7f3;
+
+  --bubble-system-bg: rgba(28, 28, 32, 0.96);
+  --bubble-system-border: rgba(255, 255, 255, 0.12);
+  --bubble-execute-bg: #18191f;
+  --live-step-outline-bullet: rgba(226, 232, 240, 0.55);
+  --live-step-outline-text: rgba(241, 245, 249, 0.88);
+  --live-step-outline-more: rgba(203, 213, 225, 0.68);
+  --live-step-fade-from: rgba(17, 18, 21, 0);
+  --live-step-fade-to: rgba(17, 18, 21, 0.96);
+  --live-step-btn-bg: rgba(34, 35, 42, 0.96);
+  --live-step-btn-hover-bg: rgba(46, 48, 58, 0.98);
+
+  --thought-card-bg: rgba(139, 92, 246, 0.13);
+  --thought-card-border: rgba(167, 139, 250, 0.3);
+  --thought-card-fg: #ddd6fe;
+  --thought-card-preview: #c4b5fd;
+  --thought-card-body-bg: rgba(22, 22, 28, 0.78);
+  --thought-card-body-fg: #d4d0e6;
+
+  --handoff-bg: linear-gradient(135deg, rgba(49, 46, 129, 0.38), rgba(88, 28, 135, 0.34));
+  --handoff-border: rgba(129, 140, 248, 0.4);
+  --handoff-fg: #e0e7ff;
+  --handoff-route: #a5b4fc;
+  --handoff-status-bg: rgba(129, 140, 248, 0.18);
+  --handoff-issue: #c7d2fe;
+  --handoff-body: #e2e8f0;
+  --handoff-shadow: 0 4px 18px rgba(0, 0, 0, 0.36);
+  --handoff-running-bg: rgba(34, 211, 238, 0.16);
+  --handoff-running-fg: #67e8f9;
+
+  --terminal-bg: #0a0c10;
+  --terminal-fg: #e2e8f0;
+
+  /* GitHub Dark Default markdown & syntax tokens */
+  --github-canvas: #0d1117;
+  --github-canvas-subtle: #161b22;
+  --github-surface: #161b22;
+  --github-border: #30363d;
+  --github-border-muted: #262c36;
+  --github-text: #e6edf3;
+  --github-muted: #8b949e;
+  --github-accent: #58a6ff;
+  --github-accent-strong: #79c0ff;
+  --github-accent-subtle: rgba(88, 166, 255, 0.14);
+  --github-code-bg: #161b22;
+  --github-code-header: #1f2630;
+  --github-table-stripe: rgba(255, 255, 255, 0.03);
+  --md-inline-code-bg: rgba(110, 118, 129, 0.26);
+  --md-inline-code-border: rgba(110, 118, 129, 0.4);
+  --md-inline-code-fg: #e6edf3;
+  --md-codeblock-inset: rgba(255, 255, 255, 0.04);
+  --md-codecopy-bg: rgba(22, 27, 34, 0.9);
+  --md-codecopy-bg-hover: #21262d;
+  --file-ref-color: #67e8f9;
+  --diff-hunk-color: #c084fc;
+
+  --hljs-keyword: #ff7b72;
+  --hljs-string: #a5d6ff;
+  --hljs-comment: #8b949e;
+  --hljs-number: #79c0ff;
+  --hljs-attr: #79c0ff;
+  --hljs-builtin: #d2a8ff;
+  --hljs-addition-fg: #7ee787;
+  --hljs-addition-bg: rgba(46, 160, 67, 0.22);
+  --hljs-deletion-fg: #ffa198;
+  --hljs-deletion-bg: rgba(248, 81, 73, 0.22);
+  --hljs-meta: #ffa657;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 18px 46px rgba(0, 0, 0, 0.6);
+  --shadow-xl: 0 24px 70px rgba(0, 0, 0, 0.7);
 }
 
 * {
@@ -100,17 +425,17 @@ pre {
   align-items: center;
   gap: 10px;
   padding: 24px 16px;
-  color: var(--muted, #64748b);
+  color: var(--muted);
   font-size: 13px;
 }
 
 .lazyChunkErrorReload {
   min-height: 36px;
   padding: 0 16px;
-  border: 1px solid var(--border, #cbd5e1);
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: var(--surface, #ffffff);
-  color: var(--text, #0f172a);
+  background: var(--surface);
+  color: var(--text);
   font-size: 13px;
   cursor: pointer;
 }

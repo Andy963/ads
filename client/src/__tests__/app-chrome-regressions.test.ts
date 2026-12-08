@@ -242,6 +242,23 @@ describe("app brand version display", () => {
     const topbar = wrapper.get("header.topbar");
     expect(topbar.text()).not.toContain("0.0.1");
 
+    const switcher = footer.get('[data-testid="theme-switcher"]');
+    expect(switcher.get('[data-testid="theme-option-system"]').attributes("aria-checked")).toBe("true");
+
+    await switcher.get('[data-testid="theme-option-dark"]').trigger("click");
+    expect(switcher.get('[data-testid="theme-option-dark"]').attributes("aria-checked")).toBe("true");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(localStorage.getItem("ads.theme")).toBe("dark");
+
+    await switcher.get('[data-testid="theme-option-light"]').trigger("click");
+    expect(switcher.get('[data-testid="theme-option-light"]').attributes("aria-checked")).toBe("true");
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(localStorage.getItem("ads.theme")).toBe("light");
+
+    await switcher.get('[data-testid="theme-option-system"]').trigger("click");
+    expect(switcher.get('[data-testid="theme-option-system"]').attributes("aria-checked")).toBe("true");
+    expect(localStorage.getItem("ads.theme")).toBe("system");
+
     wrapper.unmount();
   });
 });
