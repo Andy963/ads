@@ -68,6 +68,45 @@ describe("thinking placeholder animated dots", () => {
     await settleUi(wrapper);
     expect(wrapper.find(".thinkingDots").exists()).toBe(false);
     expect(vi.getTimerCount()).toBe(0);
+    if (!streaming && !content) {
+      expect(wrapper.find('.msg[data-role="assistant"]').exists()).toBe(false);
+      expect(wrapper.find(".msgActions").exists()).toBe(false);
+    }
+
+    wrapper.unmount();
+  });
+
+  it("suppresses non-streaming empty assistant bubbles that only have a timestamp", async () => {
+    const wrapper = mount(MainChatMessageList, {
+      props: {
+        messages: [
+          { id: "u-1", role: "user", kind: "text", content: "Check perf", ts: 1_700_000_000_000 },
+          { id: "a-empty", role: "assistant", kind: "text", content: "   ", streaming: false, ts: 1_700_000_001_000 },
+          { id: "a-real", role: "assistant", kind: "text", content: "Done.", streaming: false, ts: 1_700_000_005_000 },
+        ],
+        copiedMessageId: null,
+        formatMessageTs: (ts) => (ts ? `ts:${ts}` : ""),
+        liveStepExpanded: false,
+        liveStepHasOverflow: false,
+        liveStepCanToggleExpanded: false,
+        liveStepOutlineItems: [],
+        liveStepOutlineHiddenCount: 0,
+        liveStepCollapsedTrivialOutline: false,
+      },
+      global: {
+        stubs: {
+          MarkdownContent: true,
+          ChatFilePreviewModal: true,
+        },
+      },
+      attachTo: document.body,
+    });
+    await settleUi(wrapper);
+
+    const assistantRows = wrapper.findAll('.msg[data-role="assistant"]');
+    expect(assistantRows).toHaveLength(1);
+    expect(assistantRows[0]?.attributes("data-id")).toBe("a-real");
+    expect(wrapper.text()).not.toContain("ts:1700000001000");
 
     wrapper.unmount();
   });

@@ -7,6 +7,7 @@ import {
   stripStreamingDisconnectNotice,
 } from "../lib/chat_sync";
 
+import { isEmptyAssistantTextPlaceholder } from "./assistantItems";
 import type { ChatItem, ProjectRuntime } from "./controller";
 
 const LIVE_ACTIVITY_TTL_MS = 3000;
@@ -264,6 +265,23 @@ export function createStreamingActions(params: {
     setMessages(next, state);
   };
 
+  const sealStreamingAssistantMessages = (items: ChatItem[]): { next: ChatItem[]; updated: boolean } => {
+    let updated = false;
+    const next: ChatItem[] = [];
+    for (const m of items) {
+      if (m.role === "assistant" && m.streaming && !isLiveMessageId(m.id)) {
+        updated = true;
+        if (isEmptyAssistantTextPlaceholder(m)) {
+          continue;
+        }
+        next.push({ ...m, streaming: false });
+        continue;
+      }
+      next.push(m);
+    }
+    return { next, updated };
+  };
+
   const upsertStreamingDelta = (
     delta: string,
     rt?: ProjectRuntime,
@@ -289,12 +307,7 @@ export function createStreamingActions(params: {
     }
 
     // Seal any earlier in-flight assistant bubbles from previous phases
-    const sealedExisting = existing.map((m) => {
-      if (m.role === "assistant" && m.streaming && !isLiveMessageId(m.id)) {
-        return { ...m, streaming: false };
-      }
-      return m;
-    });
+    const { next: sealedExisting } = sealStreamingAssistantMessages(existing);
 
     const nextItem: ChatItem = {
       id: randomId("stream"),
@@ -316,14 +329,7 @@ export function createStreamingActions(params: {
   const sealActiveStreamingAssistant = (rt?: ProjectRuntime): void => {
     const state = runtimeOrActive(rt);
     const existing = state.messages.value.slice();
-    let updated = false;
-    const next = existing.map((m) => {
-      if (m.role === "assistant" && m.streaming && !isLiveMessageId(m.id)) {
-        updated = true;
-        return { ...m, streaming: false };
-      }
-      return m;
-    });
+    const { next, updated } = sealStreamingAssistantMessages(existing);
     if (updated) {
       setMessages(next, state);
     }
@@ -362,12 +368,7 @@ export function createStreamingActions(params: {
 
     if (recovered.matched && !recovered.text) return;
 
-    const sealedExisting = existing.map((m) => {
-      if (m.role === "assistant" && m.streaming && !isLiveMessageId(m.id)) {
-        return { ...m, streaming: false };
-      }
-      return m;
-    });
+    const { next: sealedExisting } = sealStreamingAssistantMessages(existing);
 
     const nextItem: ChatItem = {
       id: randomId("stream"),

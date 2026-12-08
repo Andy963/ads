@@ -320,6 +320,16 @@ const renderMessages = computed<RenderMessage[]>(() => {
       if (msg.kind === "thought" || msg.kind === "plan" || msg.kind === "patch" || msg.kind === "command") {
         continue;
       }
+      if (
+        !msg.streaming &&
+        msg.role === "assistant" &&
+        msg.kind === "text" &&
+        !String(msg.content ?? "").trim() &&
+        !msg.patch &&
+        !String(msg.id ?? "").startsWith("live-")
+      ) {
+        continue;
+      }
       visibleTurn.push({ ...msg });
     }
 
