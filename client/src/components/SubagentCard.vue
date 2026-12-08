@@ -485,32 +485,32 @@ function chevronPath(open: boolean): string {
   width: 100%;
   max-width: 100%;
   border-radius: 12px;
-  border: 1px solid var(--github-border, #d0d7de);
-  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid var(--github-border);
+  background: var(--surface-translucent);
   overflow: hidden;
   box-sizing: border-box;
   transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
 }
 
 .subagentCard--clickable:hover {
-  border-color: rgba(9, 105, 218, 0.48);
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  border-color: var(--accent-border-soft);
+  box-shadow: var(--shadow-sm);
 }
 
 .subagentCard--running {
-  border-color: rgba(9, 105, 218, 0.35);
+  border-color: var(--accent-border-soft);
 }
 
 .subagentCard--completed {
-  border-color: rgba(26, 127, 55, 0.32);
+  border-color: var(--success-border-soft);
 }
 
 .subagentCard--failed {
-  border-color: rgba(207, 34, 46, 0.34);
+  border-color: var(--danger-border-soft);
 }
 
 .subagentCard--cancelled {
-  border-color: rgba(100, 116, 139, 0.34);
+  border-color: var(--border-strong);
 }
 
 .subagentCardTrigger {
@@ -521,7 +521,7 @@ function chevronPath(open: boolean): string {
   padding: 10px 12px;
   border: 0;
   background: transparent;
-  color: #0f172a;
+  color: var(--text-strong);
   font: inherit;
   font-size: 13px;
   text-align: left;
@@ -530,11 +530,11 @@ function chevronPath(open: boolean): string {
 }
 
 .subagentCardTrigger:hover {
-  background: rgba(15, 23, 42, 0.02);
+  background: var(--hover-subtle);
 }
 
 .subagentCardTrigger:focus-visible {
-  outline: 2px solid var(--accent, #0969da);
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 
@@ -552,7 +552,7 @@ function chevronPath(open: boolean): string {
   align-items: center;
   gap: 8px;
   font-size: 12px;
-  color: #64748b;
+  color: var(--muted);
   min-width: 0;
 }
 
@@ -562,7 +562,7 @@ function chevronPath(open: boolean): string {
   box-sizing: border-box;
   font-size: 12.5px;
   line-height: 1.48;
-  color: #475569;
+  color: var(--text-secondary);
   white-space: pre-line;
   display: -webkit-box;
   -webkit-line-clamp: 3;
@@ -576,37 +576,37 @@ function chevronPath(open: boolean): string {
   height: 7px;
   border-radius: 999px;
   flex: 0 0 auto;
-  background: #64748b;
+  background: var(--muted);
 }
 
 .subagentStatusDot--running {
-  background: var(--accent, #0969da);
+  background: var(--accent);
   animation: subagentPulse 1.5s ease-in-out infinite;
 }
 
 .subagentStatusDot--completed {
-  background: #1a7f37;
+  background: var(--success);
 }
 
 .subagentStatusDot--failed {
-  background: #cf222e;
+  background: var(--danger);
 }
 
 .subagentStatusDot--cancelled {
-  background: #64748b;
+  background: var(--muted);
 }
 
 .subagentPreviewText--muted {
-  color: #94a3b8;
+  color: var(--muted-2);
 }
 
 .subagentMetaPill {
   flex: 0 0 auto;
   font-size: 10.5px;
   font-weight: 600;
-  color: #475569;
-  background: #f1f5f9;
-  border: 1px solid #e2e8f0;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
   padding: 1px 7px;
   white-space: nowrap;
@@ -620,7 +620,7 @@ function chevronPath(open: boolean): string {
   gap: 2px;
   font-size: 12px;
   font-weight: 600;
-  color: var(--accent, #0969da);
+  color: var(--accent);
   white-space: nowrap;
 }
 
@@ -632,7 +632,7 @@ function chevronPath(open: boolean): string {
   padding: 10px 12px;
   border: 0;
   background: transparent;
-  color: #0f172a;
+  color: var(--text-strong);
   font: inherit;
   font-size: 13px;
   text-align: left;
@@ -641,14 +641,14 @@ function chevronPath(open: boolean): string {
 }
 
 .subagentCardHeader:hover {
-  background: rgba(15, 23, 42, 0.025);
+  background: var(--hover-subtle);
 }
 
 .subagentChevron {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #64748b;
+  color: var(--muted);
   flex: 0 0 auto;
 }
 
@@ -656,7 +656,7 @@ function chevronPath(open: boolean): string {
   width: 7px;
   height: 7px;
   border-radius: 999px;
-  background: var(--accent, #0969da);
+  background: var(--accent);
   flex: 0 0 auto;
   animation: subagentPulse 1.5s ease-in-out infinite;
 }
@@ -670,9 +670,9 @@ function chevronPath(open: boolean): string {
   flex: 0 0 auto;
   font-size: 11px;
   font-weight: 700;
-  color: #334155;
-  background: #f1f5f9;
-  border: 1px solid #e2e8f0;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+  border: 1px solid var(--border-subtle);
   border-radius: 999px;
   padding: 1px 8px;
   white-space: nowrap;
@@ -682,7 +682,7 @@ function chevronPath(open: boolean): string {
   flex: 1 1 auto;
   min-width: 0;
   font-weight: 650;
-  color: #0f172a;
+  color: var(--text-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -696,9 +696,9 @@ function chevronPath(open: boolean): string {
   white-space: nowrap;
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  color: #475569;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
   border-radius: 6px;
   padding: 1px 6px;
 }
@@ -713,7 +713,7 @@ function chevronPath(open: boolean): string {
 
 .subagentDuration {
   font-size: 12px;
-  color: #64748b;
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -727,23 +727,23 @@ function chevronPath(open: boolean): string {
 }
 
 .subagentStatusPill--running {
-  background: rgba(9, 105, 218, 0.12);
-  color: #0969da;
+  background: var(--accent-soft);
+  color: var(--github-accent);
 }
 
 .subagentStatusPill--completed {
-  background: rgba(26, 127, 55, 0.12);
-  color: #1a7f37;
+  background: var(--success-bg-soft);
+  color: var(--success-text);
 }
 
 .subagentStatusPill--failed {
-  background: rgba(207, 34, 46, 0.12);
-  color: #cf222e;
+  background: var(--danger-bg-muted);
+  color: var(--danger-text);
 }
 
 .subagentStatusPill--cancelled {
-  background: rgba(100, 116, 139, 0.14);
-  color: #475569;
+  background: var(--neutral-badge-bg);
+  color: var(--neutral-badge-fg);
 }
 
 .subagentCollapsedPreview {
@@ -752,7 +752,7 @@ function chevronPath(open: boolean): string {
   gap: 8px;
   padding: 0 12px 9px 34px;
   font-size: 12px;
-  color: #64748b;
+  color: var(--muted);
   min-width: 0;
 }
 
@@ -767,20 +767,20 @@ function chevronPath(open: boolean): string {
 .subagentStepCountBadge {
   flex: 0 0 auto;
   font-size: 11px;
-  color: #64748b;
-  background: #f1f5f9;
+  color: var(--muted);
+  background: var(--surface-muted);
   border-radius: 999px;
   padding: 1px 7px;
   white-space: nowrap;
 }
 
 .subagentCardBody {
-  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  border-top: 1px solid var(--border);
   padding: 10px 12px 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  background: rgba(248, 250, 252, 0.65);
+  background: var(--surface-subtle);
 }
 
 .subagentStepList {
@@ -790,9 +790,9 @@ function chevronPath(open: boolean): string {
 }
 
 .subagentStepCard {
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: #ffffff;
+  background: var(--surface);
   overflow: hidden;
 }
 
@@ -806,7 +806,7 @@ function chevronPath(open: boolean): string {
   background: transparent;
   font: inherit;
   font-size: 12px;
-  color: #0f172a;
+  color: var(--text-strong);
   text-align: left;
   cursor: pointer;
   min-width: 0;
@@ -817,7 +817,7 @@ function chevronPath(open: boolean): string {
 }
 
 .subagentStepCard--expandable .subagentStepHeader:hover {
-  background: rgba(15, 23, 42, 0.025);
+  background: var(--hover-subtle);
 }
 
 .subagentStepChevron {
@@ -826,7 +826,7 @@ function chevronPath(open: boolean): string {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #64748b;
+  color: var(--muted);
   flex: 0 0 auto;
 }
 
@@ -836,8 +836,8 @@ function chevronPath(open: boolean): string {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.03em;
-  color: #475569;
-  background: #f1f5f9;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
   border-radius: 4px;
   padding: 1px 5px;
 }
@@ -847,7 +847,7 @@ function chevronPath(open: boolean): string {
   min-width: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
-  color: #0f172a;
+  color: var(--text-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -863,7 +863,7 @@ function chevronPath(open: boolean): string {
 
 .subagentStepDuration {
   font-size: 11px;
-  color: #64748b;
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -876,24 +876,24 @@ function chevronPath(open: boolean): string {
 }
 
 .subagentStepBadge--running {
-  background: rgba(9, 105, 218, 0.12);
-  color: #0969da;
+  background: var(--accent-soft);
+  color: var(--github-accent);
 }
 
 .subagentStepBadge--ok {
-  background: rgba(26, 127, 55, 0.12);
-  color: #1a7f37;
+  background: var(--success-bg-soft);
+  color: var(--success-text);
 }
 
 .subagentStepBadge--failed {
-  background: rgba(207, 34, 46, 0.12);
-  color: #cf222e;
+  background: var(--danger-bg-muted);
+  color: var(--danger-text);
 }
 
 .subagentStepBody {
-  border-top: 1px solid #f1f5f9;
+  border-top: 1px solid var(--border-subtle);
   padding: 8px 10px;
-  background: #f8fafc;
+  background: var(--surface-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -901,7 +901,7 @@ function chevronPath(open: boolean): string {
 
 .subagentStepDetail {
   font-size: 12px;
-  color: #475569;
+  color: var(--text-secondary);
   word-break: break-word;
 }
 
@@ -909,8 +909,8 @@ function chevronPath(open: boolean): string {
   margin: 0;
   padding: 8px 10px;
   border-radius: 6px;
-  background: #0f172a;
-  color: #e2e8f0;
+  background: var(--terminal-bg);
+  color: var(--terminal-fg);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11.5px;
   line-height: 1.45;
@@ -921,9 +921,9 @@ function chevronPath(open: boolean): string {
 }
 
 .subagentSection {
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: #ffffff;
+  background: var(--surface);
   overflow: hidden;
 }
 
@@ -938,13 +938,13 @@ function chevronPath(open: boolean): string {
   font: inherit;
   font-size: 12px;
   font-weight: 650;
-  color: #0f172a;
+  color: var(--text-strong);
   text-align: left;
   cursor: pointer;
 }
 
 .subagentSectionHeader:hover {
-  background: rgba(15, 23, 42, 0.025);
+  background: var(--hover-subtle);
 }
 
 .subagentSectionTitle {
@@ -952,7 +952,7 @@ function chevronPath(open: boolean): string {
 }
 
 .subagentSectionBody {
-  border-top: 1px solid #f1f5f9;
+  border-top: 1px solid var(--border-subtle);
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
@@ -965,7 +965,7 @@ function chevronPath(open: boolean): string {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
   line-height: 1.5;
-  color: #334155;
+  color: var(--text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
 }

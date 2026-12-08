@@ -44,6 +44,10 @@ const zhCN = {
   "turnDuration.worked": "工作了 {duration}",
   "turnDuration.stopped": "已停止（用时 {duration}）",
   "turnDuration.failed": "失败（用时 {duration}）",
+  "theme.label": "外观主题",
+  "theme.system": "跟随系统",
+  "theme.light": "浅色模式",
+  "theme.dark": "深色模式",
 } as const;
 
 export default zhCN;

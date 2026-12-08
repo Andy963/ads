@@ -894,19 +894,19 @@ onBeforeUnmount(() => {
   min-height: 28px;
   box-sizing: border-box;
   padding: 5px 10px;
-  border: 1px solid rgba(96, 165, 250, 0.42);
+  border: 1px solid var(--accent-border-soft);
   border-radius: 999px;
-  background: rgba(239, 246, 255, 0.96);
-  color: #1d4ed8;
+  background: var(--accent-bg-soft);
+  color: var(--accent-text);
   font-size: 12px;
   font-weight: 600;
   line-height: 1.35;
 }
 
 .connectionPhasePill--error {
-  border-color: rgba(248, 113, 113, 0.45);
-  background: rgba(254, 242, 242, 0.96);
-  color: #b91c1c;
+  border-color: var(--danger-border-soft);
+  background: var(--danger-bg-soft);
+  color: var(--danger-text);
 }
 
 .connectionPhaseSpinner {
@@ -945,24 +945,24 @@ onBeforeUnmount(() => {
   gap: 8px;
   padding: 6px 10px;
   border-radius: 10px;
-  border: 1px solid rgba(251, 191, 36, 0.45);
-  background: #fffbeb;
-  color: #92400e;
+  border: 1px solid var(--warning-border-soft);
+  background: var(--warning-bg-soft);
+  color: var(--warning-text);
   font-size: 12px;
   font-weight: 600;
 }
 
 .laneStatusBar--error {
-  border-color: rgba(248, 113, 113, 0.45);
-  background: #fef2f2;
-  color: #b91c1c;
+  border-color: var(--danger-border-soft);
+  background: var(--danger-bg-soft);
+  color: var(--danger-text);
 }
 
 .laneStatusBar--info,
 .laneStatusBar--progress {
-  border-color: rgba(96, 165, 250, 0.45);
-  background: #eff6ff;
-  color: #1d4ed8;
+  border-color: var(--accent-border-soft);
+  background: var(--accent-bg-soft);
+  color: var(--accent-text);
 }
 
 .laneStatusBar--progress .laneStatusDot {
@@ -1024,7 +1024,7 @@ onBeforeUnmount(() => {
 .pendingHandoffRoute {
   font-size: 11.5px;
   font-weight: 700;
-  color: #4f46e5;
+  color: var(--handoff-issue);
 }
 
 .pendingHandoffStatus {
@@ -1032,8 +1032,8 @@ onBeforeUnmount(() => {
   font-weight: 600;
   padding: 1px 7px;
   border-radius: 999px;
-  background: rgba(79, 70, 229, 0.12);
-  color: #4338ca;
+  background: var(--handoff-status-bg);
+  color: var(--handoff-route);
 }
 
 .pendingHandoffMetaRow {
@@ -1259,7 +1259,7 @@ onBeforeUnmount(() => {
 }
 
 .voiceCancelBtn:hover:not(:disabled) {
-  background: rgba(148, 163, 184, 0.38);
+  background: var(--surface-3-hover);
 }
 
 .voiceCancelBtn:active:not(:disabled) {
@@ -1319,7 +1319,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: #2563eb;
+  color: var(--accent);
   font-size: 13px;
   font-weight: 600;
 }
@@ -1347,7 +1347,7 @@ onBeforeUnmount(() => {
 }
 
 .micIcon.voiceStopBtn:hover:not(:disabled) {
-  background: rgba(148, 163, 184, 0.42);
+  background: var(--surface-3-hover);
 }
 
 .micIcon.voiceStopBtn:active:not(:disabled) {
@@ -1355,10 +1355,10 @@ onBeforeUnmount(() => {
 }
 
 .sendIcon--activeVoice {
-  background: #007aff !important;
+  background: var(--accent) !important;
   opacity: 1 !important;
   cursor: pointer !important;
-  box-shadow: 0 1px 4px rgba(0, 122, 255, 0.35);
+  box-shadow: 0 1px 4px var(--focus-ring);
 }
 
 .sendIcon--activeVoice:active {
@@ -1400,8 +1400,8 @@ onBeforeUnmount(() => {
 }
 
 .attachIcon:hover:not(:disabled) {
-  color: var(--text, #0f172a);
-  background: rgba(15, 23, 42, 0.06);
+  color: var(--text);
+  background: var(--hover-press);
 }
 
 .attachIcon:disabled {
@@ -1430,7 +1430,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface);
-  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.16);
+  box-shadow: var(--shadow-lg);
 }
 
 .actionSheetItem {
@@ -1457,7 +1457,7 @@ onBeforeUnmount(() => {
 .actionSheetItem + .actionSheetItem { border-top: .5px solid var(--border); }
 
 .actionSheetItem:disabled {
-  color: #94a3b8;
+  color: var(--muted-2);
   cursor: not-allowed;
   opacity: 0.6;
 }
@@ -1508,11 +1508,11 @@ onBeforeUnmount(() => {
 }
 
 .voiceIndicator.recording {
-  color: #dc2626;
+  color: var(--danger-2);
 }
 
 .voiceIndicator.transcribing {
-  color: #2563eb;
+  color: var(--accent);
 }
 
 .voiceBars {
@@ -1566,15 +1566,15 @@ onBeforeUnmount(() => {
 }
 
 .voiceToast.ok {
-  border-color: rgba(16, 185, 129, 0.25);
-  background: rgba(16, 185, 129, 0.08);
-  color: #059669;
+  border-color: var(--success-border-soft);
+  background: var(--success-bg-soft);
+  color: var(--success-text);
 }
 
 .voiceToast.error {
-  border-color: rgba(239, 68, 68, 0.25);
-  background: rgba(239, 68, 68, 0.06);
-  color: #dc2626;
+  border-color: var(--danger-border-soft);
+  background: var(--danger-bg-soft);
+  color: var(--danger-text);
 }
 
 .voiceToastIcon {
@@ -1654,7 +1654,7 @@ onBeforeUnmount(() => {
   place-items: center;
   font-size: 10.5px;
   font-weight: 700;
-  color: #64748b;
+  color: var(--muted);
 }
 
 .attachmentsRemoveBadge {
@@ -1730,7 +1730,7 @@ onBeforeUnmount(() => {
 }
 
 .micIcon:hover:not(:disabled) {
-  color: #0f172a;
+  color: var(--text-strong);
 }
 
 .micIcon:active:not(:disabled) {
@@ -1743,15 +1743,15 @@ onBeforeUnmount(() => {
 }
 
 .micIcon.recording {
-  color: #dc2626;
+  color: var(--danger-2);
 }
 
 .micIcon.recording:hover:not(:disabled) {
-  color: #b91c1c;
+  color: var(--danger-text);
 }
 
 .micIcon.transcribing {
-  color: #2563eb;
+  color: var(--accent);
 }
 
 .sendIcon {

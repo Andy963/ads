@@ -8,6 +8,9 @@ import "element-plus/es/components/icon/style/css";
 
 import ExecuteBlockFixture from "./components/ExecuteBlockFixture.vue";
 import "./global.css";
+import { installThemeSync } from "./lib/theme";
+
+installThemeSync();
 
 const app = createApp(ExecuteBlockFixture);
 app.component("ElIcon", ElIcon);

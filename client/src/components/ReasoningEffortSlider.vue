@@ -50,16 +50,16 @@ function cancel(event: Event): void {
 .effortHeading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 17px; }
 .effortHeading output { color: var(--settings-tint); font-size: 15px; font-weight: 600; }
 .effortRange { display: block; -webkit-appearance: none; appearance: none; width: 100%; height: 44px; margin: 8px 0 0; padding: 0; border: 0; background: transparent; cursor: pointer; accent-color: var(--settings-tint); touch-action: pan-y; }
-.effortRange::-webkit-slider-runnable-track { height: 4px; border-radius: 4px; background: linear-gradient(to right, var(--settings-tint) var(--effort-progress), #d1d1d6 var(--effort-progress)); }
-.effortRange::-moz-range-track { height: 4px; border-radius: 4px; background: #d1d1d6; }
+.effortRange::-webkit-slider-runnable-track { height: 4px; border-radius: 4px; background: linear-gradient(to right, var(--settings-tint) var(--effort-progress), var(--slider-track-bg) var(--effort-progress)); }
+.effortRange::-moz-range-track { height: 4px; border-radius: 4px; background: var(--slider-track-bg); }
 .effortRange::-moz-range-progress { height: 4px; border-radius: 4px; background: var(--settings-tint); }
-.effortRange::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 28px; height: 28px; margin-top: -12px; border: .5px solid #0001; border-radius: 50%; background: white; box-shadow: 0 2px 5px #0003; }
-.effortRange::-moz-range-thumb { width: 28px; height: 28px; border: .5px solid #0001; border-radius: 50%; background: white; box-shadow: 0 2px 5px #0003; }
+.effortRange::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 28px; height: 28px; margin-top: -12px; border: .5px solid var(--border); border-radius: 50%; background: white; box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25); }
+.effortRange::-moz-range-thumb { width: 28px; height: 28px; border: .5px solid var(--border); border-radius: 50%; background: white; box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25); }
 .effortRange:focus-visible { outline: 2px solid var(--settings-tint); outline-offset: 2px; border-radius: 6px; }
 .effortRange:disabled { opacity: .5; cursor: default; }
 .effortTicks { display: flex; justify-content: space-between; margin: 0 14px; min-height: 28px; }
 .effortTicks > span { display: flex; flex-direction: column; align-items: center; position: relative; width: 0; color: var(--settings-secondary); }
-.effortTicks i { width: 1px; height: 5px; background: #c7c7cc; }
+.effortTicks i { width: 1px; height: 5px; background: var(--slider-tick-bg); }
 .effortTicks small { margin-top: 4px; font-size: 11px; white-space: nowrap; }
 .effortTicks > span:first-child small { align-self: flex-start; margin-left: -12px; }
 .effortTicks > span:last-child small { align-self: flex-end; margin-right: -12px; }

@@ -46,6 +46,10 @@ const enUS: Record<keyof typeof zhCN, string> = {
   "turnDuration.worked": "Worked for {duration}",
   "turnDuration.stopped": "Stopped after {duration}",
   "turnDuration.failed": "Failed after {duration}",
+  "theme.label": "Appearance",
+  "theme.system": "System",
+  "theme.light": "Light",
+  "theme.dark": "Dark",
 };
 
 export default enUS;

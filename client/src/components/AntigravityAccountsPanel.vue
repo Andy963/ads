@@ -673,7 +673,7 @@ onBeforeUnmount(() => {
   color: var(--settings-secondary);
 }
 .runtimeBadge.ready {
-  color: #248a3d;
+  color: var(--success-ios);
 }
 .tierBadge {
   display: inline-flex;
@@ -684,7 +684,7 @@ onBeforeUnmount(() => {
   line-height: 1.3;
   white-space: nowrap;
   font-weight: 600;
-  background: rgba(0, 122, 255, 0.12);
+  background: var(--accent-soft);
   color: var(--settings-tint);
 }
 .agyActionBtn:disabled {
@@ -750,10 +750,10 @@ onBeforeUnmount(() => {
   color: var(--settings-text);
 }
 .agyUsagePercent.healthy {
-  color: #248a3d;
+  color: var(--success-ios);
 }
 .agyUsagePercent.medium {
-  color: #b25000;
+  color: var(--warning);
 }
 .agyUsagePercent.low {
   color: var(--settings-danger);
@@ -938,13 +938,13 @@ p.settingsNote.agySheetMeta {
   line-height: 22px;
 }
 .agyCodeInput::placeholder {
-  color: #8e8e93;
+  color: var(--muted-2);
 }
 .agyCodeInput:focus {
   outline: none;
   border-color: var(--settings-tint);
   background: var(--settings-surface);
-  box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.14);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 .agyLoginActionList {
   display: flex;

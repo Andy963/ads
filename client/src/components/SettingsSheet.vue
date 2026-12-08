@@ -87,8 +87,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .settingsSheet { position: fixed; inset: var(--app-top, 0px) 0 auto; margin: 0; width: 100%; height: var(--ads-visual-viewport-height, 100dvh); max-width: none; max-height: none; padding: 24px; border: 0; background: transparent; overflow: hidden; overscroll-behavior: none; }
 .settingsSheet[open] { display: flex; align-items: center; justify-content: center; }
-.settingsSheet::backdrop { background: rgba(0, 0, 0, .35); }
-.sheetPanel { display: flex; flex-direction: column; width: min(560px, 100%); max-height: 100%; min-height: 0; background: var(--settings-background); border-radius: 16px; overflow: hidden; box-shadow: 0 20px 80px #0002; }
+.settingsSheet::backdrop { background: var(--overlay-backdrop); }
+.sheetPanel { display: flex; flex-direction: column; width: min(560px, 100%); max-height: 100%; min-height: 0; background: var(--settings-background); border-radius: 16px; overflow: hidden; box-shadow: var(--shadow-xl); }
 .sheetNavigation { display: grid; grid-template-columns: minmax(72px, 1fr) minmax(0, 2fr) minmax(72px, 1fr); align-items: center; flex: 0 0 auto; min-height: 56px; padding: 4px 8px; background: var(--settings-surface); border-bottom: .5px solid var(--settings-separator); }
 .sheetNavigation h2 { margin: 0; text-align: center; font-size: 17px; font-weight: 600; outline: none; overflow-wrap: anywhere; }
 .sheetNavigationButton { background: none; border: 0; padding: 10px 8px; min-height: 44px; color: var(--settings-tint); font-size: 17px; text-align: left; }

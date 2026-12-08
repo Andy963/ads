@@ -206,9 +206,9 @@ watch(
 .md :deep(:not(pre) > code) {
   padding: 2px 6px;
   border-radius: 6px;
-  background: rgba(175, 184, 193, 0.2);
-  border: 1px solid rgba(208, 215, 222, 0.7);
-  color: #24292f;
+  background: var(--md-inline-code-bg);
+  border: 1px solid var(--md-inline-code-border);
+  color: var(--md-inline-code-fg);
 }
 
 .md :deep(.md-diffstat) {
@@ -227,7 +227,7 @@ watch(
   font-size: 14.5px;
   font-weight: 500;
   line-height: 1.35;
-  color: #0e7490;
+  color: var(--file-ref-color);
   cursor: default;
 }
 
@@ -247,7 +247,7 @@ watch(
 }
 
 .md :deep(.md-file-ref-line) {
-  color: #0e7490;
+  color: var(--file-ref-color);
   white-space: nowrap;
 }
 
@@ -257,7 +257,7 @@ watch(
 }
 
 .md :deep(.md-diffstat-add) {
-  color: #16a34a;
+  color: var(--success);
   font-weight: 700;
 }
 
@@ -286,7 +286,7 @@ watch(
   border-radius: 12px;
   background: var(--github-code-bg);
   overflow: hidden;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  box-shadow: inset 0 1px 0 var(--md-codeblock-inset);
 }
 
 .md :deep(details.md-codeblock) {
@@ -372,7 +372,7 @@ watch(
   max-height: 400px;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 .md :deep(.md-codeblock--clamped .md-codeblock-body) {
@@ -417,7 +417,7 @@ watch(
 }
 
 .md :deep(.md-code-toggle:focus-visible) {
-  outline: 2px solid rgba(9, 105, 218, 0.28);
+  outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
 }
 
@@ -427,7 +427,7 @@ watch(
 }
 
 .md :deep(.md-codeblock pre)::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.45);
+  background: var(--scrollbar-thumb);
   border-radius: 999px;
 }
 
@@ -458,7 +458,7 @@ watch(
   padding: 0;
   border-radius: 8px;
   border: 1px solid var(--github-border);
-  background: rgba(255, 255, 255, 0.92);
+  background: var(--md-codecopy-bg);
   color: var(--github-muted);
   font-size: 12px;
   cursor: pointer;
@@ -475,7 +475,7 @@ watch(
 
 .md :deep(.md-codecopy:hover) {
   opacity: 1;
-  background: #ffffff;
+  background: var(--md-codecopy-bg-hover);
   border-color: var(--github-border);
   color: var(--github-text);
 }
@@ -483,13 +483,13 @@ watch(
 .md :deep(.md-codecopy:active),
 .md :deep(.md-codecopy:focus),
 .md :deep(.md-codecopy:focus-visible) {
-  background: #ffffff;
-  border-color: rgba(9, 105, 218, 0.35);
+  background: var(--md-codecopy-bg-hover);
+  border-color: var(--github-accent);
   color: var(--github-text);
 }
 
 .md :deep(.md-codecopy:focus-visible) {
-  outline: 2px solid rgba(9, 105, 218, 0.28);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
@@ -542,7 +542,7 @@ watch(
 .md :deep(.hljs-selector-tag),
 .md :deep(.hljs-literal),
 .md :deep(.hljs-subst) {
-  color: #cf222e;
+  color: var(--hljs-keyword);
 }
 
 .md :deep(.hljs-string),
@@ -550,12 +550,12 @@ watch(
 .md :deep(.hljs-section),
 .md :deep(.hljs-doctag),
 .md :deep(.hljs-regexp) {
-  color: #0a3069;
+  color: var(--hljs-string);
 }
 
 .md :deep(.hljs-comment),
 .md :deep(.hljs-quote) {
-  color: #6e7781;
+  color: var(--hljs-comment);
   font-style: italic;
 }
 
@@ -564,7 +564,7 @@ watch(
 }
 
 .md :deep(.hljs-number) {
-  color: #0550ae;
+  color: var(--hljs-number);
 }
 
 .md :deep(.hljs-attr),
@@ -574,7 +574,7 @@ watch(
 .md :deep(.hljs-template-variable),
 .md :deep(.hljs-link),
 .md :deep(.hljs-symbol) {
-  color: #0550ae;
+  color: var(--hljs-attr);
 }
 
 .md :deep(.hljs-built_in),
@@ -583,21 +583,21 @@ watch(
 .md :deep(.hljs-function .hljs-title),
 .md :deep(.hljs-selector-id),
 .md :deep(.hljs-selector-class) {
-  color: #8250df;
+  color: var(--hljs-builtin);
 }
 
 .md :deep(.hljs-addition) {
-  color: #116329;
-  background: rgba(46, 160, 67, 0.14);
+  color: var(--hljs-addition-fg);
+  background: var(--hljs-addition-bg);
 }
 
 .md :deep(.hljs-deletion) {
-  color: #cf222e;
-  background: rgba(248, 81, 73, 0.14);
+  color: var(--hljs-deletion-fg);
+  background: var(--hljs-deletion-bg);
 }
 
 .md :deep(.hljs-meta) {
-  color: #953800;
+  color: var(--hljs-meta);
 }
 
 .md.inverted :deep(.hljs-addition) {
@@ -655,11 +655,11 @@ watch(
 }
 
 .md :deep(tr:nth-child(2n) td) {
-  background: rgba(246, 248, 250, 0.72);
+  background: var(--github-table-stripe);
 }
 
 .md :deep(strong) {
-  color: var(--github-text);
+  color: inherit;
 }
 
 @media (max-width: 480px) {

@@ -85,7 +85,7 @@
   cursor: pointer;
 }
 .projectAdd:hover {
-  background: rgba(37, 99, 235, 0.06);
+  background: var(--accent-soft-subtle);
 }
 .modalOverlay {
   position: fixed;
@@ -93,7 +93,7 @@
   display: grid;
   place-items: center;
   padding: 18px;
-  background: rgba(15, 23, 42, 0.55);
+  background: var(--overlay-backdrop-strong);
   backdrop-filter: blur(10px);
   z-index: 9999;
 }
@@ -102,37 +102,37 @@
   border-radius: 16px;
   background: var(--surface);
   border: 1px solid var(--border);
-  box-shadow: 0 24px 70px rgba(15, 23, 42, 0.22);
+  box-shadow: var(--shadow-xl);
   padding: 18px 18px 16px 18px;
 }
 .modalTitle {
   font-size: 16px;
   font-weight: 900;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 .modalDesc {
   margin-top: 6px;
   font-size: 13px;
-  color: #64748b;
+  color: var(--muted);
   line-height: 1.5;
 }
 .modalPreview {
   margin-top: 12px;
-  border: 1px solid rgba(226, 232, 240, 0.9);
-  background: #f8fafc;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
   border-radius: 12px;
   padding: 10px 12px;
 }
 .modalPreviewTitle {
   font-size: 13px;
   font-weight: 900;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 .modalPreviewPrompt {
   margin-top: 6px;
   font-size: 12px;
   line-height: 1.5;
-  color: #64748b;
+  color: var(--muted);
   white-space: pre-wrap;
   word-break: break-word;
   overflow: hidden;
@@ -149,26 +149,26 @@
 .modalLabel {
   font-size: 12px;
   font-weight: 800;
-  color: #0f172a;
+  color: var(--text-strong);
 }
 .modalInput {
   width: 100%;
   padding: 12px 12px;
   border-radius: 12px;
-  border: 1px solid rgba(148, 163, 184, 0.5);
-  background: rgba(248, 250, 252, 0.9);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
   font-size: 14px;
-  color: #0f172a;
+  color: var(--text-strong);
   transition: border-color 0.15s, box-shadow 0.15s, background-color 0.15s;
 }
 .modalInput::placeholder {
-  color: rgba(100, 116, 139, 0.65);
+  color: var(--muted-2);
 }
 .modalInput:focus {
   outline: none;
-  border-color: rgba(37, 99, 235, 0.8);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
-  background: white;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+  background: var(--surface);
 }
 .modalHintRow {
   margin-top: -6px;
@@ -186,37 +186,38 @@
   white-space: nowrap;
   font-size: 12px;
   font-weight: 700;
-  color: #64748b;
+  color: var(--muted);
 }
 .pathStatus.ok {
-  color: #059669;
+  color: var(--success-text);
 }
 .pathStatus.error {
-  color: #dc2626;
+  color: var(--danger-2);
 }
 .pathStatus.checking {
-  color: #64748b;
+  color: var(--muted);
 }
 .inlineAction {
   border: none;
   background: transparent;
-  color: #2563eb;
+  color: var(--accent);
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
   padding: 4px 2px;
 }
 .inlineAction:disabled {
-  color: rgba(100, 116, 139, 0.5);
+  color: var(--muted-2);
+  opacity: 0.55;
   cursor: not-allowed;
 }
 .modalError {
-  border: 1px solid rgba(239, 68, 68, 0.3);
-  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid var(--danger-border-soft);
+  background: var(--danger-bg-muted);
   padding: 10px 12px;
   border-radius: 12px;
   font-size: 12px;
-  color: #dc2626;
+  color: var(--danger-2);
 }
 .modalActions {
   margin-top: 16px;
@@ -232,17 +233,17 @@
   font-size: 13px;
   font-weight: 800;
   cursor: pointer;
-  border: 1px solid rgba(226, 232, 240, 0.9);
+  border: 1px solid var(--border);
 }
 .btnSecondary {
   background: var(--surface);
   color: var(--text);
 }
 .btnSecondary:hover {
-  background: rgba(15, 23, 42, 0.03);
+  background: var(--hover-subtle);
 }
 .btnPrimary {
-  border-color: rgba(37, 99, 235, 0.25);
+  border-color: transparent;
   background: var(--accent);
   color: white;
 }
@@ -254,7 +255,7 @@
   cursor: not-allowed;
 }
 .btnDanger {
-  border-color: rgba(239, 68, 68, 0.25);
+  border-color: transparent;
   background: var(--danger);
   color: white;
 }
@@ -263,12 +264,55 @@
 }
 .drawerFooter {
   display: flex;
-  align-items: baseline;
-  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   flex: 0 0 auto;
   margin-top: auto;
   padding: 8px 12px 4px;
   border-top: 0;
+}
+.drawerBrand {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.themeSegmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--segmented-bg);
+  flex: 0 0 auto;
+}
+.themeOption {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.themeOption:hover {
+  color: var(--text);
+}
+.themeOption.active {
+  background: var(--segmented-thumb);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+}
+.themeOption svg {
+  width: 14px;
+  height: 14px;
+  display: block;
 }
 .drawerBrandTitle {
   color: var(--accent);
@@ -510,21 +554,21 @@
   align-items: center;
   justify-content: center;
   border-radius: 6px;
-  background: rgba(254, 202, 202, 0.55);
-  color: rgba(185, 28, 28, 0.95);
+  background: var(--remove-chip-bg);
+  color: var(--remove-chip-fg);
   cursor: pointer;
   user-select: none;
 }
 .projectRemove:hover:not(.disabled) {
-  background: rgba(254, 202, 202, 0.85);
+  background: var(--remove-chip-bg-hover);
 }
 .projectRemove.disabled {
   opacity: 0.35;
   cursor: not-allowed;
 }
 .projectNode.active .projectRemove {
-  background: rgba(239, 68, 68, 0.14);
-  color: #dc2626;
+  background: var(--danger-bg-muted);
+  color: var(--danger-2);
 }
 .projectDragHandle {
   width: 18px;
@@ -534,8 +578,8 @@
   align-items: center;
   justify-content: center;
   border-radius: 6px;
-  background: rgba(226, 232, 240, 0.8);
-  color: rgba(100, 116, 139, 0.95);
+  background: var(--drag-handle-bg);
+  color: var(--drag-handle-fg);
   font-size: 12px;
   font-weight: 800;
   line-height: 1;
@@ -546,15 +590,15 @@
   cursor: grabbing;
 }
 .projectNode.active .projectDragHandle {
-  background: rgba(37, 99, 235, 0.12);
+  background: var(--accent-soft);
   color: var(--accent);
 }
 .projectStatus {
-  --project-status-center: #ffffff;
+  --project-status-center: var(--surface);
   width: 14px;
   height: 14px;
   border-radius: 999px;
-  border: 2px solid rgba(148, 163, 184, 0.75);
+  border: 2px solid var(--border-strong);
   position: relative;
   flex: 0 0 auto;
 }
@@ -580,7 +624,7 @@
   background: transparent;
 }
 .projectNode.active .projectStatus {
-  --project-status-center: #2563eb;
+  --project-status-center: var(--selection-bg);
   border-color: var(--accent);
 }
 .projectNode.active .projectStatus.spinning {
@@ -720,10 +764,10 @@
   min-height: 36px;
   margin: 6px 12px;
   padding: 3px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--segmented-bg);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  box-shadow: var(--shadow-sm);
   box-sizing: border-box;
   overflow: hidden;
   justify-content: center;
@@ -780,14 +824,14 @@
   place-items: center;
   cursor: pointer;
   background: transparent;
-  color: #64748b;
+  color: var(--muted);
   box-shadow: none;
   transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
 }
 
 .laneTabIconBtn:hover:not(:disabled) {
-  color: #0f172a;
-  background: rgba(15, 23, 42, 0.06);
+  color: var(--text-strong);
+  background: var(--hover-press);
 }
 
 .laneTabIconBtn:disabled {
@@ -845,10 +889,10 @@
 }
 
 .laneTab.active {
-  background: white;
+  background: var(--segmented-thumb);
   color: var(--text);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.06);
+  box-shadow: var(--shadow-md);
 }
 
 .laneTab:not(.active) {
@@ -857,7 +901,7 @@
 
 .laneTab:not(.active):hover {
   color: var(--text);
-  background: rgba(255, 255, 255, 0.42);
+  background: var(--capsule-bg);
 }
 
 .laneTab:active:not(:disabled) {
@@ -866,7 +910,7 @@
 
 .laneTab:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .lanePanels {
@@ -881,12 +925,12 @@
 }
 
 .error {
-  border: 1px solid rgba(239, 68, 68, 0.3);
-  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid var(--danger-border-soft);
+  background: var(--danger-bg-muted);
   padding: 12px 16px;
   border-radius: 8px;
   font-size: 13px;
-  color: #dc2626;
+  color: var(--danger-2);
 }
 .layout :deep(.composer-input[data-notice-constrained]) {
   max-height: var(--notice-input-height);
@@ -984,7 +1028,7 @@
     outline: none;
   }
   .mobileMenuBtn:hover {
-    background: rgba(15, 23, 42, 0.06);
+    background: var(--hover-press);
     color: var(--text);
   }
   .mobileMenuIcon {
@@ -1032,7 +1076,7 @@
     border-radius: var(--radius);
     overflow: hidden;
     background: var(--surface);
-    box-shadow: 0 18px 42px rgba(15, 23, 42, 0.18);
+    box-shadow: var(--shadow-lg);
     z-index: 140;
   }
   .mobileContextAction {
@@ -1078,7 +1122,7 @@
     border-right: 1px solid var(--border);
     border-radius: 0 16px 16px 0;
     background: var(--app-bg);
-    box-shadow: 18px 0 42px rgba(15, 23, 42, 0.16);
+    box-shadow: var(--shadow-lg);
     overflow: hidden;
   }
   .mobileDrawer:focus {
@@ -1170,8 +1214,8 @@
   }
   .mobileDrawerSubitem:hover,
   .mobileDrawerSubitem.active {
-    border-color: rgba(37, 99, 235, 0.18);
-    background: rgba(37, 99, 235, 0.08);
+    border-color: var(--accent-border-soft);
+    background: var(--accent-soft-subtle);
   }
   .mobileDrawerSubitemText {
     display: flex;
@@ -1200,7 +1244,7 @@
     position: absolute;
     inset: 0;
     z-index: 100;
-    background: rgba(15, 23, 42, 0.34);
+    background: var(--overlay-backdrop);
     backdrop-filter: blur(2px);
   }
   .mobile-drawer-enter-from,
@@ -1401,8 +1445,8 @@
     z-index: 0;
     width: 50%;
     border-radius: 9px;
-    background: white;
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+    background: var(--segmented-thumb);
+    box-shadow: var(--shadow-md);
     transform: translateX(calc(var(--lane-pill-progress, 0) * 100%));
     transition: var(--lane-pill-transition, transform 0.36s cubic-bezier(0.25, 1, 0.5, 1));
     pointer-events: none;
@@ -1455,7 +1499,7 @@
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.34);
+  background: var(--overlay-backdrop);
 }
 
 .projectActionSheet {

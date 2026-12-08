@@ -6,10 +6,32 @@
     <title>ADS Tasks</title>
 
     <!-- PWA: iOS 独立 App 全屏支持 -->
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f2f2f7" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="ADS" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem("ads.theme");
+          if (pref !== "light" && pref !== "dark") pref = "system";
+          var dark =
+            pref === "dark" ||
+            (pref === "system" &&
+              typeof window.matchMedia === "function" &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var theme = dark ? "dark" : "light";
+          var root = document.documentElement;
+          root.dataset.theme = theme;
+          root.dataset.themePreference = pref;
+          root.style.colorScheme = theme;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", dark ? "#111215" : "#f2f2f7");
+        } catch (e) {}
+      })();
+    </script>
     <style>
       *, *::before, *::after { box-sizing: border-box; }
       html, body {
@@ -21,6 +43,15 @@
         overscroll-behavior: none;
         -webkit-text-size-adjust: 100%;
         text-size-adjust: 100%;
+        background: #f2f2f7;
+      }
+      html[data-theme="dark"], html[data-theme="dark"] body {
+        background: #111215;
+      }
+      @media (prefers-color-scheme: dark) {
+        html:not([data-theme]), html:not([data-theme]) body {
+          background: #111215;
+        }
       }
       html, body {
         position: fixed;

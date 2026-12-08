@@ -758,7 +758,7 @@ onMounted(() => {
 }
 .notesVoiceCancelBtn:hover:not(:disabled),
 .notesVoiceStopBtn:hover:not(:disabled) {
-  background: rgba(148, 163, 184, 0.4);
+  background: var(--surface-3-hover);
 }
 .notesVoiceCancelBtn:active:not(:disabled),
 .notesVoiceStopBtn:active:not(:disabled) {
@@ -784,9 +784,9 @@ onMounted(() => {
   cursor: not-allowed;
 }
 .notesSubmitBtn--activeVoice {
-  background: #007aff;
+  background: var(--accent);
   color: #ffffff;
-  box-shadow: 0 1px 4px rgba(0, 122, 255, 0.35);
+  box-shadow: 0 1px 4px var(--focus-ring);
 }
 
 .notesVoiceWaveform {
@@ -834,7 +834,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  color: #2563eb;
+  color: var(--accent);
   font-size: 13px;
   font-weight: 600;
 }
@@ -870,21 +870,21 @@ onMounted(() => {
   line-height: 1.4;
 }
 .notesVoiceStatus.ok {
-  border: 1px solid rgba(16, 185, 129, 0.25);
-  background: rgba(16, 185, 129, 0.08);
-  color: #059669;
+  border: 1px solid var(--success-border-soft);
+  background: var(--success-bg-soft);
+  color: var(--success-text);
 }
 .notesVoiceStatus.error {
-  border: 1px solid rgba(239, 68, 68, 0.25);
-  background: rgba(239, 68, 68, 0.08);
-  color: #dc2626;
+  border: 1px solid var(--danger-border-soft);
+  background: var(--danger-bg-soft);
+  color: var(--danger-text);
 }
 
 .notesError {
   padding: 8px 10px;
   border-radius: 8px;
-  background: rgba(239, 68, 68, 0.1);
-  color: #dc2626;
+  background: var(--danger-bg-muted);
+  color: var(--danger-2);
   font-size: 12.5px;
 }
 .notesList {
@@ -972,7 +972,7 @@ onMounted(() => {
   font-weight: 600;
 }
 .noteActionBtn--danger {
-  color: #dc2626;
+  color: var(--danger-2);
 }
 
 @media (max-width: 768px) {

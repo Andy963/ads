@@ -329,8 +329,8 @@ function onResume(session: ResumableSession): void {
   flex: 0 0 auto;
   padding: 8px 16px;
   font-size: 12px;
-  color: var(--warning, #b45309);
-  background: var(--surface-2, transparent);
+  color: var(--warning);
+  background: var(--surface-2);
 }
 
 .pickerHint {
@@ -340,8 +340,8 @@ function onResume(session: ResumableSession): void {
   gap: 8px;
   padding: 8px 16px;
   font-size: 12px;
-  color: var(--text-muted, #64748b);
-  background: var(--surface-2, transparent);
+  color: var(--muted);
+  background: var(--surface-2);
 }
 
 .pickerLinkBtn {
@@ -349,7 +349,7 @@ function onResume(session: ResumableSession): void {
   background: transparent;
   padding: 0;
   font-size: 12px;
-  color: var(--primary, #2563eb);
+  color: var(--accent);
   cursor: pointer;
   text-decoration: underline;
 }
