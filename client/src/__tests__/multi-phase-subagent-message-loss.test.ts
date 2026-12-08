@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
 
-import { assistantMessageId, reconcileAssistantItems } from "../app/assistantItems";
+import { applyAssistantItem, assistantMessageId, reconcileAssistantItems } from "../app/assistantItems";
 import { findStreamingAnswerId, hasExecutionBlockAfter, createStreamingActions } from "../app/chatStreaming";
 import { createChatActions } from "../app/chat";
 import { createAppContext, type AppContext } from "../app/controller";
@@ -565,5 +565,95 @@ describe("Issue #803: multi-phase assistant message preservation around subagent
     expect(rt.messages.value[1]?.content).toBe("Launching subagent...");
     expect(rt.messages.value[3]?.content).toBe("Post-subagent answer");
     expect(findStreamingAnswerId(rt.messages.value, () => false, { userId: "u-1" })).toBe(rt.messages.value[3]!.id);
+  });
+
+  it("Issue #840: drops empty assistant placeholders on phase sealing, item application, and reconciliation", () => {
+    const turnId = "cm-840";
+    const p1Id = `${turnId}-assistant-1`;
+    const p2Id = `${turnId}-assistant-2`;
+
+    // 1. sealActiveStreamingAssistant drops empty streaming placeholders instead of flipping streaming to false.
+    const ctx = createAppContext();
+    const rt = ctx.getAcopilotRuntime("default");
+    rt.messages.value = [
+      { id: turnId, role: "user", kind: "text", content: "Analyze perf", ts: 1_000 },
+      { id: "m-empty-1", role: "assistant", kind: "text", content: "", streaming: true, ts: 1_001 },
+    ];
+    const streaming = createStreamingActions({
+      liveActivityId: "live-activity",
+      runtimeOrActive: () => rt,
+      setMessages: (items, state) => {
+        (state ?? rt).messages.value = items;
+      },
+      dropEmptyAssistantPlaceholder: () => {},
+      isLiveMessageId: (id) => id.startsWith("live-"),
+      randomId: (prefix) => `${prefix}-new`,
+    });
+    streaming.sealActiveStreamingAssistant(rt);
+    expect(rt.messages.value).toHaveLength(1);
+    expect(rt.messages.value[0]?.id).toBe(turnId);
+
+    // 2. applyAssistantItem strips both stale non-streaming and streaming empty placeholders on insert and update.
+    const withStaleEmpty: ChatItem[] = [
+      { id: turnId, role: "user", kind: "text", content: "Analyze perf", ts: 1_000 },
+      { id: "m-stale-empty", role: "assistant", kind: "text", content: "", streaming: false, ts: 1_001 },
+      { id: "live-activity", role: "assistant", kind: "text", content: "Reading", streaming: true },
+    ];
+    const afterInsert = applyAssistantItem(
+      withStaleEmpty,
+      turnId,
+      { id: p1Id, text: "Updated version." },
+      false,
+      2_000,
+      true,
+    );
+    expect(afterInsert!.map((m) => [m.id, m.content])).toEqual([
+      [turnId, "Analyze perf"],
+      [assistantMessageId(turnId, p1Id), "Updated version."],
+      ["live-activity", "Reading"],
+    ]);
+
+    // 3. reconcileAssistantItems drops empty placeholders even when all assistantItems already exist
+    //    and preserves the following turn intact.
+    const beforeReconcile: ChatItem[] = [
+      { id: turnId, role: "user", kind: "text", content: "Analyze perf", ts: 1_000 },
+      { id: "m-stale-empty", role: "assistant", kind: "text", content: "", streaming: false, ts: 1_001 },
+      {
+        id: assistantMessageId(turnId, p1Id),
+        role: "assistant",
+        kind: "text",
+        content: "Updated version.",
+        streaming: false,
+        assistantTurnId: turnId,
+        assistantCompleted: true,
+        ts: 2_000,
+      },
+      {
+        id: assistantMessageId(turnId, p2Id),
+        role: "assistant",
+        kind: "text",
+        content: "Audit complete.",
+        streaming: true,
+        assistantTurnId: turnId,
+        ts: 3_000,
+      },
+      { id: "cm-840-next", role: "user", kind: "text", content: "Next prompt", ts: 4_000 },
+    ];
+    const reconciled = reconcileAssistantItems(
+      beforeReconcile,
+      turnId,
+      [
+        { id: p1Id, text: "Updated version." },
+        { id: p2Id, text: "Audit complete." },
+      ],
+      "Updated version.\n\nAudit complete.",
+      3_000,
+    );
+    expect(reconciled!.map((m) => [m.id, m.content, Boolean(m.streaming)])).toEqual([
+      [turnId, "Analyze perf", false],
+      [assistantMessageId(turnId, p1Id), "Updated version.", false],
+      [assistantMessageId(turnId, p2Id), "Audit complete.", false],
+      ["cm-840-next", "Next prompt", false],
+    ]);
   });
 });

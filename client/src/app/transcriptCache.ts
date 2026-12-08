@@ -1,6 +1,7 @@
 import { ref, watch } from "vue";
 
 import { isValidTurnTiming } from "../lib/workDuration";
+import { isEmptyAssistantTextPlaceholder } from "./assistantItems";
 import type { ChatItem, ProjectRuntime } from "./controllerTypes";
 
 export type TranscriptViewport = {
@@ -209,14 +210,16 @@ export function createTranscriptCache() {
     rt.transcriptAuthoritative.value = false;
     const cached = readCachedTranscript(key);
     if (cached) {
-      rt.messages.value = cached.messages.map((message) => {
-        const dropRunningTiming = message.turnTiming?.status === "running";
-        if (!message.streaming && !dropRunningTiming) return message;
-        const next = { ...message };
-        if (next.streaming) next.streaming = false;
-        if (dropRunningTiming) delete next.turnTiming;
-        return next;
-      });
+      rt.messages.value = cached.messages
+        .filter((message) => !isEmptyAssistantTextPlaceholder(message))
+        .map((message) => {
+          const dropRunningTiming = message.turnTiming?.status === "running";
+          if (!message.streaming && !dropRunningTiming) return message;
+          const next = { ...message };
+          if (next.streaming) next.streaming = false;
+          if (dropRunningTiming) delete next.turnTiming;
+          return next;
+        });
       rt.transcriptViewport.value = cached.viewport &&
         (!cached.scopeKey || cached.scopeKey === scopeKey) &&
         (!cached.viewport.scopeKey || cached.viewport.scopeKey === scopeKey)
@@ -244,7 +247,9 @@ export function createTranscriptCache() {
       if (disposed || !rt.laneGeneration) return;
       saveCachedTranscript({
         version: 1, key, scopeKey,
-        messages: rt.messages.value.filter((message) => message.kind !== "thought" && message.kind !== "plan"),
+        messages: rt.messages.value.filter(
+          (message) => message.kind !== "thought" && message.kind !== "plan" && !isEmptyAssistantTextPlaceholder(message),
+        ),
         cursor: rt.transcriptCursor,
         generation: rt.laneGeneration,
         complete: rt.transcriptReady && !rt.busy.value && !rt.turnInFlight && !rt.syncInProgress &&

@@ -13,6 +13,27 @@ export function assistantMessageId(turnId: string, itemId: string): string {
   return `assistant-item:${JSON.stringify([turnId, itemId])}`;
 }
 
+export function isEmptyAssistantTextPlaceholder(
+  message: Pick<ChatItem, "id" | "role" | "kind" | "content" | "patch" | "assistantAggregate">,
+): boolean {
+  return (
+    message.role === "assistant" &&
+    message.kind === "text" &&
+    !String(message.content ?? "").trim() &&
+    !message.patch &&
+    message.assistantAggregate !== true &&
+    !String(message.id ?? "").startsWith("live-")
+  );
+}
+
+function pruneTurnEmptyPlaceholders(messages: ChatItem[], turnId: string): ChatItem[] {
+  const range = turnRange(messages, turnId);
+  if (!range) return messages;
+  const [start, end] = range;
+  return messages.filter((message, index) =>
+    !(index >= start && index < end && isEmptyAssistantTextPlaceholder(message)));
+}
+
 /** Apply absolute provider item snapshots; equal text never identifies a message. */
 export function applyAssistantItem(
   messages: ChatItem[], turnId: string, item: AssistantItem, streaming: boolean, ts?: number, completed = false,
@@ -30,9 +51,11 @@ export function applyAssistantItem(
   if (existing >= 0) {
     // A replayed delta must not reopen an already completed item.
     if (streaming && next[existing]!.assistantCompleted === true) return next;
-    if (!item.text.trim()) return next.filter((_, index) => index !== existing);
+    if (!item.text.trim()) {
+      return pruneTurnEmptyPlaceholders(next.filter((_, index) => index !== existing), turnId);
+    }
     next[existing] = { ...next[existing]!, content: item.text, streaming, assistantCompleted: completed || next[existing]!.assistantCompleted };
-    return next;
+    return pruneTurnEmptyPlaceholders(next, turnId);
   }
   if (!item.text.trim()) return next;
   for (let index = start; index < end; index++) {
@@ -53,8 +76,7 @@ export function applyAssistantItem(
     id, role: "assistant", kind: "text", content: item.text, streaming, ts,
     assistantTurnId: turnId, assistantCompleted: completed,
   });
-  return next.filter((message, index) =>
-    !(index >= start && index < end && message.role === "assistant" && message.streaming && !message.content.trim()));
+  return pruneTurnEmptyPlaceholders(next, turnId);
 }
 
 /** Reconcile only the result's owning turn, including a restored aggregate. */
@@ -91,17 +113,23 @@ export function reconcileAssistantItems(
       }
     }
   }
+  const [sealStart, sealEnd] = turnRange(next, turnId)!;
+  next = next.flatMap((message, index) => {
+    if (
+      index < sealStart ||
+      index >= sealEnd ||
+      message.role !== "assistant" ||
+      message.kind !== "text" ||
+      message.id.startsWith("live-")
+    ) {
+      return [message];
+    }
+    if (isEmptyAssistantTextPlaceholder(message)) {
+      return [];
+    }
+    return message.streaming ? [{ ...message, streaming: false }] : [message];
+  });
   const [start, end] = turnRange(next, turnId)!;
-  next = next.map((message, index) =>
-    index >= start &&
-    index < end &&
-    message.role === "assistant" &&
-    message.kind === "text" &&
-    message.streaming &&
-    !message.id.startsWith("live-")
-      ? { ...message, streaming: false }
-      : message,
-  );
   const owned = next.slice(start, end).filter(message => message.role === "assistant" && message.kind === "text");
   // Text equality selects the display shape, never the owning turn or item.
   // Multi-phase turns join non-empty phases with "\n\n" (or "\n" / "") to build

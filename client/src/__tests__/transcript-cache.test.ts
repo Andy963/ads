@@ -356,6 +356,33 @@ describe("atomic transcript cache", () => {
     expect(restored.transcriptReady).toBe(true);
   });
 
+  it("omits empty assistant placeholders on flush and strips leaked ones on restore", () => {
+    const { cache, rt, key } = seed();
+    const userPrompt = { id: "u-840", role: "user" as const, kind: "text" as const, content: "Merge to main", ts: 1_000 };
+    const placeholder = { id: "m-placeholder", role: "assistant" as const, kind: "text" as const, content: "", streaming: true, ts: 1_001 };
+    rt.messages.value = [message, userPrompt, placeholder];
+    rt.busy.value = true;
+    cache.flush();
+
+    const written = readCachedTranscript(key);
+    expect(written?.messages).toEqual([message, userPrompt]);
+    expect(written?.complete).toBe(false);
+
+    // Simulate an older persisted cache that already leaked a non-streaming empty bubble.
+    const corrupted = JSON.parse(localStorage.getItem(key)!);
+    corrupted.messages.push({ ...placeholder, streaming: false });
+    corrupted.messages.push({ id: "a-840", role: "assistant", kind: "text", content: "Done", ts: 2_000 });
+    localStorage.setItem(key, JSON.stringify(corrupted));
+
+    const restored = createProjectRuntime({ maxLiveActivitySteps: 5 });
+    createCache().attach(restored, scope);
+    expect(restored.messages.value.map((m) => [m.id, m.content])).toEqual([
+      ["answer-1", "Cached answer"],
+      ["u-840", "Merge to main"],
+      ["a-840", "Done"],
+    ]);
+  });
+
   it("never fast-resumes when cursor is 0 and complete is false", () => {
     const cache = createCache();
     const rt = createProjectRuntime({ maxLiveActivitySteps: 5 });
