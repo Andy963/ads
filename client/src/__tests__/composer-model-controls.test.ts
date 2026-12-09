@@ -3,6 +3,7 @@ import { mount } from "@vue/test-utils";
 
 import MainChatComposerPanel from "../components/MainChatComposerPanel.vue";
 import type { ModelConfig } from "../api/types";
+import { resolveModelBrand } from "../lib/modelBrand";
 
 function model(): ModelConfig {
   return {
@@ -121,19 +122,52 @@ describe("composer model controls", () => {
     const summary = document.body.querySelector('[data-testid="action-model-summary"]');
     expect(summary?.textContent).toBe("无可用模型");
     expect(wrapper.get("textarea.composer-input").attributes("placeholder")).toBe("Message...");
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("generic");
     wrapper.unmount();
     document.body.innerHTML = "";
   });
 
-  it("shows active provider/runtime, model, and effort in the composer placeholder without opening the menu", async () => {
-    const nativeModel: ModelConfig = {
-      id: "m-native",
+  it("resolves provider brands for runtimes, providers, and model names", () => {
+    expect(resolveModelBrand({ agentId: "agy", provider: "antigravity", modelId: "gemini-4-neon" })).toBe("antigravity");
+    expect(resolveModelBrand({ agentId: "agy:work", provider: "google", modelId: "claude-4" })).toBe("antigravity");
+    expect(resolveModelBrand({ agentId: "codex", provider: "codex", modelId: "o4-mini" })).toBe("openai");
+    expect(resolveModelBrand({ agentId: "native", provider: "OpenAI", modelId: "gpt-5" })).toBe("openai");
+    expect(resolveModelBrand({ agentId: "native", provider: "Anthropic", modelId: "claude-sonnet-4" })).toBe("anthropic");
+    expect(resolveModelBrand({ agentId: "native", provider: "Google AI", modelId: "gemini-2.5-pro" })).toBe("google");
+    expect(resolveModelBrand({ agentId: "native", provider: "DeepSeek", modelId: "deepseek-r1" })).toBe("deepseek");
+    expect(resolveModelBrand({ agentId: "native", provider: "OpenRouter", modelId: "anthropic/claude-3.7-sonnet" })).toBe("anthropic");
+    expect(resolveModelBrand({ agentId: "native", provider: "Local Gateway", modelId: "my-custom-llm" })).toBe("generic");
+  });
+
+  it("renders provider brand icons in the send button and compact placeholders for recognized brands", async () => {
+    const nativeOpenAiModel: ModelConfig = {
+      id: "m-native-openai",
       modelId: "gpt-5",
       displayName: "GPT-5",
       provider: "OpenAI",
       providerId: "prov-openai",
       isEnabled: true,
       isDefault: true,
+      configJson: { reasoningEfforts: ["medium", "high"] },
+    };
+    const nativeAnthropicModel: ModelConfig = {
+      id: "m-native-claude",
+      modelId: "claude-sonnet-4",
+      displayName: "Claude Sonnet 4",
+      provider: "Anthropic",
+      providerId: "prov-anthropic",
+      isEnabled: true,
+      isDefault: false,
+      configJson: { reasoningEfforts: ["medium", "high"] },
+    };
+    const nativeGenericModel: ModelConfig = {
+      id: "m-native-custom",
+      modelId: "local-llm",
+      displayName: "Local LLM",
+      provider: "CustomGW",
+      providerId: "prov-custom",
+      isEnabled: true,
+      isDefault: false,
       configJson: { reasoningEfforts: ["medium", "high"] },
     };
     const agyModel: ModelConfig = {
@@ -167,37 +201,66 @@ describe("composer model controls", () => {
           { id: "codex", name: "Codex", ready: true },
         ],
         activeAgentId: "agy",
-        models: [nativeModel, agyModel, codexModel],
+        models: [nativeOpenAiModel, nativeAnthropicModel, nativeGenericModel, agyModel, codexModel],
         modelId: "m-agy",
         modelReasoningEffort: "xhigh",
       },
+      attachTo: document.body,
     });
     await wrapper.vm.$nextTick();
 
     const textarea = wrapper.get("textarea.composer-input");
-    expect(textarea.attributes("placeholder")).toBe("Antigravity · Gemini 4 Neon · XHigh");
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("antigravity");
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("title")).toBe("发送（Antigravity · Gemini 4 Neon · XHigh）");
+    expect(textarea.attributes("placeholder")).toBe("Gemini 4 Neon · XHigh");
 
-    // Native runtime displays the configured provider name instead of generic "Native".
-    await wrapper.setProps({ activeAgentId: "native", modelId: "m-native", modelReasoningEffort: "high" });
+    // Action menu keeps the full provider + model + effort summary.
+    await wrapper.get('[data-testid="composer-actions-toggle"]').trigger("click");
     await wrapper.vm.$nextTick();
-    expect(textarea.attributes("placeholder")).toBe("OpenAI · GPT-5 · High");
+    expect(document.body.querySelector('[data-testid="action-model-summary"]')?.textContent).toBe(
+      "Antigravity · Gemini 4 Neon · XHigh",
+    );
+    await wrapper.get('[data-testid="composer-actions-toggle"]').trigger("click");
+    await wrapper.vm.$nextTick();
 
-    // Models with reasoning disabled omit the effort suffix.
+    // Native OpenAI shows the OpenAI brand icon and compact placeholder.
+    await wrapper.setProps({ activeAgentId: "native", modelId: "m-native-openai", modelReasoningEffort: "high" });
+    await wrapper.vm.$nextTick();
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("openai");
+    expect(textarea.attributes("placeholder")).toBe("GPT-5 · High");
+
+    // Native Anthropic shows the Anthropic brand icon and compact placeholder.
+    await wrapper.setProps({ activeAgentId: "native", modelId: "m-native-claude", modelReasoningEffort: "medium" });
+    await wrapper.vm.$nextTick();
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("anthropic");
+    expect(textarea.attributes("placeholder")).toBe("Claude Sonnet 4 · Med");
+
+    // Unrecognized custom provider falls back to generic arrow and keeps provider prefix in placeholder.
+    await wrapper.setProps({ activeAgentId: "native", modelId: "m-native-custom", modelReasoningEffort: "high" });
+    await wrapper.vm.$nextTick();
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("generic");
+    expect(textarea.attributes("placeholder")).toBe("CustomGW · Local LLM · High");
+
+    // Codex with reasoning disabled shows OpenAI icon and omits effort suffix.
     await wrapper.setProps({ activeAgentId: "codex", modelId: "m-codex", modelReasoningEffort: "off" });
     await wrapper.vm.$nextTick();
-    expect(textarea.attributes("placeholder")).toBe("Codex · o4-mini");
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("openai");
+    expect(textarea.attributes("placeholder")).toBe("o4-mini");
 
-    // Busy state keeps the active model visible in the placeholder.
+    // Busy state swaps send icon to stop icon while preserving the compact placeholder.
     await wrapper.setProps({ busy: true });
     await wrapper.vm.$nextTick();
-    expect(textarea.attributes("placeholder")).toBe("Codex · o4-mini");
+    expect(wrapper.find('[data-testid="composer-send-btn"]').exists()).toBe(false);
+    expect(wrapper.find(".stopIcon").exists()).toBe(true);
+    expect(textarea.attributes("placeholder")).toBe("o4-mini");
 
-    // Disconnected state falls back to the neutral placeholder.
+    // Disconnected state falls back to the generic arrow and neutral placeholder.
     await wrapper.setProps({ connected: false, busy: false });
     await wrapper.vm.$nextTick();
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("generic");
     expect(textarea.attributes("placeholder")).toBe("Message...");
 
-    // Single-runtime setup still includes the runtime prefix.
+    // Single-runtime Codex setup shows OpenAI icon and compact placeholder.
     await wrapper.setProps({
       connected: true,
       agents: [{ id: "codex", name: "Codex", ready: true }],
@@ -207,8 +270,10 @@ describe("composer model controls", () => {
       modelReasoningEffort: "medium",
     });
     await wrapper.vm.$nextTick();
-    expect(textarea.attributes("placeholder")).toBe("Codex · Model One · Med");
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("openai");
+    expect(textarea.attributes("placeholder")).toBe("Model One · Med");
 
     wrapper.unmount();
+    document.body.innerHTML = "";
   });
 });

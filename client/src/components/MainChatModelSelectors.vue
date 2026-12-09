@@ -3,6 +3,7 @@ import { computed, ref, watch } from "vue";
 
 import type { ModelConfig } from "../api/types";
 import { normalizeReasoningEffort } from "../lib/chatPreferences";
+import { resolveModelBrand } from "../lib/modelBrand";
 import { supportsAgentModel } from "../lib/model_agent";
 import SettingsSheet from "./SettingsSheet.vue";
 import ReasoningEffortSlider from "./ReasoningEffortSlider.vue";
@@ -249,11 +250,19 @@ const activeProviderLabel = computed(() => {
   return runtimeBadgeLabel(activeAgent.value) || modelProvider;
 });
 
-const activeModelSummary = computed(() => {
+const activeModelBrand = computed(() => {
+  if (!compatibleModelOptions.value.length) return "generic" as const;
+  return resolveModelBrand({
+    agentId: selectedAgentId.value,
+    provider: selectedModel.value?.provider,
+    modelId: selectedModel.value?.modelId,
+    displayName: selectedModel.value?.displayName,
+  });
+});
+
+const activeModelCompactSummary = computed(() => {
   if (!compatibleModelOptions.value.length) return "";
-  const parts: string[] = [];
-  if (activeProviderLabel.value) parts.push(activeProviderLabel.value);
-  parts.push(selectedModelLabel.value);
+  const parts: string[] = [selectedModelLabel.value];
   if (
     reasoningEffortOptions.value.length > 0 &&
     !(reasoningEffortOptions.value.length === 1 && (reasoningEffortOptions.value[0] === "none" || reasoningEffortOptions.value[0] === "off"))
@@ -265,6 +274,13 @@ const activeModelSummary = computed(() => {
     if (effort) parts.push(effort);
   }
   return parts.join(" · ");
+});
+
+const activeModelSummary = computed(() => {
+  if (!activeModelCompactSummary.value) return "";
+  return activeProviderLabel.value
+    ? `${activeProviderLabel.value} · ${activeModelCompactSummary.value}`
+    : activeModelCompactSummary.value;
 });
 
 const capsuleLabel = computed(() => {
@@ -316,6 +332,8 @@ defineExpose({
   pickerOpen,
   selectedModelLabel,
   activeProviderLabel,
+  activeModelBrand,
+  activeModelCompactSummary,
   activeModelSummary,
   reasoningEffortValue,
   capsuleLabel,
