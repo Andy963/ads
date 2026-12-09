@@ -379,6 +379,13 @@ const sendBrand = computed(() => {
   return modelSelectorsRef.value?.activeModelBrand ?? ("generic" as const);
 });
 
+const sendDisabled = computed(
+  () => !recording.value && (Boolean(props.inputLocked) || (!hasContent.value && props.pendingImages.length === 0) || transcribing.value),
+);
+const sendReady = computed(() => !sendDisabled.value);
+const antigravityGradientId = useId();
+const googleGradientId = useId();
+
 const sendButtonTitle = computed(() => {
   if (recording.value) return "停止并直接发送";
   if (props.connected && modelSelectorsRef.value?.activeModelSummary) {
@@ -771,11 +778,15 @@ onBeforeUnmount(() => {
           <button
             v-else
             class="sendIcon"
-            :class="{ 'sendIcon--activeVoice': recording }"
-            :disabled="!recording && (inputLocked || (!hasContent && pendingImages.length === 0) || transcribing)"
+            :class="{
+              'sendIcon--activeVoice': recording,
+              'sendIcon--branded': sendBrand !== 'generic',
+            }"
+            :disabled="sendDisabled"
             type="button"
             :title="sendButtonTitle"
             :data-brand="sendBrand"
+            :data-send-ready="sendReady ? 'true' : 'false'"
             data-testid="composer-send-btn"
             @pointerdown="onSendPointerDown"
             @pointermove="onSendPointerMove"
@@ -788,10 +799,19 @@ onBeforeUnmount(() => {
               width="18"
               height="18"
               viewBox="0 0 24 24"
-              fill="currentColor"
               aria-hidden="true"
             >
-              <path d="M12 3.2 4.2 19.6a1.1 1.1 0 0 0 1.48 1.45l4.26-2.05a4.9 4.9 0 0 1 4.12 0l4.26 2.05a1.1 1.1 0 0 0 1.48-1.45L12 3.2Zm0 5.35 2.75 6.1a7.1 7.1 0 0 0-5.5 0L12 8.55Z" />
+              <defs>
+                <linearGradient :id="antigravityGradientId" x1="12%" y1="8%" x2="88%" y2="92%">
+                  <stop offset="0%" stop-color="#4285f4" />
+                  <stop offset="55%" stop-color="#6366f1" />
+                  <stop offset="100%" stop-color="#a855f7" />
+                </linearGradient>
+              </defs>
+              <path
+                :fill="sendReady ? 'currentColor' : `url(#${antigravityGradientId})`"
+                d="M12 3.2 4.2 19.6a1.1 1.1 0 0 0 1.48 1.45l4.26-2.05a4.9 4.9 0 0 1 4.12 0l4.26 2.05a1.1 1.1 0 0 0 1.48-1.45L12 3.2Zm0 5.35 2.75 6.1a7.1 7.1 0 0 0-5.5 0L12 8.55Z"
+              />
             </svg>
             <svg
               v-else-if="sendBrand === 'openai'"
@@ -818,10 +838,19 @@ onBeforeUnmount(() => {
               width="18"
               height="18"
               viewBox="0 0 24 24"
-              fill="currentColor"
               aria-hidden="true"
             >
-              <path d="M12 2c.65 5.2 4.8 9.35 10 10-5.2.65-9.35 4.8-10 10-.65-5.2-4.8-9.35-10-10 5.2-.65 9.35-4.8 10-10Z" />
+              <defs>
+                <linearGradient :id="googleGradientId" x1="10%" y1="10%" x2="90%" y2="90%">
+                  <stop offset="0%" stop-color="#4285f4" />
+                  <stop offset="55%" stop-color="#9b72cb" />
+                  <stop offset="100%" stop-color="#d96570" />
+                </linearGradient>
+              </defs>
+              <path
+                :fill="sendReady ? 'currentColor' : `url(#${googleGradientId})`"
+                d="M12 2c.65 5.2 4.8 9.35 10 10-5.2.65-9.35 4.8-10 10-.65-5.2-4.8-9.35-10-10 5.2-.65 9.35-4.8 10-10Z"
+              />
             </svg>
             <svg
               v-else-if="sendBrand === 'deepseek'"
@@ -1827,14 +1856,14 @@ onBeforeUnmount(() => {
   width: 34px;
   height: 34px;
   border-radius: 50%;
-  border: none;
+  border: 1px solid transparent;
   background: var(--accent);
   color: #ffffff;
   display: grid;
   place-items: center;
   cursor: pointer;
   box-shadow: none;
-  transition: background-color 0.15s, box-shadow 0.15s, transform 0.1s;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s, filter 0.15s, box-shadow 0.15s, transform 0.1s;
 }
 
 .sendIcon:disabled {
@@ -1844,8 +1873,80 @@ onBeforeUnmount(() => {
   cursor: not-allowed;
 }
 
+.sendIcon--branded:disabled {
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+
+.sendIcon--branded[data-brand="antigravity"]:disabled {
+  color: #4f46e5;
+}
+
+.sendIcon--branded[data-brand="openai"]:disabled {
+  color: #10a37f;
+}
+
+.sendIcon--branded[data-brand="anthropic"]:disabled {
+  color: #d97757;
+}
+
+.sendIcon--branded[data-brand="google"]:disabled {
+  color: #4285f4;
+}
+
+.sendIcon--branded[data-brand="deepseek"]:disabled {
+  color: #4d6bfe;
+}
+
 .sendIcon:hover:not(:disabled) {
   background: var(--accent-2);
+}
+
+.sendIcon--branded[data-brand="antigravity"]:not(:disabled) {
+  background: linear-gradient(135deg, #4285f4 0%, #6366f1 55%, #a855f7 100%);
+  color: #ffffff;
+}
+
+.sendIcon--branded[data-brand="antigravity"]:hover:not(:disabled) {
+  background: linear-gradient(135deg, #4285f4 0%, #6366f1 55%, #a855f7 100%);
+  filter: brightness(0.93);
+}
+
+.sendIcon--branded[data-brand="openai"]:not(:disabled) {
+  background: #10a37f;
+  color: #ffffff;
+}
+
+.sendIcon--branded[data-brand="openai"]:hover:not(:disabled) {
+  background: #0d8a6a;
+}
+
+.sendIcon--branded[data-brand="anthropic"]:not(:disabled) {
+  background: #d97757;
+  color: #ffffff;
+}
+
+.sendIcon--branded[data-brand="anthropic"]:hover:not(:disabled) {
+  background: #c56544;
+}
+
+.sendIcon--branded[data-brand="google"]:not(:disabled) {
+  background: linear-gradient(135deg, #4285f4 0%, #9b72cb 55%, #d96570 100%);
+  color: #ffffff;
+}
+
+.sendIcon--branded[data-brand="google"]:hover:not(:disabled) {
+  background: linear-gradient(135deg, #4285f4 0%, #9b72cb 55%, #d96570 100%);
+  filter: brightness(0.93);
+}
+
+.sendIcon--branded[data-brand="deepseek"]:not(:disabled) {
+  background: #4d6bfe;
+  color: #ffffff;
+}
+
+.sendIcon--branded[data-brand="deepseek"]:hover:not(:disabled) {
+  background: #3b59ec;
 }
 
 .sendIcon:active:not(:disabled) {

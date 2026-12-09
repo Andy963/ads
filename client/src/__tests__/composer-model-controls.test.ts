@@ -210,9 +210,23 @@ describe("composer model controls", () => {
     await wrapper.vm.$nextTick();
 
     const textarea = wrapper.get("textarea.composer-input");
-    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("antigravity");
-    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("title")).toBe("发送（Antigravity · Gemini 4 Neon · XHigh）");
+    const sendBtn = wrapper.get('[data-testid="composer-send-btn"]');
+    expect(sendBtn.attributes("data-brand")).toBe("antigravity");
+    expect(sendBtn.classes()).toContain("sendIcon--branded");
+    expect(sendBtn.attributes("data-send-ready")).toBe("false");
+    expect(sendBtn.get("svg path").attributes("fill")).toMatch(/^url\(#.+\)$/);
+    expect(sendBtn.attributes("title")).toBe("发送（Antigravity · Gemini 4 Neon · XHigh）");
     expect(textarea.attributes("placeholder")).toBe("Gemini 4 Neon · XHigh");
+
+    // Typing a draft flips the branded button into ready state with white icon over the brand fill.
+    await textarea.setValue("hello");
+    await wrapper.vm.$nextTick();
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-send-ready")).toBe("true");
+    expect(wrapper.get('[data-testid="composer-send-btn"] svg path').attributes("fill")).toBe("currentColor");
+    await textarea.setValue("");
+    await wrapper.vm.$nextTick();
+    expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-send-ready")).toBe("false");
+    expect(wrapper.get('[data-testid="composer-send-btn"] svg path').attributes("fill")).toMatch(/^url\(#.+\)$/);
 
     // Action menu keeps the full provider + model + effort summary.
     await wrapper.get('[data-testid="composer-actions-toggle"]').trigger("click");
@@ -239,6 +253,7 @@ describe("composer model controls", () => {
     await wrapper.setProps({ activeAgentId: "native", modelId: "m-native-custom", modelReasoningEffort: "high" });
     await wrapper.vm.$nextTick();
     expect(wrapper.get('[data-testid="composer-send-btn"]').attributes("data-brand")).toBe("generic");
+    expect(wrapper.get('[data-testid="composer-send-btn"]').classes()).not.toContain("sendIcon--branded");
     expect(textarea.attributes("placeholder")).toBe("CustomGW · Local LLM · High");
 
     // Codex with reasoning disabled shows OpenAI icon and omits effort suffix.
