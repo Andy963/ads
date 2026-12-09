@@ -115,6 +115,7 @@ const expandedThoughtIds = ref<Set<string>>(new Set());
 const collapsedStreamingThoughtIds = ref<Set<string>>(new Set());
 const collapsedFailedToolIds = ref<Set<string>>(new Set());
 const expandedSubagentToolIds = ref<Set<string>>(new Set());
+const expandedSubagentToolGroupIds = ref<Set<string>>(new Set());
 const expandedExecuteIds = ref<Set<string>>(new Set());
 const messageImageViewerOpen = ref(false);
 const messageImageViewerPreviews = ref<Array<{ key: string; src: string; href: string }>>([]);
@@ -291,7 +292,29 @@ function togglePatchExpanded(messageId: string, rowKey: string): void {
 
 const renderMessages = computed<RenderMessage[]>(() => {
   if (props.subagentView) {
-    return props.messages.map((msg) => ({ ...msg }));
+    const grouped: RenderMessage[] = [];
+    let pendingTools: ChatMessage[] = [];
+    const flushTools = () => {
+      if (pendingTools.length === 0) return;
+      const first = pendingTools[0]!;
+      const last = pendingTools[pendingTools.length - 1]!;
+      grouped.push({
+        ...last,
+        id: pendingTools.length === 1 ? first.id : `subagent-tools:${first.id}`,
+        stackItems: pendingTools.slice(),
+      });
+      pendingTools = [];
+    };
+    for (const msg of props.messages) {
+      if (msg.kind === "command" && msg.commandMeta) {
+        pendingTools.push({ ...msg });
+      } else {
+        flushTools();
+        grouped.push({ ...msg });
+      }
+    }
+    flushTools();
+    return grouped;
   }
 
   const rawOrdered = normalizeTurnSemanticOrder(props.messages as ChatItem[]) as ChatMessage[];
@@ -568,7 +591,12 @@ onBeforeUnmount(() => {
 defineExpose({ loadEarlierMessages });
 
 watch(
-  () => renderMessages.value.map((m) => m.id),
+  () =>
+    renderMessages.value.flatMap((m) =>
+      Array.isArray(m.stackItems) && m.stackItems.length > 0
+        ? [m.id, ...m.stackItems.map((s) => s.id)]
+        : [m.id],
+    ),
   (ids) => {
     const visibleIds = new Set(ids);
     const prune = (refSet: { value: Set<string> }) => {
@@ -581,6 +609,7 @@ watch(
     prune(expandedThoughtIds);
     prune(collapsedStreamingThoughtIds);
     prune(expandedSubagentToolIds);
+    prune(expandedSubagentToolGroupIds);
     prune(collapsedFailedToolIds);
     prune(expandedExecuteIds);
   },
@@ -694,25 +723,139 @@ function thoughtPreviewSnippet(content: unknown): string {
   return firstLine.length > 96 ? `${firstLine.slice(0, 96)}…` : firstLine;
 }
 
-function subagentToolHasBody(m: RenderMessage): boolean {
+function subagentToolHasBody(m: ChatMessage): boolean {
   const meta = m.commandMeta;
   if (!meta) return false;
   return Boolean(String(meta.detail ?? "").trim() || String(meta.output ?? "").trim());
 }
 
-function isSubagentToolExpanded(m: RenderMessage): boolean {
-  if (expandedSubagentToolIds.value.has(m.id)) return true;
-  return m.commandMeta?.status === "failed" && !collapsedFailedToolIds.value.has(m.id);
+function isSubagentStepRunning(m: ChatMessage): boolean {
+  const status = String(m.commandMeta?.status ?? "").trim().toLowerCase();
+  return status === "running" || status === "in_progress";
 }
 
-function toggleSubagentToolExpanded(m: RenderMessage): void {
+function isSubagentStepFailed(m: ChatMessage): boolean {
+  const status = String(m.commandMeta?.status ?? "").trim().toLowerCase();
+  if (status === "failed") return true;
+  return typeof m.commandMeta?.exitCode === "number" && m.commandMeta.exitCode !== 0;
+}
+
+function isSubagentStepShellCommand(kind: string | undefined): boolean {
+  const normalized = String(kind ?? "").trim().toLowerCase();
+  return normalized === "command" || normalized === "execute" || normalized === "shell";
+}
+
+function formatSubagentStepLine(m: ChatMessage): { verb: string; target: string; raw: string } {
+  const meta = m.commandMeta;
+  const rawTitle = String(meta?.title ?? m.content ?? "").trim();
+  if (isSubagentStepShellCommand(meta?.kind)) {
+    const distilled = distillExecuteCommand(rawTitle);
+    if (distilled.verb) {
+      return { verb: distilled.verb, target: distilled.target, raw: distilled.raw || rawTitle };
+    }
+  }
+  const kindLabel = subagentToolKindLabel(meta?.kind);
+  const kindPrefixRe = new RegExp(`^${kindLabel}\\s+`, "i");
+  const target = rawTitle.replace(kindPrefixRe, "").trim();
+  return {
+    verb: kindLabel,
+    target: target || rawTitle,
+    raw: rawTitle || kindLabel,
+  };
+}
+
+type SubagentToolGroupDisplay = {
+  items: ChatMessage[];
+  isSingle: boolean;
+  running: boolean;
+  failed: boolean;
+  exitCode: number | null;
+  summaryText: string;
+  activeLine: { verb: string; target: string; raw: string };
+  canExpand: boolean;
+  transitionKey: string;
+};
+
+function subagentToolGroupFor(m: RenderMessage): SubagentToolGroupDisplay {
+  const items = Array.isArray(m.stackItems) && m.stackItems.length > 0 ? m.stackItems : [m];
+  const isSingle = items.length === 1;
+  const runningItem = [...items].reverse().find((item) => isSubagentStepRunning(item));
+  const failedItem = [...items].reverse().find((item) => isSubagentStepFailed(item));
+  const activeItem = runningItem ?? failedItem ?? items[items.length - 1]!;
+  const running = Boolean(runningItem);
+  const failed = !running && Boolean(failedItem);
+  const exitCode =
+    failed && typeof failedItem?.commandMeta?.exitCode === "number" && failedItem.commandMeta.exitCode !== 0
+      ? failedItem.commandMeta.exitCode
+      : null;
+  const activeLine = formatSubagentStepLine(activeItem);
+  const allShellCommands = items.every((item) => isSubagentStepShellCommand(item.commandMeta?.kind));
+  const summaryText =
+    !running && !failed && !isSingle
+      ? `Ran ${items.length} ${allShellCommands ? "commands" : "steps"}`
+      : "";
+  const canExpand = isSingle ? subagentToolHasBody(items[0]!) : true;
+  const transitionKey = running
+    ? `run:${activeLine.verb}:${activeLine.target}:${items.length}`
+    : summaryText
+      ? `done:group:${items.length}`
+      : `done:${activeLine.verb}:${activeLine.target}:${exitCode ?? 0}`;
+  return {
+    items,
+    isSingle,
+    running,
+    failed,
+    exitCode,
+    summaryText,
+    activeLine,
+    canExpand,
+    transitionKey,
+  };
+}
+
+function isSubagentToolGroupExpanded(m: RenderMessage): boolean {
+  const group = subagentToolGroupFor(m);
+  if (group.isSingle) {
+    return isSubagentToolExpanded(group.items[0]!);
+  }
+  if (expandedSubagentToolGroupIds.value.has(m.id)) return true;
+  return group.failed && !collapsedFailedToolIds.value.has(m.id);
+}
+
+function toggleSubagentToolGroupExpanded(m: RenderMessage): void {
+  const group = subagentToolGroupFor(m);
+  if (!group.canExpand) return;
+  if (group.isSingle) {
+    toggleSubagentToolExpanded(group.items[0]!);
+    return;
+  }
+  const currentlyOpen = isSubagentToolGroupExpanded(m);
+  const nextExpanded = new Set(expandedSubagentToolGroupIds.value);
+  const nextCollapsed = new Set(collapsedFailedToolIds.value);
+  if (currentlyOpen) {
+    nextExpanded.delete(m.id);
+    if (group.failed) nextCollapsed.add(m.id);
+  } else {
+    nextExpanded.add(m.id);
+    nextCollapsed.delete(m.id);
+  }
+  expandedSubagentToolGroupIds.value = nextExpanded;
+  collapsedFailedToolIds.value = nextCollapsed;
+}
+
+function isSubagentToolExpanded(m: ChatMessage): boolean {
+  if (expandedSubagentToolIds.value.has(m.id)) return true;
+  return isSubagentStepFailed(m) && !collapsedFailedToolIds.value.has(m.id);
+}
+
+function toggleSubagentToolExpanded(m: ChatMessage): void {
   if (!subagentToolHasBody(m)) return;
   const currentlyOpen = isSubagentToolExpanded(m);
   const nextExpanded = new Set(expandedSubagentToolIds.value);
   const nextCollapsed = new Set(collapsedFailedToolIds.value);
   if (currentlyOpen) {
     nextExpanded.delete(m.id);
-    if (m.commandMeta?.status === "failed") nextCollapsed.add(m.id);
+    if (isSubagentStepFailed(m)) nextCollapsed.add(m.id);
   } else {
     nextExpanded.add(m.id);
     nextCollapsed.delete(m.id);
@@ -871,51 +1014,168 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
         </div>
         <div
           v-else-if="subagentView && m.kind === 'command' && m.commandMeta"
-          class="subagentToolCard"
-          :class="[`subagentToolCard--${m.commandMeta.status ?? 'completed'}`, { 'subagentToolCard--expandable': subagentToolHasBody(m) }]"
-          :data-tool-id="m.commandMeta.id"
-          data-testid="subagent-tool-card"
+          :class="[
+            'bubble',
+            'bubble--compact',
+            'execute-block',
+            'subagentToolGroup',
+            subagentToolGroupFor(m).running
+              ? 'execute-block--running'
+              : subagentToolGroupFor(m).failed
+                ? 'execute-block--failed'
+                : 'execute-block--done',
+            { 'execute-block--expandable': subagentToolGroupFor(m).canExpand },
+          ]"
+          :data-tool-id="subagentToolGroupFor(m).isSingle ? m.commandMeta.id : undefined"
+          data-testid="subagent-tool-group"
         >
-          <button
-            type="button"
-            class="subagentToolHeader"
-            :disabled="!subagentToolHasBody(m)"
-            :aria-expanded="subagentToolHasBody(m) ? isSubagentToolExpanded(m) : undefined"
-            :data-testid="`subagent-tool-toggle-${m.commandMeta.id ?? m.id}`"
-            @click="toggleSubagentToolExpanded(m)"
+          <component
+            :is="subagentToolGroupFor(m).canExpand ? 'button' : 'div'"
+            :type="subagentToolGroupFor(m).canExpand ? 'button' : undefined"
+            class="execute-header"
+            :class="{ 'execute-header--toggle': subagentToolGroupFor(m).canExpand }"
+            :aria-expanded="subagentToolGroupFor(m).canExpand ? isSubagentToolGroupExpanded(m) : undefined"
+            :data-testid="
+              subagentToolGroupFor(m).isSingle
+                ? `subagent-tool-toggle-${m.commandMeta.id ?? m.id}`
+                : 'subagent-tool-group-toggle'
+            "
+            @click="subagentToolGroupFor(m).canExpand ? toggleSubagentToolGroupExpanded(m) : undefined"
           >
-            <span class="subagentToolChevron" aria-hidden="true">
-              <svg v-if="subagentToolHasBody(m)" width="12" height="12" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path :d="caretPath(isSubagentToolExpanded(m))" />
-              </svg>
-            </span>
-            <span class="subagentToolKind">{{ subagentToolKindLabel(m.commandMeta.kind) }}</span>
-            <span class="subagentToolTitle" :title="m.commandMeta.title || m.content">{{ m.commandMeta.title || m.content }}</span>
-            <span class="subagentToolRight">
-              <span v-if="m.commandMeta.status === 'running' || m.commandMeta.status === 'in_progress'" class="subagentToolBadge subagentToolBadge--running">running</span>
+            <div class="execute-left">
               <span
-                v-else-if="typeof m.commandMeta.exitCode === 'number'"
-                class="subagentToolBadge"
-                :class="m.commandMeta.exitCode === 0 ? 'subagentToolBadge--ok' : 'subagentToolBadge--failed'"
+                v-if="subagentToolGroupFor(m).running"
+                class="execute-spinner"
+                role="status"
+                aria-label="Running..."
+                data-testid="execute-spinner"
               >
-                exit {{ m.commandMeta.exitCode }}
+                <span class="execute-spinner-ring" aria-hidden="true" />
               </span>
+              <span
+                v-else-if="subagentToolGroupFor(m).failed"
+                class="execute-status-icon execute-status-icon--failed"
+                aria-hidden="true"
+              >×</span>
               <span
                 v-else
-                class="subagentToolBadge"
-                :class="m.commandMeta.status === 'failed' ? 'subagentToolBadge--failed' : 'subagentToolBadge--ok'"
+                class="execute-status-icon execute-status-icon--done"
+                aria-hidden="true"
+              >✓</span>
+              <div
+                class="execute-cmd"
+                :data-message-id="m.id"
+                :title="subagentToolGroupFor(m).activeLine.raw"
               >
-                {{ m.commandMeta.status === "failed" ? "failed" : "done" }}
-              </span>
-            </span>
-          </button>
+                <span
+                  :key="subagentToolGroupFor(m).transitionKey"
+                  class="execute-cmd-line"
+                  :class="{ 'execute-cmd-line--summary': !subagentToolGroupFor(m).running }"
+                >
+                  <template v-if="subagentToolGroupFor(m).summaryText">
+                    <span class="execute-cmd-summary">{{ subagentToolGroupFor(m).summaryText }}</span>
+                  </template>
+                  <template v-else>
+                    <span class="execute-cmd-verb">{{ subagentToolGroupFor(m).activeLine.verb }}</span>
+                    <template v-if="subagentToolGroupFor(m).activeLine.target">
+                      {{ " " }}<span class="execute-cmd-target">{{ subagentToolGroupFor(m).activeLine.target }}</span>
+                    </template>
+                  </template>
+                  <template v-if="subagentToolGroupFor(m).exitCode !== null">
+                    {{ " " }}<span class="execute-exit-badge" data-testid="execute-exit-badge">exit {{ subagentToolGroupFor(m).exitCode }}</span>
+                  </template>
+                </span>
+              </div>
+              <span
+                v-if="subagentToolGroupFor(m).running && subagentToolGroupFor(m).items.length > 1"
+                class="execute-step-index"
+                data-testid="execute-step-index"
+              >#{{ subagentToolGroupFor(m).items.length }}</span>
+              <span
+                v-else-if="subagentToolGroupFor(m).canExpand"
+                class="execute-chevron"
+                :class="{ 'execute-chevron--open': isSubagentToolGroupExpanded(m) }"
+                aria-hidden="true"
+              >▸</span>
+            </div>
+          </component>
+
+          <!-- Single-step body directly underneath when expanded -->
           <div
-            v-if="subagentToolHasBody(m) && isSubagentToolExpanded(m)"
-            class="subagentToolBody"
+            v-if="subagentToolGroupFor(m).isSingle && subagentToolHasBody(m) && isSubagentToolGroupExpanded(m)"
+            class="subagentToolBody subagentToolBody--compact"
             :data-testid="`subagent-tool-body-${m.commandMeta.id ?? m.id}`"
           >
             <div v-if="m.commandMeta.detail" class="subagentToolDetail">{{ m.commandMeta.detail }}</div>
             <pre v-if="m.commandMeta.output" class="subagentToolOutput">{{ m.commandMeta.output }}</pre>
+          </div>
+
+          <!-- Multi-step compact history list when expanded -->
+          <div
+            v-else-if="!subagentToolGroupFor(m).isSingle && isSubagentToolGroupExpanded(m)"
+            class="execute-history-list subagentToolHistoryList"
+            data-testid="subagent-tool-history-list"
+          >
+            <div
+              v-for="(stepMsg, stepIdx) in subagentToolGroupFor(m).items"
+              :key="stepMsg.id"
+              class="subagentToolStepItem"
+              :data-tool-id="stepMsg.commandMeta?.id"
+              data-testid="subagent-tool-card"
+            >
+              <component
+                :is="subagentToolHasBody(stepMsg) ? 'button' : 'div'"
+                :type="subagentToolHasBody(stepMsg) ? 'button' : undefined"
+                class="subagentToolStepRow"
+                :class="{ 'subagentToolStepRow--toggle': subagentToolHasBody(stepMsg) }"
+                :aria-expanded="subagentToolHasBody(stepMsg) ? isSubagentToolExpanded(stepMsg) : undefined"
+                :data-testid="`subagent-tool-toggle-${stepMsg.commandMeta?.id ?? stepMsg.id}`"
+                @click="subagentToolHasBody(stepMsg) ? toggleSubagentToolExpanded(stepMsg) : undefined"
+              >
+                <span class="execute-history-index">{{ stepIdx + 1 }}</span>
+                <span
+                  v-if="isSubagentStepRunning(stepMsg)"
+                  class="execute-spinner execute-spinner--sm"
+                  aria-hidden="true"
+                >
+                  <span class="execute-spinner-ring execute-spinner-ring--sm" />
+                </span>
+                <span
+                  v-else-if="isSubagentStepFailed(stepMsg)"
+                  class="execute-status-icon execute-status-icon--failed"
+                  aria-hidden="true"
+                >×</span>
+                <span
+                  v-else
+                  class="execute-status-icon execute-status-icon--done"
+                  aria-hidden="true"
+                >✓</span>
+                <span class="execute-history-text" :title="formatSubagentStepLine(stepMsg).raw">
+                  <span class="execute-cmd-verb">{{ formatSubagentStepLine(stepMsg).verb }}</span>
+                  <template v-if="formatSubagentStepLine(stepMsg).target">
+                    {{ " " }}<span class="execute-cmd-target">{{ formatSubagentStepLine(stepMsg).target }}</span>
+                  </template>
+                </span>
+                <span
+                  v-if="typeof stepMsg.commandMeta?.exitCode === 'number' && stepMsg.commandMeta.exitCode !== 0"
+                  class="execute-exit-badge"
+                >exit {{ stepMsg.commandMeta.exitCode }}</span>
+                <span
+                  v-if="subagentToolHasBody(stepMsg)"
+                  class="execute-chevron"
+                  :class="{ 'execute-chevron--open': isSubagentToolExpanded(stepMsg) }"
+                  aria-hidden="true"
+                >▸</span>
+              </component>
+              <div
+                v-if="subagentToolHasBody(stepMsg) && isSubagentToolExpanded(stepMsg)"
+                class="subagentToolBody subagentToolBody--nested"
+                :data-testid="`subagent-tool-body-${stepMsg.commandMeta?.id ?? stepMsg.id}`"
+              >
+                <div v-if="stepMsg.commandMeta?.detail" class="subagentToolDetail">{{ stepMsg.commandMeta.detail }}</div>
+                <pre v-if="stepMsg.commandMeta?.output" class="subagentToolOutput">{{ stepMsg.commandMeta.output }}</pre>
+              </div>
+            </div>
           </div>
         </div>
         <div
@@ -2658,6 +2918,71 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 .subagentToolBadge--failed {
   background: var(--danger-bg-muted);
   color: var(--danger-text);
+}
+
+.subagentToolGroup {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.execute-spinner--sm {
+  width: 12px;
+  height: 12px;
+}
+
+.execute-spinner-ring--sm {
+  width: 11px;
+  height: 11px;
+  border-width: 1.75px;
+}
+
+.subagentToolHistoryList {
+  gap: 5px;
+}
+
+.subagentToolStepItem {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.subagentToolStepRow {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  padding: 2px 0;
+  margin: 0;
+  background: transparent;
+  color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: left;
+  min-width: 0;
+}
+
+.subagentToolStepRow--toggle {
+  cursor: pointer;
+}
+
+.subagentToolStepRow--toggle:hover {
+  opacity: 0.85;
+}
+
+.subagentToolBody--compact {
+  margin-top: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+}
+
+.subagentToolBody--nested {
+  margin-left: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
 }
 
 .subagentToolBody {

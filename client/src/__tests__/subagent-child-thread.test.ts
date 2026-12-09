@@ -184,16 +184,100 @@ describe("MainChatMessageList subagentView mode", () => {
     await wrapper.find("[data-testid='subagent-thought-toggle-t-live']").trigger("click");
     expect(wrapper.find("[data-testid='subagent-thought-body-t-live']").exists()).toBe(false);
 
+    // Consecutive tool steps are grouped into a single compact row; because step-0-1 failed, the group auto-expands.
+    expect(wrapper.findAll("[data-testid='subagent-tool-group']")).toHaveLength(1);
     expect(wrapper.findAll("[data-testid='subagent-tool-card']")).toHaveLength(2);
-    // Failed tool card auto-expands its error output
+    // Failed tool step auto-expands its error output
     expect(wrapper.find("[data-testid='subagent-tool-body-step-0-1']").text()).toContain("assertion failed: expected 200");
-    // Completed tool card expands on click
+    // Completed tool step expands on click
     expect(wrapper.find("[data-testid='subagent-tool-body-step-0-0']").exists()).toBe(false);
     await wrapper.find("[data-testid='subagent-tool-toggle-step-0-0']").trigger("click");
     expect(wrapper.find("[data-testid='subagent-tool-body-step-0-0']").text()).toContain("CREATE TABLE subagent_sessions");
     // Standalone patch card renders
     expect(wrapper.find("[data-testid='subagent-patch-card']").exists()).toBe(true);
     expect(wrapper.text()).toContain("Found one failing assertion.");
+    wrapper.unmount();
+  });
+
+  it("collapses consecutive completed subagent tool steps into one expandable row and shows ring spinner while running", async () => {
+    const runningSteps: ChatItem[] = [
+      { id: "u-1", role: "user", kind: "text", content: "Audit routes" },
+      {
+        id: "cmd-1",
+        role: "system",
+        kind: "command",
+        content: "Read mod.rs",
+        commandMeta: { id: "s-1", kind: "read", title: "Read mod.rs", detail: "routes/mod.rs", status: "completed" },
+      },
+      {
+        id: "cmd-2",
+        role: "system",
+        kind: "command",
+        content: "cargo test -p ads-http",
+        commandMeta: { id: "s-2", kind: "command", title: "cargo test -p ads-http", status: "running" },
+      },
+    ];
+    const wrapper = mount(MainChatMessageList, {
+      global: {
+        stubs: {
+          MarkdownContent: {
+            props: ["content"],
+            template: "<div class='md-stub'>{{ content }}</div>",
+          },
+        },
+      },
+      props: {
+        messages: runningSteps,
+        subagentView: true,
+        copiedMessageId: null,
+        formatMessageTs: () => "15:00",
+        liveStepExpanded: false,
+        liveStepHasOverflow: false,
+        liveStepCanToggleExpanded: false,
+        liveStepOutlineItems: [],
+        liveStepOutlineHiddenCount: 0,
+        liveStepCollapsedTrivialOutline: false,
+      },
+    });
+
+    await nextTick();
+    expect(wrapper.findAll("[data-testid='subagent-tool-group']")).toHaveLength(1);
+    expect(wrapper.find("[data-testid='execute-spinner'] .execute-spinner-ring").exists()).toBe(true);
+    expect(wrapper.get("[data-testid='execute-step-index']").text()).toBe("#2");
+    expect(wrapper.get(".execute-cmd").text()).toContain("cargo test");
+    // Collapsed by default while running cleanly
+    expect(wrapper.find("[data-testid='subagent-tool-history-list']").exists()).toBe(false);
+
+    // Once all steps complete, it collapses to a single compact summary row (`Ran 2 steps`)
+    await wrapper.setProps({
+      messages: [
+        runningSteps[0]!,
+        runningSteps[1]!,
+        {
+          ...runningSteps[2]!,
+          commandMeta: {
+            id: "s-2",
+            kind: "command",
+            title: "cargo test -p ads-http",
+            status: "completed",
+            exitCode: 0,
+            output: "test result: ok",
+          },
+        },
+      ],
+    });
+    await nextTick();
+    expect(wrapper.find("[data-testid='execute-spinner']").exists()).toBe(false);
+    expect(wrapper.get(".execute-cmd").text()).toBe("Ran 2 steps");
+    expect(wrapper.find("[data-testid='subagent-tool-history-list']").exists()).toBe(false);
+
+    // Expanding the group reveals individual steps and their outputs
+    await wrapper.get("[data-testid='subagent-tool-group-toggle']").trigger("click");
+    await nextTick();
+    expect(wrapper.findAll("[data-testid='subagent-tool-card']")).toHaveLength(2);
+    await wrapper.get("[data-testid='subagent-tool-toggle-s-2']").trigger("click");
+    await nextTick();
+    expect(wrapper.get("[data-testid='subagent-tool-body-s-2']").text()).toContain("test result: ok");
     wrapper.unmount();
   });
 
