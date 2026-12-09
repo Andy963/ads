@@ -8,8 +8,8 @@ use ads_runtime::{
     PromptQueueServiceOptions, PromptRunContext,
 };
 use ads_state::{
-    EnqueuePromptInput, PromptQueueEntry, PromptQueueLane, PromptQueueStatus, PromptQueueStore,
-    StateDb, StateResult,
+    EnqueuePromptInput, PromotePromptInput, PromptQueueEntry, PromptQueueLane,
+    PromptQueuePromoteReason, PromptQueueStatus, PromptQueueStore, StateDb, StateResult,
 };
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
@@ -535,5 +535,68 @@ async fn abort_lane_only_signals_the_active_lane() {
         "aborted prompt settled",
     )
     .await;
+    service.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn promote_and_abort_runs_promoted_prompt_ahead_of_earlier_queued_entries() {
+    let directory = tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    let (runner, gate) = FakeRunner::gated();
+    let generation = Arc::new(AtomicI64::new(1));
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let service = service(&db, Arc::clone(&runner), generation, snapshots, None);
+    service.start().await.expect("start");
+
+    let start_ms = now_ms();
+    service
+        .enqueue(prompt_input("cm-1", 1, "first", start_ms))
+        .expect("enqueue first");
+    wait_until(|| runner.calls() == vec!["cm-1"], "first prompt started").await;
+
+    service
+        .enqueue(prompt_input("cm-2", 1, "second", start_ms + 1))
+        .expect("enqueue second");
+    service
+        .enqueue(prompt_input("cm-3", 1, "third", start_ms + 2))
+        .expect("enqueue third");
+
+    let promoted = service
+        .promote(PromotePromptInput {
+            client_message_id: "cm-3".to_string(),
+            lane: lane(1),
+            user_id: 42,
+        })
+        .expect("promote third");
+    assert!(promoted.promoted);
+    assert_eq!(promoted.reason, PromptQueuePromoteReason::Promoted);
+
+    assert_eq!(service.abort_lane(&lane(1)), 1);
+    assert_eq!(runner.aborted(), vec!["cm-1"]);
+
+    wait_until(
+        || runner.calls() == vec!["cm-1", "cm-3"],
+        "promoted prompt started ahead of earlier queued entry",
+    )
+    .await;
+    gate.notify_waiters();
+
+    wait_until(
+        || runner.calls() == vec!["cm-1", "cm-3", "cm-2"],
+        "earlier queued prompt started after promoted entry",
+    )
+    .await;
+    gate.notify_waiters();
+
+    wait_until(
+        || {
+            entry_status(&db, "cm-1") == Some(PromptQueueStatus::Completed)
+                && entry_status(&db, "cm-3") == Some(PromptQueueStatus::Completed)
+                && entry_status(&db, "cm-2") == Some(PromptQueueStatus::Completed)
+        },
+        "all prompts completed",
+    )
+    .await;
+    assert_eq!(runner.calls(), vec!["cm-1", "cm-3", "cm-2"]);
     service.stop().await;
 }

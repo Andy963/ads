@@ -63,6 +63,7 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
     enqueuePrompt,
     removeQueuedPrompt,
     retryQueuedPrompt,
+    promoteQueuedPrompt,
     randomUuid,
    } = ctx;
 
@@ -160,6 +161,22 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      worker.composerDraft.value = "";
    };
 
+   const sendMainPromptImmediate = (content: string): void => {
+     crumb(`send:worker:immediate(${String(content ?? "").length}字)`);
+     apiError.value = null;
+     const worker = activeRuntime.value;
+     const text = String(content ?? "");
+     const images = pendingImages.value.slice();
+     pendingImages.value = [];
+     if (text.trim().toLowerCase() === "/clear") {
+       clearActiveChat();
+       worker.composerDraft.value = "";
+       return;
+     }
+     enqueuePrompt(text, images, worker, { interruptCurrent: true });
+     worker.composerDraft.value = "";
+   };
+
    const sendAcopilotPrompt = (content: string): void => {
      crumb(`send:advisor(${String(content ?? "").length}字)`);
      apiError.value = null;
@@ -173,6 +190,22 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
        return;
      }
      enqueuePrompt(text, images, advisor);
+     advisor.composerDraft.value = "";
+   };
+
+   const sendAcopilotPromptImmediate = (content: string): void => {
+     crumb(`send:advisor:immediate(${String(content ?? "").length}字)`);
+     apiError.value = null;
+     const text = String(content ?? "");
+     const advisor = activeAcopilotRuntime.value;
+     const images = advisor.pendingImages.value.slice();
+     advisor.pendingImages.value = [];
+     if (text.trim().toLowerCase() === "/clear") {
+       clearAcopilotChat();
+       advisor.composerDraft.value = "";
+       return;
+     }
+     enqueuePrompt(text, images, advisor, { interruptCurrent: true });
      advisor.composerDraft.value = "";
    };
 
@@ -542,13 +575,19 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
     retryQueuedPrompt(promptId, activeAcopilotRuntime.value);
   };
 
+  const promoteAcopilotQueuedPrompt = (promptId: string): void => {
+    promoteQueuedPrompt(promptId, activeAcopilotRuntime.value);
+  };
+
   return {
     setNotice,
     clearNotice,
     loadModels,
     refreshModelSelection,
     sendMainPrompt,
+    sendMainPromptImmediate,
     sendAcopilotPrompt,
+    sendAcopilotPromptImmediate,
     switchMainAgent,
     switchAcopilotAgent,
     interruptActive,
@@ -567,6 +606,7 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
     removeAcopilotPendingImage,
     removeAcopilotQueuedPrompt,
     retryAcopilotQueuedPrompt,
+    promoteAcopilotQueuedPrompt,
     setMainModelReasoningEffort,
     setAcopilotModelReasoningEffort,
     setMainModelId,

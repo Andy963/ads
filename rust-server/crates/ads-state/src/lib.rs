@@ -96,10 +96,10 @@ pub use project_store::{
 };
 pub use prompt_queue_store::{
     CancelPromptInput, CancelPromptResult, EnqueuePromptInput, EnqueuePromptResult,
-    INTERRUPTED_PROMPT_ERROR, PromptIdentityDisposition, PromptIdentityReconciliation,
-    PromptQueueCancelReason, PromptQueueEntry, PromptQueueLane, PromptQueueOwnershipClaim,
-    PromptQueueStatus, PromptQueueStore, ReconcilePromptIdentitiesInput,
-    ensure_prompt_queue_tables, hash_prompt_queue_payload,
+    INTERRUPTED_PROMPT_ERROR, PromotePromptInput, PromotePromptResult, PromptIdentityDisposition,
+    PromptIdentityReconciliation, PromptQueueCancelReason, PromptQueueEntry, PromptQueueLane,
+    PromptQueueOwnershipClaim, PromptQueuePromoteReason, PromptQueueStatus, PromptQueueStore,
+    ReconcilePromptIdentitiesInput, ensure_prompt_queue_tables, hash_prompt_queue_payload,
 };
 pub use review_queue_lease_store::{
     ReviewQueueLease, acquire_review_queue_lease, get_review_queue_lease,

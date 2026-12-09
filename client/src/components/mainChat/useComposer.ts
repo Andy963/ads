@@ -70,6 +70,7 @@ export function useMainChatComposer(params: {
   isVoiceInputActive?: () => boolean;
   getApiToken: () => string;
   onSend: (content: string) => boolean | void;
+  onSendImmediate?: (content: string) => boolean | void;
   onAddImages: (images: IncomingImage[]) => void;
 }) {
   const inputEl = ref<HTMLTextAreaElement | null>(null);
@@ -329,14 +330,17 @@ export function useMainChatComposer(params: {
     onSubmitAfterTranscribe: () => send(),
   });
 
-  const send = (): void => {
+  const dispatchSend = (immediate = false): void => {
     if (recording.value || transcribing.value || params.isInputLocked?.()) return;
     const el = inputEl.value;
     if (composing) el?.blur();
     const text = (el?.value ?? input.value).trim();
     if (!text && params.pendingImages.length === 0) return;
     try {
-      const accepted = params.onSend(text);
+      const accepted =
+        immediate && params.onSendImmediate
+          ? params.onSendImmediate(text)
+          : params.onSend(text);
       if (accepted !== false) {
         input.value = "";
         if (el) el.value = "";
@@ -349,11 +353,19 @@ export function useMainChatComposer(params: {
     }
   };
 
+  const send = (): void => dispatchSend(false);
+
   const onInputKeydown = (ev: KeyboardEvent): void => {
     if (ev.key !== "Enter") return;
     if (composing || ev.isComposing || ev.keyCode === 229) return;
-    if (ev.altKey) return;
-    if (ev.shiftKey || ev.ctrlKey || ev.metaKey) return;
+    if (ev.altKey || ev.shiftKey) return;
+    if (ev.ctrlKey || ev.metaKey) {
+      if (params.isBusy() && params.onSendImmediate) {
+        ev.preventDefault();
+        dispatchSend(true);
+      }
+      return;
+    }
     ev.preventDefault();
     send();
   };

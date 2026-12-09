@@ -52,6 +52,8 @@ export type QueuedPrompt = {
   origin?: "user" | "system";
   /** Lane generation the durable server row was written under. */
   queueLaneGeneration?: number;
+  /** When true, promote to front of lane and interrupt the currently active turn. */
+  interruptCurrent?: boolean;
 };
 
 export type ChatExecutionContext = {

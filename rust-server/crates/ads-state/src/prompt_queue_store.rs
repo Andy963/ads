@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS prompt_queue (
   payload_json TEXT NOT NULL,
   payload_hash TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'failed')),
+  priority INTEGER NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
   last_error TEXT,
   created_at INTEGER NOT NULL,
@@ -112,6 +113,14 @@ pub enum PromptQueueCancelReason {
     NotQueued,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptQueuePromoteReason {
+    Promoted,
+    AlreadyRunning,
+    NotQueued,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptQueueEntry {
@@ -166,6 +175,21 @@ pub struct CancelPromptResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotePromptInput {
+    pub client_message_id: String,
+    pub lane: PromptQueueLane,
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromotePromptResult {
+    pub promoted: bool,
+    pub reason: PromptQueuePromoteReason,
+    pub entry: Option<PromptQueueEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnqueuePromptInput {
     pub client_message_id: String,
     pub lane: PromptQueueLane,
@@ -215,6 +239,12 @@ pub fn ensure_prompt_queue_tables(connection: &Connection) -> StateResult<()> {
     if !columns.iter().any(|column| column == "payload_hash") {
         connection.execute(
             "ALTER TABLE prompt_queue ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    if !columns.iter().any(|column| column == "priority") {
+        connection.execute(
+            "ALTER TABLE prompt_queue ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -558,7 +588,18 @@ impl<'a> PromptQueueStore<'a> {
                  AND earlier.logical_history_key = prompt_queue.logical_history_key
                  AND earlier.lane_generation = prompt_queue.lane_generation
                  AND earlier.status IN ('queued', 'running')
-                 AND earlier.id <= prompt_queue.id
+                 AND (
+                   CASE WHEN earlier.status = 'running' THEN 0 ELSE 1 END <
+                     CASE WHEN prompt_queue.status = 'running' THEN 0 ELSE 1 END
+                   OR (
+                     CASE WHEN earlier.status = 'running' THEN 0 ELSE 1 END =
+                       CASE WHEN prompt_queue.status = 'running' THEN 0 ELSE 1 END
+                     AND (
+                       earlier.priority > prompt_queue.priority
+                       OR (earlier.priority = prompt_queue.priority AND earlier.id <= prompt_queue.id)
+                     )
+                   )
+                 )
              ) AS position
              FROM prompt_queue
              WHERE auth_user_id = ?1
@@ -567,7 +608,7 @@ impl<'a> PromptQueueStore<'a> {
                AND logical_history_key = ?4
                AND lane_generation = ?5
                AND status IN ('queued', 'running', 'completed', 'failed')
-             ORDER BY id ASC",
+             ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, priority DESC, id ASC",
         )?;
         let rows = statement
             .query_map(
@@ -595,7 +636,18 @@ impl<'a> PromptQueueStore<'a> {
                  AND earlier.chat_session_id = prompt_queue.chat_session_id
                  AND earlier.logical_history_key = prompt_queue.logical_history_key
                  AND earlier.status IN ('queued', 'running')
-                 AND earlier.id <= prompt_queue.id
+                 AND (
+                   CASE WHEN earlier.status = 'running' THEN 0 ELSE 1 END <
+                     CASE WHEN prompt_queue.status = 'running' THEN 0 ELSE 1 END
+                   OR (
+                     CASE WHEN earlier.status = 'running' THEN 0 ELSE 1 END =
+                       CASE WHEN prompt_queue.status = 'running' THEN 0 ELSE 1 END
+                     AND (
+                       earlier.priority > prompt_queue.priority
+                       OR (earlier.priority = prompt_queue.priority AND earlier.id <= prompt_queue.id)
+                     )
+                   )
+                 )
              ) AS position
              FROM prompt_queue
              WHERE auth_user_id = ?1
@@ -603,7 +655,7 @@ impl<'a> PromptQueueStore<'a> {
                AND chat_session_id = ?3
                AND logical_history_key = ?4
                AND status IN ('queued', 'running', 'completed', 'failed')
-             ORDER BY id ASC",
+             ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, priority DESC, id ASC",
         )?;
         let rows = statement
             .query_map(
@@ -622,7 +674,7 @@ impl<'a> PromptQueueStore<'a> {
     pub fn list_recoverable(&self) -> StateResult<Vec<PromptQueueEntry>> {
         self.query_entries(
             "SELECT *, 0 AS position FROM prompt_queue
-             WHERE status = 'queued' ORDER BY id ASC",
+             WHERE status = 'queued' ORDER BY priority DESC, id ASC",
             [],
         )
     }
@@ -701,6 +753,91 @@ impl<'a> PromptQueueStore<'a> {
             params![now, message, id, owner],
         )?;
         Ok(changed == 1)
+    }
+
+    pub fn promote(&self, input: PromotePromptInput, now: i64) -> StateResult<PromotePromptResult> {
+        let client_message_id = required_text(&input.client_message_id, "clientMessageId")?;
+        let lane = normalize_lane(&input.lane)?;
+        let transaction = write_transaction(self.connection)?;
+        let existing = transaction
+            .query_row(
+                "SELECT *, 0 AS position FROM prompt_queue
+                 WHERE client_message_id = ?1 LIMIT 1",
+                params![client_message_id],
+                PromptQueueRow::from_row,
+            )
+            .optional()?
+            .map(PromptQueueRow::into_entry)
+            .transpose()?;
+        let Some(entry) = existing else {
+            transaction.commit()?;
+            return Ok(PromotePromptResult {
+                promoted: false,
+                reason: PromptQueuePromoteReason::NotQueued,
+                entry: None,
+            });
+        };
+        if !same_prompt_scope(&entry, input.user_id, &lane) {
+            return Err(StateError::InvalidInput(
+                "clientMessageId is already associated with a different prompt scope".to_string(),
+            ));
+        }
+        if entry.status == PromptQueueStatus::Running {
+            transaction.commit()?;
+            return Ok(PromotePromptResult {
+                promoted: false,
+                reason: PromptQueuePromoteReason::AlreadyRunning,
+                entry: Some(entry),
+            });
+        }
+        if entry.status != PromptQueueStatus::Queued {
+            transaction.commit()?;
+            return Ok(PromotePromptResult {
+                promoted: false,
+                reason: PromptQueuePromoteReason::NotQueued,
+                entry: Some(entry),
+            });
+        }
+        let max_priority: i64 = transaction.query_row(
+            "SELECT COALESCE(MAX(priority), 0)
+             FROM prompt_queue
+             WHERE auth_user_id = ?1
+               AND session_id = ?2
+               AND chat_session_id = ?3
+               AND logical_history_key = ?4
+               AND lane_generation = ?5
+               AND status = 'queued'",
+            params![
+                lane.auth_user_id,
+                lane.session_id,
+                lane.chat_session_id,
+                lane.logical_history_key,
+                lane.lane_generation
+            ],
+            |row| row.get(0),
+        )?;
+        let next_priority = max_priority.saturating_add(1);
+        transaction.execute(
+            "UPDATE prompt_queue
+             SET priority = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = 'queued'",
+            params![next_priority, now, entry.id],
+        )?;
+        let updated = transaction
+            .query_row(
+                "SELECT *, 1 AS position FROM prompt_queue WHERE id = ?1 LIMIT 1",
+                params![entry.id],
+                PromptQueueRow::from_row,
+            )
+            .optional()?
+            .map(PromptQueueRow::into_entry)
+            .transpose()?;
+        transaction.commit()?;
+        Ok(PromotePromptResult {
+            promoted: true,
+            reason: PromptQueuePromoteReason::Promoted,
+            entry: updated,
+        })
     }
 
     pub fn cancel(&self, input: CancelPromptInput, now: i64) -> StateResult<CancelPromptResult> {
