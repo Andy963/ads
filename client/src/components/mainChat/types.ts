@@ -12,6 +12,7 @@ export type ChatMessage = {
   subagent?: SubagentCardData;
   commandMeta?: ChatCommandMeta;
   command?: string;
+  commands?: string[];
   hiddenLineCount?: number;
   commandsTotal?: number;
   commandsShown?: number;

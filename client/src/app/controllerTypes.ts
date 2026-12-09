@@ -194,6 +194,7 @@ export type ChatItem = {
   subagent?: SubagentCardData;
   commandMeta?: ChatCommandMeta;
   command?: string;
+  commands?: string[];
   hiddenLineCount?: number;
   // When commands are truncated for UI safety, preserve the real count so the UI can
   // show "N total (M shown)" and avoid misleading the user.

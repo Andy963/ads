@@ -32,6 +32,8 @@ type ExecuteRowDisplay = {
   exitCode: number | null;
   commandCount: number;
   multiCommandSummary: boolean;
+  history: DistilledExecuteCommand[];
+  canExpand: boolean;
   transitionKey: string;
 };
 
@@ -39,17 +41,26 @@ function getExecuteRowDisplay(message: RenderMessage): ExecuteRowDisplay {
   const raw = unwrapExecuteCommand(message.command);
   const distilled = distillExecuteCommand(message.command);
   const exitCode = extractExecuteExitCode(message.fullContent ?? message.content);
+  const rawCommands = Array.isArray(message.commands)
+    ? message.commands.map((cmd) => String(cmd ?? "").trim()).filter(Boolean)
+    : [];
   const commandCount =
     typeof message.commandsTotal === "number" && Number.isFinite(message.commandsTotal) && message.commandsTotal > 0
-      ? Math.floor(message.commandsTotal)
-      : 0;
+      ? Math.max(Math.floor(message.commandsTotal), rawCommands.length)
+      : rawCommands.length;
   const multiCommandSummary = !message.streaming && exitCode === null && commandCount > 1;
+  const history = rawCommands.length > 0
+    ? rawCommands.map((cmd) => distillExecuteCommand(cmd))
+    : multiCommandSummary && raw
+      ? [distilled]
+      : [];
+  const canExpand = !message.streaming && history.length > 0 && (multiCommandSummary || history.length > 1);
   const transitionKey = message.streaming
     ? `run:${distilled.verb}:${distilled.target}`
     : multiCommandSummary
       ? `done:count:${commandCount}`
       : `done:${distilled.verb}:${distilled.target}:${exitCode ?? 0}`;
-  return { raw, distilled, exitCode, commandCount, multiCommandSummary, transitionKey };
+  return { raw, distilled, exitCode, commandCount, multiCommandSummary, history, canExpand, transitionKey };
 }
 
 function executeDisplayFor(message: RenderMessage): ExecuteRowDisplay {
@@ -104,6 +115,7 @@ const expandedThoughtIds = ref<Set<string>>(new Set());
 const collapsedStreamingThoughtIds = ref<Set<string>>(new Set());
 const collapsedFailedToolIds = ref<Set<string>>(new Set());
 const expandedSubagentToolIds = ref<Set<string>>(new Set());
+const expandedExecuteIds = ref<Set<string>>(new Set());
 const messageImageViewerOpen = ref(false);
 const messageImageViewerPreviews = ref<Array<{ key: string; src: string; href: string }>>([]);
 
@@ -295,7 +307,8 @@ const renderMessages = computed<RenderMessage[]>(() => {
   if (currentTurn.length > 0) turns.push(currentTurn);
 
   const processed: ChatMessage[] = [];
-  for (const turn of turns) {
+  for (let turnIdx = 0; turnIdx < turns.length; turnIdx += 1) {
+    const turn = turns[turnIdx]!;
     const turnPatches = turn
       .filter((m) => (m.kind === "patch" && Boolean(m.patch || m.content)) || Boolean(m.patch))
       .map((m) => m.patch ?? (m.content ? { files: [], diff: m.content } : null))
@@ -342,6 +355,26 @@ const renderMessages = computed<RenderMessage[]>(() => {
         .find((m) => m.role === "assistant" && m.kind === "text" && String(m.content ?? "").trim());
       if (target) {
         target.patch = mergedPatch;
+      }
+    }
+
+    // While an execute command is actively running in the current turn (e.g. a
+    // background build while the assistant posts a waiting note), keep the
+    // running command row pinned at the bottom of the turn so live work is
+    // never stranded above newer bubbles. Completed cards stay chronological.
+    if (turnIdx === turns.length - 1) {
+      const runningExecutes: ChatMessage[] = [];
+      const others: ChatMessage[] = [];
+      for (const msg of visibleTurn) {
+        if (msg.kind === "execute" && msg.streaming === true) {
+          runningExecutes.push(msg);
+        } else {
+          others.push(msg);
+        }
+      }
+      if (runningExecutes.length > 0) {
+        processed.push(...others, ...runningExecutes);
+        continue;
       }
     }
 
@@ -549,6 +582,7 @@ watch(
     prune(collapsedStreamingThoughtIds);
     prune(expandedSubagentToolIds);
     prune(collapsedFailedToolIds);
+    prune(expandedExecuteIds);
   },
   { immediate: true },
 );
@@ -618,6 +652,17 @@ function toggleCommandTree(id: string): void {
   if (next.has(id)) next.delete(id);
   else next.add(id);
   openCommandTrees.value = next;
+}
+
+function isExecuteExpanded(id: string): boolean {
+  return expandedExecuteIds.value.has(id);
+}
+
+function toggleExecuteExpanded(id: string): void {
+  const next = new Set(expandedExecuteIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  expandedExecuteIds.value = next;
 }
 
 function isThoughtExpanded(m: RenderMessage): boolean {
@@ -947,9 +992,18 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
               : executeDisplayFor(m).exitCode !== null
                 ? 'execute-block--failed'
                 : 'execute-block--done',
+            { 'execute-block--expandable': executeDisplayFor(m).canExpand },
           ]"
         >
-        <div class="execute-header">
+        <component
+          :is="executeDisplayFor(m).canExpand ? 'button' : 'div'"
+          :type="executeDisplayFor(m).canExpand ? 'button' : undefined"
+          class="execute-header"
+          :class="{ 'execute-header--toggle': executeDisplayFor(m).canExpand }"
+          :aria-expanded="executeDisplayFor(m).canExpand ? isExecuteExpanded(m.id) : undefined"
+          :data-testid="executeDisplayFor(m).canExpand ? 'execute-expand-toggle' : undefined"
+          @click="executeDisplayFor(m).canExpand ? toggleExecuteExpanded(m.id) : undefined"
+        >
           <div class="execute-left">
             <span
               v-if="m.streaming"
@@ -958,7 +1012,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
               aria-label="Running..."
               data-testid="execute-spinner"
             >
-              <span class="execute-spinner-strip" aria-hidden="true">⠋&#10;⠙&#10;⠹&#10;⠸&#10;⠼&#10;⠴&#10;⠦&#10;⠧&#10;⠇&#10;⠏</span>
+              <span class="execute-spinner-ring" aria-hidden="true" />
             </span>
             <span
               v-else-if="executeDisplayFor(m).exitCode !== null"
@@ -999,6 +1053,38 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
               class="execute-step-index"
               data-testid="execute-step-index"
             >#{{ executeDisplayFor(m).commandCount }}</span>
+            <span
+              v-else-if="executeDisplayFor(m).canExpand"
+              class="execute-chevron"
+              :class="{ 'execute-chevron--open': isExecuteExpanded(m.id) }"
+              aria-hidden="true"
+            >▸</span>
+          </div>
+        </component>
+        <div
+          v-if="executeDisplayFor(m).canExpand && isExecuteExpanded(m.id)"
+          class="execute-history-list"
+          data-testid="execute-history-list"
+        >
+          <div
+            v-for="(entry, hIdx) in executeDisplayFor(m).history"
+            :key="`${m.id}:h:${hIdx}`"
+            class="execute-history-row"
+            :title="entry.raw"
+          >
+            <span class="execute-history-index">{{ hIdx + 1 }}</span>
+            <span class="execute-history-text">
+              <span class="execute-cmd-verb">{{ entry.verb }}</span>
+              <template v-if="entry.target">
+                {{ " " }}<span class="execute-cmd-target">{{ entry.target }}</span>
+              </template>
+            </span>
+          </div>
+          <div
+            v-if="executeDisplayFor(m).commandCount > executeDisplayFor(m).history.length"
+            class="execute-history-note"
+          >
+            显示最近 {{ executeDisplayFor(m).history.length }} / {{ executeDisplayFor(m).commandCount }} 条命令
           </div>
         </div>
         </div>
@@ -1351,34 +1437,104 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   overflow: hidden;
 }
 
-.execute-spinner {
-  display: inline-block;
-  width: 1ch;
-  height: 1.25em;
-  line-height: 1.25em;
-  overflow: hidden;
-  flex: 0 0 auto;
-  color: var(--accent, #0969da);
-  font-size: 13px;
-  font-weight: 600;
+.execute-header--toggle {
+  width: 100%;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
-.execute-spinner-strip {
+.execute-spinner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.execute-spinner-ring {
   display: block;
-  white-space: pre;
-  line-height: 1.25em;
-  animation: execute-braille-spin 0.85s steps(10, end) infinite;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent, #0969da) 24%, transparent);
+  border-top-color: var(--accent, #0969da);
+  box-sizing: border-box;
+  animation: execute-ring-spin 0.75s linear infinite;
   will-change: transform;
 }
 
-@keyframes execute-braille-spin {
-  from {
-    transform: translateY(0);
+@keyframes execute-ring-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes execute-ring-pulse {
+  0%,
+  100% {
+    opacity: 1;
   }
 
-  to {
-    transform: translateY(-12.5em);
+  50% {
+    opacity: 0.35;
   }
+}
+
+.execute-chevron {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--muted-2);
+  transition: transform 0.15s ease;
+}
+
+.execute-chevron--open {
+  transform: rotate(90deg);
+}
+
+.execute-history-list {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.execute-history-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.4;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  min-width: 0;
+}
+
+.execute-history-index {
+  flex: 0 0 auto;
+  min-width: 16px;
+  font-size: 10.5px;
+  color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.execute-history-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.execute-history-note {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted-2);
 }
 
 .execute-status-icon {
@@ -1481,7 +1637,10 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .execute-spinner-strip,
+  .execute-spinner-ring {
+    animation: execute-ring-pulse 1.6s ease-in-out infinite;
+  }
+
   .execute-cmd-line {
     animation: none;
   }
