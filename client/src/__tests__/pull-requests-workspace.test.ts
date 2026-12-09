@@ -86,16 +86,16 @@ function issueSummary(number: number, overrides: Partial<IssueSummary> = {}): Is
   };
 }
 
-async function mountWorkspace(initialSection: "issues" | "prs" = "prs") {
+async function mountWorkspace(initialKind?: "all" | "issue" | "pr") {
   const PullRequestsWorkspace = (await import("../components/PullRequestsWorkspace.vue")).default;
   const wrapper = mount(PullRequestsWorkspace, {
-    props: { projectId: "p1", active: true, initialSection },
+    props: { projectId: "p1", active: true, ...(initialKind ? { initialKind } : {}) },
   });
   await flushPromises();
   return wrapper;
 }
 
-describe("PullRequestsWorkspace (Unified GitHub Issues & PRs)", () => {
+describe("PullRequestsWorkspace (Unified GitHub Feed)", () => {
   beforeEach(() => {
     prCachedRecord = null;
     prSavedPages.length = 0;
@@ -113,61 +113,136 @@ describe("PullRequestsWorkspace (Unified GitHub Issues & PRs)", () => {
     vi.clearAllMocks();
   });
 
-  it("renders the cached first PR page before the live refresh completes", async () => {
-    prCachedRecord = { items: [prSummary(41, { title: "Cached row" })], fetchedAt: 1 };
-    let resolveList!: (value: unknown) => void;
-    prListImpl = () => new Promise((resolve) => { resolveList = resolve; });
-    const wrapper = await mountWorkspace("prs");
+  it("merges issues and pull requests into one descending-number feed with explicit type badges and no sub-lane tabs", async () => {
+    issueListImpl = async () => ({
+      items: [issueSummary(855, { title: "Queue promote" }), issueSummary(852, { title: "Spinner fix" })],
+      nextCursor: null,
+      partial: false,
+      fetchedAt: 2,
+    });
+    prListImpl = async () => ({
+      items: [prSummary(857, { title: "Implement queue promote" }), prSummary(854, { title: "Compact subagent" })],
+      nextCursor: null,
+      partial: false,
+      fetchedAt: 2,
+    });
 
-    expect(wrapper.get('[data-testid="pull-request-row-41"]').text()).toContain("Cached row");
-    expect(wrapper.get('[data-testid="pr-cache-status"]').exists()).toBe(true);
+    const wrapper = await mountWorkspace();
 
-    resolveList({ items: [prSummary(42, { title: "Fresh row" })], nextCursor: null, partial: false, fetchedAt: 2 });
+    // No Issues | PRs sub-lane tabs exist.
+    expect(wrapper.find('[data-testid="github-section-issues"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="github-section-prs"]').exists()).toBe(false);
+
+    // Rows are ordered by descending GitHub number (#857, #855, #854, #852).
+    const badges = wrapper.findAll('[data-testid^="github-kind-badge-"]');
+    expect(badges.map((node) => node.attributes("data-testid"))).toEqual([
+      "github-kind-badge-857",
+      "github-kind-badge-855",
+      "github-kind-badge-854",
+      "github-kind-badge-852",
+    ]);
+    expect(badges.map((node) => node.text())).toEqual(["PR", "Issue", "PR", "Issue"]);
+    expect(wrapper.get('[data-testid="github-kind-badge-857"]').classes()).toContain("ghKindBadge--pr");
+    expect(wrapper.get('[data-testid="github-kind-badge-855"]').classes()).toContain("ghKindBadge--issue");
+  });
+
+  it("renders cached first pages for issues and PRs before live refresh completes", async () => {
+    issueCachedRecord = { items: [issueSummary(40, { title: "Cached issue" })], fetchedAt: 1 };
+    prCachedRecord = { items: [prSummary(41, { title: "Cached PR" })], fetchedAt: 1 };
+    let resolveIssues!: (value: unknown) => void;
+    let resolvePrs!: (value: unknown) => void;
+    issueListImpl = () => new Promise((resolve) => { resolveIssues = resolve; });
+    prListImpl = () => new Promise((resolve) => { resolvePrs = resolve; });
+
+    const wrapper = await mountWorkspace();
+
+    expect(wrapper.get('[data-testid="issue-row-40"]').text()).toContain("Cached issue");
+    expect(wrapper.get('[data-testid="pull-request-row-41"]').text()).toContain("Cached PR");
+    expect(wrapper.get('[data-testid="github-cache-status"]').exists()).toBe(true);
+
+    resolveIssues({ items: [issueSummary(44, { title: "Fresh issue" })], nextCursor: null, partial: false, fetchedAt: 2 });
+    resolvePrs({ items: [prSummary(42, { title: "Fresh PR" })], nextCursor: null, partial: false, fetchedAt: 2 });
     await flushPromises();
+
+    expect(wrapper.find('[data-testid="issue-row-40"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pull-request-row-41"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="pull-request-row-42"]').text()).toContain("Fresh row");
+    expect(wrapper.get('[data-testid="issue-row-44"]').text()).toContain("Fresh issue");
+    expect(wrapper.get('[data-testid="pull-request-row-42"]').text()).toContain("Fresh PR");
+    expect(issueSavedPages).toHaveLength(1);
     expect(prSavedPages).toHaveLength(1);
   });
 
-  it("refreshes scoped PR filters and appends cursor pages without duplicates", async () => {
-    const queries: Record<string, unknown>[] = [];
+  it("supports kind filters, PR-only filter auto-scoping, refresh, and unified cursor pagination without duplicates", async () => {
+    const prQueries: Record<string, unknown>[] = [];
+    const issueQueries: Record<string, unknown>[] = [];
     prListImpl = async (encoded) => {
       const query = JSON.parse(encoded) as Record<string, unknown>;
-      queries.push(query);
+      prQueries.push(query);
+      if (query.state === "merged") return { items: [prSummary(60, { state: "merged" })], nextCursor: null, partial: false, fetchedAt: 4 };
       if (query.state === "closed") return { items: [prSummary(50, { state: "closed" })], nextCursor: null, partial: false, fetchedAt: 3 };
       if (query.cursor) return { items: [prSummary(42), prSummary(43)], nextCursor: null, partial: false, fetchedAt: 3 };
-      return { items: [prSummary(42)], nextCursor: "cursor-2", partial: false, fetchedAt: 2 };
+      return { items: [prSummary(42)], nextCursor: "pr-cursor-2", partial: false, fetchedAt: 2 };
     };
-    const wrapper = await mountWorkspace("prs");
+    issueListImpl = async (encoded) => {
+      const query = JSON.parse(encoded) as Record<string, unknown>;
+      issueQueries.push(query);
+      if (query.state === "closed") return { items: [issueSummary(51, { state: "closed" })], nextCursor: null, partial: false, fetchedAt: 3 };
+      if (query.cursor) return { items: [issueSummary(41), issueSummary(39)], nextCursor: null, partial: false, fetchedAt: 3 };
+      return { items: [issueSummary(41)], nextCursor: "issue-cursor-2", partial: false, fetchedAt: 2 };
+    };
+
+    const wrapper = await mountWorkspace();
     expect(wrapper.find('[data-testid="pull-request-row-42"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="issue-row-41"]').exists()).toBe(true);
 
-    await wrapper.get(".prLoadMore").trigger("click");
+    // Unified load more appends both cursors without duplicates.
+    await wrapper.get('[data-testid="github-load-more"]').trigger("click");
     await flushPromises();
-    expect(wrapper.findAll('[data-testid^="pull-request-row-"]')).toHaveLength(2);
-    expect(wrapper.find('[data-testid="pull-request-row-43"]').exists()).toBe(true);
-    expect(queries.some((query) => query.cursor === "cursor-2")).toBe(true);
+    expect(wrapper.findAll('button.prRow[data-testid^="pull-request-row-"]')).toHaveLength(2);
+    expect(wrapper.findAll('button.prRow[data-testid^="issue-row-"]')).toHaveLength(2);
+    expect(prQueries.some((query) => query.cursor === "pr-cursor-2")).toBe(true);
+    expect(issueQueries.some((query) => query.cursor === "issue-cursor-2")).toBe(true);
 
-    await wrapper.get('[data-testid="pr-filter-state-closed"]').trigger("click");
+    // State filter applies to both sources.
+    await wrapper.get('[data-testid="github-filter-state-closed"]').trigger("click");
     await flushPromises();
-    expect(wrapper.find('[data-testid="pull-request-row-42"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="pull-request-row-50"]').exists()).toBe(true);
-    expect(queries.at(-1)?.state).toBe("closed");
+    expect(wrapper.find('[data-testid="issue-row-51"]').exists()).toBe(true);
 
-    await wrapper.get('[data-testid="pr-refresh"]').trigger("click");
+    // Selecting PR-only state ("merged") skips issue queries.
+    const issueQueryCountBeforeMerged = issueQueries.length;
+    await wrapper.get('[data-testid="github-filter-state-merged"]').trigger("click");
     await flushPromises();
-    expect(queries.at(-1)?.refresh).toBe(true);
+    expect(issueQueries.length).toBe(issueQueryCountBeforeMerged);
+    expect(wrapper.find('[data-testid="pull-request-row-60"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="issue-row-51"]').exists()).toBe(false);
+
+    // Clicking "Issue" kind chip resets PR-only state ("merged" -> "open") and fetches only issues.
+    const prQueryCountBeforeIssueKind = prQueries.length;
+    await wrapper.get('[data-testid="github-filter-kind-issue"]').trigger("click");
+    await flushPromises();
+    expect(prQueries.length).toBe(prQueryCountBeforeIssueKind);
+    expect(issueQueries.at(-1)?.state).toBe("open");
+    expect(wrapper.find('[data-testid="issue-row-41"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="pull-request-row-60"]').exists()).toBe(false);
+
+    // Explicit refresh passes refresh=true.
+    await wrapper.get('[data-testid="github-refresh"]').trigger("click");
+    await flushPromises();
+    expect(issueQueries.at(-1)?.refresh).toBe(true);
   });
 
-  it("keeps cached PR rows visible when the server returns an explicit offline error", async () => {
+  it("keeps cached rows visible when the server returns an explicit offline error", async () => {
     prCachedRecord = { items: [prSummary(42)], fetchedAt: 1 };
     prListImpl = async () => ({ items: [], nextCursor: null, partial: false, error: "offline", fetchedAt: 2 });
-    const wrapper = await mountWorkspace("prs");
+    issueListImpl = async () => ({ items: [], nextCursor: null, partial: false, fetchedAt: 2 });
+    const wrapper = await mountWorkspace();
     expect(wrapper.find('[data-testid="pull-request-row-42"]').exists()).toBe(true);
-    expect(wrapper.get('[data-testid="pr-list-error"]').text()).toContain("offline");
-    expect(wrapper.get('[data-testid="pr-list-error"]').text()).toContain("cached or partial rows");
+    expect(wrapper.get('[data-testid="github-list-error"]').text()).toContain("offline");
+    expect(wrapper.get('[data-testid="github-list-error"]').text()).toContain("cached or partial rows");
   });
 
-  it("ignores a stale PR pagination failure after the filter scope changes", async () => {
+  it("ignores a stale pagination failure after the filter scope changes", async () => {
     let rejectOldPage!: (reason: unknown) => void;
     prListImpl = async (encoded) => {
       const query = JSON.parse(encoded) as Record<string, unknown>;
@@ -182,24 +257,26 @@ describe("PullRequestsWorkspace (Unified GitHub Issues & PRs)", () => {
       }
       return { items: [prSummary(42)], nextCursor: "old-next", partial: false, fetchedAt: 1 };
     };
-    const wrapper = await mountWorkspace("prs");
-    await wrapper.get(".prLoadMore").trigger("click");
+    const wrapper = await mountWorkspace("pr");
+    await wrapper.get('[data-testid="github-load-more"]').trigger("click");
     await Promise.resolve();
-    await wrapper.get('[data-testid="pr-filter-state-closed"]').trigger("click");
+    await wrapper.get('[data-testid="github-filter-state-closed"]').trigger("click");
     await flushPromises();
     expect(wrapper.find('[data-testid="pull-request-row-60"]').exists()).toBe(true);
 
     rejectOldPage(new Error("stale page failure"));
     await flushPromises();
-    expect(wrapper.find('[data-testid="pr-list-error"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="github-list-error"]').exists()).toBe(false);
 
-    await wrapper.get(".prLoadMore").trigger("click");
+    await wrapper.get('[data-testid="github-load-more"]').trigger("click");
     await flushPromises();
     expect(wrapper.find('[data-testid="pull-request-row-61"]').exists()).toBe(true);
   });
 
-  it("loads PR detail lazily, jumps to referenced issues, and emits Acopilot handoff", async () => {
+  it("loads PR and Issue details lazily, jumps to referenced issues in place, and emits Acopilot handoff", async () => {
     prListImpl = async () => ({ items: [prSummary(42, { title: "Fix issue #101" })], nextCursor: null, partial: false, fetchedAt: 1 });
+    issueListImpl = async () => ({ items: [issueSummary(101, { title: "Dark mode support" })], nextCursor: null, partial: false, fetchedAt: 1 });
+
     const detail: PullRequestDetail = {
       ...prSummary(42, { title: "Fix issue #101" }),
       body: "Closes #101\nRelated to #42 and #202",
@@ -220,26 +297,36 @@ describe("PullRequestsWorkspace (Unified GitHub Issues & PRs)", () => {
       prDetailCalls += 1;
       return { item: detail, fetchedAt: 2 };
     };
-    issueListImpl = async () => ({ items: [issueSummary(101, { title: "Dark mode support" })], nextCursor: null, partial: false, fetchedAt: 3 });
     issueDetailImpl = async (_projectId, num) => ({
       item: num === 101 ? targetIssue : null,
       fetchedAt: 4,
     });
 
-    const wrapper = await mountWorkspace("prs");
+    const wrapper = await mountWorkspace();
     expect(prDetailCalls).toBe(0);
 
+    // Quick handoff directly from an Issue row in the unified feed.
+    await wrapper.get('[data-testid="issue-row-handoff-101"]').trigger("click");
+    expect(wrapper.emitted("referenceInAcopilot")?.[0]?.[0]).toEqual({
+      kind: "issue",
+      number: 101,
+      title: "Dark mode support",
+      url: "https://github.com/Andy963/ads/issues/101",
+      prompt: "请处理 Issue #101: Dark mode support",
+    });
+
+    // Open PR detail lazily and verify detail kind badge & fields.
     await wrapper.get('[data-testid="pull-request-row-42"]').trigger("click");
     await flushPromises();
     expect(prDetailCalls).toBe(1);
+    expect(wrapper.get('[data-testid="detail-kind-badge"]').text()).toBe("PR");
     expect(wrapper.get('[data-testid="pull-request-detail"]').text()).toContain("Closes #101");
     expect(wrapper.get('[data-testid="pull-request-detail"]').text()).toContain("client/src/App.vue");
-    expect(wrapper.get('[data-testid="pull-request-detail"]').text()).toContain("reviewer");
     expect(wrapper.get('[data-testid="pull-request-detail"]').get("a").attributes("href")).toBe("https://github.com/Andy963/ads/pull/42");
 
     // Handoff from PR detail emits formatted prompt.
     await wrapper.get('[data-testid="pr-handoff-acopilot"]').trigger("click");
-    expect(wrapper.emitted("referenceInAcopilot")?.[0]?.[0]).toEqual({
+    expect(wrapper.emitted("referenceInAcopilot")?.[1]?.[0]).toEqual({
       kind: "pr",
       number: 42,
       title: "Fix issue #101",
@@ -252,61 +339,11 @@ describe("PullRequestsWorkspace (Unified GitHub Issues & PRs)", () => {
     expect(wrapper.find('[data-testid="pr-issue-ref-101"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="pr-issue-ref-202"]').exists()).toBe(true);
 
-    // Clicking #101 switches to Issues view and loads Issue #101 detail directly.
+    // Clicking #101 opens Issue #101 detail in place within the same unified workspace.
     await wrapper.get('[data-testid="pr-issue-ref-101"]').trigger("click");
     await flushPromises();
-    expect(wrapper.get('[data-testid="pull-requests-workspace"]').attributes("data-section")).toBe("issues");
+    expect(wrapper.get('[data-testid="detail-kind-badge"]').text()).toBe("Issue");
     expect(wrapper.get('[data-testid="issue-detail"]').text()).toContain("Dark mode support");
     expect(wrapper.get('[data-testid="issue-detail"]').text()).toContain("Ship it!");
-  });
-
-  it("loads Issues by default, supports switching to PRs, filtering, pagination, and Acopilot handoff", async () => {
-    const issueQueries: Record<string, unknown>[] = [];
-    issueCachedRecord = { items: [issueSummary(90, { title: "Cached issue" })], fetchedAt: 1 };
-    issueListImpl = async (encoded) => {
-      const query = JSON.parse(encoded) as Record<string, unknown>;
-      issueQueries.push(query);
-      if (query.state === "closed") {
-        return { items: [issueSummary(99, { state: "closed", title: "Closed issue" })], nextCursor: null, partial: false, fetchedAt: 4 };
-      }
-      if (query.cursor === "issue-p2") {
-        return { items: [issueSummary(92, { title: "Second page issue" })], nextCursor: null, partial: false, fetchedAt: 3 };
-      }
-      return { items: [issueSummary(91, { title: "Open issue" })], nextCursor: "issue-p2", partial: false, fetchedAt: 2 };
-    };
-    prListImpl = async () => ({ items: [prSummary(12, { title: "Linked PR" })], nextCursor: null, partial: false, fetchedAt: 5 });
-
-    const wrapper = await mountWorkspace("issues");
-    expect(wrapper.get('[data-testid="pull-requests-workspace"]').attributes("data-section")).toBe("issues");
-    expect(wrapper.get('[data-testid="issue-row-91"]').text()).toContain("Open issue");
-    expect(issueSavedPages).toHaveLength(1);
-
-    // Quick handoff directly from an Issue row.
-    await wrapper.get('[data-testid="issue-row-handoff-91"]').trigger("click");
-    expect(wrapper.emitted("referenceInAcopilot")?.[0]?.[0]).toEqual({
-      kind: "issue",
-      number: 91,
-      title: "Open issue",
-      url: "https://github.com/Andy963/ads/issues/91",
-      prompt: "请处理 Issue #91: Open issue",
-    });
-
-    // Pagination appends without duplicates.
-    await wrapper.get('[data-testid="issue-load-more"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.find('[data-testid="issue-row-92"]').exists()).toBe(true);
-
-    // Filtering issues does not expose PR-only merged/checks filters.
-    expect(wrapper.find('[data-testid="issue-filter-state-merged"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="issue-filter-state-closed"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.find('[data-testid="issue-row-99"]').exists()).toBe(true);
-    expect(issueQueries.at(-1)?.state).toBe("closed");
-
-    // Switching to PRs loads PRs lazily.
-    await wrapper.get('[data-testid="github-section-prs"]').trigger("click");
-    await flushPromises();
-    expect(wrapper.get('[data-testid="pull-requests-workspace"]').attributes("data-section")).toBe("prs");
-    expect(wrapper.get('[data-testid="pull-request-row-12"]').text()).toContain("Linked PR");
   });
 });
