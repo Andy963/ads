@@ -30,6 +30,7 @@ pub use paths::{
 };
 pub use routes::{
     RouterConfig, build_router,
+    issues::IssueManager,
     pull_requests::{DefaultGhRunner, GhRunner, PullRequestManager},
 };
 pub use runtimes::{

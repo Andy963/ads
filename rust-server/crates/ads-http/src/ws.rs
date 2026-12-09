@@ -7856,6 +7856,9 @@ mod tests {
             pull_request_manager: Arc::new(crate::routes::pull_requests::PullRequestManager::new(
                 Arc::new(crate::routes::pull_requests::DefaultGhRunner),
             )),
+            issue_manager: Arc::new(crate::routes::issues::IssueManager::new(Arc::new(
+                crate::routes::pull_requests::DefaultGhRunner,
+            ))),
             web_push,
             runtime_registry: None,
         };

@@ -855,7 +855,7 @@ fn to_detail(val: &Value) -> Option<PullRequestDetail> {
     })
 }
 
-async fn resolve_workspace_root(
+pub(super) async fn resolve_workspace_root(
     state: &AppState,
     user_id: &str,
     project_id: &str,

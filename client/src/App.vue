@@ -172,7 +172,7 @@ const chatLanes: Array<{ id: ChatLane; label: string }> = [
 ];
 const workspaceTabs = computed<Array<{ id: WorkspaceView; label: string }>>(() => [
   ...chatLanes,
-  { id: "prs", label: "PRs" },
+  { id: "prs", label: "GitHub" },
 ]);
 
 const {
@@ -1583,6 +1583,22 @@ async function handlePromoteNote(note: { projectId: string; content: string }): 
   acopilotComposerDraft.value = note.content;
 }
 
+async function handleReferenceGitHubItem(payload: {
+  kind: "issue" | "pr";
+  number: number;
+  title: string;
+  url: string;
+  prompt: string;
+}): Promise<void> {
+  const prompt = String(payload.prompt ?? "").trim();
+  if (!loggedIn.value || !prompt) return;
+  subagentThread.closeSubagent();
+  selectWorkspaceTab("acopilot");
+  await nextTick();
+  const existing = String(acopilotComposerDraft.value ?? "").trim();
+  acopilotComposerDraft.value = existing ? `${existing}\n${prompt}` : prompt;
+}
+
 async function onSettingsChanged(): Promise<void> {
   try {
     await loadModels();
@@ -2250,6 +2266,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 v-if="activeWorkspaceView === 'prs' || prPanelPreviewVisible"
                 :project-id="activeProjectId"
                 :active="activeWorkspaceView === 'prs'"
+                @reference-in-acopilot="handleReferenceGitHubItem"
               />
             </section>
           </div>
