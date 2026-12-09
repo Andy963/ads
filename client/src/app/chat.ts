@@ -1142,11 +1142,34 @@ export function createChatActions(ctx: AppContext) {
     void flushQueuedPrompts(state);
   };
 
+  const promoteQueuedPrompt = (id: string, rt?: ProjectRuntime): void => {
+    const target = String(id ?? "").trim();
+    if (!target) return;
+    const state = runtimeOrActive(rt);
+    const prompt = state.queuedPrompts.value.find((entry) => entry.id === target);
+    if (!prompt || prompt.deliveryStatus === "failed" || prompt.deliveryStatus === "running") return;
+    const clientMessageId = String(prompt.clientMessageId ?? "").trim();
+    if (!clientMessageId) return;
+
+    const rest = state.queuedPrompts.value.filter((entry) => entry.id !== target);
+    const needsSend =
+      !prompt.serverQueueTracked &&
+      (prompt.deliveryStatus === "offline" || prompt.deliveryStatus === undefined);
+    const updated = needsSend ? { ...prompt, interruptCurrent: true } : prompt;
+    state.queuedPrompts.value = [updated, ...rest];
+
+    if (!needsSend && state.connected.value && state.ws) {
+      state.ws.promotePrompt(clientMessageId);
+    } else {
+      void flushQueuedPrompts(state);
+    }
+  };
+
   const enqueuePrompt = (
     text: string,
     images: IncomingImage[],
     rt?: ProjectRuntime,
-    options: { origin?: "user" | "system" } = {},
+    options: { origin?: "user" | "system"; interruptCurrent?: boolean } = {},
   ): void => {
     const state = runtimeOrActive(rt);
     const content = String(text ?? "").trim();
@@ -1158,19 +1181,20 @@ export function createChatActions(ctx: AppContext) {
     state.ignoreNextHistoryGeneration = undefined;
     const agentId = String(state.activeAgentId.value ?? "").trim();
     ensureOutboxBinding(state);
-    state.queuedPrompts.value = [
-      ...state.queuedPrompts.value,
-      {
-        id: randomId("q"),
-        clientMessageId: randomUuid(),
-        text: content,
-        images: imgs,
-        createdAt: Date.now(),
-        agentId,
-        ...(options.origin === "system" ? { origin: "system" as const } : {}),
-        deliveryStatus: state.connected.value ? "awaiting_ack" : "offline",
-      },
-    ];
+    const entry = {
+      id: randomId("q"),
+      clientMessageId: randomUuid(),
+      text: content,
+      images: imgs,
+      createdAt: Date.now(),
+      agentId,
+      ...(options.origin === "system" ? { origin: "system" as const } : {}),
+      ...(options.interruptCurrent ? { interruptCurrent: true } : {}),
+      deliveryStatus: (state.connected.value ? "awaiting_ack" : "offline") as "awaiting_ack" | "offline",
+    };
+    state.queuedPrompts.value = options.interruptCurrent
+      ? [entry, ...state.queuedPrompts.value]
+      : [...state.queuedPrompts.value, entry];
     void flushQueuedPrompts(state);
   };
 
@@ -1389,7 +1413,12 @@ export function createChatActions(ctx: AppContext) {
         state.pendingAckClientMessageId = next.clientMessageId;
       }
       const recovery = next.restoredFromStorage || next.replayIncomplete ? { replay_incomplete: true } : {};
-      const payload = { ...preparedPayload, ...recovery, ...(next.retryOriginal ? { retry_original: true } : {}) };
+      const payload = {
+        ...preparedPayload,
+        ...recovery,
+        ...(next.retryOriginal ? { retry_original: true } : {}),
+        ...(next.interruptCurrent ? { mode: "interrupt" as const } : {}),
+      };
       if (!isCurrentScope()) return;
       sendAccepted = state.ws.sendPrompt(payload, next.clientMessageId) !== false;
       if (!isCurrentScope()) return;
@@ -1528,6 +1557,7 @@ export function createChatActions(ctx: AppContext) {
     finalizeCommandBlock,
     removeQueuedPrompt,
     retryQueuedPrompt,
+    promoteQueuedPrompt,
     enqueuePrompt,
     enqueueMainPrompt,
     retryPrompt,

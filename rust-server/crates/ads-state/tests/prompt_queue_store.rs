@@ -1,7 +1,7 @@
 use ads_state::{
-    CancelPromptInput, EnqueuePromptInput, PromptIdentityDisposition, PromptQueueCancelReason,
-    PromptQueueLane, PromptQueueStatus, PromptQueueStore, ReconcilePromptIdentitiesInput, StateDb,
-    hash_prompt_queue_payload,
+    CancelPromptInput, EnqueuePromptInput, PromotePromptInput, PromptIdentityDisposition,
+    PromptQueueCancelReason, PromptQueueLane, PromptQueuePromoteReason, PromptQueueStatus,
+    PromptQueueStore, ReconcilePromptIdentitiesInput, StateDb, hash_prompt_queue_payload,
 };
 use serde_json::{Map, Value, json};
 use tempfile::tempdir;
@@ -570,4 +570,99 @@ fn ownership_leases_and_interrupted_rows_are_fenced_by_owner() {
             .is_ownership_current("owner-2", 70_600)
             .expect("released owner")
     );
+}
+
+#[test]
+fn promote_moves_queued_entry_to_front_while_preserving_running_and_remaining_order() {
+    let (_directory, _db, connection) = open_store();
+    let store = PromptQueueStore::new(&connection).expect("store");
+    let lane = lane(1);
+
+    let first = store.enqueue(prompt_input("cm-1", 1, "first", 100), 100).expect("first").entry;
+    store.enqueue(prompt_input("cm-2", 1, "second", 101), 101).expect("second");
+    store.enqueue(prompt_input("cm-3", 1, "third", 102), 102).expect("third");
+    store.enqueue(prompt_input("cm-4", 1, "fourth", 103), 103).expect("fourth");
+
+    store.claim_ownership("owner-1", 10, 105, 60_000, |_| true).expect("claim");
+    assert!(store.mark_running(first.id, "owner-1", 110, 60_000).expect("running"));
+
+    // Promoting with a mismatched user scope must fail cleanly.
+    assert!(
+        store
+            .promote(
+                PromotePromptInput {
+                    client_message_id: "cm-1".to_string(),
+                    lane: lane.clone(),
+                    user_id: 7,
+                },
+                114,
+            )
+            .is_err()
+    );
+
+    // Promoting the currently running entry returns AlreadyRunning.
+    let running_res = store
+        .promote(
+            PromotePromptInput {
+                client_message_id: "cm-1".to_string(),
+                lane: lane.clone(),
+                user_id: 42,
+            },
+            115,
+        )
+        .expect("promote running");
+    assert!(!running_res.promoted);
+    assert_eq!(running_res.reason, PromptQueuePromoteReason::AlreadyRunning);
+
+    // Promoting cm-4 places it ahead of cm-2 and cm-3, while cm-1 stays running first.
+    let promoted = store
+        .promote(
+            PromotePromptInput {
+                client_message_id: "cm-4".to_string(),
+                lane: lane.clone(),
+                user_id: 42,
+            },
+            120,
+        )
+        .expect("promote cm-4");
+    assert!(promoted.promoted);
+    assert_eq!(promoted.reason, PromptQueuePromoteReason::Promoted);
+
+    let recoverable: Vec<String> = store
+        .list_recoverable()
+        .expect("recoverable")
+        .into_iter()
+        .map(|entry| entry.client_message_id)
+        .collect();
+    assert_eq!(recoverable, vec!["cm-4", "cm-2", "cm-3"]);
+
+    let lane_entries: Vec<(String, i64)> = store
+        .list_lane(&lane)
+        .expect("lane list")
+        .into_iter()
+        .map(|entry| (entry.client_message_id, entry.position))
+        .collect();
+    assert_eq!(
+        lane_entries,
+        vec![
+            ("cm-1".to_string(), 1),
+            ("cm-4".to_string(), 2),
+            ("cm-2".to_string(), 3),
+            ("cm-3".to_string(), 4),
+        ]
+    );
+
+    // Promoting a missing id returns NotQueued.
+    let missing = store
+        .promote(
+            PromotePromptInput {
+                client_message_id: "cm-missing".to_string(),
+                lane: lane.clone(),
+                user_id: 42,
+            },
+            125,
+        )
+        .expect("promote missing");
+    assert!(!missing.promoted);
+    assert_eq!(missing.reason, PromptQueuePromoteReason::NotQueued);
 }

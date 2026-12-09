@@ -10,8 +10,9 @@ use ads_contract::ws::HistoryEntry;
 use ads_runtime::LaneTurn;
 use ads_state::{
     AppendSyncEvent, CancelPromptInput, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
-    DEFAULT_HISTORY_MAX_TEXT_LENGTH, EnqueuePromptInput, HistoryStore, PromptQueueCancelReason,
-    PromptQueueEntry, PromptQueueLane, PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS,
+    DEFAULT_HISTORY_MAX_TEXT_LENGTH, EnqueuePromptInput, HistoryStore, PromotePromptInput,
+    PromptQueueCancelReason, PromptQueueEntry, PromptQueueLane, PromptQueuePromoteReason,
+    PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS,
     ReconcilePromptIdentitiesInput, SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, StateDb, StateError,
     SyncEventStore, UpdateWebProject, UpsertSubagentSession, WEB_SUBAGENT_NAMESPACE,
     bump_lane_generation, delete_subagent_sessions_for_parent,
@@ -4140,6 +4141,9 @@ async fn handle_text_frame(
         "cancel_prompt" => {
             handle_cancel_prompt(socket, connection, frame, client_message_id.as_deref()).await
         }
+        "promote_prompt" => {
+            handle_promote_prompt(socket, connection, frame, client_message_id.as_deref()).await
+        }
         "prompt_reconcile" => {
             handle_prompt_reconcile(socket, connection, frame.get("payload")).await
         }
@@ -4356,6 +4360,10 @@ async fn handle_prompt_message(
         .await;
     };
     let mut queue_payload = normalize_prompt_queue_payload(payload);
+    let interrupt_mode = queue_payload
+        .remove("mode")
+        .and_then(|value| value.as_str().map(|raw| raw.eq_ignore_ascii_case("interrupt")))
+        .unwrap_or(false);
     let text = prompt_history_text(&queue_payload);
     let replay_incomplete = queue_payload.get("replay_incomplete") == Some(&Value::Bool(true));
     let retry_original = queue_payload.get("retry_original") == Some(&Value::Bool(true));
@@ -4452,6 +4460,24 @@ async fn handle_prompt_message(
             .await;
         }
     };
+    if interrupt_mode
+        && !enqueued.duplicate
+        && enqueued.entry.status == PromptQueueStatus::Queued
+    {
+        if let Ok(promoted) = service.promote(PromotePromptInput {
+            client_message_id: client_message_id.to_string(),
+            lane: lane.clone(),
+            user_id: derive_web_user_id(&connection.lane),
+        }) {
+            if promoted.promoted {
+                let _ = abort_prompt_queue_lane(connection);
+                let _ = connection
+                    .state
+                    .ws
+                    .cancel_command(&connection.lane.history_key);
+            }
+        }
+    }
     let current = service
         .get_snapshot(&lane)
         .ok()
@@ -5393,6 +5419,79 @@ async fn handle_cancel_prompt(
                 "cancelled"
             },
             "duplicate": !result.cancelled,
+        }),
+    )
+    .await
+}
+
+async fn handle_promote_prompt(
+    socket: &mut LaneSocket<'_>,
+    connection: &mut ConnectionContext<'_>,
+    frame: &Map<String, Value>,
+    frame_client_message_id: Option<&str>,
+) -> bool {
+    let payload = frame.get("payload").and_then(Value::as_object);
+    let client_message_id = frame_client_message_id
+        .map(str::to_string)
+        .or_else(|| {
+            payload
+                .and_then(|payload| {
+                    payload
+                        .get("clientMessageId")
+                        .or_else(|| payload.get("client_message_id"))
+                })
+                .map(node_string)
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if client_message_id.is_empty() {
+        return send_json(
+            socket,
+            json!({ "type": "error", "message": "Missing client message id for prompt promotion" }),
+        )
+        .await;
+    }
+    let Some(service) = connection.state.prompt_queue.as_ref() else {
+        return send_json(
+            socket,
+            json!({ "type": "error", "message": "Prompt queue is unavailable" }),
+        )
+        .await;
+    };
+    let result = match service.promote(PromotePromptInput {
+        client_message_id: client_message_id.clone(),
+        lane: prompt_queue_lane(&connection.lane),
+        user_id: derive_web_user_id(&connection.lane),
+    }) {
+        Ok(result) => result,
+        Err(error) => {
+            return send_json(
+                socket,
+                json!({ "type": "error", "message": error.to_string(), "client_message_id": client_message_id }),
+            )
+            .await;
+        }
+    };
+    if result.promoted {
+        let _ = abort_prompt_queue_lane(connection);
+        let _ = connection
+            .state
+            .ws
+            .cancel_command(&connection.lane.history_key);
+    }
+    let queue_status = match result.reason {
+        PromptQueuePromoteReason::Promoted => "promoted",
+        PromptQueuePromoteReason::AlreadyRunning => "running",
+        PromptQueuePromoteReason::NotQueued => "not_queued",
+    };
+    send_json(
+        socket,
+        json!({
+            "type": "ack",
+            "client_message_id": client_message_id,
+            "queue_status": queue_status,
+            "promoted": result.promoted,
         }),
     )
     .await

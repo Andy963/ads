@@ -60,6 +60,7 @@ const emit = defineEmits<{
   (e: "update:viewportScope", value: string | undefined): void;
   (e: "update:viewport", value: TranscriptViewport): void;
   (e: "send", content: string): void;
+  (e: "sendImmediate", content: string): void;
   (e: "retryMessage", message: ChatMessage): void;
   (e: "interrupt"): void;
   (e: "clear"): void;
@@ -68,6 +69,7 @@ const emit = defineEmits<{
   (e: "removeImage", index: number): void;
   (e: "removeQueued", id: string): void;
   (e: "retryQueued", id: string): void;
+  (e: "promoteQueued", id: string): void;
   (e: "switchAgent", agentId: string): void;
   (e: "setModel", modelId: string): void;
   (e: "setReasoningEffort", effort: string): void;
@@ -596,6 +598,11 @@ function handleSend(content: string): void {
   // placeholder render, so a wrapped prompt cannot settle above the fold.
   scrollChatToBottom(true);
   emit("send", content);
+}
+
+function handleSendImmediate(content: string): void {
+  scrollChatToBottom(true);
+  emit("sendImmediate", content);
 }
 
 function ensureLiveStepScrollEl(): HTMLElement | null {
@@ -1277,12 +1284,14 @@ onBeforeUnmount(() => {
       :operational-error="operationalError"
       @update:draft="emit('update:draft', $event)"
       @send="handleSend"
+      @send-immediate="handleSendImmediate"
       @interrupt="emit('interrupt')"
       @add-images="emit('addImages', $event)"
       @clear-images="emit('clearImages')"
       @remove-image="emit('removeImage', $event)"
       @remove-queued="emit('removeQueued', $event)"
       @retry-queued="emit('retryQueued', $event)"
+      @promote-queued="emit('promoteQueued', $event)"
       @switch-agent="emit('switchAgent', $event)"
       @set-model="emit('setModel', $event)"
       @set-reasoning-effort="emit('setReasoningEffort', $event)"

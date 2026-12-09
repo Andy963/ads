@@ -59,12 +59,14 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   (e: "update:draft", value: string): void;
   (e: "send", content: string): void;
+  (e: "sendImmediate", content: string): void;
   (e: "interrupt"): void;
   (e: "addImages", images: IncomingImage[]): void;
   (e: "clearImages"): void;
   (e: "removeImage", index: number): void;
   (e: "removeQueued", id: string): void;
   (e: "retryQueued", id: string): void;
+  (e: "promoteQueued", id: string): void;
   (e: "switchAgent", agentId: string): void;
   (e: "setModel", modelId: string): void;
   (e: "setReasoningEffort", effort: string): void;
@@ -213,6 +215,14 @@ const {
       // Browser storage must not prevent the prompt from being dispatched.
     }
     emit("send", content);
+  },
+  onSendImmediate: (content) => {
+    try {
+      persistLatestPrompt(content);
+    } catch {
+      // Browser storage must not prevent the prompt from being dispatched.
+    }
+    emit("sendImmediate", content);
   },
   onAddImages: (images) => emit("addImages", images),
 });
@@ -383,11 +393,17 @@ const sendDisabled = computed(
   () => !recording.value && (Boolean(props.inputLocked) || (!hasContent.value && props.pendingImages.length === 0) || transcribing.value),
 );
 const sendReady = computed(() => !sendDisabled.value);
+const showStopButton = computed(
+  () => canInterrupt.value && !recording.value && !hasContent.value && props.pendingImages.length === 0,
+);
 const antigravityGradientId = useId();
 const googleGradientId = useId();
 
 const sendButtonTitle = computed(() => {
   if (recording.value) return "停止并直接发送";
+  if (canInterrupt.value) {
+    return "加入排队（Ctrl/Cmd+Enter 立即中断发送）";
+  }
   if (props.connected && modelSelectorsRef.value?.activeModelSummary) {
     return `发送（${modelSelectorsRef.value.activeModelSummary}）`;
   }
@@ -540,6 +556,19 @@ onBeforeUnmount(() => {
       <div v-for="(q, idx) in visibleQueuedPrompts" :key="q.id" class="queue-item">
         <span class="queue-badge" :title="`第 ${idx + 1} 条排队消息`">#{{ idx + 1 }}</span>
         <span class="queue-controls">
+          <button
+            v-if="q.deliveryStatus !== 'failed' && q.deliveryStatus !== 'running'"
+            class="queue-action queue-action--promote"
+            type="button"
+            title="立即交给 AI（中断当前并置顶执行）"
+            aria-label="立即交给 AI"
+            :data-testid="`queue-promote-${q.id}`"
+            @click="emit('promoteQueued', q.id)"
+          >
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <path d="M11.3 1.046A1 1 0 0 1 12 2v5h4a1 1 0 0 1 .82 1.573l-7 10A1 1 0 0 1 8 18v-5H4a1 1 0 0 1-.82-1.573l7-10a1 1 0 0 1 1.12-.38Z" />
+            </svg>
+          </button>
           <button
             v-if="q.deliveryStatus === 'failed'"
             class="queue-action queue-action--retry"
@@ -769,7 +798,7 @@ onBeforeUnmount(() => {
               />
             </svg>
           </button>
-          <button v-if="canInterrupt" class="stopIcon" type="button" title="中断" @click="emit('interrupt')">
+          <button v-if="showStopButton" class="stopIcon" type="button" title="中断" @click="emit('interrupt')">
             <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
               <rect x="4" y="4" width="12" height="12" rx="2" />
             </svg>
@@ -787,6 +816,7 @@ onBeforeUnmount(() => {
             :title="sendButtonTitle"
             :data-brand="sendBrand"
             :data-send-ready="sendReady ? 'true' : 'false'"
+            :data-queue-mode="canInterrupt ? 'queue' : 'send'"
             data-testid="composer-send-btn"
             @pointerdown="onSendPointerDown"
             @pointermove="onSendPointerMove"
@@ -1260,7 +1290,8 @@ onBeforeUnmount(() => {
   background: var(--hover-bg);
 }
 
-.queue-action--retry:hover {
+.queue-action--retry:hover,
+.queue-action--promote:hover {
   color: var(--accent);
   background: var(--selection-bg);
 }

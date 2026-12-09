@@ -2212,45 +2212,85 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
             : prompt,
         );
         const dismissed = rt.dismissedPromptIds ?? new Set<string>();
-        rt.queuedPrompts.value = rt.queuedPrompts.value.filter(
+        const filtered = rt.queuedPrompts.value.filter(
           (prompt) => !dismissed.has(prompt.clientMessageId)
             && (prompt.deliveryStatus === "offline" || activeIds.has(prompt.clientMessageId)),
         );
-        reconcileIdleFromPromptQueue({ keepRunningIds: runningClientMessageIds });
-      } else if (terminalCurrentGenEntry) {
-        const hasAuthoritativeEntriesList = Array.isArray(msg.entries);
-        if (hasAuthoritativeEntriesList) {
-          for (const raw of msg.entries as unknown[]) {
-            if (!raw || typeof raw !== "object") continue;
-            const record = raw as Record<string, unknown>;
-            const id = String(record.clientMessageId ?? "").trim();
-            if (!id || id === terminalCurrentGenEntry.clientMessageId) continue;
-            const entryStatus = String(record.status ?? "").trim();
-            const entryGen = Number(record.laneGeneration);
-            const sameGen = !(entryGen > 0 && Number(rt.laneGeneration) > 0 && entryGen !== Number(rt.laneGeneration));
-            if (sameGen && entryStatus === "running") {
-              runningClientMessageIds.add(id);
-            }
+        const serverOrder = new Map<string, number>();
+        let orderIdx = 0;
+        for (const raw of entries) {
+          if (!raw || typeof raw !== "object") continue;
+          const id = String((raw as Record<string, unknown>).clientMessageId ?? "").trim();
+          if (id && !serverOrder.has(id)) {
+            serverOrder.set(id, orderIdx++);
           }
         }
-        const otherRunningUserIds = !hasAuthoritativeEntriesList
-          ? rt.messages.value
-              .filter(
-                (message) =>
-                  message.role === "user" &&
-                  message.turnTiming?.status === "running" &&
-                  message.id !== terminalCurrentGenEntry!.clientMessageId,
-              )
-              .map((message) => message.id)
-          : [];
-        for (const id of otherRunningUserIds) {
-          runningClientMessageIds.add(id);
+        rt.queuedPrompts.value = filtered
+          .map((prompt, idx) => ({
+            prompt,
+            rank: serverOrder.get(prompt.clientMessageId) ?? Number.MAX_SAFE_INTEGER,
+            idx,
+          }))
+          .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+          .map((entry) => entry.prompt);
+        reconcileIdleFromPromptQueue({ keepRunningIds: runningClientMessageIds });
+      } else {
+        if (Array.isArray(msg.entries) && msg.entries.length > 0) {
+          const serverOrder = new Map<string, number>();
+          let orderIdx = 0;
+          for (const raw of msg.entries as unknown[]) {
+            if (!raw || typeof raw !== "object") continue;
+            const id = String((raw as Record<string, unknown>).clientMessageId ?? "").trim();
+            if (id && !serverOrder.has(id)) {
+              serverOrder.set(id, orderIdx++);
+            }
+          }
+          if (serverOrder.size > 0) {
+            rt.queuedPrompts.value = rt.queuedPrompts.value
+              .map((prompt, idx) => ({
+                prompt,
+                rank: serverOrder.get(prompt.clientMessageId) ?? Number.MAX_SAFE_INTEGER,
+                idx,
+              }))
+              .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+              .map((entry) => entry.prompt);
+          }
         }
-        reconcileIdleFromPromptQueue({
-          keepRunningIds: runningClientMessageIds,
-          terminalClientMessageId: terminalCurrentGenEntry.clientMessageId,
-          preserveErrorStatus: terminalCurrentGenEntry.status === "failed",
-        });
+        if (terminalCurrentGenEntry) {
+          const hasAuthoritativeEntriesList = Array.isArray(msg.entries);
+          if (hasAuthoritativeEntriesList) {
+            for (const raw of msg.entries as unknown[]) {
+              if (!raw || typeof raw !== "object") continue;
+              const record = raw as Record<string, unknown>;
+              const id = String(record.clientMessageId ?? "").trim();
+              if (!id || id === terminalCurrentGenEntry.clientMessageId) continue;
+              const entryStatus = String(record.status ?? "").trim();
+              const entryGen = Number(record.laneGeneration);
+              const sameGen = !(entryGen > 0 && Number(rt.laneGeneration) > 0 && entryGen !== Number(rt.laneGeneration));
+              if (sameGen && entryStatus === "running") {
+                runningClientMessageIds.add(id);
+              }
+            }
+          }
+          const otherRunningUserIds = !hasAuthoritativeEntriesList
+            ? rt.messages.value
+                .filter(
+                  (message) =>
+                    message.role === "user" &&
+                    message.turnTiming?.status === "running" &&
+                    message.id !== terminalCurrentGenEntry!.clientMessageId,
+                )
+                .map((message) => message.id)
+            : [];
+          for (const id of otherRunningUserIds) {
+            runningClientMessageIds.add(id);
+          }
+          reconcileIdleFromPromptQueue({
+            keepRunningIds: runningClientMessageIds,
+            terminalClientMessageId: terminalCurrentGenEntry.clientMessageId,
+            preserveErrorStatus: terminalCurrentGenEntry.status === "failed",
+          });
+        }
       }
       return;
     }

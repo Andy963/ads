@@ -7,9 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ads_state::{
     CancelPromptInput, CancelPromptResult, EnqueuePromptInput, EnqueuePromptResult,
-    INTERRUPTED_PROMPT_ERROR, PromptIdentityReconciliation, PromptQueueEntry, PromptQueueLane,
-    PromptQueueStatus, PromptQueueStore, ReconcilePromptIdentitiesInput, StateDb, StateError,
-    StateResult,
+    INTERRUPTED_PROMPT_ERROR, PromotePromptInput, PromotePromptResult,
+    PromptIdentityReconciliation, PromptQueueEntry, PromptQueueLane, PromptQueueStatus,
+    PromptQueueStore, ReconcilePromptIdentitiesInput, StateDb, StateError, StateResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -375,6 +375,24 @@ impl PromptQueueService {
             return Err(PromptQueueServiceError::NotOwner);
         }
         Ok(self.with_store(|store| store.cancel(input, now_ms()))?)
+    }
+
+    pub fn promote(
+        self: &Arc<Self>,
+        input: PromotePromptInput,
+    ) -> PromptQueueServiceResult<PromotePromptResult> {
+        if !self.is_owner() {
+            return Err(PromptQueueServiceError::NotOwner);
+        }
+        let lane = input.lane.clone();
+        let result = self.with_store(|store| store.promote(input, now_ms()))?;
+        if result.promoted {
+            if let Some(entry) = result.entry.clone() {
+                (self.emit_snapshot)(entry);
+            }
+            self.ensure_lane_scheduled(&lane);
+        }
+        Ok(result)
     }
 
     pub fn reconcile(

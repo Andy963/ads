@@ -98,6 +98,7 @@ const {
   agentBusy,
   sendMainPrompt,
   sendAcopilotPrompt,
+  sendAcopilotPromptImmediate,
   retryPrompt,
   setMainModelId,
   setAcopilotModelId,
@@ -117,6 +118,7 @@ const {
   removeAcopilotQueuedPrompt,
   retryQueuedPrompt,
   retryAcopilotQueuedPrompt,
+  promoteAcopilotQueuedPrompt,
   apiNotice,
   resolveActiveWorkspaceRoot,
   projectDialogOpen,
@@ -2234,6 +2236,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 :operational-error="acopilotOperationalError"
                 :thread-warning="acopilotThreadWarning"
                 @send="sendAcopilotPrompt"
+                @send-immediate="sendAcopilotPromptImmediate"
                 @retry-message="retryAcopilotMessage($event)"
                 @update:draft="acopilotComposerDraft = $event"
                 @update:viewport-scope="handleAcopilotViewportScope"
@@ -2244,6 +2247,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 @removeImage="removeAcopilotPendingImage"
                 @removeQueued="removeAcopilotQueuedPrompt"
                 @retryQueued="retryAcopilotQueuedPrompt"
+                @promoteQueued="promoteAcopilotQueuedPrompt"
                 @switch-agent="handleActiveLaneSwitchAgent"
                 @set-model="handleActiveLaneSetModel"
                 @set-reasoning-effort="handleActiveLaneSetReasoningEffort"
