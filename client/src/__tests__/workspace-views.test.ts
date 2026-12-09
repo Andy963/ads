@@ -141,4 +141,42 @@ describe("project workspace views", () => {
     expect(css).not.toContain('data-testid="lane-tab-actions"');
     expect(css).toContain('lane-tab-prs"].active)::before {\n    transform: translateX(calc(var(--lane-pill-progress, 1) * 100%));');
   });
+
+  it("hands off a referenced GitHub issue or PR back to Acopilot composer draft", async () => {
+    const App = (await import("../App.vue")).default;
+    const wrapper = shallowMount(App, { global: { stubs: { LoginGate: false, PullRequestsWorkspace: true } } });
+    await settleUi(wrapper);
+
+    await wrapper.get('[data-testid="lane-tab-prs"]').trigger("click");
+    await settleUi(wrapper);
+    expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("prs");
+
+    const ghStub = wrapper.findComponent({ name: "PullRequestsWorkspace" });
+    ghStub.vm.$emit("referenceInAcopilot", {
+      kind: "issue",
+      number: 847,
+      title: "Unified GitHub workspace",
+      url: "https://github.com/Andy963/ads/issues/847",
+      prompt: "请处理 Issue #847: Unified GitHub workspace",
+    });
+    await settleUi(wrapper);
+
+    expect(wrapper.get(".app").attributes("data-active-workspace-view")).toBe("acopilot");
+    const mainChat = wrapper.findComponent({ name: "MainChatView" });
+    expect(mainChat.props("draft")).toBe("请处理 Issue #847: Unified GitHub workspace");
+
+    // A second handoff appends on a new line without discarding the existing draft.
+    await wrapper.get('[data-testid="lane-tab-prs"]').trigger("click");
+    await settleUi(wrapper);
+    const ghStub2 = wrapper.findComponent({ name: "PullRequestsWorkspace" });
+    ghStub2.vm.$emit("referenceInAcopilot", {
+      kind: "pr",
+      number: 848,
+      title: "Brand icon PR",
+      url: "https://github.com/Andy963/ads/pull/848",
+      prompt: "请查看 PR #848: Brand icon PR",
+    });
+    await settleUi(wrapper);
+    expect(mainChat.props("draft")).toBe("请处理 Issue #847: Unified GitHub workspace\n请查看 PR #848: Brand icon PR");
+  });
 });

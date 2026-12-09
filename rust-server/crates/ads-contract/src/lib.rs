@@ -1,5 +1,6 @@
 pub mod attachments;
 pub mod auth;
+pub mod issues;
 pub mod models;
 pub mod native_transcript;
 pub mod projects;

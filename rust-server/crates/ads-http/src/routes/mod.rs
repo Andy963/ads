@@ -1,6 +1,7 @@
 mod attachments;
 mod audio;
 mod auth;
+pub mod issues;
 mod models;
 mod notes;
 mod projects;
@@ -150,7 +151,10 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
     let gh_runner: Arc<dyn pull_requests::GhRunner> = config
         .gh_runner
         .unwrap_or_else(|| Arc::new(pull_requests::DefaultGhRunner));
-    let pull_request_manager = Arc::new(pull_requests::PullRequestManager::new(gh_runner));
+    let pull_request_manager = Arc::new(pull_requests::PullRequestManager::new(Arc::clone(
+        &gh_runner,
+    )));
+    let issue_manager = Arc::new(issues::IssueManager::new(gh_runner));
     let web_push = config.web_push_service.unwrap_or_else(|| {
         Arc::new(WebPushService::new(
             auth.db().clone(),
@@ -180,6 +184,7 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         schedule_compiler: config.schedule_compiler,
         scheduler: config.scheduler,
         pull_request_manager,
+        issue_manager,
         web_push,
         runtime_registry: config.runtime_registry,
     };
@@ -204,6 +209,8 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         )
         .route("/api/pull-requests", get(pull_requests::list))
         .route("/api/pull-requests/{number}", get(pull_requests::detail))
+        .route("/api/issues", get(issues::list))
+        .route("/api/issues/{number}", get(issues::detail))
         .route("/api/notes", get(notes::list).post(notes::create))
         .route(
             "/api/notes/{note_id}",

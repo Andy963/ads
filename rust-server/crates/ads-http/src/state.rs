@@ -28,6 +28,7 @@ pub struct AppState {
     pub schedule_compiler: Option<Arc<dyn ScheduleCompiler>>,
     pub scheduler: Option<Arc<SchedulerRuntime>>,
     pub pull_request_manager: Arc<crate::routes::pull_requests::PullRequestManager>,
+    pub issue_manager: Arc<crate::routes::issues::IssueManager>,
     pub web_push: Arc<WebPushService>,
     pub runtime_registry: Option<Arc<crate::runtimes::RuntimeRegistry>>,
 }

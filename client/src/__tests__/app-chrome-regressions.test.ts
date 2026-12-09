@@ -364,7 +364,7 @@ describe("mobile navigation shell (mobile-pane-tabs)", () => {
 
     const tablist = wrapper.get('[role="tablist"]');
     const tabs = tablist.findAll('[role="tab"]');
-    expect(tabs.map((tab) => tab.get(".laneTabLabel").text())).toEqual(["Acopilot", "PRs"]);
+    expect(tabs.map((tab) => tab.get(".laneTabLabel").text())).toEqual(["Acopilot", "GitHub"]);
     expect(tabs.map((tab) => tab.attributes("aria-selected"))).toEqual(["true", "false"]);
     expect(wrapper.find('[data-testid="lane-tab-actions"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="lane-tab-tasks"]').exists()).toBe(false);
