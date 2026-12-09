@@ -593,6 +593,25 @@ function distillFileOrGenericTool(execName: string, args: string[]): { verb: str
   return { verb: execName, target: joinTargets(targets, 2) };
 }
 
+function distillSegmentTokens(tokens: string[]): { verb: string; target: string } {
+  const execName = normalizeExecutableName(tokens[0] ?? "");
+  const args = tokens.slice(1);
+
+  if (execName === "cargo") return distillCargo(args);
+  if (execName === "npm" || execName === "pnpm" || execName === "yarn" || execName === "bun") {
+    return distillPackageManager(execName, args);
+  }
+  if (execName === "git") return distillGit(args);
+  if (execName === "gh") return distillGh(args);
+  if (execName === "rg" || execName === "grep" || execName === "egrep" || execName === "fgrep") {
+    return distillSearch(execName, args);
+  }
+  if (execName === "go" || execName === "systemctl" || execName === "docker" || execName === "kubectl" || execName === "uv") {
+    return distillSubcommandTool(execName, args);
+  }
+  return distillFileOrGenericTool(execName, args);
+}
+
 export function distillExecuteCommand(command: unknown): DistilledExecuteCommand {
   const raw = unwrapExecuteCommand(command).trim();
   if (!raw) {
@@ -600,7 +619,7 @@ export function distillExecuteCommand(command: unknown): DistilledExecuteCommand
   }
 
   const segments = splitTopLevelSegments(raw).filter((seg) => !seg.startsWith("#"));
-  let chosenTokens: string[] = [];
+  const primaryGroups: string[][] = [];
   let fallbackTokens: string[] = [];
 
   for (const segment of segments) {
@@ -609,39 +628,36 @@ export function distillExecuteCommand(command: unknown): DistilledExecuteCommand
     if (fallbackTokens.length === 0) fallbackTokens = tokens;
     const head = normalizeExecutableName(tokens[0] ?? "");
     if (!PREAMBLE_COMMANDS.has(head) && !ENV_ASSIGNMENT_RE.test(tokens[0] ?? "")) {
-      chosenTokens = tokens;
-      break;
+      primaryGroups.push(tokens);
     }
   }
 
-  const tokens = chosenTokens.length > 0 ? chosenTokens : fallbackTokens;
-  if (tokens.length === 0) {
+  const primaryTokens = primaryGroups[0] ?? fallbackTokens;
+  if (primaryTokens.length === 0) {
     return { verb: truncateToken(raw, 40), target: "", raw };
   }
 
-  const execName = normalizeExecutableName(tokens[0] ?? "");
-  const args = tokens.slice(1);
+  const result = distillSegmentTokens(primaryTokens);
+  let target = result.target;
 
-  let result: { verb: string; target: string };
-  if (execName === "cargo") {
-    result = distillCargo(args);
-  } else if (execName === "npm" || execName === "pnpm" || execName === "yarn" || execName === "bun") {
-    result = distillPackageManager(execName, args);
-  } else if (execName === "git") {
-    result = distillGit(args);
-  } else if (execName === "gh") {
-    result = distillGh(args);
-  } else if (execName === "rg" || execName === "grep" || execName === "egrep" || execName === "fgrep") {
-    result = distillSearch(execName, args);
-  } else if (execName === "go" || execName === "systemctl" || execName === "docker" || execName === "kubectl" || execName === "uv") {
-    result = distillSubcommandTool(execName, args);
-  } else {
-    result = distillFileOrGenericTool(execName, args);
+  if (primaryGroups.length > 1) {
+    const extraVerbs: string[] = [];
+    for (const group of primaryGroups.slice(1)) {
+      const stage = distillSegmentTokens(group).verb.trim();
+      if (!stage || stage === result.verb || extraVerbs.includes(stage)) continue;
+      extraVerbs.push(stage);
+    }
+    if (extraVerbs.length > 0) {
+      const shownExtras = extraVerbs.slice(0, 2);
+      const hiddenCount = extraVerbs.length - shownExtras.length;
+      const parts = [target, ...shownExtras, ...(hiddenCount > 0 ? [`+${hiddenCount}`] : [])].filter(Boolean);
+      target = parts.join(" · ");
+    }
   }
 
   return {
     verb: result.verb || truncateToken(raw, 40),
-    target: result.target,
+    target,
     raw,
   };
 }

@@ -270,7 +270,7 @@ describe("Issue #129: Visible execution contract, command ordering, and lane par
 
     const spinner = wrapper.find('[data-testid="execute-spinner"]');
     expect(spinner.exists()).toBe(true);
-    expect(spinner.find(".execute-spinner-strip").exists()).toBe(true);
+    expect(spinner.find(".execute-spinner-ring").exists()).toBe(true);
 
     // When command completes streaming
     await wrapper.setProps({

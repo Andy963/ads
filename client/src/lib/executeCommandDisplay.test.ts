@@ -98,4 +98,22 @@ describe("executeCommandDisplay", () => {
     expect(extractExecuteExitCode("failed\n[exit code 1]\n")).toBe(1);
     expect(extractExecuteExitCode("first [exit code 2]\nsecond [exit code 127]")).toBe(127);
   });
+
+  it("surfaces chained compound command stages concisely", () => {
+    expect(
+      distillExecuteCommand(
+        "npm --prefix client run build && cargo build --manifest-path rust-server/Cargo.toml --release --bin ads-server",
+      ),
+    ).toMatchObject({
+      verb: "npm build",
+      target: "client · cargo build",
+    });
+
+    expect(
+      distillExecuteCommand('git add -A && git commit -m "feat: ok" && git push -u origin feat/x && gh pr create --base dev'),
+    ).toMatchObject({
+      verb: "git add",
+      target: "git commit · git push · +1",
+    });
+  });
 });

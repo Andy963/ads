@@ -11,14 +11,14 @@ async function settleUi(wrapper: { vm: { $nextTick: () => Promise<void> } }): Pr
 }
 
 describe("chat execute stacking and command collapse", () => {
-  it("renders the live process card before an arrival-ordered execute block", async () => {
+  it("pins a running execute block to the bottom of the active turn and keeps completed execute blocks chronological", async () => {
     const wrapper = mount(MainChatMessageList, {
       props: {
         messages: [
           { id: "u-1", role: "user", kind: "text", content: "run checks" },
           { id: "exec:1", role: "system", kind: "execute", content: "output", command: "npm test", streaming: true },
           { id: "live-step", role: "assistant", kind: "text", content: "[tool] Inspecting", streaming: true },
-          { id: "a-1", role: "assistant", kind: "text", content: "done" },
+          { id: "a-1", role: "assistant", kind: "text", content: "waiting for build" },
         ],
         copiedMessageId: null,
         formatMessageTs: () => "",
@@ -40,8 +40,30 @@ describe("chat execute stacking and command collapse", () => {
 
     await settleUi(wrapper);
 
-    const ids = wrapper.findAll(".msg").map((item) => item.attributes("data-id"));
-    expect(ids).toEqual(["u-1", "live-step", "exec:1", "a-1"]);
+    // While running, the active execute card stays pinned at the bottom below the newer waiting bubble.
+    expect(wrapper.findAll(".msg").map((item) => item.attributes("data-id"))).toEqual([
+      "u-1",
+      "live-step",
+      "a-1",
+      "exec:1",
+    ]);
+
+    // Once completed, it renders in its chronological position above the subsequent assistant bubble.
+    await wrapper.setProps({
+      messages: [
+        { id: "u-1", role: "user", kind: "text", content: "run checks" },
+        { id: "exec:1", role: "system", kind: "execute", content: "output", command: "npm test", streaming: false },
+        { id: "live-step", role: "assistant", kind: "text", content: "[tool] Inspecting", streaming: true },
+        { id: "a-1", role: "assistant", kind: "text", content: "done" },
+      ],
+    });
+    await settleUi(wrapper);
+    expect(wrapper.findAll(".msg").map((item) => item.attributes("data-id"))).toEqual([
+      "u-1",
+      "live-step",
+      "exec:1",
+      "a-1",
+    ]);
 
     wrapper.unmount();
   });
@@ -137,7 +159,7 @@ describe("chat execute stacking and command collapse", () => {
     wrapper.unmount();
   });
 
-  it("renders semantic CLI line with braille spinner while running and converges to quiet summary on completion", async () => {
+  it("renders semantic CLI line with ring spinner while running and expands command history on completion", async () => {
     const wrapper = mount(MainChatMessageList, {
       props: {
         messages: [
@@ -147,6 +169,12 @@ describe("chat execute stacking and command collapse", () => {
             kind: "execute",
             content: "",
             command: "cargo test --manifest-path rust-server/Cargo.toml -p ads-http --test runtimes -- --nocapture",
+            commands: [
+              "git status -sb",
+              "npm --prefix client run lint",
+              "npm --prefix client run build",
+              "cargo test --manifest-path rust-server/Cargo.toml -p ads-http --test runtimes -- --nocapture",
+            ],
             commandsTotal: 4,
             streaming: true,
           },
@@ -172,7 +200,7 @@ describe("chat execute stacking and command collapse", () => {
     try {
       await settleUi(wrapper);
       expect(wrapper.get(".execute-block").classes()).toContain("execute-block--running");
-      expect(wrapper.find('[data-testid="execute-spinner"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="execute-spinner"] .execute-spinner-ring').exists()).toBe(true);
       expect(wrapper.get(".execute-cmd-verb").text()).toBe("cargo test");
       expect(wrapper.get(".execute-cmd-target").text()).toBe("ads-http · runtimes");
       expect(wrapper.get('[data-testid="execute-step-index"]').text()).toBe("#4");
@@ -187,6 +215,12 @@ describe("chat execute stacking and command collapse", () => {
             kind: "execute",
             content: "ok",
             command: "cargo test --manifest-path rust-server/Cargo.toml -p ads-http --test runtimes -- --nocapture",
+            commands: [
+              "git status -sb",
+              "npm --prefix client run lint",
+              "npm --prefix client run build",
+              "cargo test --manifest-path rust-server/Cargo.toml -p ads-http --test runtimes -- --nocapture",
+            ],
             commandsTotal: 4,
             streaming: false,
           },
@@ -199,6 +233,22 @@ describe("chat execute stacking and command collapse", () => {
       expect(wrapper.get(".execute-status-icon--done").text()).toBe("✓");
       expect(wrapper.get(".execute-cmd").text()).toBe("Ran 4 commands");
       expect(wrapper.find('[data-testid="execute-step-index"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="execute-history-list"]').exists()).toBe(false);
+
+      // Clicking the completed multi-command summary expands the command history list.
+      await wrapper.get('[data-testid="execute-expand-toggle"]').trigger("click");
+      await settleUi(wrapper);
+      const rows = wrapper.findAll('[data-testid="execute-history-list"] .execute-history-row');
+      expect(rows).toHaveLength(4);
+      expect(rows[0]!.text()).toContain("git status");
+      expect(rows[1]!.text()).toContain("npm lint");
+      expect(rows[2]!.text()).toContain("npm build");
+      expect(rows[3]!.text()).toContain("cargo test");
+
+      // Clicking again collapses it cleanly.
+      await wrapper.get('[data-testid="execute-expand-toggle"]').trigger("click");
+      await settleUi(wrapper);
+      expect(wrapper.find('[data-testid="execute-history-list"]').exists()).toBe(false);
     } finally {
       wrapper.unmount();
     }

@@ -264,6 +264,14 @@ export function createExecuteActions(params: {
     const hiddenLineCount = Math.max(0, fullLines.length - preview.length);
     const fullContent = fullLines.join("\n");
     const itemId = `exec:${normalizedKey}`;
+    const turnHistory = state.turnCommands.length > 0
+      ? state.turnCommands.slice()
+      : existingItem?.commands?.length
+        ? existingItem.commands.slice()
+        : [normalizedCommand];
+    if (turnHistory[turnHistory.length - 1] !== normalizedCommand && !turnHistory.includes(normalizedCommand)) {
+      turnHistory.push(normalizedCommand);
+    }
     const nextItem: ChatItem = {
       id: itemId,
       providerCommandId: existingItem?.providerCommandId ?? options.providerCommandId,
@@ -272,8 +280,9 @@ export function createExecuteActions(params: {
       content: preview.join("\n"),
       fullContent: hiddenLineCount > 0 ? fullContent : undefined,
       command: normalizedCommand,
+      commands: turnHistory.slice(Math.max(0, turnHistory.length - maxTurnCommands)),
       hiddenLineCount,
-      commandsTotal: state.turnCommandCount,
+      commandsTotal: Math.max(state.turnCommandCount, turnHistory.length),
       commandsLimit: maxTurnCommands,
       streaming: current.terminal
         ? false
