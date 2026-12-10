@@ -283,6 +283,12 @@ type MainChatHandle = {
 const acopilotChatRef = ref<MainChatHandle | null>(null);
 const actionsChatRef = ref<MainChatHandle | null>(null);
 const subagentThread = useSubagentThread();
+const isSubagentViewActive = computed(
+  () =>
+    (!isMobile.value || mobileDrawerSection.value === "projects") &&
+    activeWorkspaceView.value === "acopilot" &&
+    subagentThread.isOpen.value,
+);
 
 function openSubagentThread(card: SubagentCardData): void {
   const sessionId =
@@ -290,6 +296,7 @@ function openSubagentThread(card: SubagentCardData): void {
     activeAcopilotRuntime.value.projectSessionId?.trim() ||
     activeProjectId.value.trim();
   if (!sessionId || !card.childSessionId?.trim()) return;
+  cancelLaneGesture();
   void subagentThread.openSubagent(sessionId, card);
 }
 
@@ -663,14 +670,33 @@ function closeMobileModule(): void {
   closeMobileDrawer();
 }
 
+function hasOpenModalDialog(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(document.querySelector('[aria-modal="true"], dialog[open]'));
+}
+
 function onMobileKeydown(ev: KeyboardEvent): void {
-  if (ev.key !== "Escape") return;
+  if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
   if (mobileContextMenuOpen.value) {
     closeMobileContextMenu();
     return;
   }
   if (mobileDrawerOpen.value) {
     closeMobileDrawer();
+    return;
+  }
+  if (
+    isSubagentViewActive.value &&
+    !settingsOpen.value &&
+    !sessionPickerOpen.value &&
+    !notesOpen.value &&
+    !projectDialogOpen.value &&
+    !switchConfirmOpen.value &&
+    !pendingRemoveProjectId.value &&
+    !actionSheetProjectId.value &&
+    !hasOpenModalDialog()
+  ) {
+    void closeSubagentThread();
   }
 }
 
@@ -863,6 +889,7 @@ function finishDrawerGesture(ev: TouchEvent, cancelled: boolean): void {
 function onDrawerEdgeTouchStart(ev: TouchEvent): void {
   if (drawerGesture || drawerSnapSettling.value) return;
   if (!isMobile.value || mobileDrawerOpen.value) return;
+  if (isSubagentViewActive.value) return;
   // SVG descendants are Elements too; button taps must not start a competing
   // edge swipe or be interpreted as navigation drags by the parent container.
   if (ev.target instanceof Element && ev.target.closest(".topbar, button, a, input, textarea, select, [role='button']")) return;
@@ -1024,6 +1051,7 @@ function settleLaneGesture(target: WorkspaceView, width: number): void {
 function onLaneSwipeTouchStart(ev: TouchEvent): void {
   if (laneGesture || laneSnapSettling.value) return;
   if (!isMobile.value || mobileDrawerOpen.value) return;
+  if (isSubagentViewActive.value) return;
   // An in-flight drawer gesture owns the touch sequence.
   if (drawerDragProgress.value !== null || drawerSnapSettling.value) return;
   if (ev.target instanceof Element && ev.target.closest(LANE_SWIPE_IGNORE_SELECTOR)) return;
@@ -2125,7 +2153,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
       </section>
 
       <section v-if="!isMobile || mobileDrawerSection === 'projects'" class="chatShell">
-        <div class="laneTabs" data-testid="chat-control-surface">
+        <div v-if="!isSubagentViewActive" class="laneTabs" data-testid="chat-control-surface">
           <div class="laneTabGroup" :style="laneTabGroupStyle" role="tablist" aria-label="切换工作区">
             <template v-for="tab in workspaceTabs" :key="tab.id">
               <button

@@ -43,6 +43,45 @@ vi.mock("../api/ws", () => {
   };
 });
 
+vi.mock("../api/subagents", () => ({
+  fetchSubagentDetail: vi.fn(async () => ({
+    session: {
+      childSessionId: "subagent-test-1",
+      subagentId: "sub-1",
+      authUserId: "u-1",
+      sessionId: "p1",
+      parentNamespace: "acopilot",
+      parentChatSessionId: "acopilot",
+      parentLogicalHistoryKey: "u-1::p1::acopilot",
+      parentLaneGeneration: 1,
+      parentClientMessageId: "cm-1",
+      childHistoryKey: "u-1::p1::subagent-test-1",
+      role: "research",
+      title: "PR Clean-Room Reviewer",
+      prompt: "Audit PR #861.",
+      readOnly: true,
+      transcriptMode: "full_thread",
+      status: "completed",
+      summary: "Audit complete.",
+      output: "All checks passed.",
+      startedAt: 1_700_000_000_000,
+      completedAt: 1_700_000_005_000,
+      elapsedMs: 5000,
+      revision: 1,
+      updatedAt: 1_700_000_005_000,
+    },
+    inFlight: false,
+    latestSeq: 1,
+    history: [
+      { role: "user", text: "Audit PR #861.", ts: 1_700_000_000_000, kind: "text" },
+      { role: "assistant", text: "All checks passed.", ts: 1_700_000_005_000, kind: "text" },
+    ],
+    events: [],
+    hasMore: false,
+    truncated: false,
+  })),
+}));
+
 vi.mock("../components/LoginGate.vue", () => ({
   default: defineComponent({
     name: "LoginGate",
@@ -178,5 +217,143 @@ describe("project workspace views", () => {
     });
     await settleUi(wrapper);
     expect(mainChat.props("draft")).toBe("请处理 Issue #847: Unified GitHub workspace\n请查看 PR #848: Brand icon PR");
+  });
+
+  it("hides lane tabs while viewing a subagent thread and restores them on Escape or back with modal guards", async () => {
+    const App = (await import("../App.vue")).default;
+    const wrapper = shallowMount(App, {
+      global: { stubs: { LoginGate: false, PullRequestsWorkspace: true, SubagentThreadView: true } },
+    });
+    await settleUi(wrapper);
+
+    expect(wrapper.find('[data-testid="chat-control-surface"]').exists()).toBe(true);
+    expect(wrapper.findComponent({ name: "SubagentThreadView" }).exists()).toBe(false);
+
+    const openSubagent = async () => {
+      const mainChat = wrapper.findComponent({ name: "MainChatView" });
+      mainChat.vm.$emit("open-subagent", {
+        id: "sub-1",
+        childSessionId: "subagent-test-1",
+        role: "research",
+        title: "PR Clean-Room Reviewer",
+        status: "completed",
+        readOnly: true,
+        steps: [],
+      });
+      await settleUi(wrapper);
+    };
+
+    await openSubagent();
+
+    expect(wrapper.find('[data-testid="chat-control-surface"]').exists()).toBe(false);
+    const subagentView = wrapper.findComponent({ name: "SubagentThreadView" });
+    expect(subagentView.exists()).toBe(true);
+    expect(subagentView.props("loadError")).toBeNull();
+
+    // Escape must NOT close the subagent thread when a nested modal dialog (e.g., image viewer) is mounted.
+    const modal = document.createElement("div");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    try {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await settleUi(wrapper);
+      expect(wrapper.findComponent({ name: "SubagentThreadView" }).exists()).toBe(true);
+    } finally {
+      modal.remove();
+    }
+
+    // Escape with defaultPrevented must also be ignored.
+    const cancelledEsc = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    cancelledEsc.preventDefault();
+    window.dispatchEvent(cancelledEsc);
+    await settleUi(wrapper);
+    expect(wrapper.findComponent({ name: "SubagentThreadView" }).exists()).toBe(true);
+
+    // Escape without modals closes the active subagent thread and restores lane tabs.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settleUi(wrapper);
+
+    expect(wrapper.findComponent({ name: "SubagentThreadView" }).exists()).toBe(false);
+    expect(wrapper.find('[data-testid="chat-control-surface"]').exists()).toBe(true);
+
+    // Re-open and verify emitting `back` from SubagentThreadView closes it cleanly and restores lane tabs.
+    await openSubagent();
+    expect(wrapper.find('[data-testid="chat-control-surface"]').exists()).toBe(false);
+    wrapper.findComponent({ name: "SubagentThreadView" }).vm.$emit("back");
+    await settleUi(wrapper);
+
+    expect(wrapper.findComponent({ name: "SubagentThreadView" }).exists()).toBe(false);
+    expect(wrapper.find('[data-testid="chat-control-surface"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("suppresses drawer and lane swipes only while subagent is visible on mobile, and preserves mobile settings Escape/edge-swipe", async () => {
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    const App = (await import("../App.vue")).default;
+    const wrapper = shallowMount(App, {
+      global: { stubs: { LoginGate: false, PullRequestsWorkspace: true, SubagentThreadView: true } },
+    });
+    await settleUi(wrapper);
+
+    const dispatchTouch = async (target: Element, type: string, x: number | null, y: number | null, timeStamp: number) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "touches", {
+        value: x !== null && y !== null ? [{ clientX: x, clientY: y }] : [],
+      });
+      Object.defineProperty(ev, "timeStamp", { value: timeStamp });
+      target.dispatchEvent(ev);
+      await settleUi(wrapper);
+    };
+
+    const mainChat = wrapper.findComponent({ name: "MainChatView" });
+    mainChat.vm.$emit("open-subagent", {
+      id: "sub-1",
+      childSessionId: "subagent-test-1",
+      role: "research",
+      title: "PR Clean-Room Reviewer",
+      status: "completed",
+      readOnly: true,
+      steps: [],
+    });
+    await settleUi(wrapper);
+    expect(wrapper.find('[data-testid="chat-control-surface"]').exists()).toBe(false);
+
+    // 1. Left-edge swipe while viewing subagent must NOT open the mobile project drawer.
+    const appEl = wrapper.get(".app").element;
+    await dispatchTouch(appEl, "touchstart", 10, 180, 10);
+    await dispatchTouch(appEl, "touchmove", 180, 184, 50);
+    await dispatchTouch(appEl, "touchend", null, null, 60);
+    expect(wrapper.find('[data-testid="mobile-drawer"]').exists()).toBe(false);
+
+    // 2. Lane swipe inside .lanePanels must NOT track while viewing subagent.
+    const lanePanelsEl = wrapper.get(".lanePanels").element;
+    await dispatchTouch(lanePanelsEl, "touchstart", 300, 180, 100);
+    await dispatchTouch(lanePanelsEl, "touchmove", 120, 182, 140);
+    expect(wrapper.get(".lanePanelsTrack").classes()).not.toContain("lanePanelsTrack--dragging");
+    await dispatchTouch(lanePanelsEl, "touchend", null, null, 150);
+
+    // 3. Navigating into Mobile Settings via the drawer menu yields drawer/Escape control back to Settings.
+    await wrapper.get('[data-testid="mobile-drawer-toggle"]').trigger("click");
+    await settleUi(wrapper);
+    expect(wrapper.find('[data-testid="mobile-drawer"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="mobile-drawer-section-models"]').trigger("click");
+    await settleUi(wrapper);
+    expect(wrapper.find('[data-testid="mobile-drawer"]').exists()).toBe(false);
+
+    // Escape in Mobile Settings must NOT close the hidden subagent thread.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settleUi(wrapper);
+
+    // Left-edge swipe in Mobile Settings MUST still reopen the mobile drawer.
+    await dispatchTouch(appEl, "touchstart", 10, 180, 200);
+    await dispatchTouch(appEl, "touchmove", 180, 184, 240);
+    await dispatchTouch(appEl, "touchend", null, null, 250);
+    expect(wrapper.find('[data-testid="mobile-drawer"]').exists()).toBe(true);
+
+    // Returning to Projects shows the subagent thread was preserved (not closed by Escape in Settings).
+    await wrapper.get('[data-testid="mobile-drawer-section-projects"]').trigger("click");
+    await settleUi(wrapper);
+    expect(wrapper.findComponent({ name: "SubagentThreadView" }).exists()).toBe(true);
+    wrapper.unmount();
   });
 });

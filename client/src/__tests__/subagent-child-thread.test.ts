@@ -432,19 +432,134 @@ describe("useSubagentThread and SubagentThreadView", () => {
     await nextTick();
     const header = wrapper.find("[data-testid='subagent-thread-header']");
     expect(header.exists()).toBe(true);
-    // Duplicate role badge must be hidden when role matches title
+    // Duplicate role badge must be hidden when role matches title, and legacy "/" separator is removed
     expect(wrapper.find("[data-testid='subagent-thread-role']").exists()).toBe(false);
+    expect(header.text()).not.toContain("返回 Acopilot");
     expect(header.text().split("PR #808 Code Reviewer").length - 1).toBe(1);
     expect(header.text()).toContain("codex · gpt-5.3-codex · high");
+    expect(wrapper.find("[data-testid='subagent-thread-readonly']").text()).toBe("只读");
     // Excuse banner and snapshot pill must be gone
     expect(wrapper.find("[data-testid='subagent-thread-mode']").exists()).toBe(false);
     expect(wrapper.find("[data-testid='subagent-upstream-snapshot-notice']").exists()).toBe(false);
     expect(wrapper.find("[data-testid='subagent-readonly-footer']").exists()).toBe(true);
+    expect(wrapper.find("[data-testid='subagent-footer-back-button']").exists()).toBe(true);
     // Read-only MainChat must not render the composer panel
     expect(wrapper.find("textarea").exists()).toBe(false);
 
     await wrapper.find("[data-testid='subagent-back-button']").trigger("click");
     expect(wrapper.emitted("back")).toHaveLength(1);
+
+    // Thumb-zone footer back button also emits back
+    await wrapper.find("[data-testid='subagent-footer-back-button']").trigger("click");
+    expect(wrapper.emitted("back")).toHaveLength(2);
+    wrapper.unmount();
+  });
+
+  it("supports mobile right-swipe back gesture while ignoring code blocks and vertical scroll", async () => {
+    const wrapper = mount(SubagentThreadView, {
+      global: {
+        stubs: {
+          MarkdownContent: {
+            props: ["content"],
+            template: "<div class='md-stub'><pre><code>{{ content }}</code></pre></div>",
+          },
+        },
+      },
+      props: {
+        subagent: makeCard({ role: "research", title: "PR Clean-Room Reviewer", status: "completed", elapsedMs: 12000 }),
+        messages: [
+          { id: "a-1", role: "assistant", kind: "text", content: "const x = 1;" },
+        ],
+        busy: false,
+        connected: false,
+      },
+    });
+
+    await nextTick();
+    // Distinct role renders inline in compact header metadata
+    expect(wrapper.find("[data-testid='subagent-thread-role']").text()).toBe("Research");
+
+    const root = wrapper.get("[data-testid='subagent-thread-view']");
+    const dispatchTouches = async (
+      target: Element,
+      type: string,
+      points: Array<{ x: number; y: number }>,
+      timeStamp: number,
+    ) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "touches", {
+        value: points.map(({ x, y }) => ({ clientX: x, clientY: y })),
+      });
+      Object.defineProperty(ev, "timeStamp", { value: timeStamp });
+      target.dispatchEvent(ev);
+      await nextTick();
+    };
+
+    // 1. Vertical scroll must not emit back
+    await dispatchTouches(root.element, "touchstart", [{ x: 30, y: 100 }], 10);
+    await dispatchTouches(root.element, "touchmove", [{ x: 40, y: 220 }], 40);
+    await dispatchTouches(root.element, "touchend", [], 50);
+    expect(wrapper.emitted("back")).toBeUndefined();
+
+    // 2. Right swipe starting inside a <pre><code> block must not emit back
+    const codeEl = wrapper.get("code").element;
+    await dispatchTouches(codeEl, "touchstart", [{ x: 20, y: 100 }], 100);
+    await dispatchTouches(codeEl, "touchmove", [{ x: 180, y: 105 }], 140);
+    await dispatchTouches(codeEl, "touchend", [], 150);
+    expect(wrapper.emitted("back")).toBeUndefined();
+
+    // 3. Multi-touch landing mid-swipe cancels drag and springs back without emitting back
+    vi.useFakeTimers();
+    try {
+      await dispatchTouches(root.element, "touchstart", [{ x: 20, y: 100 }], 200);
+      await dispatchTouches(root.element, "touchmove", [{ x: 150, y: 104 }], 230);
+      expect(root.classes()).toContain("subagentThread--swiping");
+      await dispatchTouches(root.element, "touchstart", [{ x: 150, y: 104 }, { x: 220, y: 180 }], 240);
+      expect(root.classes()).not.toContain("subagentThread--swiping");
+      expect(root.attributes("style") ?? "").toContain("translate3d(0px, 0, 0)");
+      // Lifting one finger while another remains must never emit back
+      await dispatchTouches(root.element, "touchend", [{ x: 220, y: 180 }], 250);
+      await dispatchTouches(root.element, "touchend", [], 260);
+      expect(wrapper.emitted("back")).toBeUndefined();
+      vi.advanceTimersByTime(300);
+      await nextTick();
+
+      // 4. touchcancel springs back without emitting back
+      await dispatchTouches(root.element, "touchstart", [{ x: 20, y: 100 }], 300);
+      await dispatchTouches(root.element, "touchmove", [{ x: 150, y: 104 }], 330);
+      await dispatchTouches(root.element, "touchcancel", [], 340);
+      expect(wrapper.emitted("back")).toBeUndefined();
+      vi.advanceTimersByTime(300);
+      await nextTick();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 5. Active text selection suppresses swipe-back
+    const selectionSpy = vi.spyOn(window, "getSelection").mockReturnValue({
+      rangeCount: 1,
+      isCollapsed: false,
+    } as Selection);
+    try {
+      await dispatchTouches(root.element, "touchstart", [{ x: 20, y: 100 }], 400);
+      await dispatchTouches(root.element, "touchmove", [{ x: 180, y: 104 }], 440);
+      await dispatchTouches(root.element, "touchend", [], 450);
+      expect(wrapper.emitted("back")).toBeUndefined();
+    } finally {
+      selectionSpy.mockRestore();
+    }
+
+    // 6. Fast flick below distance threshold (>= 36px) emits back
+    await dispatchTouches(root.element, "touchstart", [{ x: 20, y: 100 }], 500);
+    await dispatchTouches(root.element, "touchmove", [{ x: 75, y: 102 }], 540);
+    await dispatchTouches(root.element, "touchend", [], 550);
+    expect(wrapper.emitted("back")).toHaveLength(1);
+
+    // 7. Right swipe on subagent body past distance threshold emits back
+    await dispatchTouches(root.element, "touchstart", [{ x: 20, y: 100 }], 600);
+    await dispatchTouches(root.element, "touchmove", [{ x: 160, y: 106 }], 900);
+    await dispatchTouches(root.element, "touchend", [], 910);
+    expect(wrapper.emitted("back")).toHaveLength(2);
     wrapper.unmount();
   });
 
