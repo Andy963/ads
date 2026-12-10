@@ -51,13 +51,168 @@ function syncTimer(): void {
 
 watch(isRunning, syncTimer, { immediate: true });
 onMounted(syncTimer);
+
+// ---------------------------------------------------------------------------
+// Mobile right-swipe back gesture
+// ---------------------------------------------------------------------------
+const SWIPE_BACK_IGNORE_SELECTOR = "pre, code, table, input, textarea, select, button, a, [contenteditable]";
+const SWIPE_BACK_LOCK_PX = 12;
+const SWIPE_BACK_RATIO = 1.35;
+const SWIPE_BACK_THRESHOLD_RATIO = 0.28;
+const SWIPE_BACK_THRESHOLD_MAX_PX = 110;
+const SWIPE_BACK_FLICK_MIN_PX = 36;
+const SWIPE_BACK_FLICK_VELOCITY_PX_PER_MS = 0.45;
+const SWIPE_BACK_STALE_MS = 100;
+const SWIPE_BACK_SETTLE_MS = 240;
+
+type SwipeBackGesture = {
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastTime: number;
+  prevX: number;
+  prevTime: number;
+  width: number;
+  tracking: boolean;
+};
+
+const rootRef = ref<HTMLElement | null>(null);
+const swipeOffsetX = ref(0);
+const swipeTracking = ref(false);
+const swipeSettling = ref(false);
+let swipeGesture: SwipeBackGesture | null = null;
+let swipeSettleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearSwipeSettleTimer(): void {
+  if (swipeSettleTimer !== null) {
+    clearTimeout(swipeSettleTimer);
+    swipeSettleTimer = null;
+  }
+}
+
+function hasActiveSelection(): boolean {
+  if (typeof window === "undefined" || typeof window.getSelection !== "function") return false;
+  const selection = window.getSelection();
+  return Boolean(selection && selection.rangeCount > 0 && !selection.isCollapsed);
+}
+
+function readSingleTouch(ev: TouchEvent): { x: number; y: number } | null {
+  if (ev.touches.length !== 1) return null;
+  const touch = ev.touches[0];
+  if (!touch) return null;
+  return { x: touch.clientX, y: touch.clientY };
+}
+
+function onSwipeBackTouchStart(ev: TouchEvent): void {
+  if (swipeGesture || swipeSettling.value) return;
+  if (ev.target instanceof Element && ev.target.closest(SWIPE_BACK_IGNORE_SELECTOR)) return;
+  if (hasActiveSelection()) return;
+  const touch = readSingleTouch(ev);
+  if (!touch) return;
+  const width = rootRef.value?.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 360) || 360;
+  swipeGesture = {
+    startX: touch.x,
+    startY: touch.y,
+    lastX: touch.x,
+    lastTime: ev.timeStamp,
+    prevX: touch.x,
+    prevTime: ev.timeStamp,
+    width,
+    tracking: false,
+  };
+}
+
+function onSwipeBackTouchMove(ev: TouchEvent): void {
+  const gesture = swipeGesture;
+  if (!gesture) return;
+  if (hasActiveSelection()) {
+    swipeGesture = null;
+    swipeTracking.value = false;
+    swipeOffsetX.value = 0;
+    return;
+  }
+  const touch = readSingleTouch(ev);
+  if (!touch) return;
+  const dx = touch.x - gesture.startX;
+  const dy = touch.y - gesture.startY;
+  if (!gesture.tracking) {
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    if (absX >= SWIPE_BACK_LOCK_PX || absY >= SWIPE_BACK_LOCK_PX) {
+      if (dx > 0 && absX >= absY * SWIPE_BACK_RATIO) {
+        gesture.tracking = true;
+        swipeTracking.value = true;
+      } else {
+        swipeGesture = null;
+        return;
+      }
+    } else {
+      return;
+    }
+  }
+  gesture.prevX = gesture.lastX;
+  gesture.prevTime = gesture.lastTime;
+  gesture.lastX = touch.x;
+  gesture.lastTime = ev.timeStamp;
+  swipeOffsetX.value = Math.max(0, Math.min(gesture.width, dx));
+}
+
+function finishSwipeBack(ev: TouchEvent, cancelled: boolean): void {
+  const gesture = swipeGesture;
+  swipeGesture = null;
+  swipeTracking.value = false;
+  if (!gesture || !gesture.tracking) return;
+  if (cancelled) {
+    springBackSwipe();
+    return;
+  }
+  const dx = Math.max(0, gesture.lastX - gesture.startX);
+  const threshold = Math.min(SWIPE_BACK_THRESHOLD_MAX_PX, gesture.width * SWIPE_BACK_THRESHOLD_RATIO);
+  const dt = gesture.lastTime - gesture.prevTime;
+  const stale = ev.timeStamp - gesture.lastTime > SWIPE_BACK_STALE_MS;
+  const velocity = stale || dt <= 0 ? 0 : (gesture.lastX - gesture.prevX) / dt;
+  if (
+    dx >= threshold ||
+    (dx >= SWIPE_BACK_FLICK_MIN_PX && velocity >= SWIPE_BACK_FLICK_VELOCITY_PX_PER_MS)
+  ) {
+    clearSwipeSettleTimer();
+    swipeSettling.value = false;
+    swipeOffsetX.value = 0;
+    emit("back");
+    return;
+  }
+  springBackSwipe();
+}
+
+function springBackSwipe(): void {
+  clearSwipeSettleTimer();
+  swipeSettling.value = true;
+  swipeOffsetX.value = 0;
+  swipeSettleTimer = setTimeout(() => {
+    swipeSettling.value = false;
+    swipeSettleTimer = null;
+  }, SWIPE_BACK_SETTLE_MS);
+}
+
+const swipeContainerStyle = computed<Record<string, string> | undefined>(() => {
+  if (!swipeTracking.value && !swipeSettling.value && swipeOffsetX.value === 0) return undefined;
+  return {
+    transform: `translate3d(${swipeOffsetX.value}px, 0, 0)`,
+    transition: swipeSettling.value ? `transform ${SWIPE_BACK_SETTLE_MS}ms cubic-bezier(0.25, 1, 0.5, 1)` : "none",
+  };
+});
+
 onBeforeUnmount(() => {
   if (timer !== null) {
     clearInterval(timer);
     timer = null;
   }
+  clearSwipeSettleTimer();
 });
 
+// ---------------------------------------------------------------------------
+// Header metadata formatting
+// ---------------------------------------------------------------------------
 const displayTitle = computed(() => {
   const title = String(props.subagent.title ?? "").trim();
   if (title) return title;
@@ -140,47 +295,96 @@ const modelBadge = computed(() => {
   }
   return parts.join(" · ");
 });
+
+type HeaderMetaPart = {
+  key: string;
+  text: string;
+  title?: string;
+  testId?: string;
+  mono?: boolean;
+  tabular?: boolean;
+};
+
+const headerMetaParts = computed<HeaderMetaPart[]>(() => {
+  const parts: HeaderMetaPart[] = [];
+  if (roleLabel.value) {
+    parts.push({ key: "role", text: roleLabel.value, testId: "subagent-thread-role" });
+  }
+  if (modelBadge.value) {
+    parts.push({ key: "model", text: modelBadge.value, title: modelBadge.value, mono: true });
+  }
+  if (props.subagent.readOnly) {
+    parts.push({
+      key: "readonly",
+      text: "只读",
+      title: "子代理以只读工具沙箱模式运行",
+      testId: "subagent-thread-readonly",
+    });
+  }
+  if (durationLabel.value) {
+    parts.push({
+      key: "duration",
+      text: durationLabel.value,
+      testId: "subagent-thread-duration",
+      tabular: true,
+    });
+  }
+  return parts;
+});
 </script>
 
 <template>
-  <div class="subagentThread" data-testid="subagent-thread-view">
+  <div
+    ref="rootRef"
+    class="subagentThread"
+    :class="{ 'subagentThread--swiping': swipeTracking }"
+    :style="swipeContainerStyle"
+    data-testid="subagent-thread-view"
+    @touchstart.passive="onSwipeBackTouchStart"
+    @touchmove.passive="onSwipeBackTouchMove"
+    @touchend="finishSwipeBack($event, false)"
+    @touchcancel="finishSwipeBack($event, true)"
+  >
     <header class="subagentThreadHeader" data-testid="subagent-thread-header">
       <button
         type="button"
         class="subagentBackBtn"
+        aria-label="返回对话"
+        title="返回对话 (Esc)"
         data-testid="subagent-back-button"
         @click="emit('back')"
       >
-        <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12.5 5L7.5 10l5 5" />
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12.5 4.5L7 10l5.5 5.5" />
         </svg>
-        <span>返回 Acopilot</span>
       </button>
 
-      <div class="subagentBreadcrumb">
-        <span class="subagentBreadcrumbSep" aria-hidden="true">/</span>
-        <span v-if="roleLabel" class="subagentRoleBadge" data-testid="subagent-thread-role">{{ roleLabel }}</span>
-        <span class="subagentThreadTitle" :title="displayTitle">{{ displayTitle }}</span>
+      <div class="subagentHeaderMain">
+        <div class="subagentThreadTitle" :title="displayTitle">{{ displayTitle }}</div>
+        <div v-if="headerMetaParts.length" class="subagentHeaderMeta">
+          <template v-for="(part, idx) in headerMetaParts" :key="part.key">
+            <span v-if="idx > 0" class="subagentMetaDot" aria-hidden="true">·</span>
+            <span
+              class="subagentMetaPart"
+              :class="{
+                'subagentMetaPart--mono': part.mono,
+                'subagentMetaPart--tabular': part.tabular,
+              }"
+              :title="part.title"
+              :data-testid="part.testId"
+            >{{ part.text }}</span>
+          </template>
+        </div>
       </div>
 
-      <div class="subagentHeaderBadges">
-        <span v-if="modelBadge" class="subagentHeaderModel" :title="modelBadge">{{ modelBadge }}</span>
-        <span
-          v-if="subagent.readOnly"
-          class="subagentHeaderPill"
-          title="子代理以只读工具沙箱模式运行"
-          data-testid="subagent-thread-readonly"
-        >只读沙箱</span>
-        <span v-if="durationLabel" class="subagentHeaderDuration" data-testid="subagent-thread-duration">{{ durationLabel }}</span>
-        <span
-          class="subagentHeaderStatus"
-          :class="`subagentHeaderStatus--${effectiveStatus}`"
-          data-testid="subagent-thread-status"
-        >
-          <span v-if="isRunning" class="subagentHeaderPulse" aria-hidden="true"></span>
-          {{ statusLabel }}
-        </span>
-      </div>
+      <span
+        class="subagentHeaderStatus"
+        :class="`subagentHeaderStatus--${effectiveStatus}`"
+        data-testid="subagent-thread-status"
+      >
+        <span v-if="isRunning" class="subagentHeaderPulse" aria-hidden="true"></span>
+        {{ statusLabel }}
+      </span>
     </header>
 
     <div v-if="loadError" class="subagentBanner subagentBanner--error" data-testid="subagent-load-error">
@@ -211,10 +415,21 @@ const modelBadge = computed(() => {
     </div>
 
     <footer class="subagentReadonlyFooter" data-testid="subagent-readonly-footer">
-      <span class="subagentFooterDot" :class="{ 'subagentFooterDot--live': isRunning }" aria-hidden="true"></span>
-      <span>
-        {{ isRunning ? "独立隔离上下文子会话运行中（只读审计视图，返回父会话不影响运行）" : "独立隔离上下文子会话（只读审计视图）" }}
-      </span>
+      <div class="subagentFooterStatus">
+        <span class="subagentFooterDot" :class="{ 'subagentFooterDot--live': isRunning }" aria-hidden="true"></span>
+        <span>{{ isRunning ? "子会话运行中 · 只读视图" : "只读子会话" }}</span>
+      </div>
+      <button
+        type="button"
+        class="subagentFooterBackBtn"
+        data-testid="subagent-footer-back-button"
+        @click="emit('back')"
+      >
+        <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12.5 5L7.5 10l5 5" />
+        </svg>
+        <span>返回对话</span>
+      </button>
     </footer>
   </div>
 </template>
@@ -229,69 +444,63 @@ const modelBadge = computed(() => {
   width: 100%;
   height: 100%;
   background: var(--app-bg);
+  will-change: transform;
+}
+
+.subagentThread--swiping {
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.08);
 }
 
 .subagentThreadHeader {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 8px;
+  padding: 8px 12px 8px 6px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-header-translucent);
+  backdrop-filter: blur(12px);
   flex: 0 0 auto;
   min-width: 0;
-  flex-wrap: wrap;
+  min-height: 52px;
 }
 
 .subagentBackBtn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 5px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text-strong);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 600;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
   cursor: pointer;
   flex: 0 0 auto;
-  transition: background-color 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease, transform 100ms ease;
 }
 
 .subagentBackBtn:hover {
   background: var(--hover-bg);
-  border-color: var(--border-strong);
 }
 
-.subagentBreadcrumb {
+.subagentBackBtn:active {
+  background: var(--selection-bg);
+  transform: scale(0.94);
+}
+
+.subagentHeaderMain {
   display: flex;
-  align-items: center;
-  gap: 7px;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
-  flex: 1 1 180px;
-}
-
-.subagentBreadcrumbSep {
-  color: var(--muted-2);
-  flex: 0 0 auto;
-}
-
-.subagentRoleBadge {
-  flex: 0 0 auto;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--text-secondary);
-  background: var(--surface-muted);
-  border-radius: 999px;
-  padding: 2px 8px;
-  white-space: nowrap;
+  flex: 1 1 auto;
 }
 
 .subagentThreadTitle {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 650;
+  line-height: 1.25;
   color: var(--text-strong);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -299,51 +508,39 @@ const modelBadge = computed(() => {
   min-width: 0;
 }
 
-.subagentHeaderBadges {
+.subagentHeaderMeta {
   display: flex;
   align-items: center;
-  gap: 7px;
-  flex: 0 0 auto;
-  margin-left: auto;
-  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.25;
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
 }
 
-.subagentHeaderModel {
-  font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  color: var(--text-secondary);
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 2px 6px;
-  max-width: 180px;
+.subagentMetaDot {
+  color: var(--muted-2);
+  flex: 0 0 auto;
+}
+
+.subagentMetaPart {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.subagentMetaPart--mono {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.subagentHeaderPill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  background: var(--surface-muted);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 1px 8px;
-  white-space: nowrap;
 }
 
-.subagentHeaderPill--snapshot {
-  color: var(--orange-banner-text);
-  background: var(--warning-bg-soft);
-  border-color: var(--warning-border-soft);
-}
-
-.subagentHeaderDuration {
-  font-size: 12px;
-  color: var(--muted);
+.subagentMetaPart--tabular {
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 .subagentHeaderStatus {
@@ -353,8 +550,9 @@ const modelBadge = computed(() => {
   font-size: 11px;
   font-weight: 700;
   border-radius: 999px;
-  padding: 2px 9px;
+  padding: 3px 9px;
   white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .subagentHeaderStatus--running {
@@ -401,12 +599,6 @@ const modelBadge = computed(() => {
   gap: 10px;
 }
 
-.subagentBanner--snapshot {
-  background: var(--warning-bg-soft);
-  color: var(--warning-text);
-  border-bottom: 1px solid var(--warning-border-soft);
-}
-
 .subagentBanner--error {
   background: var(--danger-bg-soft);
   color: var(--danger-text-strong);
@@ -443,14 +635,25 @@ const modelBadge = computed(() => {
 .subagentReadonlyFooter {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 7px;
-  padding: 8px 14px;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px calc(8px + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--border);
   background: var(--surface-header-translucent);
+  backdrop-filter: blur(12px);
   color: var(--muted);
   font-size: 12px;
   flex: 0 0 auto;
+}
+
+.subagentFooterStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .subagentFooterDot {
@@ -464,5 +667,33 @@ const modelBadge = computed(() => {
 .subagentFooterDot--live {
   background: var(--github-accent);
   animation: subagentThreadPulse 1.4s ease-in-out infinite;
+}
+
+.subagentFooterBackBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 5px 13px 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-strong);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background-color 120ms ease, border-color 120ms ease, transform 100ms ease;
+}
+
+.subagentFooterBackBtn:hover {
+  background: var(--hover-bg);
+  border-color: var(--border-strong);
+}
+
+.subagentFooterBackBtn:active {
+  background: var(--selection-bg);
+  transform: scale(0.97);
 }
 </style>

@@ -43,6 +43,23 @@ vi.mock("../api/ws", () => {
   };
 });
 
+vi.mock("../api/subagents", () => ({
+  fetchSubagentDetail: vi.fn(async () => ({
+    session: {
+      childSessionId: "subagent-test-1",
+      subagentId: "sub-1",
+      parentSessionId: "p1",
+      role: "research",
+      title: "PR Clean-Room Reviewer",
+      status: "completed",
+      readOnly: true,
+      startedAt: 1_700_000_000_000,
+      completedAt: 1_700_000_005_000,
+    },
+    items: [],
+  })),
+}));
+
 vi.mock("../components/LoginGate.vue", () => ({
   default: defineComponent({
     name: "LoginGate",
@@ -178,5 +195,39 @@ describe("project workspace views", () => {
     });
     await settleUi(wrapper);
     expect(mainChat.props("draft")).toBe("请处理 Issue #847: Unified GitHub workspace\n请查看 PR #848: Brand icon PR");
+  });
+
+  it("hides lane tabs while viewing a subagent thread and restores them on Escape or back", async () => {
+    const App = (await import("../App.vue")).default;
+    const wrapper = shallowMount(App, {
+      global: { stubs: { LoginGate: false, PullRequestsWorkspace: true, SubagentThreadView: true } },
+    });
+    await settleUi(wrapper);
+
+    expect(wrapper.find('[data-testid="chat-control-surface"]').exists()).toBe(true);
+    expect(wrapper.findComponent({ name: "SubagentThreadView" }).exists()).toBe(false);
+
+    const mainChat = wrapper.findComponent({ name: "MainChatView" });
+    mainChat.vm.$emit("open-subagent", {
+      id: "sub-1",
+      childSessionId: "subagent-test-1",
+      role: "research",
+      title: "PR Clean-Room Reviewer",
+      status: "completed",
+      readOnly: true,
+      steps: [],
+    });
+    await settleUi(wrapper);
+
+    expect(wrapper.find('[data-testid="chat-control-surface"]').exists()).toBe(false);
+    expect(wrapper.findComponent({ name: "SubagentThreadView" }).exists()).toBe(true);
+
+    // Escape closes the active subagent thread and restores lane tabs.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await settleUi(wrapper);
+
+    expect(wrapper.findComponent({ name: "SubagentThreadView" }).exists()).toBe(false);
+    expect(wrapper.find('[data-testid="chat-control-surface"]').exists()).toBe(true);
+    wrapper.unmount();
   });
 });

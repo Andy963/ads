@@ -432,18 +432,81 @@ describe("useSubagentThread and SubagentThreadView", () => {
     await nextTick();
     const header = wrapper.find("[data-testid='subagent-thread-header']");
     expect(header.exists()).toBe(true);
-    // Duplicate role badge must be hidden when role matches title
+    // Duplicate role badge must be hidden when role matches title, and legacy "/" separator is removed
     expect(wrapper.find("[data-testid='subagent-thread-role']").exists()).toBe(false);
+    expect(header.text()).not.toContain("返回 Acopilot");
     expect(header.text().split("PR #808 Code Reviewer").length - 1).toBe(1);
     expect(header.text()).toContain("codex · gpt-5.3-codex · high");
+    expect(wrapper.find("[data-testid='subagent-thread-readonly']").text()).toBe("只读");
     // Excuse banner and snapshot pill must be gone
     expect(wrapper.find("[data-testid='subagent-thread-mode']").exists()).toBe(false);
     expect(wrapper.find("[data-testid='subagent-upstream-snapshot-notice']").exists()).toBe(false);
     expect(wrapper.find("[data-testid='subagent-readonly-footer']").exists()).toBe(true);
+    expect(wrapper.find("[data-testid='subagent-footer-back-button']").exists()).toBe(true);
     // Read-only MainChat must not render the composer panel
     expect(wrapper.find("textarea").exists()).toBe(false);
 
     await wrapper.find("[data-testid='subagent-back-button']").trigger("click");
+    expect(wrapper.emitted("back")).toHaveLength(1);
+
+    // Thumb-zone footer back button also emits back
+    await wrapper.find("[data-testid='subagent-footer-back-button']").trigger("click");
+    expect(wrapper.emitted("back")).toHaveLength(2);
+    wrapper.unmount();
+  });
+
+  it("supports mobile right-swipe back gesture while ignoring code blocks and vertical scroll", async () => {
+    const wrapper = mount(SubagentThreadView, {
+      global: {
+        stubs: {
+          MarkdownContent: {
+            props: ["content"],
+            template: "<div class='md-stub'><pre><code>{{ content }}</code></pre></div>",
+          },
+        },
+      },
+      props: {
+        subagent: makeCard({ role: "research", title: "PR Clean-Room Reviewer", status: "completed", elapsedMs: 12000 }),
+        messages: [
+          { id: "a-1", role: "assistant", kind: "text", content: "const x = 1;" },
+        ],
+        busy: false,
+        connected: false,
+      },
+    });
+
+    await nextTick();
+    // Distinct role renders inline in compact header metadata
+    expect(wrapper.find("[data-testid='subagent-thread-role']").text()).toBe("Research");
+
+    const root = wrapper.get("[data-testid='subagent-thread-view']");
+    const dispatchTouch = async (target: Element, type: string, x: number | null, y: number | null, timeStamp: number) => {
+      const ev = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, "touches", {
+        value: x !== null && y !== null ? [{ clientX: x, clientY: y }] : [],
+      });
+      Object.defineProperty(ev, "timeStamp", { value: timeStamp });
+      target.dispatchEvent(ev);
+      await nextTick();
+    };
+
+    // 1. Vertical scroll must not emit back
+    await dispatchTouch(root.element, "touchstart", 30, 100, 10);
+    await dispatchTouch(root.element, "touchmove", 40, 220, 40);
+    await dispatchTouch(root.element, "touchend", null, null, 50);
+    expect(wrapper.emitted("back")).toBeUndefined();
+
+    // 2. Right swipe starting inside a <pre><code> block must not emit back
+    const codeEl = wrapper.get("code").element;
+    await dispatchTouch(codeEl, "touchstart", 20, 100, 100);
+    await dispatchTouch(codeEl, "touchmove", 180, 105, 140);
+    await dispatchTouch(codeEl, "touchend", null, null, 150);
+    expect(wrapper.emitted("back")).toBeUndefined();
+
+    // 3. Right swipe on subagent body past threshold emits back
+    await dispatchTouch(root.element, "touchstart", 20, 100, 200);
+    await dispatchTouch(root.element, "touchmove", 160, 106, 250);
+    await dispatchTouch(root.element, "touchend", null, null, 260);
     expect(wrapper.emitted("back")).toHaveLength(1);
     wrapper.unmount();
   });
