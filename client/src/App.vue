@@ -284,7 +284,10 @@ const acopilotChatRef = ref<MainChatHandle | null>(null);
 const actionsChatRef = ref<MainChatHandle | null>(null);
 const subagentThread = useSubagentThread();
 const isSubagentViewActive = computed(
-  () => activeWorkspaceView.value === "acopilot" && subagentThread.isOpen.value,
+  () =>
+    (!isMobile.value || mobileDrawerSection.value === "projects") &&
+    activeWorkspaceView.value === "acopilot" &&
+    subagentThread.isOpen.value,
 );
 
 function openSubagentThread(card: SubagentCardData): void {
@@ -667,8 +670,13 @@ function closeMobileModule(): void {
   closeMobileDrawer();
 }
 
+function hasOpenModalDialog(): boolean {
+  if (typeof document === "undefined") return false;
+  return Boolean(document.querySelector('[aria-modal="true"], dialog[open]'));
+}
+
 function onMobileKeydown(ev: KeyboardEvent): void {
-  if (ev.key !== "Escape") return;
+  if (ev.key !== "Escape" || ev.defaultPrevented || ev.isComposing) return;
   if (mobileContextMenuOpen.value) {
     closeMobileContextMenu();
     return;
@@ -682,7 +690,11 @@ function onMobileKeydown(ev: KeyboardEvent): void {
     !settingsOpen.value &&
     !sessionPickerOpen.value &&
     !notesOpen.value &&
-    !projectDialogOpen.value
+    !projectDialogOpen.value &&
+    !switchConfirmOpen.value &&
+    !pendingRemoveProjectId.value &&
+    !actionSheetProjectId.value &&
+    !hasOpenModalDialog()
   ) {
     void closeSubagentThread();
   }

@@ -65,13 +65,14 @@ const SWIPE_BACK_FLICK_VELOCITY_PX_PER_MS = 0.45;
 const SWIPE_BACK_STALE_MS = 100;
 const SWIPE_BACK_SETTLE_MS = 240;
 
+type TouchSample = { x: number; time: number };
+
 type SwipeBackGesture = {
   startX: number;
   startY: number;
   lastX: number;
   lastTime: number;
-  prevX: number;
-  prevTime: number;
+  samples: TouchSample[];
   width: number;
   tracking: boolean;
 };
@@ -90,6 +91,15 @@ function clearSwipeSettleTimer(): void {
   }
 }
 
+function cancelSwipeBack(): void {
+  const wasTracking = Boolean(swipeGesture?.tracking);
+  swipeGesture = null;
+  swipeTracking.value = false;
+  if (wasTracking || swipeOffsetX.value !== 0) {
+    springBackSwipe();
+  }
+}
+
 function hasActiveSelection(): boolean {
   if (typeof window === "undefined" || typeof window.getSelection !== "function") return false;
   const selection = window.getSelection();
@@ -104,6 +114,10 @@ function readSingleTouch(ev: TouchEvent): { x: number; y: number } | null {
 }
 
 function onSwipeBackTouchStart(ev: TouchEvent): void {
+  if (ev.touches.length > 1) {
+    cancelSwipeBack();
+    return;
+  }
   if (swipeGesture || swipeSettling.value) return;
   if (ev.target instanceof Element && ev.target.closest(SWIPE_BACK_IGNORE_SELECTOR)) return;
   if (hasActiveSelection()) return;
@@ -115,20 +129,21 @@ function onSwipeBackTouchStart(ev: TouchEvent): void {
     startY: touch.y,
     lastX: touch.x,
     lastTime: ev.timeStamp,
-    prevX: touch.x,
-    prevTime: ev.timeStamp,
+    samples: [{ x: touch.x, time: ev.timeStamp }],
     width,
     tracking: false,
   };
 }
 
 function onSwipeBackTouchMove(ev: TouchEvent): void {
+  if (ev.touches.length > 1) {
+    cancelSwipeBack();
+    return;
+  }
   const gesture = swipeGesture;
   if (!gesture) return;
   if (hasActiveSelection()) {
-    swipeGesture = null;
-    swipeTracking.value = false;
-    swipeOffsetX.value = 0;
+    cancelSwipeBack();
     return;
   }
   const touch = readSingleTouch(ev);
@@ -150,10 +165,10 @@ function onSwipeBackTouchMove(ev: TouchEvent): void {
       return;
     }
   }
-  gesture.prevX = gesture.lastX;
-  gesture.prevTime = gesture.lastTime;
   gesture.lastX = touch.x;
   gesture.lastTime = ev.timeStamp;
+  gesture.samples.push({ x: touch.x, time: ev.timeStamp });
+  if (gesture.samples.length > 5) gesture.samples.shift();
   swipeOffsetX.value = Math.max(0, Math.min(gesture.width, dx));
 }
 
@@ -162,15 +177,22 @@ function finishSwipeBack(ev: TouchEvent, cancelled: boolean): void {
   swipeGesture = null;
   swipeTracking.value = false;
   if (!gesture || !gesture.tracking) return;
-  if (cancelled) {
+  if (cancelled || ev.touches.length > 0) {
     springBackSwipe();
     return;
   }
   const dx = Math.max(0, gesture.lastX - gesture.startX);
   const threshold = Math.min(SWIPE_BACK_THRESHOLD_MAX_PX, gesture.width * SWIPE_BACK_THRESHOLD_RATIO);
-  const dt = gesture.lastTime - gesture.prevTime;
+  let velocity = 0;
   const stale = ev.timeStamp - gesture.lastTime > SWIPE_BACK_STALE_MS;
-  const velocity = stale || dt <= 0 ? 0 : (gesture.lastX - gesture.prevX) / dt;
+  if (!stale && gesture.samples.length >= 2) {
+    const newest = gesture.samples[gesture.samples.length - 1]!;
+    const earliest = gesture.samples[0]!;
+    const dt = newest.time - earliest.time;
+    if (dt > 0) {
+      velocity = (newest.x - earliest.x) / dt;
+    }
+  }
   if (
     dx >= threshold ||
     (dx >= SWIPE_BACK_FLICK_MIN_PX && velocity >= SWIPE_BACK_FLICK_VELOCITY_PX_PER_MS)
@@ -337,7 +359,10 @@ const headerMetaParts = computed<HeaderMetaPart[]>(() => {
   <div
     ref="rootRef"
     class="subagentThread"
-    :class="{ 'subagentThread--swiping': swipeTracking }"
+    :class="{
+      'subagentThread--swiping': swipeTracking,
+      'subagentThread--settling': swipeSettling,
+    }"
     :style="swipeContainerStyle"
     data-testid="subagent-thread-view"
     @touchstart.passive="onSwipeBackTouchStart"
@@ -417,7 +442,7 @@ const headerMetaParts = computed<HeaderMetaPart[]>(() => {
     <footer class="subagentReadonlyFooter" data-testid="subagent-readonly-footer">
       <div class="subagentFooterStatus">
         <span class="subagentFooterDot" :class="{ 'subagentFooterDot--live': isRunning }" aria-hidden="true"></span>
-        <span>{{ isRunning ? "子会话运行中 · 只读视图" : "只读子会话" }}</span>
+        <span class="subagentFooterStatusText">{{ isRunning ? "子会话运行中 · 只读视图" : "只读子会话" }}</span>
       </div>
       <button
         type="button"
@@ -444,6 +469,10 @@ const headerMetaParts = computed<HeaderMetaPart[]>(() => {
   width: 100%;
   height: 100%;
   background: var(--app-bg);
+}
+
+.subagentThread--swiping,
+.subagentThread--settling {
   will-change: transform;
 }
 
@@ -650,6 +679,10 @@ const headerMetaParts = computed<HeaderMetaPart[]>(() => {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
+}
+
+.subagentFooterStatusText {
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
