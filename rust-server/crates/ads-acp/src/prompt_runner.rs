@@ -49,8 +49,10 @@ const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_INJECTED_HISTORY_ENTRIES: usize = 16;
 const MAX_INJECTED_HISTORY_CHARS: usize = 12_000;
 
-pub type VerificationRequiredCallback = Arc<dyn Fn(VerificationRequiredDetails) + Send + Sync>;
-pub type TurnSucceededCallback = Arc<dyn Fn() + Send + Sync>;
+pub type TurnGenerationReader = Arc<dyn Fn() -> u64 + Send + Sync>;
+pub type VerificationRequiredCallback =
+    Arc<dyn Fn(VerificationRequiredDetails, Option<u64>) + Send + Sync>;
+pub type TurnSucceededCallback = Arc<dyn Fn(Option<u64>) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AcpPromptRunnerConfig {
@@ -66,6 +68,7 @@ pub struct AcpPromptRunnerConfig {
     pub retry_backoff_ms: Option<Vec<u64>>,
     pub max_history_entries_per_session: usize,
     pub max_history_text_length: usize,
+    pub turn_generation_reader: Option<TurnGenerationReader>,
     pub on_verification_required: Option<VerificationRequiredCallback>,
     pub on_turn_succeeded: Option<TurnSucceededCallback>,
 }
@@ -86,6 +89,7 @@ impl AcpPromptRunnerConfig {
             retry_backoff_ms: None,
             max_history_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
             max_history_text_length: DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+            turn_generation_reader: None,
             on_verification_required: None,
             on_turn_succeeded: None,
         }
@@ -136,6 +140,11 @@ impl AcpPromptRunnerConfig {
 
     pub fn with_supervisor_config(mut self, config: AcpSupervisorConfig) -> Self {
         self.supervisor_config = config;
+        self
+    }
+
+    pub fn with_turn_generation_reader(mut self, reader: TurnGenerationReader) -> Self {
+        self.turn_generation_reader = Some(reader);
         self
     }
 
@@ -793,6 +802,11 @@ impl AcpPromptRunner {
     where
         F: Fn(SessionAttachMode) -> Vec<ContentBlock>,
     {
+        let turn_generation = self
+            .config
+            .turn_generation_reader
+            .as_ref()
+            .map(|reader| reader());
         let attempts = ads_native::max_attempts(self.config.upstream_retry_count);
         let turn_cancel_rx = cancel_rx.clone();
         let timeout_message = |kind: WatchdogTimeoutKind| match kind {
@@ -991,7 +1005,7 @@ impl AcpPromptRunner {
                         // so retrying after browser verification resumes on a clean process.
                         supervisor.shutdown_session(storage_key).await;
                         if let Some(callback) = self.config.on_verification_required.as_ref() {
-                            callback(verification.clone());
+                            callback(verification.clone(), turn_generation);
                         }
                         return Ok(Err(self.fail_after_user_persisted_with_verification(
                             entry,
@@ -1116,7 +1130,7 @@ impl AcpPromptRunner {
         }
 
         if let Some(callback) = self.config.on_turn_succeeded.as_ref() {
-            callback();
+            callback(turn_generation);
         }
 
         Ok(Ok((supervised, emitted_assistant_items)))

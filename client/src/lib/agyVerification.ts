@@ -37,7 +37,14 @@ export function isValidAgyVerificationUrl(raw: unknown): raw is string {
   if (!ALLOWED_VERIFICATION_HOSTS.has(host)) {
     return false;
   }
-  if (host === "accounts.google.com" && (parsed.pathname === "/o/oauth2" || parsed.pathname.startsWith("/o/oauth2/"))) {
+  if (
+    host === "accounts.google.com" &&
+    (parsed.pathname === "/o/oauth2" ||
+      parsed.pathname.startsWith("/o/oauth2/") ||
+      parsed.pathname === "/.well-known" ||
+      parsed.pathname.startsWith("/.well-known/") ||
+      (parsed.pathname === "/" && parsed.search === ""))
+  ) {
     return false;
   }
   return true;

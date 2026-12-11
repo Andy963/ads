@@ -34,6 +34,10 @@ describe("agyVerification URL validation", () => {
     expect(isValidAgyVerificationUrl("https://accounts.google.com/v3/signin/continue?a=1 b=2")).toBe(
       false,
     );
+    expect(
+      isValidAgyVerificationUrl("https://accounts.google.com/.well-known/openid-configuration"),
+    ).toBe(false);
+    expect(isValidAgyVerificationUrl("https://accounts.google.com/")).toBe(false);
 
     const normalized = normalizeAgyVerificationChallenge({
       url: VALID_VERIFY_URL,
@@ -156,6 +160,116 @@ describe("AntigravityAccountsPanel verification card", () => {
     expect(wrapper.find('[data-testid="agy-verification-flow-default"]').exists()).toBe(false);
     expect(wrapper.text()).toContain("Verified and refreshed");
     expect(wrapper.emitted("changed")?.length).toBeGreaterThanOrEqual(1);
+
+    wrapper.unmount();
+  });
+
+  it("allows signing out and re-authenticating from actions sheet when verification_required", async () => {
+    let signedOut = false;
+    const getAccounts = (): AgyAccountView[] => [
+      {
+        id: "default",
+        agentId: "agy",
+        label: signedOut ? "Google OAuth" : "alice@example.com",
+        authMethod: "oauth-personal",
+        ready: false,
+        status: signedOut ? "authentication_required" : "verification_required",
+        version: "1.5.24",
+        accountEmail: signedOut ? null : "alice@example.com",
+        error: signedOut ? "Sign in required" : "Verify your account to continue.",
+        modelCount: 0,
+        loginPending: false,
+        verification: signedOut
+          ? null
+          : {
+              url: VALID_VERIFY_URL,
+              linkText: "Verify your account",
+              message: "Verify your account to continue.",
+            },
+      },
+    ];
+    const api = {
+      get: vi.fn(async (path: string) => {
+        if (path === "/api/runtimes") return { activeAgentId: "agy", agents: [] } as RuntimesSnapshot;
+        if (path === "/api/runtimes/agy/accounts") return getAccounts();
+        throw new Error(`Unexpected GET ${path}`);
+      }),
+      post: vi.fn(async (path: string) => {
+        if (path === "/api/runtimes/agy/accounts/default/logout") {
+          signedOut = true;
+          return getAccounts()[0];
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      }),
+    } as unknown as ApiClient;
+
+    const wrapper = mount(AntigravityAccountsPanel, { props: { api } });
+    await flushPromises();
+
+    await wrapper.get('[data-testid="agy-account-actions-default"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="agy-login-start-default"]').text()).toBe("Re-authenticate");
+    const logoutBtn = wrapper.get('[data-testid="agy-logout-default"]');
+    expect(logoutBtn.text()).toBe("Sign out");
+    await logoutBtn.trigger("click");
+    await flushPromises();
+
+    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/default/logout", {});
+    expect(wrapper.find('[data-testid="agy-verification-flow-default"]').exists()).toBe(false);
+    expect(wrapper.emitted("changed")?.length).toBeGreaterThanOrEqual(1);
+
+    wrapper.unmount();
+  });
+
+  it("emits changed when Query usage clears verification on an already-ready account", async () => {
+    const initialAccount: AgyAccountView = {
+      id: "default",
+      agentId: "agy",
+      label: "alice@example.com",
+      authMethod: "oauth-personal",
+      ready: true,
+      status: "ready",
+      version: "1.5.24",
+      accountEmail: "alice@example.com",
+      error: null,
+      modelCount: 10,
+      loginPending: false,
+      verification: {
+        url: VALID_VERIFY_URL,
+        linkText: "Verify your account",
+        message: "Verify your account to continue.",
+      },
+    };
+    const clearedAccount: AgyAccountView = {
+      ...initialAccount,
+      verification: null,
+    };
+    const api = {
+      get: vi.fn(async (path: string) => {
+        if (path === "/api/runtimes") return { activeAgentId: "agy", agents: [] } as RuntimesSnapshot;
+        if (path === "/api/runtimes/agy/accounts") return [initialAccount];
+        throw new Error(`Unexpected GET ${path}`);
+      }),
+      post: vi.fn(async (path: string) => {
+        if (path === "/api/runtimes/agy/accounts/default/usage") {
+          return clearedAccount;
+        }
+        throw new Error(`Unexpected POST ${path}`);
+      }),
+    } as unknown as ApiClient;
+
+    const wrapper = mount(AntigravityAccountsPanel, { props: { api } });
+    await flushPromises();
+
+    await wrapper.get('[data-testid="agy-account-actions-default"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="agy-usage-query-default"]').trigger("click");
+    await flushPromises();
+
+    expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/default/usage", {});
+    expect(wrapper.find('[data-testid="agy-verification-flow-default"]').exists()).toBe(false);
+    expect(wrapper.emitted("changed")?.length).toBe(1);
 
     wrapper.unmount();
   });

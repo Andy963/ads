@@ -648,7 +648,10 @@ impl AcpSessionSupervisor {
         session_ctx: &AcpSessionContext,
         error: AcpError,
     ) -> AcpResult<(Arc<AcpSession>, SessionAttachMode, Vec<AcpStreamEvent>)> {
-        if !self.config.fallback_to_new_on_resume_error || error.is_auth_required() {
+        if !self.config.fallback_to_new_on_resume_error
+            || error.is_auth_required()
+            || error.is_verification_required()
+        {
             session.shutdown().await;
             return Err(error);
         }

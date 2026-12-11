@@ -112,9 +112,13 @@ const activeVerification = computed<AgyVerificationChallenge | null>(() =>
   activeLogin.value ? null : verificationForAccount(account.value),
 );
 
+function isAccountSignedIn(target: AgyAccountView): boolean {
+  return target.ready || target.status === "verification_required";
+}
+
 function accountDisplayName(target: AgyAccountView): string {
   const email = target.accountEmail?.trim();
-  if ((target.ready || target.status === "verification_required") && email) return email;
+  if (isAccountSignedIn(target) && email) return email;
   const explicit = target.label?.trim();
   if (explicit) return explicit;
   return "Google OAuth";
@@ -237,10 +241,13 @@ async function queryUsage(target: AgyAccountView): Promise<void> {
         {},
       );
       account.value = updated;
+      const hadVerification = verificationForAccount(target) !== null;
+      const hasVerification = verificationForAccount(updated) !== null;
       if (
         updated.accountEmail !== target.accountEmail ||
         updated.status !== target.status ||
-        updated.ready !== target.ready
+        updated.ready !== target.ready ||
+        hadVerification !== hasVerification
       ) {
         emit("changed");
       }
@@ -543,7 +550,7 @@ onBeforeUnmount(() => {
                 <div class="agyAccountIdentity">
                   <span class="agyAccountTitle" :title="accountDisplayName(account)">
                     <span
-                      v-if="(account.ready || account.status === 'verification_required') && account.accountEmail"
+                      v-if="isAccountSignedIn(account) && account.accountEmail"
                       class="agyAccountEmail"
                       :data-testid="`agy-account-email-${account.id}`"
                     >{{ account.accountEmail }}</span>
@@ -758,10 +765,10 @@ onBeforeUnmount(() => {
           :disabled="busy || account.status === 'binary_not_found'"
           @click="runAccountAction(account, startLogin)"
         >
-          {{ account.ready ? "Re-authenticate" : "Sign in" }}
+          {{ isAccountSignedIn(account) ? "Re-authenticate" : "Sign in" }}
         </button>
         <button
-          v-if="account.ready"
+          v-if="isAccountSignedIn(account)"
           type="button"
           class="settingsRow"
           :data-testid="`agy-logout-${account.id}`"

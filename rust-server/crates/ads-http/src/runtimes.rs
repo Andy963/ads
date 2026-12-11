@@ -257,21 +257,29 @@ impl RuntimeRegistry {
         let cached_quota = load_default_agy_usage_quota(&config.db).unwrap_or(None);
 
         Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
+            let weak_for_gen = weak.clone();
             let weak_for_verify = weak.clone();
             let weak_for_success = weak.clone();
             let agy_runner = build_agy_runner_with_hooks(
                 config.db.clone(),
                 agy_cfg.clone(),
-                Some(Arc::new(move |details| {
+                Some(Arc::new(move || {
+                    weak_for_gen
+                        .upgrade()
+                        .map(|registry| registry.agy_generation())
+                        .unwrap_or(0)
+                })),
+                Some(Arc::new(move |details, turn_generation| {
                     if let Some(registry) = weak_for_verify.upgrade() {
-                        registry.record_agy_verification(
+                        registry.record_agy_verification_for_generation(
                             AgyVerificationChallenge::from_error_details(&details),
+                            turn_generation,
                         );
                     }
                 })),
-                Some(Arc::new(move || {
+                Some(Arc::new(move |turn_generation| {
                     if let Some(registry) = weak_for_success.upgrade() {
-                        registry.clear_agy_verification_if_present();
+                        registry.clear_agy_verification_if_present_for_generation(turn_generation);
                     }
                 })),
             );
@@ -308,29 +316,64 @@ impl RuntimeRegistry {
         self.next_generation.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub fn agy_generation(&self) -> u64 {
+        self.agy_state
+            .read()
+            .expect("agy state read lock")
+            .generation
+    }
+
     pub fn agy_data_dirs(&self) -> Vec<PathBuf> {
         resolve_agy_data_dirs(&self.agy_driver_config)
     }
 
     pub fn record_agy_verification(&self, challenge: AgyVerificationChallenge) {
-        {
+        self.record_agy_verification_for_generation(challenge, None);
+    }
+
+    pub fn record_agy_verification_for_generation(
+        &self,
+        challenge: AgyVerificationChallenge,
+        expected_generation: Option<u64>,
+    ) {
+        let recorded = {
             let mut state = self.agy_state.write().expect("agy state write lock");
-            state.verification = Some(challenge);
+            if expected_generation.is_some_and(|generation| state.generation != generation)
+                || matches!(
+                    state.probe.status,
+                    AgyProbeStatus::AuthenticationRequired | AgyProbeStatus::BinaryNotFound
+                )
+            {
+                false
+            } else {
+                state.verification = Some(challenge);
+                true
+            }
+        };
+        if recorded {
+            self.broadcast_agents_snapshot();
         }
-        self.broadcast_agents_snapshot();
     }
 
     pub fn clear_agy_verification_if_present(&self) {
+        self.clear_agy_verification_if_present_for_generation(None);
+    }
+
+    pub fn clear_agy_verification_if_present_for_generation(&self, expected_generation: Option<u64>) {
         let cleared = {
             let mut state = self.agy_state.write().expect("agy state write lock");
-            state.verification.take().is_some()
+            if expected_generation.is_some_and(|generation| state.generation != generation) {
+                false
+            } else {
+                state.verification.take().is_some()
+            }
         };
         if cleared {
             self.broadcast_agents_snapshot();
         }
     }
 
-    fn agy_needs_verification_reprobe(&self) -> bool {
+    pub fn agy_needs_verification_reprobe(&self) -> bool {
         self.agy_state
             .read()
             .expect("agy state read lock")
@@ -676,6 +719,26 @@ impl RuntimeRegistry {
             Err(agent
                 .error
                 .unwrap_or_else(|| format!("Runtime '{target}' is not ready.")))
+        }
+    }
+
+    /// Returns `Ok(())` when `agent_id` is ready to run immediately, or when it resolves to
+    /// `agy` while in blocking `VerificationRequired` status so `RoutingPromptRunner` can perform
+    /// its async re-probe and either resume after browser verification or emit a structured
+    /// `agy_verification_required` error event.
+    pub fn is_agent_dispatchable(&self, agent_id: &str) -> Result<(), String> {
+        match self.is_agent_ready(agent_id) {
+            Ok(()) => Ok(()),
+            Err(message) => {
+                let resolved_target = self
+                    .resolve_runtime_agent_id(agent_id)
+                    .unwrap_or_else(|| agent_id.trim().to_string());
+                if is_agy_agent_id(&resolved_target) && self.agy_needs_verification_reprobe() {
+                    Ok(())
+                } else {
+                    Err(message)
+                }
+            }
         }
     }
 
@@ -1110,20 +1173,23 @@ impl RuntimeRegistry {
             return Err(RuntimeApiError::BadRequest(error.to_string()));
         }
 
-        // Re-authenticating may bind a different Google account: recycle live ACP subprocesses
-        // (without terminally shutting down the runner) and drop cached quota before probing.
+        // Re-authenticating may bind a different Google account: advance generation before
+        // recycling live ACP subprocesses so in-flight turns from the previous account cannot
+        // re-stamp stale verification state, then drop cached quota before probing.
         {
             let _mutation = self.mutation_lock.lock().await;
+            let new_generation = self.alloc_generation();
+            {
+                let mut state = self.agy_state.write().expect("agy state write lock");
+                state.generation = new_generation;
+                state.verification = None;
+                state.usage_quota = None;
+            }
             self.agy_runner.recycle().await;
             let db = self.db.clone();
             tokio::task::spawn_blocking(move || delete_default_agy_usage_quota(&db))
                 .await
                 .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
-            let new_generation = self.alloc_generation();
-            let mut state = self.agy_state.write().expect("agy state write lock");
-            state.generation = new_generation;
-            state.verification = None;
-            state.usage_quota = None;
         }
 
         self.refresh_agy_account(AGY_DEFAULT_ACCOUNT_ID).await
@@ -1361,35 +1427,42 @@ impl RuntimeRegistry {
             })
             .await
             .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
-            let mut state = self.agy_state.write().expect("agy state write lock");
-            if state.generation != captured_generation {
-                return Err(RuntimeApiError::Conflict(
-                    "Antigravity account state changed while querying usage. Please try again."
-                        .to_string(),
-                ));
-            }
-            state.usage_quota = Some(snapshot);
-            if state.verification.take().is_some() {
-                should_broadcast = true;
-            }
-            if let Some(email) = disk_email_after
-                && state
-                    .probe
-                    .account_email
-                    .as_deref()
-                    .is_none_or(|prev| !prev.trim().eq_ignore_ascii_case(email.trim()))
+            let mut cleared_verification = false;
             {
-                state.probe.account_email = Some(email);
-                if switched_from_cached {
-                    state.probe.tier = None;
+                let mut state = self.agy_state.write().expect("agy state write lock");
+                if state.generation != captured_generation {
+                    return Err(RuntimeApiError::Conflict(
+                        "Antigravity account state changed while querying usage. Please try again."
+                            .to_string(),
+                    ));
                 }
-                should_broadcast = true;
+                state.usage_quota = Some(snapshot);
+                if state.verification.take().is_some() {
+                    cleared_verification = true;
+                    should_broadcast = true;
+                }
+                if let Some(email) = disk_email_after
+                    && state
+                        .probe
+                        .account_email
+                        .as_deref()
+                        .is_none_or(|prev| !prev.trim().eq_ignore_ascii_case(email.trim()))
+                {
+                    state.probe.account_email = Some(email);
+                    if switched_from_cached {
+                        state.probe.tier = None;
+                    }
+                    should_broadcast = true;
+                }
+                if matches!(
+                    prev_status,
+                    AgyProbeStatus::AuthenticationRequired | AgyProbeStatus::VerificationRequired
+                ) {
+                    needs_probe_refresh = true;
+                }
             }
-            if matches!(
-                prev_status,
-                AgyProbeStatus::AuthenticationRequired | AgyProbeStatus::VerificationRequired
-            ) {
-                needs_probe_refresh = true;
+            if cleared_verification && !needs_probe_refresh {
+                self.agy_runner.recycle().await;
             }
         }
         if should_broadcast {
@@ -2021,6 +2094,7 @@ fn build_host_agy_driver_config(
 fn build_agy_runner_with_hooks(
     db: StateDb,
     driver_config: AgyDriverConfig,
+    turn_generation_reader: Option<ads_acp::prompt_runner::TurnGenerationReader>,
     on_verification_required: Option<ads_acp::prompt_runner::VerificationRequiredCallback>,
     on_turn_succeeded: Option<ads_acp::prompt_runner::TurnSucceededCallback>,
 ) -> Arc<AcpPromptRunner> {
@@ -2028,6 +2102,9 @@ fn build_agy_runner_with_hooks(
     let mut runner_cfg = AcpPromptRunnerConfig::new(driver)
         .with_agent_id(AGY_DEFAULT_AGENT_ID)
         .with_account_id(AGY_DEFAULT_ACCOUNT_ID);
+    if let Some(reader) = turn_generation_reader {
+        runner_cfg = runner_cfg.with_turn_generation_reader(reader);
+    }
     if let Some(callback) = on_verification_required {
         runner_cfg = runner_cfg.with_on_verification_required(callback);
     }

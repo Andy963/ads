@@ -468,11 +468,16 @@ fn parse_validated_google_url(raw: &str, allowed_hosts: &[&str], reject_oauth_pa
     {
         return None;
     }
-    if reject_oauth_path
-        && host.eq_ignore_ascii_case("accounts.google.com")
-        && (parsed.path() == "/o/oauth2" || parsed.path().starts_with("/o/oauth2/"))
-    {
-        return None;
+    if reject_oauth_path && host.eq_ignore_ascii_case("accounts.google.com") {
+        let path = parsed.path();
+        if path == "/o/oauth2"
+            || path.starts_with("/o/oauth2/")
+            || path == "/.well-known"
+            || path.starts_with("/.well-known/")
+            || (path == "/" && parsed.query().is_none())
+        {
+            return None;
+        }
     }
     Some(cleaned.to_string())
 }
@@ -636,7 +641,7 @@ fn extract_agy_verification_from_value_inner(
                 return Some(AgyVerificationChallenge {
                     url: primary_url.expect("checked some"),
                     link_text: link_text.or_else(|| Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string())),
-                    message: message.or_else(|| Some(DEFAULT_VERIFICATION_MESSAGE.to_string())),
+                    message,
                     learn_more_url,
                     detected_at: None,
                 });
@@ -662,10 +667,12 @@ fn extract_agy_verification_from_value_inner(
                 let mut help_link: Option<(String, Option<String>)> = None;
                 let mut help_learn_more: Option<String> = None;
                 for detail in details {
-                    if let Some(found) = extract_agy_verification_from_value_inner(detail, depth + 1)
+                    if from_details.is_none()
+                        && let Some(found) =
+                            extract_agy_verification_from_value_inner(detail, depth + 1)
                     {
                         from_details = Some(found);
-                        break;
+                        continue;
                     }
                     if let Some(links) = detail.get("links").and_then(Value::as_array) {
                         for link in links {
@@ -708,8 +715,7 @@ fn extract_agy_verification_from_value_inner(
                     return Some(AgyVerificationChallenge {
                         url,
                         link_text: desc.or_else(|| Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string())),
-                        message: fallback_msg
-                            .or_else(|| Some(DEFAULT_VERIFICATION_MESSAGE.to_string())),
+                        message: fallback_msg,
                         learn_more_url: help_learn_more,
                         detected_at: None,
                     });
@@ -797,15 +803,28 @@ fn find_balanced_json_object_end(text: &str, start: usize, max_len: usize) -> Op
     None
 }
 
+const PLAIN_VERIFICATION_CUE_WINDOW_BYTES: usize = 512;
+const LOG_MTIME_SKEW_TOLERANCE: Duration = Duration::from_secs(2);
+
+fn floor_char_boundary_idx(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 /// Extracts the most recent validated Google verification challenge from raw CLI/log text,
 /// handling both Google RPC `VALIDATION_REQUIRED` JSON payloads and plain-text `agy` CLI prompts.
 pub fn extract_agy_verification_from_text(text: &str) -> Option<AgyVerificationChallenge> {
     let mut latest_json: Option<(usize, AgyVerificationChallenge)> = None;
+    let mut json_spans: Vec<(usize, usize)> = Vec::new();
     if text.contains("validation_url")
         || text.contains("validationUrl")
         || text.contains("appeal_url")
         || text.contains("appealUrl")
         || text.contains("verificationUrl")
+        || text.contains("verification_url")
         || text.contains("VALIDATION_REQUIRED")
     {
         let bytes = text.as_bytes();
@@ -816,7 +835,7 @@ pub fn extract_agy_verification_from_text(text: &str) -> Option<AgyVerificationC
             };
             let start = cursor + rel;
             let starts_block = start == 0
-                || matches!(bytes[start - 1], b'\n' | b'\r' | b' ' | b'\t' | b':');
+                || matches!(bytes[start - 1], b'\n' | b'\r' | b' ' | b'\t' | b':' | b'=');
             if starts_block
                 && let Some(end) =
                     find_balanced_json_object_end(text, start, MAX_VERIFICATION_JSON_SCAN_BYTES)
@@ -827,10 +846,12 @@ pub fn extract_agy_verification_from_text(text: &str) -> Option<AgyVerificationC
                     || slice.contains("appeal_url")
                     || slice.contains("appealUrl")
                     || slice.contains("verificationUrl")
+                    || slice.contains("verification_url")
                     || slice.contains("VALIDATION_REQUIRED"))
                     && let Ok(parsed) = serde_json::from_str::<Value>(slice)
                     && let Some(challenge) = extract_agy_verification_from_value(&parsed)
                 {
+                    json_spans.push((start, end));
                     latest_json = Some((end, challenge));
                     cursor = end;
                     continue;
@@ -849,20 +870,30 @@ pub fn extract_agy_verification_from_text(text: &str) -> Option<AgyVerificationC
             let token_len = rest
                 .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`'))
                 .unwrap_or(rest.len());
-            let candidate = &rest[..token_len];
-            if let Some(valid_url) = validate_agy_verification_url(candidate) {
-                let message = sanitize_verification_message(text)
-                    .unwrap_or_else(|| DEFAULT_VERIFICATION_MESSAGE.to_string());
-                latest_plain = Some((
-                    start + token_len,
-                    AgyVerificationChallenge {
-                        url: valid_url,
-                        link_text: Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string()),
-                        message: Some(message),
-                        learn_more_url: None,
-                        detected_at: None,
-                    },
-                ));
+            let end = start + token_len;
+            let inside_json = json_spans
+                .iter()
+                .any(|(j_start, j_end)| start >= *j_start && end <= *j_end);
+            if !inside_json {
+                let context_start =
+                    floor_char_boundary_idx(text, start.saturating_sub(PLAIN_VERIFICATION_CUE_WINDOW_BYTES));
+                let local_prefix = &text[context_start..start];
+                if looks_like_agy_verification_cue(local_prefix)
+                    && let Some(valid_url) = validate_agy_verification_url(&rest[..token_len])
+                {
+                    let message = sanitize_verification_message(local_prefix)
+                        .or_else(|| sanitize_verification_message(text));
+                    latest_plain = Some((
+                        end,
+                        AgyVerificationChallenge {
+                            url: valid_url,
+                            link_text: Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string()),
+                            message,
+                            learn_more_url: None,
+                            detected_at: None,
+                        },
+                    ));
+                }
             }
             search_from = start + token_len.max(1);
         }
@@ -885,7 +916,11 @@ pub fn extract_agy_verification_from_text(text: &str) -> Option<AgyVerificationC
     }
 }
 
-fn find_agy_pid_log_file(config: &AgyDriverConfig, pid: u32) -> Option<PathBuf> {
+fn find_agy_pid_log_file_since(
+    config: &AgyDriverConfig,
+    pid: u32,
+    min_modified: Option<SystemTime>,
+) -> Option<PathBuf> {
     let suffix = format!("-{pid}.log");
     let mut best: Option<(SystemTime, PathBuf)> = None;
     for data_dir in resolve_agy_data_dirs(config) {
@@ -909,6 +944,14 @@ fn find_agy_pid_log_file(config: &AgyDriverConfig, pid: u32) -> Option<PathBuf> 
                 continue;
             }
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if let Some(min_ts) = min_modified
+                && modified
+                    .checked_add(LOG_MTIME_SKEW_TOLERANCE)
+                    .unwrap_or(modified)
+                    < min_ts
+            {
+                continue;
+            }
             if best.as_ref().is_none_or(|(prev, _)| modified >= *prev) {
                 best = Some((modified, path));
             }
@@ -919,7 +962,7 @@ fn find_agy_pid_log_file(config: &AgyDriverConfig, pid: u32) -> Option<PathBuf> 
 
 fn snapshot_agy_pid_log_offset(config: &AgyDriverConfig, pid: Option<u32>) -> Option<u64> {
     let pid = pid?;
-    match find_agy_pid_log_file(config, pid)
+    match find_agy_pid_log_file_since(config, pid, None)
         .and_then(|path| fs::metadata(path).ok())
         .map(|meta| meta.len())
     {
@@ -928,15 +971,14 @@ fn snapshot_agy_pid_log_offset(config: &AgyDriverConfig, pid: Option<u32>) -> Op
     }
 }
 
-/// Reads bytes appended to the given `agy acp` subprocess's own `acp-server-*-<pid>.log`
-/// since `start_offset` (bounded to 256 KiB) and extracts the latest Google verification challenge.
-pub fn extract_agy_verification_from_pid_log(
+fn extract_agy_verification_from_pid_log_since(
     config: &AgyDriverConfig,
     pid: Option<u32>,
     start_offset: u64,
+    min_modified: Option<SystemTime>,
 ) -> Option<AgyVerificationChallenge> {
     let pid = pid?;
-    let path = find_agy_pid_log_file(config, pid)?;
+    let path = find_agy_pid_log_file_since(config, pid, min_modified)?;
     let mut file = File::open(&path).ok()?;
     let file_len = file.metadata().ok()?.len();
     let effective_start = if file_len < start_offset {
@@ -957,6 +999,16 @@ pub fn extract_agy_verification_from_pid_log(
     let mut challenge = extract_agy_verification_from_text(&text)?;
     challenge.detected_at = Some(now_unix_millis());
     Some(challenge)
+}
+
+/// Reads bytes appended to the given `agy acp` subprocess's own `acp-server-*-<pid>.log`
+/// since `start_offset` (bounded to 256 KiB) and extracts the latest Google verification challenge.
+pub fn extract_agy_verification_from_pid_log(
+    config: &AgyDriverConfig,
+    pid: Option<u32>,
+    start_offset: u64,
+) -> Option<AgyVerificationChallenge> {
+    extract_agy_verification_from_pid_log_since(config, pid, start_offset, None)
 }
 
 fn extract_agy_verification_from_rpc(
@@ -1835,7 +1887,11 @@ impl AcpDriver for AgyDriver {
                 }
                 error
             }
-            AcpError::Closed { stderr_tail, .. } => {
+            AcpError::Closed {
+                graceful,
+                stderr_tail,
+                ..
+            } if !*graceful => {
                 if let Some(tail) = stderr_tail.as_deref() {
                     if let Some(mut challenge) = extract_agy_verification_from_text(tail) {
                         challenge.detected_at = Some(now_unix_millis());
@@ -2958,6 +3014,7 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
         ..Default::default()
     };
 
+    let probe_started_at = SystemTime::now();
     let session = match AcpSession::spawn(
         driver,
         &launch_ctx,
@@ -2974,6 +3031,7 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
                 None,
                 Vec::new(),
                 error,
+                None,
                 probed_at_ms,
             );
         }
@@ -2984,12 +3042,23 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
         Ok(init) => init,
         Err(error) => {
             session.shutdown().await;
+            let fallback_verification = if error.is_verification_required() {
+                None
+            } else {
+                extract_agy_verification_from_pid_log_since(
+                    &effective_config,
+                    probe_pid,
+                    0,
+                    Some(probe_started_at),
+                )
+            };
             return probe_error_result(
                 &effective_config,
                 Some(binary_str),
                 None,
                 Vec::new(),
                 error,
+                fallback_verification,
                 probed_at_ms,
             );
         }
@@ -3024,8 +3093,12 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
             let tier = extract_agy_tier_from_session_extra(&created.extra);
             let account_email = read_agy_profile_email(&effective_config)
                 .or_else(|| extract_agy_email_from_session_extra(&created.extra));
-            let verification =
-                extract_agy_verification_from_pid_log(&effective_config, probe_pid, 0);
+            let verification = extract_agy_verification_from_pid_log_since(
+                &effective_config,
+                probe_pid,
+                0,
+                Some(probe_started_at),
+            );
             AgyProbeResult {
                 status: AgyProbeStatus::Ready,
                 binary_path: Some(binary_str),
@@ -3042,14 +3115,27 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
                 probed_at_ms,
             }
         }
-        Err(error) => probe_error_result(
-            &effective_config,
-            Some(binary_str),
-            version,
-            auth_methods,
-            error,
-            probed_at_ms,
-        ),
+        Err(error) => {
+            let fallback_verification = if error.is_verification_required() {
+                None
+            } else {
+                extract_agy_verification_from_pid_log_since(
+                    &effective_config,
+                    probe_pid,
+                    0,
+                    Some(probe_started_at),
+                )
+            };
+            probe_error_result(
+                &effective_config,
+                Some(binary_str),
+                version,
+                auth_methods,
+                error,
+                fallback_verification,
+                probed_at_ms,
+            )
+        }
     }
 }
 
@@ -3059,11 +3145,13 @@ fn probe_error_result(
     version: Option<String>,
     auth_methods: Vec<AuthMethod>,
     error: AcpError,
+    fallback_verification: Option<AgyVerificationChallenge>,
     probed_at_ms: i64,
 ) -> AgyProbeResult {
     let verification = error
         .verification_details()
-        .map(AgyVerificationChallenge::from_error_details);
+        .map(AgyVerificationChallenge::from_error_details)
+        .or(fallback_verification);
     let status = if verification.is_some() {
         AgyProbeStatus::VerificationRequired
     } else if error.is_auth_required() {
@@ -3074,6 +3162,10 @@ fn probe_error_result(
     let account_email = verification
         .as_ref()
         .and_then(|_| read_agy_profile_email(config));
+    let message = verification
+        .as_ref()
+        .and_then(|challenge| challenge.message.clone())
+        .or_else(|| Some(error.to_string()));
     AgyProbeResult {
         status,
         binary_path,
@@ -3086,7 +3178,7 @@ fn probe_error_result(
         thought_levels: Vec::new(),
         modes: None,
         config_options: Vec::new(),
-        message: Some(error.to_string()),
+        message,
         probed_at_ms,
     }
 }
