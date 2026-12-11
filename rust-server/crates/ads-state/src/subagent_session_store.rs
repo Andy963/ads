@@ -632,15 +632,29 @@ pub fn update_synced_subagent_session(
     Ok(saved)
 }
 
+/// Snapshot of unsynced discovery metadata observed by a watcher tick before discovery failed.
+/// Used by `fail_running_subagent_session_on_timeout` to ensure `DiscoveryGrace` only fails a
+/// row that has neither progressed (`acp_bridged` / `ingested_step_count > 0`) nor gained new
+/// `upstream_session_id` / `transcript_path` values since the timed-out tick read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentTimeoutDiscoveryGuard {
+    pub expected_upstream_session_id: Option<String>,
+    pub expected_transcript_path: Option<String>,
+}
+
+fn normalize_optional_discovery_field(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|trimmed| !trimmed.is_empty())
+}
+
 /// Atomically transitions a `running` subagent row to `failed` on watcher timeout without
 /// overwriting concurrently finalized (`completed`/`failed`/`cancelled`), deleted, or (when
-/// `require_undiscovered` is true) newly discovered rows.
+/// `discovery_guard` is provided) concurrently progressed or metadata-updated rows.
 pub fn fail_running_subagent_session_on_timeout(
     connection: &Connection,
     auth_user_id: &str,
     session_id: &str,
     child_session_id: &str,
-    require_undiscovered: bool,
+    discovery_guard: Option<&SubagentTimeoutDiscoveryGuard>,
     error_message: &str,
     now: i64,
 ) -> StateResult<Option<SubagentSessionRecord>> {
@@ -662,18 +676,18 @@ pub fn fail_running_subagent_session_on_timeout(
         transaction.commit()?;
         return Ok(None);
     }
-    if require_undiscovered
-        && (current
-            .upstream_session_id
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-            || current
-                .transcript_path
-                .as_deref()
-                .is_some_and(|value| !value.trim().is_empty()))
-    {
-        transaction.commit()?;
-        return Ok(None);
+    if let Some(guard) = discovery_guard {
+        let already_progressed = current.transcript_mode == SUBAGENT_TRANSCRIPT_ACP_BRIDGED
+            || current.ingested_step_count > 0;
+        let metadata_changed =
+            normalize_optional_discovery_field(current.upstream_session_id.as_deref())
+                != normalize_optional_discovery_field(guard.expected_upstream_session_id.as_deref())
+                || normalize_optional_discovery_field(current.transcript_path.as_deref())
+                    != normalize_optional_discovery_field(guard.expected_transcript_path.as_deref());
+        if already_progressed || metadata_changed {
+            transaction.commit()?;
+            return Ok(None);
+        }
     }
 
     let completed_at = now.max(current.started_at);
@@ -2091,5 +2105,276 @@ mod tests {
             assert_eq!(saved.status, "completed");
             assert_eq!(saved.summary.as_deref(), Some("All checks passed"));
         }
+    }
+
+    #[test]
+    fn timeout_settlement_guards_and_recovery_clear_transient_timeout_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let conn = db.connect().expect("conn");
+        let parent_key = logical_history_key("user-1", "proj-1", "acopilot");
+        let child_history = HistoryStore::new(
+            WEB_SUBAGENT_NAMESPACE,
+            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+
+        // 1. Pre-populated spawn metadata that never materialized on disk still settles on
+        //    DiscoveryGrace when the guard matches what the timed-out tick read.
+        let child_prepop = "subagent-prepop";
+        let child_prepop_key = logical_history_key("user-1", "proj-1", child_prepop);
+        upsert_subagent_session_checked(
+            &conn,
+            &UpsertSubagentSession {
+                child_session_id: child_prepop,
+                subagent_id: "call-prepop",
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                parent_namespace: "web-acopilot",
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: &parent_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: "cm-prepop",
+                child_history_key: &child_prepop_key,
+                role: "research",
+                title: "Prepopulated Missing Transcript",
+                prompt: "Inspect repo",
+                runtime_id: Some("agy"),
+                model_id: None,
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: 1_000,
+                completed_at: None,
+                elapsed_ms: None,
+                upstream_session_id: Some("conv-missing"),
+                parent_upstream_session_id: None,
+                transcript_path: Some("/nonexistent/transcript.jsonl"),
+                background_async: true,
+                ingested_step_count: 0,
+                revision: 1,
+                updated_at: 1_500,
+            },
+        )
+        .expect("insert prepop");
+
+        // Mismatched guard (e.g. concurrent ToolCallUpdate supplied new metadata after tick read)
+        // must abort DiscoveryGrace settlement.
+        let stale_guard = SubagentTimeoutDiscoveryGuard {
+            expected_upstream_session_id: None,
+            expected_transcript_path: None,
+        };
+        assert!(
+            fail_running_subagent_session_on_timeout(
+                &conn,
+                "user-1",
+                "proj-1",
+                child_prepop,
+                Some(&stale_guard),
+                SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON,
+                100_000,
+            )
+            .expect("mismatched guard")
+            .is_none()
+        );
+
+        // Matching guard settles running -> failed despite pre-populated metadata.
+        let matching_guard = SubagentTimeoutDiscoveryGuard {
+            expected_upstream_session_id: Some("conv-missing".to_string()),
+            expected_transcript_path: Some("/nonexistent/transcript.jsonl".to_string()),
+        };
+        let failed_discovery = fail_running_subagent_session_on_timeout(
+            &conn,
+            "user-1",
+            "proj-1",
+            child_prepop,
+            Some(&matching_guard),
+            SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON,
+            100_000,
+        )
+        .expect("matching guard")
+        .expect("settled on matching guard");
+        assert_eq!(failed_discovery.status, "failed");
+        assert_eq!(
+            failed_discovery.summary.as_deref(),
+            Some(SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON)
+        );
+        child_history
+            .add(
+                &conn,
+                &child_prepop_key,
+                HistoryEntry {
+                    role: "status".to_string(),
+                    text: SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON.to_string(),
+                    ts: 100_000,
+                    kind: Some("error".to_string()),
+                },
+            )
+            .expect("insert discovery timeout error history");
+
+        // Recovering a discovery-timeout failed row to completed with clear_restart_error_summary
+        // clears the stale timeout summary/output and deletes the error history entry.
+        let recovered_discovery = update_synced_subagent_session(
+            &conn,
+            &UpdateSyncedSubagentSession {
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                child_session_id: child_prepop,
+                model_id: Some("gemini-4"),
+                reasoning_effort: None,
+                transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "completed",
+                summary: None,
+                output: None,
+                started_at: 1_000,
+                completed_at: Some(120_000),
+                elapsed_ms: Some(119_000),
+                upstream_session_id: Some("conv-missing"),
+                parent_upstream_session_id: None,
+                transcript_path: Some("/real/transcript.jsonl"),
+                ingested_step_count: 2,
+                updated_at: 120_000,
+                clear_restart_error_summary: true,
+            },
+        )
+        .expect("recover discovery timeout")
+        .expect("saved recovered discovery");
+        assert_eq!(recovered_discovery.status, "completed");
+        assert_eq!(recovered_discovery.summary, None);
+        assert_eq!(recovered_discovery.output, None);
+        assert!(
+            child_history
+                .get(&conn, &child_prepop_key)
+                .expect("history after discovery recovery")
+                .is_empty()
+        );
+
+        // 2. A progressed (acp_bridged / ingested_step_count > 0) running row aborts
+        //    DiscoveryGrace even with matching metadata, but settles on WatchLifetime (guard=None),
+        //    and later recovery clears SUBAGENT_SYNC_TIMEOUT_WATCH_REASON as well.
+        let child_watch = "subagent-watch-timeout";
+        let child_watch_key = logical_history_key("user-1", "proj-1", child_watch);
+        upsert_subagent_session_checked(
+            &conn,
+            &UpsertSubagentSession {
+                child_session_id: child_watch,
+                subagent_id: "call-watch",
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                parent_namespace: "web-acopilot",
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: &parent_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: "cm-watch",
+                child_history_key: &child_watch_key,
+                role: "research",
+                title: "Progressed Child",
+                prompt: "Inspect repo",
+                runtime_id: Some("agy"),
+                model_id: Some("gemini-4"),
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: 2_000,
+                completed_at: None,
+                elapsed_ms: None,
+                upstream_session_id: Some("conv-watch"),
+                parent_upstream_session_id: None,
+                transcript_path: Some("/real/watch.jsonl"),
+                background_async: true,
+                ingested_step_count: 3,
+                revision: 2,
+                updated_at: 2_500,
+            },
+        )
+        .expect("insert watch row");
+
+        let watch_matching_guard = SubagentTimeoutDiscoveryGuard {
+            expected_upstream_session_id: Some("conv-watch".to_string()),
+            expected_transcript_path: Some("/real/watch.jsonl".to_string()),
+        };
+        assert!(
+            fail_running_subagent_session_on_timeout(
+                &conn,
+                "user-1",
+                "proj-1",
+                child_watch,
+                Some(&watch_matching_guard),
+                SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON,
+                100_000,
+            )
+            .expect("progressed guard")
+            .is_none()
+        );
+
+        let failed_watch = fail_running_subagent_session_on_timeout(
+            &conn,
+            "user-1",
+            "proj-1",
+            child_watch,
+            None,
+            SUBAGENT_SYNC_TIMEOUT_WATCH_REASON,
+            3_700_000,
+        )
+        .expect("watch lifetime")
+        .expect("settled on watch lifetime");
+        assert_eq!(failed_watch.status, "failed");
+        assert_eq!(
+            failed_watch.summary.as_deref(),
+            Some(SUBAGENT_SYNC_TIMEOUT_WATCH_REASON)
+        );
+        child_history
+            .add(
+                &conn,
+                &child_watch_key,
+                HistoryEntry {
+                    role: "status".to_string(),
+                    text: SUBAGENT_SYNC_TIMEOUT_WATCH_REASON.to_string(),
+                    ts: 3_700_000,
+                    kind: Some("error".to_string()),
+                },
+            )
+            .expect("insert watch timeout error history");
+
+        let recovered_watch = update_synced_subagent_session(
+            &conn,
+            &UpdateSyncedSubagentSession {
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                child_session_id: child_watch,
+                model_id: Some("gemini-4"),
+                reasoning_effort: None,
+                transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "completed",
+                summary: None,
+                output: None,
+                started_at: 2_000,
+                completed_at: Some(3_800_000),
+                elapsed_ms: Some(3_798_000),
+                upstream_session_id: Some("conv-watch"),
+                parent_upstream_session_id: None,
+                transcript_path: Some("/real/watch.jsonl"),
+                ingested_step_count: 5,
+                updated_at: 3_800_000,
+                clear_restart_error_summary: true,
+            },
+        )
+        .expect("recover watch timeout")
+        .expect("saved recovered watch");
+        assert_eq!(recovered_watch.status, "completed");
+        assert_eq!(recovered_watch.summary, None);
+        assert_eq!(recovered_watch.output, None);
+        assert!(
+            child_history
+                .get(&conn, &child_watch_key)
+                .expect("history after watch recovery")
+                .is_empty()
+        );
     }
 }
