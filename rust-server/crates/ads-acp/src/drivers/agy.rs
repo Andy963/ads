@@ -77,6 +77,7 @@ const DEFAULT_VERIFICATION_MESSAGE: &str = "Verify your account to continue.";
 const DEFAULT_VERIFICATION_LINK_TEXT: &str = "Verify your account";
 const TOOL_TEXT_LIMIT: usize = 8_000;
 const TOOL_TEXT_TRUNCATED: &str = "[Earlier output truncated]\n\n";
+const TOOL_INPUT_TRUNCATED: &str = "\n\n[Truncated]";
 const COMMAND_LINE_TRUNCATED: &str = "\n\n[Command truncated]";
 const KNOWN_THOUGHT_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 
@@ -2501,10 +2502,10 @@ fn normalize_tool_call_info(info: &mut ToolCallInfo) {
         info.kind = Some("execute".to_string());
     }
     if let Some(raw_input) = info.raw_input.as_mut() {
-        *raw_input = sanitize_json_value(raw_input.clone(), TOOL_TEXT_LIMIT, 0);
+        *raw_input = sanitize_json_value(raw_input.clone(), TOOL_TEXT_LIMIT, 0, true);
     }
     if let Some(raw_output) = info.raw_output.as_mut() {
-        *raw_output = sanitize_json_value(raw_output.clone(), TOOL_TEXT_LIMIT, 0);
+        *raw_output = sanitize_json_value(raw_output.clone(), TOOL_TEXT_LIMIT, 0, false);
     }
 
     let mut normalized_exec = Map::new();
@@ -2574,38 +2575,52 @@ fn bound_tail_text(text: &str, limit: usize, prefix: &str) -> String {
     format!("{prefix}{}", &text[start..])
 }
 
-fn bound_command_text(text: &str, limit: usize) -> String {
+fn bound_head_text(text: &str, limit: usize, suffix: &str) -> String {
     if text.len() <= limit {
         return text.to_string();
     }
-    let mut end = limit.saturating_sub(COMMAND_LINE_TRUNCATED.len());
+    let mut end = limit.saturating_sub(suffix.len());
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}{COMMAND_LINE_TRUNCATED}", &text[..end])
+    format!("{}{suffix}", &text[..end])
 }
 
-fn sanitize_json_value(value: Value, text_limit: usize, depth: usize) -> Value {
+fn bound_command_text(text: &str, limit: usize) -> String {
+    bound_head_text(text, limit, COMMAND_LINE_TRUNCATED)
+}
+
+fn sanitize_json_value(
+    value: Value,
+    text_limit: usize,
+    depth: usize,
+    preserve_head: bool,
+) -> Value {
     const MAX_DEPTH: usize = 8;
     const MAX_ITEMS: usize = 128;
     if depth >= MAX_DEPTH {
         return Value::String("[truncated nested value]".to_string());
     }
     match value {
-        Value::String(text) => {
-            Value::String(bound_tail_text(&text, text_limit, TOOL_TEXT_TRUNCATED))
-        }
+        Value::String(text) => Value::String(if preserve_head {
+            bound_head_text(&text, text_limit, TOOL_INPUT_TRUNCATED)
+        } else {
+            bound_tail_text(&text, text_limit, TOOL_TEXT_TRUNCATED)
+        }),
         Value::Array(items) => Value::Array(
             items
                 .into_iter()
                 .take(MAX_ITEMS)
-                .map(|item| sanitize_json_value(item, text_limit, depth + 1))
+                .map(|item| sanitize_json_value(item, text_limit, depth + 1, preserve_head))
                 .collect(),
         ),
         Value::Object(map) => {
             let mut next = Map::new();
             for (k, v) in map.into_iter().take(MAX_ITEMS) {
-                next.insert(k, sanitize_json_value(v, text_limit, depth + 1));
+                next.insert(
+                    k,
+                    sanitize_json_value(v, text_limit, depth + 1, preserve_head),
+                );
             }
             Value::Object(next)
         }
