@@ -156,14 +156,23 @@ describe("MainChat prompt tools", () => {
     wrapper.unmount();
   });
 
-  it("keeps portal actions alive through pointerdown and invokes the file picker synchronously", async () => {
+  it("keeps portal actions alive through pointerdown, anchors the hidden file input on the plus button, and places attach-image last", async () => {
     const wrapper = mountPromptTools();
-    const fileInput = wrapper.get('input[type="file"]').element as HTMLInputElement;
+    const leftActions = wrapper.get(".composerMainRowLeft");
+    const fileInputWrapper = leftActions.get('input[type="file"]');
+    expect(fileInputWrapper.classes()).toContain("hiddenFileInput");
+    expect(fileInputWrapper.attributes("tabindex")).toBe("-1");
+    expect(fileInputWrapper.attributes("aria-hidden")).toBe("true");
+    const fileInput = fileInputWrapper.element as HTMLInputElement;
     const picker = vi.spyOn(fileInput, "click").mockImplementation(() => {});
     await openActionSheet(wrapper);
     const menu = action('[data-testid="composer-action-sheet"]');
     expect(document.body.contains(menu.element)).toBe(true);
     expect(wrapper.element.contains(menu.element)).toBe(false);
+
+    const menuItems = Array.from(menu.element.querySelectorAll('button[role="menuitem"]'));
+    expect(menuItems.length).toBeGreaterThan(0);
+    expect(menuItems[menuItems.length - 1]?.getAttribute("data-testid")).toBe("action-attach-image");
 
     const attach = action('[data-testid="action-attach-image"]');
     await attach.trigger("pointerdown");
