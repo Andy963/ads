@@ -634,7 +634,7 @@ pub fn update_synced_subagent_session(
 
 /// Snapshot of unsynced discovery metadata observed by a watcher tick before discovery failed.
 /// Used by `fail_running_subagent_session_on_timeout` to ensure `DiscoveryGrace` only fails a
-/// row that has neither progressed (`acp_bridged` / `ingested_step_count > 0`) nor gained new
+/// row that has neither ingested disk transcript steps (`ingested_step_count > 0`) nor gained new
 /// `upstream_session_id` / `transcript_path` values since the timed-out tick read it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubagentTimeoutDiscoveryGuard {
@@ -677,8 +677,7 @@ pub fn fail_running_subagent_session_on_timeout(
         return Ok(None);
     }
     if let Some(guard) = discovery_guard {
-        let already_progressed = current.transcript_mode == SUBAGENT_TRANSCRIPT_ACP_BRIDGED
-            || current.ingested_step_count > 0;
+        let already_progressed = current.ingested_step_count > 0;
         let metadata_changed =
             normalize_optional_discovery_field(current.upstream_session_id.as_deref())
                 != normalize_optional_discovery_field(guard.expected_upstream_session_id.as_deref())
@@ -2119,8 +2118,10 @@ mod tests {
             DEFAULT_HISTORY_MAX_TEXT_LENGTH,
         );
 
-        // 1. Pre-populated spawn metadata that never materialized on disk still settles on
-        //    DiscoveryGrace when the guard matches what the timed-out tick read.
+        // 1. Pre-populated spawn metadata (matching AcpEventBridge which promotes transcript_mode
+        //    to `acp_bridged` as soon as `logAbsoluteUri` is seen, with `ingested_step_count == 0`)
+        //    that never materialized on disk still settles on DiscoveryGrace when the guard
+        //    matches what the timed-out tick read.
         let child_prepop = "subagent-prepop";
         let child_prepop_key = logical_history_key("user-1", "proj-1", child_prepop);
         upsert_subagent_session_checked(
@@ -2143,7 +2144,7 @@ mod tests {
                 model_id: None,
                 reasoning_effort: None,
                 read_only: true,
-                transcript_mode: SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
                 status: "running",
                 summary: None,
                 output: None,

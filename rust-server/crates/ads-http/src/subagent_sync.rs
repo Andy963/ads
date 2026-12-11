@@ -218,8 +218,14 @@ impl SubagentSyncRegistry {
                 .await;
 
                 let should_break = match outcome {
-                    SyncTickOutcome::Continue => {
+                    SyncTickOutcome::SyncedContinue => {
                         discovery_started = Instant::now();
+                        false
+                    }
+                    SyncTickOutcome::TransientError => {
+                        // Preserve `discovery_started` and keep polling (bounded by
+                        // `max_watch_lifetime`) so transient DB errors or temporarily unreadable
+                        // already-ingested transcripts never strand `running` or clear `active`.
                         false
                     }
                     SyncTickOutcome::NotDiscoveredYet(discovery_guard) => {
@@ -315,8 +321,12 @@ struct WatcherTickState {
 }
 
 enum SyncTickOutcome {
-    Continue,
+    /// Disk transcript was discovered and synced on this tick while the child is still running.
+    SyncedContinue,
+    /// Transcript has not been discovered yet and no steps have been ingested (`DiscoveryGrace`).
     NotDiscoveredYet(SubagentTimeoutDiscoveryGuard),
+    /// Transient DB error or temporarily unreadable already-ingested transcript (`WatchLifetime`).
+    TransientError,
     Done,
 }
 
@@ -566,8 +576,9 @@ pub(crate) async fn backfill_subagent_from_disk(
     .flatten();
 
     // Perform the re-arm check and `set_subagent_active(true)` atomically under `sync_lock`
-    // so concurrent completion/cancellation/deletion cannot race with re-arming.
-    if matches!(outcome, SyncTickOutcome::Continue)
+    // ONLY when disk discovery actually succeeded (`SyncedContinue`), so missing transcripts
+    // (including pre-populated `acp_bridged` rows) never falsely arm a 60-minute watcher.
+    if matches!(outcome, SyncTickOutcome::SyncedContinue)
         && let Some(live_record) = refreshed.as_ref()
         && live_record.status == "running"
     {
@@ -614,9 +625,10 @@ fn is_agy_backfill_candidate(record: &SubagentSessionRecord) -> bool {
 
 enum ReadPhaseResult {
     MissingRecord,
+    DbError,
     NotDiscovered {
         still_running: bool,
-        already_discovered: bool,
+        already_progressed: bool,
         seen_upstream_session_id: Option<String>,
         seen_transcript_path: Option<String>,
     },
@@ -704,13 +716,12 @@ async fn sync_child_once_locked(
     let read_phase = tokio::task::spawn_blocking(move || {
         let conn = match db_read.connect() {
             Ok(c) => c,
-            Err(_) => return ReadPhaseResult::MissingRecord,
+            Err(_) => return ReadPhaseResult::DbError,
         };
-        let Some(record) = get_subagent_session(&conn, &user, &sess, &child_id)
-            .ok()
-            .flatten()
-        else {
-            return ReadPhaseResult::MissingRecord;
+        let record = match get_subagent_session(&conn, &user, &sess, &child_id) {
+            Ok(Some(record)) => record,
+            Ok(None) => return ReadPhaseResult::MissingRecord,
+            Err(_) => return ReadPhaseResult::DbError,
         };
         if record.status == "cancelled" {
             return ReadPhaseResult::MissingRecord;
@@ -746,8 +757,7 @@ async fn sync_child_once_locked(
         ) else {
             return ReadPhaseResult::NotDiscovered {
                 still_running: record.status == "running",
-                already_discovered: record.transcript_mode == SUBAGENT_TRANSCRIPT_ACP_BRIDGED
-                    || record.ingested_step_count > 0,
+                already_progressed: record.ingested_step_count > 0,
                 seen_upstream_session_id: record.upstream_session_id.clone(),
                 seen_transcript_path: record.transcript_path.clone(),
             };
@@ -775,7 +785,7 @@ async fn sync_child_once_locked(
         }
     })
     .await
-    .unwrap_or(ReadPhaseResult::MissingRecord);
+    .unwrap_or(ReadPhaseResult::DbError);
 
     let (discovery, synced) = match read_phase {
         ReadPhaseResult::MissingRecord => {
@@ -785,15 +795,18 @@ async fn sync_child_once_locked(
             ws.release_subagent_coalescers(&child_key);
             return SyncTickOutcome::Done;
         }
+        ReadPhaseResult::DbError => {
+            return SyncTickOutcome::TransientError;
+        }
         ReadPhaseResult::NotDiscovered {
             still_running,
-            already_discovered,
+            already_progressed,
             seen_upstream_session_id,
             seen_transcript_path,
         } => {
             if still_running {
-                if already_discovered {
-                    return SyncTickOutcome::Continue;
+                if already_progressed {
+                    return SyncTickOutcome::TransientError;
                 }
                 return SyncTickOutcome::NotDiscoveredYet(SubagentTimeoutDiscoveryGuard {
                     expected_upstream_session_id: seen_upstream_session_id,
@@ -833,15 +846,28 @@ async fn sync_child_once_locked(
     let write_phase = tokio::task::spawn_blocking(move || {
         let mut conn = match db_write.connect() {
             Ok(c) => c,
-            Err(_) => return (SyncTickOutcome::Continue, Vec::new(), None, prev_fingerprint),
+            Err(_) => {
+                return (
+                    SyncTickOutcome::TransientError,
+                    Vec::new(),
+                    None,
+                    prev_fingerprint,
+                );
+            }
         };
         // Re-check row existence & status right before writing: if the parent conversation
         // or project was cleared/deleted during disk I/O, abort immediately with zero writes.
-        let Some(record) = get_subagent_session(&conn, &user, &sess, &child_id)
-            .ok()
-            .flatten()
-        else {
-            return (SyncTickOutcome::Done, Vec::new(), Some(false), prev_fingerprint);
+        let record = match get_subagent_session(&conn, &user, &sess, &child_id) {
+            Ok(Some(record)) => record,
+            Ok(None) => return (SyncTickOutcome::Done, Vec::new(), Some(false), prev_fingerprint),
+            Err(_) => {
+                return (
+                    SyncTickOutcome::TransientError,
+                    Vec::new(),
+                    None,
+                    prev_fingerprint,
+                );
+            }
         };
         if record.status == "cancelled" {
             return (SyncTickOutcome::Done, Vec::new(), Some(false), prev_fingerprint);
@@ -1172,10 +1198,15 @@ async fn sync_child_once_locked(
             }
         }
 
-        (SyncTickOutcome::Continue, broadcasts, None, next_fingerprint)
+        (
+            SyncTickOutcome::SyncedContinue,
+            broadcasts,
+            None,
+            next_fingerprint,
+        )
     })
     .await
-    .unwrap_or((SyncTickOutcome::Continue, Vec::new(), None, None));
+    .unwrap_or((SyncTickOutcome::TransientError, Vec::new(), None, None));
 
     let (outcome, broadcasts, active_override, next_fingerprint) = write_phase;
     tick_state.last_card_fingerprint = next_fingerprint;
@@ -1693,9 +1724,12 @@ mod tests {
         let parent_key = ads_state::logical_history_key(user_id, session_id, "acopilot");
         let started_at = now_unix_millis().saturating_sub(100_000);
 
-        // 1. Pre-populated `upstream_session_id` + `transcript_path` from spawn metadata whose
-        //    file never materializes on disk must still settle `running -> failed` at
-        //    DiscoveryGrace, clear `active_subagents`, and remove its watcher entry.
+        // 1. Pre-populated `upstream_session_id` + `transcript_path` from spawn metadata (with
+        //    `transcript_mode = SUBAGENT_TRANSCRIPT_ACP_BRIDGED` and `ingested_step_count = 0`,
+        //    matching `AcpEventBridge`) whose file never materializes on disk must:
+        //    - NOT cause `backfill_subagent_from_disk` to mark active or re-arm a watcher, and
+        //    - settle `running -> failed` at DiscoveryGrace, clear `active_subagents`, and remove
+        //      its watcher entry.
         let prepop_id = "subagent-prepop-missing";
         let prepop_key = ads_state::logical_history_key(user_id, session_id, prepop_id);
         let missing_path = acp_dir
@@ -1704,7 +1738,7 @@ mod tests {
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        {
+        let prepop_record = {
             let conn = db.connect().expect("conn");
             upsert_subagent_session_checked(
                 &conn,
@@ -1726,7 +1760,7 @@ mod tests {
                     model_id: None,
                     reasoning_effort: None,
                     read_only: true,
-                    transcript_mode: SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                    transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
                     status: "running",
                     summary: None,
                     output: None,
@@ -1742,8 +1776,30 @@ mod tests {
                     updated_at: started_at + 1000,
                 },
             )
-            .expect("upsert prepop missing");
-        }
+            .expect("upsert prepop missing")
+            .0
+        };
+        assert!(!ws.is_subagent_active(&prepop_key));
+        let prepop_backfill = backfill_subagent_from_disk(
+            &db,
+            &ws,
+            &state_dir,
+            None,
+            std::slice::from_ref(&acp_dir),
+            &prepop_record,
+        )
+        .await
+        .expect("prepop backfill");
+        assert_eq!(prepop_backfill.status, "running");
+        assert!(
+            !ws.is_subagent_active(&prepop_key),
+            "backfill must not mark active when pre-populated acp_bridged transcript is missing on disk"
+        );
+        assert!(
+            !ws.subagent_sync().has_watcher(&prepop_key),
+            "backfill must not arm a watcher when pre-populated acp_bridged transcript is missing on disk"
+        );
+
         ws.set_subagent_active(&prepop_key, true);
         ws.subagent_sync().ensure_watching_with_timeouts(
             db.clone(),
