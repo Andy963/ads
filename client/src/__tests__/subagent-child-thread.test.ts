@@ -923,6 +923,7 @@ describe("useSubagentThread and SubagentThreadView", () => {
           role: "system",
           kind: "subagent",
           content: "PR Clean-Room Reviewer",
+          streaming: true,
           subagent: makeCard({
             status: "running",
             revision: 2,
@@ -963,9 +964,10 @@ describe("useSubagentThread and SubagentThreadView", () => {
       capturedSocket!.onMessage?.({ type: "welcome", inFlight: false, latestSeq: 2 });
       await vi.advanceTimersByTimeAsync(60);
 
-      // Both child header and parent card settle together to "failed" with no fabricated 1.4s duration.
+      // Both child header and parent card settle together to "failed" with streaming=false and no fabricated 1.4s duration.
       expect(controller.activeSubagent.value?.status).toBe("failed");
       expect(controller.activeSubagent.value?.elapsedMs).toBeUndefined();
+      expect(parentMessages[0]?.streaming).toBe(false);
       expect(parentMessages[0]?.subagent?.status).toBe("failed");
       expect(parentMessages[0]?.subagent?.elapsedMs).toBeUndefined();
 
@@ -987,11 +989,13 @@ describe("useSubagentThread and SubagentThreadView", () => {
       );
       await controller.openSubagent("proj-1", parentMessages[0]!.subagent!);
       expect(controller.activeSubagent.value?.status).toBe("completed");
+      expect(parentMessages[0]?.streaming).toBe(false);
       expect(parentMessages[0]?.subagent?.status).toBe("completed");
       expect(parentMessages[0]?.subagent?.elapsedMs).toBe(480_000);
       expect(parentMessages[0]?.subagent?.transcriptMode).toBe("acp_bridged");
 
-      // Stale lower revision or equal-revision running regression must never overwrite terminal parent card.
+      // Stale lower revision, equal-revision running regression, or revisionless terminal update
+      // must never overwrite a numbered terminal parent card.
       expect(
         mergeSubagentCardIntoParentMessages(
           parentMessages,
@@ -1002,6 +1006,12 @@ describe("useSubagentThread and SubagentThreadView", () => {
         mergeSubagentCardIntoParentMessages(
           parentMessages,
           makeCard({ status: "failed", revision: 5 }),
+        ),
+      ).toBeNull();
+      expect(
+        mergeSubagentCardIntoParentMessages(
+          parentMessages,
+          makeCard({ status: "failed", revision: undefined }),
         ),
       ).toBeNull();
     } finally {

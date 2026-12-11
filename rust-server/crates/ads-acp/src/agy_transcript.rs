@@ -684,10 +684,11 @@ fn discover_from_parent_transcript(
                 .is_some_and(|r| !tc_role_trim.is_empty() && tc_role_trim.eq_ignore_ascii_case(r));
             let role_matches_type_arg = norm_role
                 .is_some_and(|r| !tc_type_trim.is_empty() && tc_type_trim.eq_ignore_ascii_case(r));
-            // When both the card title (from `Role`) and tool `Role` arg exist, require exact
-            // role-title agreement so concurrent siblings sharing `TypeName` cannot cross-match.
+            // When both the card title (from `Role`) and tool `Role` arg exist alongside `TypeName`,
+            // require exact role-title agreement so concurrent siblings sharing `TypeName` cannot
+            // cross-match; when `TypeName` is omitted, retain single-word `Role` fallback matching.
             let identity_match = if norm_title.is_some() && !tc_role_trim.is_empty() {
-                title_matches_role_arg
+                title_matches_role_arg || (tc_type_trim.is_empty() && role_matches_role_arg)
             } else {
                 role_matches_role_arg || role_matches_type_arg
             };

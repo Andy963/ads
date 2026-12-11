@@ -9,6 +9,21 @@ pub const SUBAGENT_TRANSCRIPT_FULL_STREAM: &str = "full_stream";
 pub const SUBAGENT_TRANSCRIPT_ACP_BRIDGED: &str = "acp_bridged";
 pub const SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT: &str = "upstream_snapshot";
 pub const SUBAGENT_RESTART_INTERRUPTED_REASON: &str = "Subagent interrupted by server restart.";
+pub const SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON: &str =
+    "Subagent sync timed out while locating upstream transcript.";
+pub const SUBAGENT_SYNC_TIMEOUT_WATCH_REASON: &str =
+    "Subagent sync timed out after exceeding maximum watch duration.";
+
+fn is_recoverable_transient_error_summary(summary: Option<&str>) -> bool {
+    matches!(
+        summary,
+        Some(
+            SUBAGENT_RESTART_INTERRUPTED_REASON
+                | SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON
+                | SUBAGENT_SYNC_TIMEOUT_WATCH_REASON
+        )
+    )
+}
 
 const SUBAGENT_SESSIONS_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS subagent_sessions (
@@ -505,14 +520,14 @@ pub fn update_synced_subagent_session(
         opt_trimmed(input.reasoning_effort).or_else(|| current.reasoning_effort.clone());
 
     let existing_summary = if input.clear_restart_error_summary
-        && current.summary.as_deref() == Some(SUBAGENT_RESTART_INTERRUPTED_REASON)
+        && is_recoverable_transient_error_summary(current.summary.as_deref())
     {
         None
     } else {
         current.summary.clone()
     };
     let existing_output = if input.clear_restart_error_summary
-        && current.output.as_deref() == Some(SUBAGENT_RESTART_INTERRUPTED_REASON)
+        && is_recoverable_transient_error_summary(current.output.as_deref())
     {
         None
     } else {
@@ -600,15 +615,96 @@ pub fn update_synced_subagent_session(
     if input.clear_restart_error_summary && incoming_status == "completed" {
         let _ = transaction.execute(
             "DELETE FROM history_entries
-             WHERE namespace = ?1 AND session_id = ?2 AND role = 'status' AND kind = 'error' AND text = ?3",
+             WHERE namespace = ?1 AND session_id = ?2 AND role = 'status' AND kind = 'error'
+               AND text IN (?3, ?4, ?5)",
             params![
                 WEB_SUBAGENT_NAMESPACE,
                 &current.child_history_key,
-                SUBAGENT_RESTART_INTERRUPTED_REASON
+                SUBAGENT_RESTART_INTERRUPTED_REASON,
+                SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON,
+                SUBAGENT_SYNC_TIMEOUT_WATCH_REASON,
             ],
         )?;
     }
 
+    let saved = get_subagent_session(&transaction, auth_user_id, session_id, child_session_id)?;
+    transaction.commit()?;
+    Ok(saved)
+}
+
+/// Atomically transitions a `running` subagent row to `failed` on watcher timeout without
+/// overwriting concurrently finalized (`completed`/`failed`/`cancelled`), deleted, or (when
+/// `require_undiscovered` is true) newly discovered rows.
+pub fn fail_running_subagent_session_on_timeout(
+    connection: &Connection,
+    auth_user_id: &str,
+    session_id: &str,
+    child_session_id: &str,
+    require_undiscovered: bool,
+    error_message: &str,
+    now: i64,
+) -> StateResult<Option<SubagentSessionRecord>> {
+    let auth_user_id = auth_user_id.trim();
+    let session_id = session_id.trim();
+    let child_session_id = child_session_id.trim();
+    if auth_user_id.is_empty() || session_id.is_empty() || child_session_id.is_empty() {
+        return Ok(None);
+    }
+
+    let transaction = write_transaction(connection)?;
+    let Some(current) =
+        get_subagent_session(&transaction, auth_user_id, session_id, child_session_id)?
+    else {
+        transaction.commit()?;
+        return Ok(None);
+    };
+    if current.status != "running" {
+        transaction.commit()?;
+        return Ok(None);
+    }
+    if require_undiscovered
+        && (current
+            .upstream_session_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || current
+                .transcript_path
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty()))
+    {
+        transaction.commit()?;
+        return Ok(None);
+    }
+
+    let completed_at = now.max(current.started_at);
+    let elapsed_ms = completed_at.saturating_sub(current.started_at);
+    let next_revision = current.revision + 1;
+    let changed = transaction.execute(
+        "UPDATE subagent_sessions
+         SET status = 'failed',
+             summary = ?1,
+             output = ?2,
+             completed_at = ?3,
+             elapsed_ms = ?4,
+             revision = ?5,
+             updated_at = ?6
+         WHERE auth_user_id = ?7 AND session_id = ?8 AND child_session_id = ?9 AND status = 'running'",
+        params![
+            error_message,
+            error_message,
+            completed_at,
+            elapsed_ms,
+            next_revision,
+            completed_at,
+            auth_user_id,
+            session_id,
+            child_session_id,
+        ],
+    )?;
+    if changed == 0 {
+        transaction.commit()?;
+        return Ok(None);
+    }
     let saved = get_subagent_session(&transaction, auth_user_id, session_id, child_session_id)?;
     transaction.commit()?;
     Ok(saved)

@@ -743,6 +743,7 @@ export function mergeSubagentCardIntoParentMessages(
   const updatedTerminal = updated.status !== "running";
 
   if (hasUpdatedRevision && currentRevision > 0 && nextRevision < currentRevision) return null;
+  if (!hasUpdatedRevision && currentRevision > 0 && currentTerminal) return null;
   if (currentTerminal && !updatedTerminal && (!hasUpdatedRevision || nextRevision <= currentRevision)) {
     return null;
   }
@@ -773,7 +774,9 @@ export function mergeSubagentCardIntoParentMessages(
     revision: Math.max(currentRevision, nextRevision) || undefined,
   };
 
+  const nextStreaming = mergedSub.status === "running";
   const changed =
+    Boolean(existingItem.streaming) !== nextStreaming ||
     mergedSub.status !== current.status ||
     mergedSub.title !== current.title ||
     mergedSub.role !== current.role ||
@@ -795,6 +798,7 @@ export function mergeSubagentCardIntoParentMessages(
   next[idx] = {
     ...existingItem,
     content: mergedSub.summary ?? mergedSub.title,
+    streaming: nextStreaming,
     subagent: mergedSub,
   };
   return next;

@@ -116,16 +116,17 @@ pub use schedule_store::{
 };
 pub use subagent_session_store::{
     BackgroundSubagentActivity, SUBAGENT_RESTART_INTERRUPTED_REASON,
+    SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON, SUBAGENT_SYNC_TIMEOUT_WATCH_REASON,
     SUBAGENT_TRANSCRIPT_ACP_BRIDGED, SUBAGENT_TRANSCRIPT_FULL_STREAM,
     SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, SubagentSessionRecord, UpdateSyncedSubagentSession,
     UpsertSubagentSession, advance_subagent_ingested_steps,
     background_subagent_activity_for_parent_turn, delete_subagent_sessions_for_parent,
     delete_subagent_sessions_for_project, ensure_subagent_session_tables,
-    fail_interrupted_subagent_sessions, finalize_running_subagent_sessions_for_parent_turn,
-    get_subagent_session, has_running_background_subagent_for_parent_turn,
-    list_all_claimed_upstream_session_ids, list_subagent_sessions_for_parent,
-    normalize_transcript_mode, update_synced_subagent_session, upsert_subagent_session,
-    upsert_subagent_session_checked,
+    fail_interrupted_subagent_sessions, fail_running_subagent_session_on_timeout,
+    finalize_running_subagent_sessions_for_parent_turn, get_subagent_session,
+    has_running_background_subagent_for_parent_turn, list_all_claimed_upstream_session_ids,
+    list_subagent_sessions_for_parent, normalize_transcript_mode, update_synced_subagent_session,
+    upsert_subagent_session, upsert_subagent_session_checked,
 };
 pub use sync_event_store::{
     AppendSyncEvent, DELTA_SNAPSHOT_EVENT_TYPE, EPHEMERAL_SYNC_EVENT_TYPES, SyncEventStore,
