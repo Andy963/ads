@@ -721,13 +721,99 @@ export interface SubagentThreadController {
   syncFromParentMessages: (parentMessages: readonly ChatItem[]) => void;
 }
 
+export function mergeSubagentCardIntoParentMessages(
+  parentMessages: readonly ChatItem[],
+  updated: SubagentCardData,
+): ChatItem[] | null {
+  const childSessionId = String(updated.childSessionId ?? "").trim();
+  if (!childSessionId) return null;
+  const idx = parentMessages.findIndex(
+    (item) => item.kind === "subagent" && item.subagent?.childSessionId === childSessionId,
+  );
+  if (idx < 0) return null;
+  const existingItem = parentMessages[idx]!;
+  const current = existingItem.subagent;
+  if (!current) return null;
+
+  const currentRevision = current.revision ?? 0;
+  const hasUpdatedRevision =
+    typeof updated.revision === "number" && Number.isFinite(updated.revision) && updated.revision > 0;
+  const nextRevision = hasUpdatedRevision ? updated.revision! : 0;
+  const currentTerminal = current.status !== "running";
+  const updatedTerminal = updated.status !== "running";
+
+  if (hasUpdatedRevision && currentRevision > 0 && nextRevision < currentRevision) return null;
+  if (currentTerminal && !updatedTerminal && (!hasUpdatedRevision || nextRevision <= currentRevision)) {
+    return null;
+  }
+
+  const reopenedToRunning = currentTerminal && !updatedTerminal;
+  const mergedSteps = updated.steps.length > 0 ? updated.steps : current.steps;
+  const hasExplicitStepCount =
+    updated.stepCount !== undefined || current.stepCount !== undefined;
+  const mergedStepCount = hasExplicitStepCount
+    ? Math.max(updated.stepCount ?? 0, current.stepCount ?? 0, mergedSteps.length)
+    : undefined;
+  const mergedSub: SubagentCardData = {
+    ...current,
+    ...updated,
+    prompt: updated.prompt ?? current.prompt,
+    runtimeId: updated.runtimeId ?? current.runtimeId,
+    modelId: updated.modelId ?? current.modelId,
+    reasoningEffort: updated.reasoningEffort ?? current.reasoningEffort,
+    transcriptMode: updated.transcriptMode ?? current.transcriptMode,
+    readOnly: updated.readOnly ?? current.readOnly,
+    startedAt: updated.startedAt ?? current.startedAt,
+    completedAt: reopenedToRunning ? undefined : (updated.completedAt ?? current.completedAt),
+    elapsedMs: reopenedToRunning ? undefined : (updated.elapsedMs ?? current.elapsedMs),
+    summary: reopenedToRunning ? updated.summary : (updated.summary ?? current.summary),
+    output: reopenedToRunning ? updated.output : (updated.output ?? current.output),
+    steps: mergedSteps,
+    ...(mergedStepCount !== undefined ? { stepCount: mergedStepCount } : {}),
+    revision: Math.max(currentRevision, nextRevision) || undefined,
+  };
+
+  const changed =
+    mergedSub.status !== current.status ||
+    mergedSub.title !== current.title ||
+    mergedSub.role !== current.role ||
+    mergedSub.runtimeId !== current.runtimeId ||
+    mergedSub.modelId !== current.modelId ||
+    mergedSub.reasoningEffort !== current.reasoningEffort ||
+    mergedSub.summary !== current.summary ||
+    mergedSub.output !== current.output ||
+    mergedSub.transcriptMode !== current.transcriptMode ||
+    mergedSub.readOnly !== current.readOnly ||
+    mergedSub.completedAt !== current.completedAt ||
+    mergedSub.elapsedMs !== current.elapsedMs ||
+    mergedSub.revision !== current.revision ||
+    mergedSub.stepCount !== current.stepCount ||
+    (mergedSub.steps?.length ?? 0) !== (current.steps?.length ?? 0);
+  if (!changed) return null;
+
+  const next = parentMessages.slice();
+  next[idx] = {
+    ...existingItem,
+    content: mergedSub.summary ?? mergedSub.title,
+    subagent: mergedSub,
+  };
+  return next;
+}
+
 export function useSubagentThread(options?: {
   createSocket?: SubagentSocketFactory;
   fetchDetail?: typeof fetchSubagentDetail;
+  onSubagentSync?: (card: SubagentCardData, sessionId: string) => void;
 }): SubagentThreadController {
   const createSocket: SubagentSocketFactory = options?.createSocket
     ?? ((wsOptions) => new AdsWebSocket(wsOptions));
   const loadDetail = options?.fetchDetail ?? fetchSubagentDetail;
+  const onSubagentSync = options?.onSubagentSync;
+
+  function emitParentSync(card: SubagentCardData | null, sessionId: string): void {
+    if (!card || !sessionId || !onSubagentSync) return;
+    onSubagentSync(card, sessionId);
+  }
 
   const activeSubagent = ref<SubagentCardData | null>(null);
   const activeSessionId = ref<string>("");
@@ -812,20 +898,31 @@ export function useSubagentThread(options?: {
           latestSeq.value = Math.max(latestSeq.value, detail.latestSeq);
           const serverRunning = detail.inFlight || normalizeStatus(detail.session.status) === "running";
           if (!detail.inFlight && normalizeStatus(detail.session.status) === "running") {
-            // Stale running row with no live backend worker: settle cleanly and stop holding WS.
-            const completedAt = detail.session.updatedAt || Date.now();
-            const startedAt = nextCard.startedAt;
-            activeSubagent.value = {
+            // Stale running row with no live backend worker: settle cleanly, sync back to
+            // the parent card so outside/inside never diverge, and avoid fabricating a short
+            // spawn-ack duration from `updatedAt - startedAt`.
+            const completedAt =
+              typeof detail.session.completedAt === "number" && detail.session.completedAt > 0
+                ? detail.session.completedAt
+                : undefined;
+            const elapsedMs =
+              typeof detail.session.elapsedMs === "number" && detail.session.elapsedMs >= 0
+                ? detail.session.elapsedMs
+                : undefined;
+            const settled: SubagentCardData = {
               ...nextCard,
               status: "failed",
               completedAt,
-              ...(startedAt && completedAt >= startedAt ? { elapsedMs: completedAt - startedAt } : {}),
+              elapsedMs,
             };
+            activeSubagent.value = settled;
+            emitParentSync(settled, sessionId);
             busy.value = false;
             teardownSocket();
             return;
           }
           activeSubagent.value = nextCard;
+          emitParentSync(nextCard, sessionId);
           if (!serverRunning) {
             streamCursor = createSubagentStreamCursor();
             messages.value = hydrateSubagentMessages(detail, streamCursor);
@@ -921,12 +1018,14 @@ export function useSubagentThread(options?: {
         if (activeSubagent.value && activeSubagent.value.status === "running") {
           const completedAt = finiteTs(msg.ts) ?? Date.now();
           const startedAt = activeSubagent.value.startedAt;
-          activeSubagent.value = {
+          const settled: SubagentCardData = {
             ...activeSubagent.value,
             status: "completed",
             completedAt,
             ...(startedAt && completedAt >= startedAt ? { elapsedMs: completedAt - startedAt } : {}),
           };
+          activeSubagent.value = settled;
+          emitParentSync(settled, sessionId);
         }
         teardownSocket();
         return;
@@ -944,12 +1043,14 @@ export function useSubagentThread(options?: {
           if (activeSubagent.value && activeSubagent.value.status === "running") {
             const completedAt = finiteTs(msg.ts) ?? Date.now();
             const startedAt = activeSubagent.value.startedAt;
-            activeSubagent.value = {
+            const settled: SubagentCardData = {
               ...activeSubagent.value,
               status: aborted || outcome === "stopped" ? "cancelled" : "failed",
               completedAt,
               ...(startedAt && completedAt >= startedAt ? { elapsedMs: completedAt - startedAt } : {}),
             };
+            activeSubagent.value = settled;
+            emitParentSync(settled, sessionId);
           }
           teardownSocket();
         }
@@ -964,7 +1065,9 @@ export function useSubagentThread(options?: {
       const detail = await loadDetail(sessionId, childSessionId);
       if (generation !== openGeneration) return;
       if (activeSubagent.value) {
-        activeSubagent.value = mergeSessionIntoCard(activeSubagent.value, detail.session);
+        const merged = mergeSessionIntoCard(activeSubagent.value, detail.session);
+        activeSubagent.value = merged;
+        emitParentSync(merged, sessionId);
       }
       latestSeq.value = Math.max(latestSeq.value, detail.latestSeq);
       streamCursor = createSubagentStreamCursor();
@@ -1012,7 +1115,9 @@ export function useSubagentThread(options?: {
       });
       if (generation !== openGeneration) return;
 
-      activeSubagent.value = mergeSessionIntoCard(activeSubagent.value ?? card, detail.session);
+      const merged = mergeSessionIntoCard(activeSubagent.value ?? card, detail.session);
+      activeSubagent.value = merged;
+      emitParentSync(merged, trimmedSessionId);
       latestSeq.value = detail.latestSeq;
       const isRunning = detail.inFlight || normalizeStatus(detail.session.status) === "running";
       busy.value = isRunning;

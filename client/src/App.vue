@@ -22,7 +22,10 @@ import { createAppController } from "./app/controller";
 import { useLaneRuntimeBridge, type ChatLane } from "./composables/app/useLaneRuntimeBridge";
 import { useNoticeSpace } from "./composables/app/useNoticeSpace";
 import { useProjectSidebar } from "./composables/app/useProjectSidebar";
-import { useSubagentThread } from "./composables/app/useSubagentThread";
+import {
+  mergeSubagentCardIntoParentMessages,
+  useSubagentThread,
+} from "./composables/app/useSubagentThread";
 import { createTapActivation } from "./lib/tapActivation";
 import { crumb } from "./lib/diagBreadcrumbs";
 import { errorRecoveryGeneration } from "./lib/errorRecovery";
@@ -282,7 +285,20 @@ type MainChatHandle = {
 
 const acopilotChatRef = ref<MainChatHandle | null>(null);
 const actionsChatRef = ref<MainChatHandle | null>(null);
-const subagentThread = useSubagentThread();
+const subagentThread = useSubagentThread({
+  onSubagentSync(updatedCard, sessionId) {
+    const rt = activeAcopilotRuntime.value;
+    const currentSessionId =
+      activeProject.value?.sessionId?.trim() ||
+      rt.projectSessionId?.trim() ||
+      activeProjectId.value.trim();
+    if (!currentSessionId || currentSessionId !== sessionId) return;
+    const next = mergeSubagentCardIntoParentMessages(rt.messages.value, updatedCard);
+    if (next) {
+      rt.messages.value = next;
+    }
+  },
+});
 const isSubagentViewActive = computed(
   () =>
     (!isMobile.value || mobileDrawerSection.value === "projects") &&

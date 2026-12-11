@@ -114,14 +114,14 @@ impl SubagentSyncRegistry {
         tokio::spawn(async move {
             let started = Instant::now();
             let mut sync_state = WatcherTickState::default();
-            let mut timed_out = false;
+            let mut timeout_kind: Option<WatcherTimeoutKind> = None;
 
             loop {
                 if *cancel_rx.borrow() {
                     break;
                 }
                 if started.elapsed() >= MAX_WATCH_LIFETIME {
-                    timed_out = true;
+                    timeout_kind = Some(WatcherTimeoutKind::WatchLifetime);
                     break;
                 }
 
@@ -146,7 +146,7 @@ impl SubagentSyncRegistry {
                     SyncTickOutcome::Continue => {}
                     SyncTickOutcome::NotDiscoveredYet => {
                         if started.elapsed() >= DISCOVERY_GRACE_TIMEOUT {
-                            timed_out = true;
+                            timeout_kind = Some(WatcherTimeoutKind::DiscoveryGrace);
                             break;
                         }
                     }
@@ -163,9 +163,10 @@ impl SubagentSyncRegistry {
                 }
             }
 
-            if timed_out {
-                ws.set_subagent_active(&key, false);
-                ws.release_subagent_coalescers(&key);
+            if let Some(kind) = timeout_kind
+                && !*cancel_rx.borrow()
+            {
+                settle_timed_out_watcher(&registry, &db, &ws, &target, kind).await;
             }
 
             {
@@ -185,6 +186,12 @@ impl SubagentSyncRegistry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatcherTimeoutKind {
+    DiscoveryGrace,
+    WatchLifetime,
+}
+
 #[derive(Debug, Default)]
 struct WatcherTickState {
     last_card_fingerprint: Option<String>,
@@ -198,11 +205,145 @@ enum SyncTickOutcome {
     Done,
 }
 
+async fn settle_timed_out_watcher(
+    registry: &Arc<SubagentSyncRegistry>,
+    db: &StateDb,
+    ws: &WebSocketHub,
+    target: &AgyWatcherTarget,
+    timeout_kind: WatcherTimeoutKind,
+) {
+    let lock_key = ads_state::logical_history_key(
+        &target.auth_user_id,
+        &target.session_id,
+        &target.child_session_id,
+    );
+    let lock = registry.lock_for(&lock_key);
+    let guard = lock.lock().await;
+
+    let db_write = db.clone();
+    let user = target.auth_user_id.clone();
+    let sess = target.session_id.clone();
+    let child_id = target.child_session_id.clone();
+    let err_msg = match timeout_kind {
+        WatcherTimeoutKind::DiscoveryGrace => {
+            "Subagent sync timed out while locating upstream transcript."
+        }
+        WatcherTimeoutKind::WatchLifetime => {
+            "Subagent sync timed out after exceeding maximum watch duration."
+        }
+    };
+
+    let broadcasts = tokio::task::spawn_blocking(move || {
+        let mut conn = match db_write.connect() {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        let Some(record) = get_subagent_session(&conn, &user, &sess, &child_id)
+            .ok()
+            .flatten()
+        else {
+            return Vec::new();
+        };
+        if record.status != "running" {
+            return Vec::new();
+        }
+        let now = now_unix_millis().max(record.started_at);
+        let elapsed_ms = now.saturating_sub(record.started_at);
+        let parent_turn = synthetic_parent_turn(&record);
+        let child_cmid = format!("subagent:{}", record.subagent_id);
+        let mut broadcasts: Vec<PreparedLaneBroadcast> = Vec::new();
+
+        if let Some(frame) = persist_subagent_child_event_on_conn(
+            &mut conn,
+            &parent_turn,
+            &record.subagent_id,
+            &record.child_session_id,
+            json!({
+                "type": "error",
+                "clientMessageId": child_cmid,
+                "message": err_msg,
+                "aborted": false,
+                "outcome": "failed",
+                "startedAt": record.started_at,
+                "completedAt": now,
+                "elapsedMs": elapsed_ms,
+                "ts": now,
+                "errorInfo": {
+                    "code": "acp_subagent_sync_timeout",
+                    "retryable": false,
+                    "needsReset": false,
+                }
+            }),
+            Some(json!({
+                "role": "status",
+                "text": err_msg,
+                "ts": now,
+                "kind": "error",
+            })),
+        ) {
+            broadcasts.push(frame);
+        }
+
+        match update_synced_subagent_session(
+            &conn,
+            &UpdateSyncedSubagentSession {
+                auth_user_id: &record.auth_user_id,
+                session_id: &record.session_id,
+                child_session_id: &record.child_session_id,
+                model_id: record.model_id.as_deref(),
+                reasoning_effort: record.reasoning_effort.as_deref(),
+                transcript_mode: &record.transcript_mode,
+                status: "failed",
+                summary: Some(err_msg),
+                output: Some(err_msg),
+                started_at: record.started_at,
+                completed_at: Some(now),
+                elapsed_ms: Some(elapsed_ms),
+                upstream_session_id: record.upstream_session_id.as_deref(),
+                parent_upstream_session_id: record.parent_upstream_session_id.as_deref(),
+                transcript_path: record.transcript_path.as_deref(),
+                ingested_step_count: record.ingested_step_count,
+                updated_at: now,
+                clear_restart_error_summary: false,
+            },
+        ) {
+            Ok(Some(saved)) => {
+                let step_count = saved.ingested_step_count.max(0) as usize;
+                let card = build_public_subagent_card_json(&saved, &[], step_count);
+                broadcasts.push(persist_subagent_parent_snapshot_on_conn(
+                    &mut conn,
+                    &parent_turn,
+                    &saved.subagent_id,
+                    saved.revision,
+                    now,
+                    card,
+                ));
+            }
+            Ok(None) | Err(_) => {
+                broadcasts.clear();
+            }
+        }
+        broadcasts
+    })
+    .await
+    .unwrap_or_default();
+
+    ws.set_subagent_active(&target.child_history_key, false);
+    ws.release_subagent_coalescers(&target.child_history_key);
+    for broadcast in broadcasts {
+        broadcast.send(ws);
+    }
+
+    drop(guard);
+    drop(lock);
+    registry.prune_lock_if_uncontended(&lock_key);
+}
+
 /// Performs an idempotent on-demand backfill for an AGY subagent record (for example
 /// from `GET /api/subagents/{childSessionId}` after a server restart or for historical cards).
 pub(crate) async fn backfill_subagent_from_disk(
     db: &StateDb,
-    ws: &WebSocketHub,
+    ws: &Arc<WebSocketHub>,
     state_dir: &Path,
     workspace_root: Option<&Path>,
     explicit_data_dirs: &[PathBuf],
@@ -213,10 +354,10 @@ pub(crate) async fn backfill_subagent_from_disk(
     }
     let registry = ws.subagent_sync();
     let mut state = WatcherTickState::default();
-    let _ = sync_child_once(
+    let outcome = sync_child_once(
         registry,
         db,
-        ws,
+        ws.as_ref(),
         state_dir,
         &record.auth_user_id,
         &record.session_id,
@@ -233,7 +374,7 @@ pub(crate) async fn backfill_subagent_from_disk(
     let auth_user_id = record.auth_user_id.clone();
     let session_id = record.session_id.clone();
     let child_session_id = record.child_session_id.clone();
-    tokio::task::spawn_blocking(move || {
+    let refreshed = tokio::task::spawn_blocking(move || {
         let conn = db_clone.connect().ok()?;
         get_subagent_session(&conn, &auth_user_id, &session_id, &child_session_id)
             .ok()
@@ -241,7 +382,30 @@ pub(crate) async fn backfill_subagent_from_disk(
     })
     .await
     .ok()
-    .flatten()
+    .flatten();
+
+    if matches!(outcome, SyncTickOutcome::Continue)
+        && let Some(live_record) = refreshed.as_ref()
+        && live_record.status == "running"
+    {
+        ws.set_subagent_active(&live_record.child_history_key, true);
+        registry.ensure_watching(
+            db.clone(),
+            Arc::clone(ws),
+            state_dir.to_path_buf(),
+            AgyWatcherTarget {
+                auth_user_id: live_record.auth_user_id.clone(),
+                session_id: live_record.session_id.clone(),
+                child_session_id: live_record.child_session_id.clone(),
+                child_history_key: live_record.child_history_key.clone(),
+                parent_upstream_session_id: live_record.parent_upstream_session_id.clone(),
+                workspace_root: workspace_root.map(Path::to_path_buf),
+                explicit_data_dirs: explicit_data_dirs.to_vec(),
+            },
+        );
+    }
+
+    refreshed
 }
 
 fn is_agy_backfill_candidate(record: &SubagentSessionRecord) -> bool {
@@ -385,6 +549,7 @@ async fn sync_child_once_locked(
             workspace_root_owned.as_deref(),
             &record.prompt,
             &record.role,
+            Some(record.title.as_str()),
             record.started_at,
             &data_dirs,
             &claimed,
@@ -917,4 +1082,250 @@ pub(crate) fn collect_candidate_agy_data_dirs(explicit_dirs: &[PathBuf]) -> Vec<
         push_if_new(gemini.join("antigravity-acp"));
     }
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ws::WebSocketConfig;
+    use ads_acp::agy_transcript_path_for;
+    use ads_state::{
+        SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, UpsertSubagentSession,
+        upsert_subagent_session_checked,
+    };
+
+    #[tokio::test]
+    async fn watcher_timeout_settles_running_session_and_backfill_rearms_live_watcher() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let ws = Arc::new(WebSocketHub::new(WebSocketConfig::default()));
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+
+        let user_id = "user-1";
+        let session_id = "proj-865";
+        let child_timeout_id = "subagent-timeout-865";
+        let child_timeout_key = ads_state::logical_history_key(user_id, session_id, child_timeout_id);
+        let parent_key = ads_state::logical_history_key(user_id, session_id, "acopilot");
+        let started_at = now_unix_millis().saturating_sub(120_000);
+
+        {
+            let conn = db.connect().expect("conn");
+            upsert_subagent_session_checked(
+                &conn,
+                &UpsertSubagentSession {
+                    child_session_id: child_timeout_id,
+                    subagent_id: "call_timeout_865",
+                    auth_user_id: user_id,
+                    session_id,
+                    parent_namespace: "web-acopilot",
+                    parent_chat_session_id: "acopilot",
+                    parent_logical_history_key: &parent_key,
+                    parent_lane_generation: 1,
+                    parent_client_message_id: "cm-865",
+                    child_history_key: &child_timeout_key,
+                    role: "research",
+                    title: "PR Clean-Room Reviewer",
+                    prompt: "Review PR #865",
+                    runtime_id: Some("agy"),
+                    model_id: None,
+                    reasoning_effort: None,
+                    read_only: true,
+                    transcript_mode: SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                    status: "running",
+                    summary: None,
+                    output: None,
+                    started_at,
+                    completed_at: None,
+                    elapsed_ms: None,
+                    upstream_session_id: None,
+                    parent_upstream_session_id: None,
+                    transcript_path: None,
+                    background_async: true,
+                    ingested_step_count: 0,
+                    revision: 1,
+                    updated_at: started_at + 1400,
+                },
+            )
+            .expect("upsert timeout row");
+        }
+        ws.set_subagent_active(&child_timeout_key, true);
+
+        let target = AgyWatcherTarget {
+            auth_user_id: user_id.to_string(),
+            session_id: session_id.to_string(),
+            child_session_id: child_timeout_id.to_string(),
+            child_history_key: child_timeout_key.clone(),
+            parent_upstream_session_id: None,
+            workspace_root: None,
+            explicit_data_dirs: Vec::new(),
+        };
+        settle_timed_out_watcher(
+            ws.subagent_sync(),
+            &db,
+            ws.as_ref(),
+            &target,
+            WatcherTimeoutKind::DiscoveryGrace,
+        )
+        .await;
+
+        assert!(!ws.is_subagent_active(&child_timeout_key));
+        {
+            let conn = db.connect().expect("conn");
+            let settled = get_subagent_session(&conn, user_id, session_id, child_timeout_id)
+                .expect("get settled")
+                .expect("row exists");
+            assert_eq!(settled.status, "failed");
+            assert!(
+                settled.elapsed_ms.unwrap_or(0) >= 100_000,
+                "elapsed_ms must reflect real timeout duration, not 1.4s spawn updated_at: {:?}",
+                settled.elapsed_ms
+            );
+            assert!(
+                settled
+                    .summary
+                    .as_deref()
+                    .is_some_and(|s| s.contains("timed out")),
+                "unexpected summary: {:?}",
+                settled.summary
+            );
+            assert_eq!(settled.revision, 2);
+        }
+
+        // 2. Backfill discovers a still-running AGY child (using Role == title + legacy truncated
+        //    prompt), sets in_flight=true, and re-arms the live watcher.
+        let acp_dir = dir.path().join("antigravity-cli");
+        let parent_conv = "parent-live-865";
+        let child_conv = "child-live-865";
+        let parent_transcript = agy_transcript_path_for(&acp_dir, parent_conv).unwrap();
+        let child_transcript = agy_transcript_path_for(&acp_dir, child_conv).unwrap();
+        std::fs::create_dir_all(parent_transcript.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(child_transcript.parent().unwrap()).unwrap();
+
+        let now_rfc3339 = "2026-12-11T03:00:00Z";
+        let live_started_at = ads_acp::parse_agy_timestamp_ms(now_rfc3339).unwrap();
+        let child_lines = [
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": now_rfc3339,
+                "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T03:00:00Z sender=parent-live-865 priority=HIGH content=You are the PR reviewer.\nUnique tail check for live backfill #865.\n</SYSTEM_MESSAGE>"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "RUNNING",
+                "created_at": now_rfc3339,
+                "model": "gemini-4-neon-xhigh",
+                "thinking": "Reading PR diff..."
+            }),
+        ];
+        std::fs::write(
+            &child_transcript,
+            child_lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let parent_lines = [
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": now_rfc3339,
+                "tool_calls": [{
+                    "name": "invoke_subagent",
+                    "args": {
+                        "TypeName": "\"research\"",
+                        "Role": "\"PR Live Reviewer\"",
+                        "Prompt": "\"You are the PR reviewer.\""
+                    }
+                }]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": now_rfc3339,
+                "content": format!("Created the following subagent:\n{{\"conversationId\":\"{child_conv}\",\"logAbsoluteUri\":\"file://{}\"}}", child_transcript.display())
+            }),
+        ];
+        std::fs::write(
+            &parent_transcript,
+            parent_lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let child_live_id = "subagent-live-865";
+        let child_live_key = ads_state::logical_history_key(user_id, session_id, child_live_id);
+        let initial_live_record = {
+            let conn = db.connect().expect("conn");
+            upsert_subagent_session_checked(
+                &conn,
+                &UpsertSubagentSession {
+                    child_session_id: child_live_id,
+                    subagent_id: "call_live_865",
+                    auth_user_id: user_id,
+                    session_id,
+                    parent_namespace: "web-acopilot",
+                    parent_chat_session_id: "acopilot",
+                    parent_logical_history_key: &parent_key,
+                    parent_lane_generation: 1,
+                    parent_client_message_id: "cm-865-live",
+                    child_history_key: &child_live_key,
+                    role: "research",
+                    title: "PR Live Reviewer",
+                    prompt: "[Earlier output truncated]\n\nUnique tail check for live backfill #865.",
+                    runtime_id: Some("agy"),
+                    model_id: None,
+                    reasoning_effort: None,
+                    read_only: true,
+                    transcript_mode: SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                    status: "running",
+                    summary: None,
+                    output: None,
+                    started_at: live_started_at,
+                    completed_at: None,
+                    elapsed_ms: None,
+                    upstream_session_id: None,
+                    parent_upstream_session_id: Some(parent_conv),
+                    transcript_path: None,
+                    background_async: true,
+                    ingested_step_count: 0,
+                    revision: 1,
+                    updated_at: live_started_at + 1200,
+                },
+            )
+            .expect("upsert live row")
+            .0
+        };
+        assert!(!ws.is_subagent_active(&child_live_key));
+
+        let refreshed = backfill_subagent_from_disk(
+            &db,
+            &ws,
+            &state_dir,
+            None,
+            std::slice::from_ref(&acp_dir),
+            &initial_live_record,
+        )
+        .await
+        .expect("refreshed live record");
+        assert_eq!(refreshed.status, "running");
+        assert_eq!(refreshed.transcript_mode, SUBAGENT_TRANSCRIPT_ACP_BRIDGED);
+        assert_eq!(refreshed.upstream_session_id.as_deref(), Some(child_conv));
+        assert!(
+            ws.is_subagent_active(&child_live_key),
+            "backfill must mark live AGY child active and re-arm watcher"
+        );
+        ws.subagent_sync().cancel_all();
+    }
 }

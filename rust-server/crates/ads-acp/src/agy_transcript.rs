@@ -405,6 +405,7 @@ pub fn discover_agy_child_transcript(
     workspace_root: Option<&Path>,
     prompt: &str,
     role: &str,
+    title: Option<&str>,
     started_at_ms: i64,
     data_dirs: &[PathBuf],
     claimed_upstream_ids: &HashSet<String>,
@@ -477,8 +478,9 @@ pub fn discover_agy_child_transcript(
                 dir,
                 &allowed_roots,
                 &valid_parent,
-                &prompt_needle,
+                prompt,
                 role,
+                title,
                 started_at_ms,
                 claimed_upstream_ids,
             ) {
@@ -564,7 +566,7 @@ pub fn discover_agy_child_transcript(
             else {
                 continue;
             };
-            if matches_child_step0(&valid_path, &prompt_needle, started_at_ms) {
+            if matches_child_step0(&valid_path, prompt, started_at_ms) {
                 matches.push(AgyChildDiscovery {
                     upstream_conversation_id: row.conversation_id,
                     transcript_path: valid_path,
@@ -584,12 +586,14 @@ pub fn discover_agy_child_transcript(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn discover_from_parent_transcript(
     acp_dir: &Path,
     allowed_roots: &[PathBuf],
     parent_transcript: &Path,
-    prompt_needle: &str,
+    raw_prompt: &str,
     role: &str,
+    title: Option<&str>,
     started_at_ms: i64,
     claimed_upstream_ids: &HashSet<String>,
 ) -> Option<AgyChildDiscovery> {
@@ -597,10 +601,18 @@ fn discover_from_parent_transcript(
     if steps.is_empty() {
         return None;
     }
+    let norm_role = role.trim();
+    let norm_role = (!norm_role.is_empty() && !norm_role.eq_ignore_ascii_case("subagent"))
+        .then_some(norm_role);
+    let norm_title = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("subagent"));
+
     let mut best: Option<(i64, AgyChildDiscovery)> = None;
     // Track positional pairing: `Some(...)` ONLY for `invoke_subagent` calls, `None` for any
     // other tool call so malicious file reads containing spawn JSON can never hijack discovery.
-    let mut pending_calls: VecDeque<Option<(String, String, Option<i64>)>> = VecDeque::new();
+    let mut pending_calls: VecDeque<Option<(String, String, String, Option<i64>)>> =
+        VecDeque::new();
 
     for (idx, step) in steps.iter().enumerate() {
         let step_type = step.step_type.as_deref().unwrap_or("");
@@ -622,16 +634,23 @@ fn discover_from_parent_transcript(
                         .args
                         .get("Role")
                         .or_else(|| tc.args.get("role"))
-                        .or_else(|| tc.args.get("TypeName"))
                         .and_then(unwrap_agy_arg_string)
                         .unwrap_or_default();
-                    pending_calls.push_back(Some((tc_prompt, tc_role, step_ts)));
+                    let tc_type = tc
+                        .args
+                        .get("TypeName")
+                        .or_else(|| tc.args.get("typeName"))
+                        .or_else(|| tc.args.get("subagent_type"))
+                        .and_then(unwrap_agy_arg_string)
+                        .unwrap_or_default();
+                    pending_calls.push_back(Some((tc_prompt, tc_role, tc_type, step_ts)));
                 } else {
                     pending_calls.push_back(None);
                 }
             }
         } else if step_type == "GENERIC" {
-            let Some(Some((tc_prompt, tc_role, call_ts))) = pending_calls.pop_front() else {
+            let Some(Some((tc_prompt, tc_role, tc_type, call_ts))) = pending_calls.pop_front()
+            else {
                 continue;
             };
             let Some(content) = step.content.as_deref() else {
@@ -656,22 +675,37 @@ fn discover_from_parent_transcript(
             else {
                 continue;
             };
-            let tc_prompt_norm = normalize_prompt_needle(&tc_prompt);
-            let prompt_match = prompt_strings_match(&tc_prompt_norm, prompt_needle);
-            let role_match = !role.trim().is_empty()
-                && !tc_role.trim().is_empty()
-                && tc_role.trim().eq_ignore_ascii_case(role.trim());
+            let prompt_match = prompt_texts_match(&tc_prompt, raw_prompt);
+            let tc_role_trim = tc_role.trim();
+            let tc_type_trim = tc_type.trim();
+            let title_matches_role_arg = norm_title
+                .is_some_and(|t| !tc_role_trim.is_empty() && tc_role_trim.eq_ignore_ascii_case(t));
+            let role_matches_role_arg = norm_role
+                .is_some_and(|r| !tc_role_trim.is_empty() && tc_role_trim.eq_ignore_ascii_case(r));
+            let role_matches_type_arg = norm_role
+                .is_some_and(|r| !tc_type_trim.is_empty() && tc_type_trim.eq_ignore_ascii_case(r));
+            // When both the card title (from `Role`) and tool `Role` arg exist, require exact
+            // role-title agreement so concurrent siblings sharing `TypeName` cannot cross-match.
+            let identity_match = if norm_title.is_some() && !tc_role_trim.is_empty() {
+                title_matches_role_arg
+            } else {
+                role_matches_role_arg || role_matches_type_arg
+            };
             let time_delta = call_ts
                 .or(step_ts)
                 .map(|ts| (ts - started_at_ms).abs())
                 .unwrap_or(0);
+            let step0_match = matches_child_step0(&transcript_path, raw_prompt, started_at_ms);
             if !prompt_match
-                && !(role_match && time_delta <= DISCOVERY_TIMESTAMP_WINDOW_MS)
-                && !matches_child_step0(&transcript_path, prompt_needle, started_at_ms)
+                && !step0_match
+                && !(identity_match && time_delta <= DISCOVERY_TIMESTAMP_WINDOW_MS)
             {
                 continue;
             }
-            let score = time_delta - if prompt_match { 10_000 } else { 0 } - (idx as i64);
+            let score = time_delta
+                - if prompt_match || step0_match { 10_000 } else { 0 }
+                - if title_matches_role_arg { 5_000 } else { 0 }
+                - (idx as i64);
             let (derived_acp_dir, _) = derive_acp_dir_and_conv_id(&transcript_path);
             let discovery = AgyChildDiscovery {
                 upstream_conversation_id: conv_id,
@@ -686,6 +720,9 @@ fn discover_from_parent_transcript(
     best.map(|(_, d)| d)
 }
 
+const LEGACY_HEAD_TRUNCATED_PREFIX: &str = "[Earlier output truncated]";
+const PROMPT_TRUNCATED_SUFFIX: &str = "[Truncated]";
+
 fn prompt_strings_match(hay: &str, needle: &str) -> bool {
     if hay.is_empty() || needle.is_empty() {
         return false;
@@ -697,14 +734,83 @@ fn prompt_strings_match(hay: &str, needle: &str) -> bool {
     min_len >= MIN_PREFIX_MATCH_CHARS && (hay.starts_with(needle) || needle.starts_with(hay))
 }
 
+fn collapse_whitespace_limited(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for word in text.split_whitespace() {
+        if count > 0 {
+            if count >= max_chars {
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= max_chars {
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
+}
+
+fn collapse_whitespace_tail(text: &str, max_chars: usize) -> String {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let total = collapsed.chars().count();
+    if total <= max_chars {
+        collapsed
+    } else {
+        collapsed.chars().skip(total - max_chars).collect()
+    }
+}
+
+fn strip_prompt_truncation_markers(prompt: &str) -> &str {
+    let trimmed = prompt.trim();
+    trimmed
+        .strip_suffix(PROMPT_TRUNCATED_SUFFIX)
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
+fn prompt_texts_match(full_hay: &str, raw_record_prompt: &str) -> bool {
+    let cleaned_prompt = strip_prompt_truncation_markers(raw_record_prompt);
+    let hay_prefix = normalize_prompt_needle(full_hay);
+    let needle_prefix = normalize_prompt_needle(cleaned_prompt);
+    if prompt_strings_match(&hay_prefix, &needle_prefix) {
+        return true;
+    }
+    // Legacy compatibility: previously `raw_input.Prompt` > 8 KB was tail-truncated with
+    // `"[Earlier output truncated]\n\n"`. Match either the preserved tail or the body right
+    // after the prefix against the whitespace-normalized candidate text.
+    if let Some(after_marker) = cleaned_prompt.strip_prefix(LEGACY_HEAD_TRUNCATED_PREFIX) {
+        let after_marker = after_marker.trim();
+        if after_marker.is_empty() {
+            return false;
+        }
+        let full_hay_norm = collapse_whitespace_limited(full_hay, 64_000);
+        if full_hay_norm.is_empty() {
+            return false;
+        }
+        let tail_needle = collapse_whitespace_tail(after_marker, 120);
+        if tail_needle.chars().count() >= MIN_PREFIX_MATCH_CHARS
+            && full_hay_norm.contains(&tail_needle)
+        {
+            return true;
+        }
+        let body_needle = normalize_prompt_needle(after_marker);
+        if body_needle.chars().count() >= MIN_PREFIX_MATCH_CHARS
+            && full_hay_norm.contains(&body_needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn normalize_prompt_needle(prompt: &str) -> String {
-    prompt
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(120)
-        .collect()
+    collapse_whitespace_limited(strip_prompt_truncation_markers(prompt), 120)
 }
 
 fn read_step0(transcript_path: &Path) -> Option<RawTranscriptStep> {
@@ -725,8 +831,8 @@ fn read_step0_timestamp_ms(transcript_path: &Path) -> Option<i64> {
         .and_then(parse_agy_timestamp_ms)
 }
 
-fn matches_child_step0(transcript_path: &Path, prompt_needle: &str, started_at_ms: i64) -> bool {
-    if prompt_needle.is_empty() {
+fn matches_child_step0(transcript_path: &Path, raw_prompt: &str, started_at_ms: i64) -> bool {
+    if raw_prompt.trim().is_empty() {
         return false;
     }
     let Some(step0) = read_step0(transcript_path) else {
@@ -747,8 +853,7 @@ fn matches_child_step0(transcript_path: &Path, prompt_needle: &str, started_at_m
     let extracted = parse_agy_system_message(raw_content)
         .map(|msg| msg.content)
         .unwrap_or_else(|| unwrap_user_request(raw_content));
-    let hay = normalize_prompt_needle(&extracted);
-    prompt_strings_match(&hay, prompt_needle)
+    prompt_texts_match(&extracted, raw_prompt)
 }
 
 fn read_raw_steps(path: &Path) -> Vec<RawTranscriptStep> {
@@ -1967,6 +2072,7 @@ mod tests {
             None,
             prompt,
             "research",
+            Some("PR Clean-Room Reviewer"),
             started_ms,
             std::slice::from_ref(&acp_dir),
             &HashSet::new(),
@@ -2093,6 +2199,7 @@ mod tests {
                 None,
                 "Review PR #797 security boundaries thoroughly.",
                 "research",
+                None,
                 0,
                 std::slice::from_ref(&allowed_root),
                 &HashSet::new(),
@@ -2122,6 +2229,7 @@ mod tests {
                     None,
                     "Review PR #797 security boundaries thoroughly.",
                     "research",
+                    None,
                     0,
                     std::slice::from_ref(&allowed_root),
                     &HashSet::new(),
@@ -2269,5 +2377,201 @@ mod tests {
             synced.card_steps.last().and_then(|s| s.get("title")).and_then(Value::as_str),
             Some("Read file_79.rs")
         );
+    }
+
+    #[test]
+    fn discovers_child_with_role_title_split_head_truncated_and_legacy_tail_truncated_prompts() {
+        use crate::driver::AcpDriver;
+        use crate::drivers::{AgyDriver, AgyDriverConfig, CodexDriver, CodexDriverConfig};
+        use crate::protocol::{SessionUpdate, ToolCallInfo};
+
+        // 1. Both AgyDriver and CodexDriver preserve the HEAD of >8KB raw_input.Prompt while
+        //    keeping TAIL truncation for raw_output.
+        let long_prompt = format!(
+            "You are the independent PR Clean-Room Reviewer for #865.\n{}\nReturn ONLY PASS or REJECT.",
+            "body-line ".repeat(1_200)
+        );
+        let long_output = format!(
+            "EARLY_NOISE\n{}\nFINAL_TAIL_ERROR_MARKER",
+            "log-line ".repeat(1_200)
+        );
+        for driver in [
+            Box::new(AgyDriver::new(AgyDriverConfig::default())) as Box<dyn AcpDriver>,
+            Box::new(CodexDriver::new(CodexDriverConfig::default())) as Box<dyn AcpDriver>,
+        ] {
+            let normalized = driver
+                .normalize_session_update(
+                    "sess-1",
+                    SessionUpdate::ToolCall(ToolCallInfo {
+                        tool_call_id: "call_long".to_string(),
+                        title: Some("invoke_subagent".to_string()),
+                        kind: Some("tool".to_string()),
+                        status: Some("in_progress".to_string()),
+                        content: Vec::new(),
+                        locations: Vec::new(),
+                        raw_input: Some(json!({
+                            "TypeName": "research",
+                            "Role": "PR Clean-Room Reviewer",
+                            "Prompt": long_prompt,
+                        })),
+                        raw_output: Some(json!({ "text": long_output })),
+                        extra: Map::new(),
+                    }),
+                )
+                .expect("normalized update");
+            let SessionUpdate::ToolCall(tc) = normalized else {
+                panic!("expected ToolCall");
+            };
+            let norm_prompt = tc.raw_input.as_ref().unwrap()["Prompt"].as_str().unwrap();
+            assert!(
+                norm_prompt.starts_with("You are the independent PR Clean-Room Reviewer for #865."),
+                "raw_input.Prompt must preserve head, got: {}",
+                &norm_prompt[..norm_prompt.len().min(120)]
+            );
+            assert!(norm_prompt.ends_with("[Truncated]"));
+            let norm_out = tc.raw_output.as_ref().unwrap()["text"].as_str().unwrap();
+            assert!(norm_out.starts_with("[Earlier output truncated]"));
+            assert!(norm_out.ends_with("FINAL_TAIL_ERROR_MARKER"));
+        }
+
+        // 2. Parent transcript with two concurrent `TypeName: "research"` siblings having distinct
+        //    `Role` titles ("Codebase Researcher" vs "PR Clean-Room Reviewer").
+        let dir = tempdir().expect("tempdir");
+        let acp_dir = dir.path().join("antigravity-cli");
+        let parent_id = "parent-865";
+        let sibling_id = "child-sibling-researcher";
+        let reviewer_id = "child-pr-reviewer";
+
+        let sibling_path = agy_transcript_path_for(&acp_dir, sibling_id).expect("sibling path");
+        let reviewer_path = agy_transcript_path_for(&acp_dir, reviewer_id).expect("reviewer path");
+        let parent_path = agy_transcript_path_for(&acp_dir, parent_id).expect("parent path");
+        fs::create_dir_all(sibling_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(reviewer_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(parent_path.parent().unwrap()).unwrap();
+
+        let reviewer_tail_unique = "Return ONLY the structured Markdown review report pinned to 10e2c11b -> dev.";
+        let sibling_step0 = json!({
+            "step_index": 0,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-11T01:31:20Z",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T01:31:20Z sender=parent-865 priority=HIGH content=Survey the database layer and list all SQLite tables.\n</SYSTEM_MESSAGE>"
+        });
+        let reviewer_step0 = json!({
+            "step_index": 0,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-11T01:31:20Z",
+            "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T01:31:20Z sender=parent-865 priority=HIGH content=You are the independent PR Clean-Room Reviewer for ADS.\n<truncated 6000 bytes>\n{reviewer_tail_unique}\n</SYSTEM_MESSAGE>")
+        });
+        fs::write(&sibling_path, format!("{sibling_step0}\n")).unwrap();
+        fs::write(&reviewer_path, format!("{reviewer_step0}\n")).unwrap();
+
+        let parent_lines = vec![
+            json!({
+                "step_index": 14,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-11T01:31:18Z",
+                "tool_calls": [
+                    {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "TypeName": "\"research\"",
+                            "Role": "\"Codebase Researcher\"",
+                            "Prompt": "\"Survey the database layer and list all SQLite tables.\""
+                        }
+                    },
+                    {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "TypeName": "\"research\"",
+                            "Role": "\"PR Clean-Room Reviewer\"",
+                            "Prompt": "\"You are the independent PR Clean-Room Reviewer for ADS.\\n<truncated 6700 bytes>\""
+                        }
+                    }
+                ]
+            }),
+            json!({
+                "step_index": 15,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-11T01:31:19Z",
+                "content": format!("Created the following subagent:\n{{\"conversationId\":\"{sibling_id}\",\"logAbsoluteUri\":\"file://{}\"}}", sibling_path.display())
+            }),
+            json!({
+                "step_index": 16,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-11T01:31:20Z",
+                "content": format!("Created the following subagent:\n{{\"conversationId\":\"{reviewer_id}\",\"logAbsoluteUri\":\"file://{}\"}}", reviewer_path.display())
+            }),
+        ];
+        fs::write(
+            &parent_path,
+            parent_lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let started_ms = parse_agy_timestamp_ms("2026-12-11T01:31:20Z").unwrap();
+
+        // 2a. Legacy tail-truncated prompt (`[Earlier output truncated]`) + `role="research"` +
+        //     `title="PR Clean-Room Reviewer"` must match reviewer_id (NOT sibling_id!).
+        let legacy_truncated_prompt = format!(
+            "[Earlier output truncated]\n\nplete, exact PR diff...\n{reviewer_tail_unique}"
+        );
+        let found_legacy = discover_agy_child_transcript(
+            None,
+            None,
+            Some(parent_id),
+            None,
+            &legacy_truncated_prompt,
+            "research",
+            Some("PR Clean-Room Reviewer"),
+            started_ms,
+            std::slice::from_ref(&acp_dir),
+            &HashSet::new(),
+        )
+        .expect("discover reviewer with legacy truncated prompt and Role title");
+        assert_eq!(found_legacy.upstream_conversation_id, reviewer_id);
+
+        // 2b. Role/title mismatch alone (non-matching prompt + Role title) still selects the exact
+        //     sibling via Role == title without cross-matching the other `research` sibling.
+        let found_by_role_title = discover_agy_child_transcript(
+            None,
+            None,
+            Some(parent_id),
+            None,
+            "completely unrelated fallback text",
+            "research",
+            Some("PR Clean-Room Reviewer"),
+            started_ms,
+            std::slice::from_ref(&acp_dir),
+            &HashSet::new(),
+        )
+        .expect("discover reviewer by Role == title");
+        assert_eq!(found_by_role_title.upstream_conversation_id, reviewer_id);
+
+        // 2c. Head-truncated prompt (`[Truncated]` suffix) matches cleanly.
+        let head_truncated_prompt =
+            "You are the independent PR Clean-Room Reviewer for ADS.\n\n[Truncated]";
+        let found_head = discover_agy_child_transcript(
+            None,
+            None,
+            Some(parent_id),
+            None,
+            head_truncated_prompt,
+            "research",
+            Some("PR Clean-Room Reviewer"),
+            started_ms,
+            std::slice::from_ref(&acp_dir),
+            &HashSet::new(),
+        )
+        .expect("discover reviewer with head-truncated prompt");
+        assert_eq!(found_head.upstream_conversation_id, reviewer_id);
     }
 }

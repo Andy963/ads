@@ -8,6 +8,7 @@ import { createProjectRuntime } from "../app/projectRuntime";
 import type { ChatItem, SubagentCardData } from "../app/controllerTypes";
 import type { SubagentDetailResponse } from "../api/subagents";
 import {
+  mergeSubagentCardIntoParentMessages,
   useSubagentThread,
   type SubagentSocketLike,
 } from "../composables/app/useSubagentThread";
@@ -910,5 +911,101 @@ describe("useSubagentThread and SubagentThreadView", () => {
       },
     ]);
     expect(controller.activeSubagent.value?.stepCount).toBe(80);
+  });
+
+  it("propagates authoritative child detail and stale-running settlement back to parent cards without bogus 1.4s elapsedMs", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedSocket: SubagentSocketLike | null = null;
+      let parentMessages: ChatItem[] = [
+        {
+          id: "subagent:subagent-11223344556677889900",
+          role: "system",
+          kind: "subagent",
+          content: "PR Clean-Room Reviewer",
+          subagent: makeCard({
+            status: "running",
+            revision: 2,
+            startedAt: 1_700_000_000_000,
+          }),
+        },
+      ];
+      const baseDetail = makeDetail({
+        inFlight: false,
+        session: {
+          ...makeDetail().session,
+          status: "running",
+          revision: 2,
+          startedAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_001_400,
+          completedAt: null,
+          elapsedMs: null,
+        },
+      });
+      const fetchDetail = vi
+        .fn()
+        .mockResolvedValueOnce(baseDetail)
+        .mockResolvedValueOnce(baseDetail);
+
+      const controller = useSubagentThread({
+        fetchDetail,
+        createSocket: () => {
+          capturedSocket = { connect: vi.fn(), close: vi.fn() };
+          return capturedSocket;
+        },
+        onSubagentSync: (card) => {
+          const next = mergeSubagentCardIntoParentMessages(parentMessages, card);
+          if (next) parentMessages = next;
+        },
+      });
+
+      await controller.openSubagent("proj-1", parentMessages[0]!.subagent!);
+      capturedSocket!.onMessage?.({ type: "welcome", inFlight: false, latestSeq: 2 });
+      await vi.advanceTimersByTimeAsync(60);
+
+      // Both child header and parent card settle together to "failed" with no fabricated 1.4s duration.
+      expect(controller.activeSubagent.value?.status).toBe("failed");
+      expect(controller.activeSubagent.value?.elapsedMs).toBeUndefined();
+      expect(parentMessages[0]?.subagent?.status).toBe("failed");
+      expect(parentMessages[0]?.subagent?.elapsedMs).toBeUndefined();
+
+      // Re-opening after server backfills the real completed transcript upgrades parent card too.
+      fetchDetail.mockResolvedValueOnce(
+        makeDetail({
+          inFlight: false,
+          session: {
+            ...makeDetail().session,
+            status: "completed",
+            transcriptMode: "acp_bridged",
+            revision: 12,
+            startedAt: 1_700_000_000_000,
+            completedAt: 1_700_000_480_000,
+            elapsedMs: 480_000,
+            summary: "Verdict: REJECT",
+          },
+        }),
+      );
+      await controller.openSubagent("proj-1", parentMessages[0]!.subagent!);
+      expect(controller.activeSubagent.value?.status).toBe("completed");
+      expect(parentMessages[0]?.subagent?.status).toBe("completed");
+      expect(parentMessages[0]?.subagent?.elapsedMs).toBe(480_000);
+      expect(parentMessages[0]?.subagent?.transcriptMode).toBe("acp_bridged");
+
+      // Stale lower revision or equal-revision running regression must never overwrite terminal parent card.
+      expect(
+        mergeSubagentCardIntoParentMessages(
+          parentMessages,
+          makeCard({ status: "running", revision: 12 }),
+        ),
+      ).toBeNull();
+      expect(
+        mergeSubagentCardIntoParentMessages(
+          parentMessages,
+          makeCard({ status: "failed", revision: 5 }),
+        ),
+      ).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
