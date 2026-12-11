@@ -723,15 +723,6 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="inputWrap">
-      <input
-        ref="fileInputEl"
-        type="file"
-        accept="image/*"
-        multiple
-        class="hiddenFileInput"
-        :disabled="inputLocked"
-        @change="onFileInputChange"
-      />
       <div class="composerHiddenModelSelectors" aria-hidden="true">
         <MainChatModelSelectors
           ref="modelSelectorsRef"
@@ -758,6 +749,17 @@ onBeforeUnmount(() => {
         }"
       >
         <div ref="leftActionsEl" class="composerMainRowLeft">
+          <input
+            ref="fileInputEl"
+            type="file"
+            accept="image/*"
+            multiple
+            class="hiddenFileInput"
+            tabindex="-1"
+            aria-hidden="true"
+            :disabled="inputLocked"
+            @change="onFileInputChange"
+          />
           <button
             v-if="recording || transcribing"
             type="button"
@@ -1000,17 +1002,6 @@ onBeforeUnmount(() => {
             class="actionSheetItem"
             type="button"
             role="menuitem"
-            data-testid="action-attach-image"
-            :disabled="inputLocked"
-            @click="attachFromActionMenu"
-          >
-            <span class="actionSheetIcon" aria-hidden="true">📎</span>
-            <span>添加图片附件</span>
-          </button>
-          <button
-            class="actionSheetItem"
-            type="button"
-            role="menuitem"
             data-testid="wrap-triple-quotes"
             :disabled="inputLocked || !hasTextSelection"
             @click="quoteFromActionMenu"
@@ -1042,6 +1033,17 @@ onBeforeUnmount(() => {
               <span class="actionSheetTitle">Model & reasoning</span>
               <small class="actionSheetDetail" data-testid="action-model-summary">{{ modelActionSummary }}</small>
             </span>
+          </button>
+          <button
+            class="actionSheetItem"
+            type="button"
+            role="menuitem"
+            data-testid="action-attach-image"
+            :disabled="inputLocked"
+            @click="attachFromActionMenu"
+          >
+            <span class="actionSheetIcon" aria-hidden="true">📎</span>
+            <span>添加图片附件</span>
           </button>
         </div>
       </Teleport>
@@ -1443,8 +1445,13 @@ onBeforeUnmount(() => {
 
 .hiddenFileInput {
   position: absolute;
-  width: 0;
-  height: 0;
+  left: 0;
+  top: 0;
+  width: 34px;
+  height: 34px;
+  margin: 0;
+  padding: 0;
+  border: 0;
   overflow: hidden;
   opacity: 0;
   pointer-events: none;
@@ -1627,6 +1634,7 @@ onBeforeUnmount(() => {
 }
 
 .composerMainRowLeft {
+  position: relative;
   grid-area: left;
 }
 
