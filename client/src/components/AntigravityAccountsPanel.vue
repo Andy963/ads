@@ -6,10 +6,17 @@ import type {
   AgyLoginStartView,
   AgyUsageQuotaBucket,
   AgyUsageQuotaGroup,
+  AgyVerificationChallenge,
   RuntimeAgentDescriptor,
   RuntimesSnapshot,
 } from "../api/types";
 import { clearPendingAgyLoginView, markPendingAgyLoginView } from "../lib/agyPendingLogin";
+import {
+  detectIosDevice,
+  isValidAgyVerificationUrl,
+  normalizeAgyVerificationChallenge,
+  openExternalAuthUrl,
+} from "../lib/agyVerification";
 import { copyTextToClipboard } from "../lib/clipboard";
 import SettingsSheet from "./SettingsSheet.vue";
 
@@ -23,14 +30,13 @@ const error = ref("");
 const notice = ref("");
 const copied = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+const verificationCopied = ref(false);
+let verificationCopiedTimer: ReturnType<typeof setTimeout> | null = null;
 
 const accountActionsOpen = ref(false);
 const activeLogin = ref<{ authorizationUrl: string; code: string } | null>(null);
 
-const isIosDevice =
-  typeof navigator !== "undefined" &&
-  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
-    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+const isIosDevice = detectIosDevice();
 
 const detectedRuntimes = computed<RuntimeAgentDescriptor[]>(() =>
   runtimes.value.map((runtime) => {
@@ -97,19 +103,31 @@ function formatQuotaTimestamp(input: string | number | null | undefined): string
   }
 }
 
+function verificationForAccount(target: AgyAccountView | null): AgyVerificationChallenge | null {
+  if (!target) return null;
+  return normalizeAgyVerificationChallenge(target.verification);
+}
+
+const activeVerification = computed<AgyVerificationChallenge | null>(() =>
+  activeLogin.value ? null : verificationForAccount(account.value),
+);
+
 function accountDisplayName(target: AgyAccountView): string {
   const email = target.accountEmail?.trim();
-  if (target.ready && email) return email;
+  if ((target.ready || target.status === "verification_required") && email) return email;
   const explicit = target.label?.trim();
   if (explicit) return explicit;
   return "Google OAuth";
 }
 
 function hasInlineSignIn(target: AgyAccountView): boolean {
-  return !target.ready && activeLogin.value === null;
+  return !target.ready && activeLogin.value === null && verificationForAccount(target) === null;
 }
 
 function statusLabel(target: AgyAccountView): string {
+  if (target.status === "verification_required" || verificationForAccount(target)) {
+    return "Verification required";
+  }
   if (target.ready) {
     const count = target.modelCount;
     return count > 0 ? `Ready · ${count} model${count === 1 ? "" : "s"}` : "Ready";
@@ -120,7 +138,7 @@ function statusLabel(target: AgyAccountView): string {
 }
 
 function accountErrorDetail(target: AgyAccountView): string {
-  if (target.ready) return "";
+  if (target.ready || verificationForAccount(target)) return "";
   const detail = target.error?.trim() ?? "";
   if (!detail || detail === statusLabel(target)) return "";
   if (
@@ -248,35 +266,32 @@ async function startLogin(target: AgyAccountView): Promise<void> {
   });
 }
 
+async function recheckVerification(target: AgyAccountView): Promise<void> {
+  await perform(async () => {
+    await props.api.post<AgyAccountView>(
+      `/api/runtimes/agy/accounts/${encodeURIComponent(target.id)}/refresh`,
+      {},
+    );
+    await load();
+    emit("changed");
+    if (verificationForAccount(account.value)) {
+      notice.value = "Google account verification is still required. Open the updated link and try again.";
+    } else {
+      notice.value = `Verified and refreshed "${accountDisplayName(account.value ?? target)}".`;
+    }
+  });
+}
+
 function openSignInLink(event: MouseEvent, url: string): void {
-  if (
-    !url ||
-    isIosDevice ||
-    event.button !== 0 ||
-    event.metaKey ||
-    event.ctrlKey ||
-    event.shiftKey ||
-    event.altKey
-  ) {
+  openExternalAuthUrl(event, url, isIosDevice);
+}
+
+function openVerificationLink(event: MouseEvent, url: string): void {
+  if (!isValidAgyVerificationUrl(url)) {
+    event.preventDefault();
     return;
   }
-  if (typeof window.open === "function") {
-    const popup = window.open("", "_blank", "popup=yes,width=540,height=720");
-    if (popup) {
-      event.preventDefault();
-      try {
-        popup.opener = null;
-      } catch {
-        // Ignore read-only opener in restricted environments.
-      }
-      if (typeof popup.location?.replace === "function") {
-        popup.location.replace(url);
-      } else if (popup.location) {
-        popup.location.href = url;
-      }
-      popup.focus?.();
-    }
-  }
+  openExternalAuthUrl(event, url, isIosDevice);
 }
 
 function clearCopiedState(): void {
@@ -285,6 +300,34 @@ function clearCopiedState(): void {
     clearTimeout(copiedTimer);
     copiedTimer = null;
   }
+}
+
+function clearVerificationCopiedState(): void {
+  verificationCopied.value = false;
+  if (verificationCopiedTimer !== null) {
+    clearTimeout(verificationCopiedTimer);
+    verificationCopiedTimer = null;
+  }
+}
+
+async function copyVerificationLink(): Promise<void> {
+  const url = activeVerification.value?.url?.trim();
+  if (!url || !isValidAgyVerificationUrl(url)) return;
+  error.value = "";
+  const ok = await copyTextToClipboard(url);
+  if (!ok) {
+    clearVerificationCopiedState();
+    notice.value = "";
+    error.value = "Unable to copy verification link.";
+    return;
+  }
+  verificationCopied.value = true;
+  if (verificationCopiedTimer !== null) clearTimeout(verificationCopiedTimer);
+  verificationCopiedTimer = setTimeout(() => {
+    verificationCopied.value = false;
+    verificationCopiedTimer = null;
+  }, 2000);
+  notice.value = "Verification link copied. Open it in your browser, complete verification, then click Re-check.";
 }
 
 async function copySignInLink(): Promise<void> {
@@ -359,6 +402,7 @@ async function logoutAccount(target: AgyAccountView): Promise<void> {
 onMounted(() => perform(load));
 onBeforeUnmount(() => {
   clearCopiedState();
+  clearVerificationCopiedState();
 });
 </script>
 
@@ -499,7 +543,7 @@ onBeforeUnmount(() => {
                 <div class="agyAccountIdentity">
                   <span class="agyAccountTitle" :title="accountDisplayName(account)">
                     <span
-                      v-if="account.ready && account.accountEmail"
+                      v-if="(account.ready || account.status === 'verification_required') && account.accountEmail"
                       class="agyAccountEmail"
                       :data-testid="`agy-account-email-${account.id}`"
                     >{{ account.accountEmail }}</span>
@@ -544,7 +588,80 @@ onBeforeUnmount(() => {
                   class="settingsDetail agyAccountError"
                   :data-testid="`agy-account-error-${account.id}`"
                 >{{ accountErrorDetail(account) }}</small>
-                <span v-else class="runtimeBadge agyAccountStatus" :class="{ ready: account.ready }">{{ statusLabel(account) }}</span>
+                <span
+                  v-else
+                  class="runtimeBadge agyAccountStatus"
+                  :class="{
+                    ready: account.ready && !activeVerification,
+                    warning: Boolean(activeVerification),
+                  }"
+                >{{ statusLabel(account) }}</span>
+              </div>
+            </div>
+
+            <div
+              v-if="activeVerification"
+              class="agyVerificationBox"
+              :data-testid="`agy-verification-flow-${account.id}`"
+            >
+              <div class="agyVerificationHeader">
+                <p class="agyVerificationTitle">Google account verification required</p>
+                <p class="agyLoginHint">
+                  {{ activeVerification.message || "Verify your account in your browser to continue." }}
+                  No code is required — return here and re-check once verified.
+                </p>
+              </div>
+              <div class="agyLoginActionList">
+                <a
+                  :href="activeVerification.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="agyLoginActionRow agyVerificationPrimaryRow"
+                  :data-testid="`agy-verification-link-${account.id}`"
+                  @click="openVerificationLink($event, activeVerification.url)"
+                >
+                  <svg class="agyLoginRowIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18" />
+                  </svg>
+                  <span>{{ activeVerification.linkText || "Open verification page" }}</span>
+                </a>
+                <button
+                  type="button"
+                  class="agyLoginActionRow"
+                  :data-testid="`agy-verification-copy-${account.id}`"
+                  :disabled="busy"
+                  @click="copyVerificationLink"
+                >
+                  <svg class="agyLoginRowIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="11" height="11" rx="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span>{{ verificationCopied ? "Copied" : "Copy verification link" }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="agyLoginActionRow"
+                  :data-testid="`agy-verification-recheck-${account.id}`"
+                  :disabled="busy"
+                  @click="recheckVerification(account)"
+                >
+                  <svg class="agyLoginRowIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 5v4h4" />
+                    <path d="M4 13a8.1 8.1 0 0 0 15.5 2M20 19v-4h-4" />
+                  </svg>
+                  <span>I've verified — Re-check</span>
+                </button>
+                <a
+                  v-if="activeVerification.learnMoreUrl"
+                  :href="activeVerification.learnMoreUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="agyVerificationLearnMore"
+                  :data-testid="`agy-verification-learn-more-${account.id}`"
+                >
+                  Learn more
+                </a>
               </div>
             </div>
 
@@ -674,6 +791,9 @@ onBeforeUnmount(() => {
 }
 .runtimeBadge.ready {
   color: var(--success-ios);
+}
+.runtimeBadge.warning {
+  color: var(--warning);
 }
 .tierBadge {
   display: inline-flex;
@@ -886,6 +1006,39 @@ p.settingsNote.agySheetMeta {
   padding: 14px 16px 8px;
   background: var(--settings-surface);
 }
+.agyVerificationBox {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px 8px;
+  border-top: 0.5px solid var(--settings-separator);
+  background: var(--settings-surface);
+}
+.agyVerificationHeader {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.agyVerificationTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--warning);
+}
+.agyVerificationPrimaryRow {
+  color: var(--settings-tint);
+  font-weight: 500;
+}
+.agyVerificationPrimaryRow .agyLoginRowIcon {
+  color: var(--settings-tint);
+}
+.agyVerificationLearnMore {
+  padding: 4px 6px 2px;
+  font-size: 13px;
+  color: var(--settings-secondary);
+  text-decoration: underline;
+  align-self: flex-start;
+}
 .agyLoginHeader {
   display: flex;
   align-items: flex-start;
@@ -982,7 +1135,8 @@ p.settingsNote.agySheetMeta {
   .agyAccountCard .settingsRow.agyAccountHeader {
     padding: 11px 12px;
   }
-  .agyLoginBox {
+  .agyLoginBox,
+  .agyVerificationBox {
     padding: 12px 12px 6px;
   }
   .agyUsageQuotaBox {

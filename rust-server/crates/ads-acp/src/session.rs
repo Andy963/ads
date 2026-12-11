@@ -1858,12 +1858,14 @@ impl AcpSession {
             extra: request.extra,
         };
         let prompt_timeout = self.config.prompt_timeout;
+        let log_offset = self.driver.snapshot_log_offset(self.transport.pid());
         let prompt_result = self
             .execute_prompt_with_cancel(
                 serde_json::to_value(rpc_params).unwrap(),
                 prompt_timeout,
                 request.cancel,
                 &perm_cancel_tx,
+                log_offset,
             )
             .await;
 
@@ -1946,6 +1948,14 @@ impl AcpSession {
             std::mem::replace(&mut *guard, dummy).into_parts()
         };
 
+        if !matches!(response.stop_reason, crate::protocol::StopReason::Cancelled)
+            && let Some(turn_error) =
+                self.driver
+                    .detect_turn_error(&response_text, self.transport.pid(), log_offset)
+        {
+            return Err(turn_error);
+        }
+
         Ok(AcpTurnResult {
             session_id,
             stop_reason: response.stop_reason,
@@ -1992,6 +2002,7 @@ impl AcpSession {
         prompt_timeout: Duration,
         cancel: Option<watch::Receiver<bool>>,
         perm_cancel_tx: &watch::Sender<bool>,
+        log_offset: Option<u64>,
     ) -> AcpResult<Value> {
         // Phase 1: Write and flush `session/prompt` BEFORE racing with cancellation so
         // `session/cancel` can never be written to stdin ahead of `session/prompt`.
@@ -1999,12 +2010,12 @@ impl AcpSession {
             .transport
             .start_request("session/prompt", params)
             .await
-            .map_err(|error| self.map_error(error))?;
+            .map_err(|error| self.map_error_with_offset(error, log_offset))?;
         let mut wait_fut = Box::pin(async move {
             pending
                 .wait(Some(prompt_timeout))
                 .await
-                .map_err(|error| self.map_error(error))
+                .map_err(|error| self.map_error_with_offset(error, log_offset))
         });
 
         let Some(mut cancel_rx) = cancel else {
@@ -2046,14 +2057,15 @@ impl AcpSession {
         params: Value,
         timeout: Option<Duration>,
     ) -> AcpResult<Value> {
+        let log_offset = self.driver.snapshot_log_offset(self.transport.pid());
         self.transport
             .request(method, params, timeout)
             .await
-            .map_err(|error| self.map_error(error))
+            .map_err(|error| self.map_error_with_offset(error, log_offset))
     }
 
-    fn map_error(&self, error: AcpError) -> AcpError {
-        match error {
+    fn map_error_with_offset(&self, error: AcpError, log_offset: Option<u64>) -> AcpError {
+        let mapped = match error {
             AcpError::Rpc(details) => self.driver.map_rpc_error(
                 &details.method,
                 details.code,
@@ -2061,7 +2073,9 @@ impl AcpSession {
                 details.data,
             ),
             other => other,
-        }
+        };
+        self.driver
+            .enrich_error(mapped, self.transport.pid(), log_offset)
     }
 
     fn ensure_initialized(&self) -> AcpResult<()> {

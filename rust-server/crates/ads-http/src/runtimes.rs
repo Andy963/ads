@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 use ads_acp::{
     AGY_ADS_HOST_SYSTEM_PROMPT_APPEND, AGY_OAUTH_AUTH_METHOD, AcpDriver, AcpPromptRunner,
     AcpPromptRunnerConfig, AgyDriver, AgyDriverConfig, AgyLoginHandle, AgyProbeResult,
-    AgyProbeStatus, AgyUsageQuotaError, AgyUsageQuotaSnapshot, CODEX_ACP_BINARY_ENV, CodexDriver,
-    CodexDriverConfig, CodexProbeResult, CodexProbeStatus, DEFAULT_CODEX_ACP_BINARY,
-    clear_host_agy_oauth_credentials, probe_agy_runtime, probe_codex_runtime,
-    query_agy_usage_quota, read_agy_profile_email, resolve_acp_probe_timeout, resolve_agy_binary,
-    resolve_agy_data_dirs, resolve_agy_host_gemini_dir, resolve_codex_acp_binary, start_agy_login,
-    validate_agy_login_response,
+    AgyProbeStatus, AgyUsageQuotaError, AgyUsageQuotaSnapshot, AgyVerificationChallenge,
+    CODEX_ACP_BINARY_ENV, CodexDriver, CodexDriverConfig, CodexProbeResult, CodexProbeStatus,
+    DEFAULT_CODEX_ACP_BINARY, clear_host_agy_oauth_credentials, probe_agy_runtime,
+    probe_codex_runtime, query_agy_usage_quota, read_agy_profile_email, resolve_acp_probe_timeout,
+    resolve_agy_binary, resolve_agy_data_dirs, resolve_agy_host_gemini_dir,
+    resolve_codex_acp_binary, start_agy_login, validate_agy_login_response,
 };
 use ads_contract::models::ModelConfig;
 use ads_contract::time::now_unix_millis;
@@ -68,6 +68,8 @@ pub struct RuntimeAgentDescriptor {
     pub account_email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<AgyVerificationChallenge>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -91,6 +93,8 @@ pub struct AgyAccountView {
     pub login_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<AgyVerificationChallenge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_quota: Option<AgyUsageQuotaSnapshot>,
 }
@@ -141,6 +145,7 @@ impl From<StateError> for RuntimeApiError {
 struct AgyRuntimeState {
     generation: u64,
     probe: AgyProbeResult,
+    verification: Option<AgyVerificationChallenge>,
     usage_quota: Option<AgyUsageQuotaSnapshot>,
 }
 
@@ -249,33 +254,53 @@ impl RuntimeRegistry {
             config.agy_host_gemini_dir.as_deref(),
         );
         let agy_initial = initial_agy_probe_state(&agy_cfg);
-        let agy_runner = build_agy_runner(config.db.clone(), agy_cfg.clone());
         let cached_quota = load_default_agy_usage_quota(&config.db).unwrap_or(None);
 
-        Arc::new(Self {
-            db: config.db,
-            host_gemini_dir,
-            default_workspace_root: config.default_workspace_root,
-            preferred_default_agent_id: config.preferred_default_agent_id,
-            native_runner: config.native_runner,
-            native_scheduler: config.native_scheduler,
-            codex_driver_config: codex_cfg,
-            codex_runner,
-            codex_probe: RwLock::new(codex_initial),
-            agy_driver_config: agy_cfg,
-            agy_runner,
-            agy_state: RwLock::new(AgyRuntimeState {
-                generation: 1,
-                probe: agy_initial,
-                usage_quota: cached_quota,
-            }),
-            next_generation: AtomicU64::new(2),
-            initial_probe_done: AtomicBool::new(false),
-            active_agy_login: Mutex::new(None),
-            mutation_lock: Mutex::new(()),
-            probe_lock: Mutex::new(()),
-            usage_query_lock: Mutex::new(()),
-            ws_hub: RwLock::new(None),
+        Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
+            let weak_for_verify = weak.clone();
+            let weak_for_success = weak.clone();
+            let agy_runner = build_agy_runner_with_hooks(
+                config.db.clone(),
+                agy_cfg.clone(),
+                Some(Arc::new(move |details| {
+                    if let Some(registry) = weak_for_verify.upgrade() {
+                        registry.record_agy_verification(
+                            AgyVerificationChallenge::from_error_details(&details),
+                        );
+                    }
+                })),
+                Some(Arc::new(move || {
+                    if let Some(registry) = weak_for_success.upgrade() {
+                        registry.clear_agy_verification_if_present();
+                    }
+                })),
+            );
+            Self {
+                db: config.db,
+                host_gemini_dir,
+                default_workspace_root: config.default_workspace_root,
+                preferred_default_agent_id: config.preferred_default_agent_id,
+                native_runner: config.native_runner,
+                native_scheduler: config.native_scheduler,
+                codex_driver_config: codex_cfg,
+                codex_runner,
+                codex_probe: RwLock::new(codex_initial),
+                agy_driver_config: agy_cfg,
+                agy_runner,
+                agy_state: RwLock::new(AgyRuntimeState {
+                    generation: 1,
+                    probe: agy_initial,
+                    verification: None,
+                    usage_quota: cached_quota,
+                }),
+                next_generation: AtomicU64::new(2),
+                initial_probe_done: AtomicBool::new(false),
+                active_agy_login: Mutex::new(None),
+                mutation_lock: Mutex::new(()),
+                probe_lock: Mutex::new(()),
+                usage_query_lock: Mutex::new(()),
+                ws_hub: RwLock::new(None),
+            }
         })
     }
 
@@ -285,6 +310,45 @@ impl RuntimeRegistry {
 
     pub fn agy_data_dirs(&self) -> Vec<PathBuf> {
         resolve_agy_data_dirs(&self.agy_driver_config)
+    }
+
+    pub fn record_agy_verification(&self, challenge: AgyVerificationChallenge) {
+        {
+            let mut state = self.agy_state.write().expect("agy state write lock");
+            state.verification = Some(challenge);
+        }
+        self.broadcast_agents_snapshot();
+    }
+
+    pub fn clear_agy_verification_if_present(&self) {
+        let cleared = {
+            let mut state = self.agy_state.write().expect("agy state write lock");
+            state.verification.take().is_some()
+        };
+        if cleared {
+            self.broadcast_agents_snapshot();
+        }
+    }
+
+    fn agy_needs_verification_reprobe(&self) -> bool {
+        self.agy_state
+            .read()
+            .expect("agy state read lock")
+            .probe
+            .status
+            == AgyProbeStatus::VerificationRequired
+    }
+
+    fn current_agy_blocking_verification(&self) -> Option<AgyVerificationChallenge> {
+        let state = self.agy_state.read().expect("agy state read lock");
+        if state.probe.status == AgyProbeStatus::VerificationRequired {
+            state
+                .verification
+                .clone()
+                .or_else(|| state.probe.verification.clone())
+        } else {
+            None
+        }
     }
 
     async fn sweep_expired_logins(&self) {
@@ -341,6 +405,7 @@ impl RuntimeRegistry {
         {
             let mut state = self.agy_state.write().expect("agy state write lock");
             if state.generation == captured_generation {
+                state.verification = agy_probe.verification.clone();
                 state.probe = agy_probe;
             }
         }
@@ -376,6 +441,7 @@ impl RuntimeRegistry {
                 version: None,
                 account_email: None,
                 tier: None,
+                verification: None,
             });
         }
         {
@@ -392,6 +458,7 @@ impl RuntimeRegistry {
                 version: codex_probe.version.clone(),
                 account_email: ready.then(|| codex_probe.account_email.clone()).flatten(),
                 tier: None,
+                verification: None,
             });
         }
         {
@@ -1055,6 +1122,7 @@ impl RuntimeRegistry {
             let new_generation = self.alloc_generation();
             let mut state = self.agy_state.write().expect("agy state write lock");
             state.generation = new_generation;
+            state.verification = None;
             state.usage_quota = None;
         }
 
@@ -1111,6 +1179,7 @@ impl RuntimeRegistry {
                     &state.probe,
                     "Signed out. Sign in with Google OAuth to use Antigravity.".to_string(),
                 );
+                state.verification = None;
                 state.usage_quota = None;
             }
         }
@@ -1160,6 +1229,25 @@ impl RuntimeRegistry {
             Err(AgyUsageQuotaError::Unsupported(message)) => {
                 return Err(RuntimeApiError::BadRequest(message));
             }
+            Err(AgyUsageQuotaError::VerificationRequired(challenge)) => {
+                let message = challenge
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "Verify your account to continue.".to_string());
+                let mut should_broadcast = false;
+                {
+                    let _mutation = self.mutation_lock.lock().await;
+                    let mut state = self.agy_state.write().expect("agy state write lock");
+                    if state.generation == captured_generation {
+                        state.verification = Some(challenge);
+                        should_broadcast = true;
+                    }
+                }
+                if should_broadcast {
+                    self.broadcast_agents_snapshot();
+                }
+                return Err(RuntimeApiError::Unavailable(message));
+            }
             Err(AgyUsageQuotaError::AuthenticationRequired(message)) => {
                 let mut should_broadcast = false;
                 {
@@ -1182,6 +1270,7 @@ impl RuntimeRegistry {
                         .await;
                         let mut state = self.agy_state.write().expect("agy state write lock");
                         if state.generation == captured_generation {
+                            state.verification = None;
                             state.usage_quota = None;
                             if state.probe.status != AgyProbeStatus::AuthenticationRequired {
                                 state.probe = signed_out_agy_probe(&state.probe, message.clone());
@@ -1280,6 +1369,9 @@ impl RuntimeRegistry {
                 ));
             }
             state.usage_quota = Some(snapshot);
+            if state.verification.take().is_some() {
+                should_broadcast = true;
+            }
             if let Some(email) = disk_email_after
                 && state
                     .probe
@@ -1293,7 +1385,10 @@ impl RuntimeRegistry {
                 }
                 should_broadcast = true;
             }
-            if prev_status == AgyProbeStatus::AuthenticationRequired {
+            if matches!(
+                prev_status,
+                AgyProbeStatus::AuthenticationRequired | AgyProbeStatus::VerificationRequired
+            ) {
                 needs_probe_refresh = true;
             }
         }
@@ -1313,7 +1408,17 @@ impl RuntimeRegistry {
         account_id: &str,
     ) -> Result<AgyAccountView, RuntimeApiError> {
         validate_single_account_id(account_id)?;
-        let captured_generation = self.agy_state.read().expect("agy state read lock").generation;
+        let (captured_generation, had_verification) = {
+            let state = self.agy_state.read().expect("agy state read lock");
+            (
+                state.generation,
+                state.verification.is_some()
+                    || state.probe.status == AgyProbeStatus::VerificationRequired,
+            )
+        };
+        if had_verification {
+            self.agy_runner.recycle().await;
+        }
 
         let probe = {
             let _guard = self.probe_lock.lock().await;
@@ -1334,8 +1439,11 @@ impl RuntimeRegistry {
                     emails_differ(prev_email.as_deref(), probe.account_email.as_deref());
                 let signed_out = prev_status == AgyProbeStatus::Ready
                     && probe.status == AgyProbeStatus::AuthenticationRequired;
-                if account_switched || signed_out {
+                let entered_verification = probe.status == AgyProbeStatus::VerificationRequired;
+                if account_switched || signed_out || entered_verification {
                     self.agy_runner.recycle().await;
+                }
+                if account_switched || signed_out {
                     let db = self.db.clone();
                     let _ =
                         tokio::task::spawn_blocking(move || delete_default_agy_usage_quota(&db))
@@ -1346,6 +1454,7 @@ impl RuntimeRegistry {
                     if account_switched || signed_out {
                         state.usage_quota = None;
                     }
+                    state.verification = probe.verification.clone();
                     state.probe = probe;
                 }
             }
@@ -1425,6 +1534,7 @@ fn signed_out_agy_probe(prev: &AgyProbeResult, message: String) -> AgyProbeResul
         version: prev.version.clone(),
         account_email: None,
         tier: None,
+        verification: None,
         auth_methods: prev.auth_methods.clone(),
         models: Vec::new(),
         thought_levels: Vec::new(),
@@ -1639,11 +1749,21 @@ impl PromptQueueRunner for RoutingPromptRunner {
     ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
         Box::pin(async move {
             let target = self.resolve_target_agent(&entry);
+            if is_agy_agent_id(&target) && self.registry.agy_needs_verification_reprobe() {
+                let _ = self
+                    .registry
+                    .refresh_agy_account(AGY_DEFAULT_ACCOUNT_ID)
+                    .await;
+            }
             let runner = match self.registry.runner_for(&target) {
                 Ok(runner) => runner,
                 Err(message) => {
-                    let is_auth = message.to_ascii_lowercase().contains("sign in")
-                        || message.to_ascii_lowercase().contains("auth");
+                    let verification = is_agy_agent_id(&target)
+                        .then(|| self.registry.current_agy_blocking_verification())
+                        .flatten();
+                    let is_auth = verification.is_none()
+                        && (message.to_ascii_lowercase().contains("sign in")
+                            || message.to_ascii_lowercase().contains("auth"));
                     let now = now_unix_millis();
                     let started_at = entry.started_at.filter(|value| *value > 0).unwrap_or(now);
                     let completed_at = now.max(started_at);
@@ -1668,6 +1788,42 @@ impl PromptQueueRunner for RoutingPromptRunner {
                             },
                         );
                     }
+                    let mut error_info = serde_json::Map::new();
+                    if let Some(challenge) = verification.as_ref() {
+                        error_info.insert(
+                            "code".to_string(),
+                            Value::String("agy_verification_required".to_string()),
+                        );
+                        error_info.insert("retryable".to_string(), Value::Bool(true));
+                        error_info.insert("needsReset".to_string(), Value::Bool(false));
+                        error_info.insert(
+                            "verificationUrl".to_string(),
+                            Value::String(challenge.url.clone()),
+                        );
+                        if let Some(link_text) = challenge.link_text.as_deref() {
+                            error_info.insert(
+                                "verificationLinkText".to_string(),
+                                Value::String(link_text.to_string()),
+                            );
+                        }
+                        if let Some(learn_more_url) = challenge.learn_more_url.as_deref() {
+                            error_info.insert(
+                                "learnMoreUrl".to_string(),
+                                Value::String(learn_more_url.to_string()),
+                            );
+                        }
+                    } else {
+                        error_info.insert(
+                            "code".to_string(),
+                            Value::String(if is_auth {
+                                "acp_auth_required".to_string()
+                            } else {
+                                "runtime_unavailable".to_string()
+                            }),
+                        );
+                        error_info.insert("retryable".to_string(), Value::Bool(false));
+                        error_info.insert("needsReset".to_string(), Value::Bool(false));
+                    }
                     context.emit(json!({
                         "type": "error",
                         "clientMessageId": entry.client_message_id,
@@ -1678,11 +1834,7 @@ impl PromptQueueRunner for RoutingPromptRunner {
                         "startedAt": started_at,
                         "completedAt": completed_at,
                         "elapsedMs": elapsed_ms,
-                        "errorInfo": {
-                            "code": if is_auth { "acp_auth_required" } else { "runtime_unavailable" },
-                            "retryable": false,
-                            "needsReset": false,
-                        },
+                        "errorInfo": Value::Object(error_info),
                         "ts": completed_at,
                     }));
                     return Ok(PromptQueueRunOutcome::failure(message));
@@ -1823,6 +1975,7 @@ fn initial_agy_probe_state(config: &AgyDriverConfig) -> AgyProbeResult {
             version: None,
             account_email: None,
             tier: None,
+            verification: None,
             auth_methods: Vec::new(),
             models: Vec::new(),
             thought_levels: Vec::new(),
@@ -1838,6 +1991,7 @@ fn initial_agy_probe_state(config: &AgyDriverConfig) -> AgyProbeResult {
         version: None,
         account_email: None,
         tier: None,
+        verification: None,
         auth_methods: Vec::new(),
         models: Vec::new(),
         thought_levels: Vec::new(),
@@ -1864,11 +2018,22 @@ fn build_host_agy_driver_config(
     cfg
 }
 
-fn build_agy_runner(db: StateDb, driver_config: AgyDriverConfig) -> Arc<AcpPromptRunner> {
+fn build_agy_runner_with_hooks(
+    db: StateDb,
+    driver_config: AgyDriverConfig,
+    on_verification_required: Option<ads_acp::prompt_runner::VerificationRequiredCallback>,
+    on_turn_succeeded: Option<ads_acp::prompt_runner::TurnSucceededCallback>,
+) -> Arc<AcpPromptRunner> {
     let driver: Arc<dyn AcpDriver> = Arc::new(AgyDriver::new(driver_config));
-    let runner_cfg = AcpPromptRunnerConfig::new(driver)
+    let mut runner_cfg = AcpPromptRunnerConfig::new(driver)
         .with_agent_id(AGY_DEFAULT_AGENT_ID)
         .with_account_id(AGY_DEFAULT_ACCOUNT_ID);
+    if let Some(callback) = on_verification_required {
+        runner_cfg = runner_cfg.with_on_verification_required(callback);
+    }
+    if let Some(callback) = on_turn_succeeded {
+        runner_cfg = runner_cfg.with_on_turn_succeeded(callback);
+    }
     Arc::new(AcpPromptRunner::new(db, runner_cfg))
 }
 
@@ -1887,6 +2052,12 @@ fn describe_agy_probe_error(probe: &AgyProbeResult) -> Option<String> {
                 .clone()
                 .unwrap_or_else(|| "Sign in to Antigravity in Settings.".to_string()),
         ),
+        AgyProbeStatus::VerificationRequired => Some(
+            probe
+                .message
+                .clone()
+                .unwrap_or_else(|| "Verify your Google account to continue.".to_string()),
+        ),
         AgyProbeStatus::Error => Some(
             probe
                 .message
@@ -1897,12 +2068,14 @@ fn describe_agy_probe_error(probe: &AgyProbeResult) -> Option<String> {
 }
 
 fn resolve_account_display_label(probe: &AgyProbeResult) -> String {
-    if probe.status == AgyProbeStatus::Ready
-        && let Some(email) = probe
-            .account_email
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+    if matches!(
+        probe.status,
+        AgyProbeStatus::Ready | AgyProbeStatus::VerificationRequired
+    ) && let Some(email) = probe
+        .account_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
     {
         return email.to_string();
     }
@@ -1911,6 +2084,10 @@ fn resolve_account_display_label(probe: &AgyProbeResult) -> String {
 
 fn agy_state_to_descriptor(state: &AgyRuntimeState) -> RuntimeAgentDescriptor {
     let ready = state.probe.status == AgyProbeStatus::Ready;
+    let show_email = matches!(
+        state.probe.status,
+        AgyProbeStatus::Ready | AgyProbeStatus::VerificationRequired
+    );
     RuntimeAgentDescriptor {
         id: AGY_DEFAULT_AGENT_ID.to_string(),
         name: "Antigravity".to_string(),
@@ -1920,8 +2097,11 @@ fn agy_state_to_descriptor(state: &AgyRuntimeState) -> RuntimeAgentDescriptor {
         account_id: Some(AGY_DEFAULT_ACCOUNT_ID.to_string()),
         auth_method: Some(AGY_OAUTH_AUTH_METHOD.to_string()),
         version: state.probe.version.clone(),
-        account_email: ready.then(|| state.probe.account_email.clone()).flatten(),
+        account_email: show_email
+            .then(|| state.probe.account_email.clone())
+            .flatten(),
         tier: ready.then(|| state.probe.tier.clone()).flatten(),
+        verification: state.verification.clone(),
     }
 }
 
@@ -1930,6 +2110,10 @@ fn agy_state_to_account_view(
     authorization_url: Option<String>,
 ) -> AgyAccountView {
     let ready = state.probe.status == AgyProbeStatus::Ready;
+    let show_email = matches!(
+        state.probe.status,
+        AgyProbeStatus::Ready | AgyProbeStatus::VerificationRequired
+    );
     AgyAccountView {
         id: AGY_DEFAULT_ACCOUNT_ID.to_string(),
         agent_id: AGY_DEFAULT_AGENT_ID.to_string(),
@@ -1938,12 +2122,15 @@ fn agy_state_to_account_view(
         ready,
         status: state.probe.status,
         version: state.probe.version.clone(),
-        account_email: ready.then(|| state.probe.account_email.clone()).flatten(),
+        account_email: show_email
+            .then(|| state.probe.account_email.clone())
+            .flatten(),
         tier: ready.then(|| state.probe.tier.clone()).flatten(),
         error: describe_agy_probe_error(&state.probe),
         model_count: state.probe.models.len(),
         login_pending: authorization_url.is_some(),
         authorization_url,
+        verification: state.verification.clone(),
         usage_quota: state.usage_quota.clone(),
     }
 }

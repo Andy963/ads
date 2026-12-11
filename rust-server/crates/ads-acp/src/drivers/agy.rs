@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ads_contract::time::now_unix_millis;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::bridge::AutoDenyPermissionHandler;
 use crate::driver::{AcpDriver, AcpLaunchContext, AcpLaunchSpec, AcpSessionContext};
-use crate::error::{AcpError, AcpResult};
+use crate::error::{AcpError, AcpResult, VerificationRequiredDetails};
 use crate::protocol::{
     AuthMethod, ClientCapabilities, ConfigOption, ConfigOptionValue, ConfigOptionsState,
     FileSystemCapabilities, InitializeResponse, PlanEntry, SessionMode, SessionModeState,
@@ -70,6 +70,11 @@ const MAX_UPDATE_STEPS_TRACKED: usize = 256;
 const MAX_LOGIN_STDERR_TAIL: usize = 32;
 const MAX_USAGE_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_USAGE_ERROR_DETAIL_CHARS: usize = 240;
+const MAX_VERIFICATION_LOG_READ_BYTES: u64 = 256 * 1024;
+const MAX_VERIFICATION_JSON_SCAN_BYTES: usize = 16 * 1024;
+const MAX_VERIFICATION_BANNER_CHARS: usize = 1024;
+const DEFAULT_VERIFICATION_MESSAGE: &str = "Verify your account to continue.";
+const DEFAULT_VERIFICATION_LINK_TEXT: &str = "Verify your account";
 const TOOL_TEXT_LIMIT: usize = 8_000;
 const TOOL_TEXT_TRUNCATED: &str = "[Earlier output truncated]\n\n";
 const COMMAND_LINE_TRUNCATED: &str = "\n\n[Command truncated]";
@@ -378,6 +383,615 @@ fn discover_linux_ca_bundle(base_env: &HashMap<String, String>) -> Option<PathBu
         let _ = base_env;
         None
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyVerificationChallenge {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learn_more_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_at: Option<i64>,
+}
+
+impl AgyVerificationChallenge {
+    pub fn from_error_details(details: &VerificationRequiredDetails) -> Self {
+        Self {
+            url: details.url.clone(),
+            link_text: details.link_text.clone(),
+            message: Some(details.message.clone()),
+            learn_more_url: details.learn_more_url.clone(),
+            detected_at: details.detected_at,
+        }
+    }
+
+    pub fn into_error_details(
+        self,
+        method: impl Into<String>,
+        code: Option<i64>,
+    ) -> VerificationRequiredDetails {
+        let message = self
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_VERIFICATION_MESSAGE)
+            .to_string();
+        VerificationRequiredDetails {
+            method: method.into(),
+            code,
+            message,
+            url: self.url,
+            link_text: self.link_text,
+            learn_more_url: self.learn_more_url,
+            detected_at: self.detected_at.or_else(|| Some(now_unix_millis())),
+        }
+    }
+}
+
+fn trim_extracted_url_token(raw: &str) -> &str {
+    raw.trim().trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | '.'
+        )
+    })
+}
+
+fn parse_validated_google_url(raw: &str, allowed_hosts: &[&str], reject_oauth_path: bool) -> Option<String> {
+    let cleaned = trim_extracted_url_token(raw);
+    if cleaned.is_empty()
+        || cleaned.len() > MAX_AUTHORIZATION_URL_LEN
+        || cleaned
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let parsed = Url::parse(cleaned).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !allowed_hosts
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
+        return None;
+    }
+    if reject_oauth_path
+        && host.eq_ignore_ascii_case("accounts.google.com")
+        && (parsed.path() == "/o/oauth2" || parsed.path().starts_with("/o/oauth2/"))
+    {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+/// Validates an official Google account verification URL (HTTPS `accounts.google.com`,
+/// excluding `/o/oauth2/*` OAuth login endpoints).
+pub fn validate_agy_verification_url(raw: &str) -> Option<String> {
+    parse_validated_google_url(raw, &["accounts.google.com"], true)
+}
+
+/// Validates an official Google appeal or help URL returned inside `VALIDATION_REQUIRED` metadata.
+pub fn validate_agy_appeal_or_help_url(raw: &str) -> Option<String> {
+    parse_validated_google_url(
+        raw,
+        &[
+            "accounts.google.com",
+            "support.google.com",
+            "myaccount.google.com",
+            "developers.google.com",
+            "policies.google.com",
+        ],
+        true,
+    )
+}
+
+fn strip_glog_prefix(line: &str) -> &str {
+    // Strip Go glog prefixes such as `E1210 18:20:49.159800 1 printmode.go:298] `.
+    let bytes = line.as_bytes();
+    if bytes.len() > 20
+        && matches!(bytes[0], b'I' | b'W' | b'E' | b'F')
+        && bytes[1..5].iter().all(u8::is_ascii_digit)
+        && bytes[5] == b' '
+        && let Some(bracket_idx) = line.find("] ")
+        && bracket_idx < 120
+    {
+        return line[bracket_idx + 2..].trim();
+    }
+    line
+}
+
+fn sanitize_verification_message(raw: &str) -> Option<String> {
+    let mut first_candidate: Option<String> = None;
+    let mut cue_candidate: Option<String> = None;
+    for raw_line in raw.lines() {
+        let line = strip_glog_prefix(raw_line.trim());
+        if line.is_empty()
+            || line.starts_with('{')
+            || line.starts_with('}')
+            || line.starts_with('"')
+            || line.starts_with("http://")
+            || line.starts_with("https://")
+            || line.contains("https://accounts.google.com/")
+            || line
+                .to_ascii_lowercase()
+                .starts_with("please verify your account in your browser")
+            || line
+                .to_ascii_lowercase()
+                .starts_with("alternatively, try signing in")
+        {
+            continue;
+        }
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        if looks_like_agy_verification_cue(&collapsed) {
+            cue_candidate = Some(collapsed);
+            break;
+        }
+        if first_candidate.is_none() && raw_line.trim() == line {
+            first_candidate = Some(collapsed);
+        }
+    }
+    let picked = cue_candidate.or(first_candidate)?;
+    if picked.chars().count() <= MAX_USAGE_ERROR_DETAIL_CHARS {
+        Some(picked)
+    } else {
+        let truncated: String = picked.chars().take(MAX_USAGE_ERROR_DETAIL_CHARS).collect();
+        Some(format!("{truncated}…"))
+    }
+}
+
+fn extract_agy_verification_from_value_inner(
+    value: &Value,
+    depth: usize,
+) -> Option<AgyVerificationChallenge> {
+    const MAX_DEPTH: usize = 8;
+    if depth >= MAX_DEPTH {
+        return None;
+    }
+    match value {
+        Value::Object(map) => {
+            let mut primary_url: Option<String> = None;
+            let mut link_text: Option<String> = None;
+            let mut message: Option<String> = None;
+            let mut learn_more_url: Option<String> = None;
+
+            for key in ["validation_url", "validationUrl", "verificationUrl", "verification_url"] {
+                if let Some(raw) = map.get(key).and_then(Value::as_str)
+                    && let Some(valid) = validate_agy_verification_url(raw)
+                {
+                    primary_url = Some(valid);
+                    break;
+                }
+            }
+            if primary_url.is_none() {
+                for key in ["appeal_url", "appealUrl"] {
+                    if let Some(raw) = map.get(key).and_then(Value::as_str)
+                        && let Some(valid) = validate_agy_appeal_or_help_url(raw)
+                    {
+                        primary_url = Some(valid);
+                        break;
+                    }
+                }
+            }
+
+            if primary_url.is_some() {
+                for key in [
+                    "validation_url_link_text",
+                    "validationUrlLinkText",
+                    "verificationLinkText",
+                    "appeal_url_link_text",
+                    "appealUrlLinkText",
+                ] {
+                    if let Some(text) = map
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                    {
+                        link_text = Some(text.to_string());
+                        break;
+                    }
+                }
+                for key in [
+                    "validation_error_message",
+                    "validationErrorMessage",
+                    "uiMessage",
+                    "message",
+                ] {
+                    if let Some(raw) = map.get(key).and_then(Value::as_str)
+                        && let Some(clean) = sanitize_verification_message(raw)
+                    {
+                        message = Some(clean);
+                        break;
+                    }
+                }
+                for key in [
+                    "validation_learn_more_url",
+                    "validationLearnMoreUrl",
+                    "learnMoreUrl",
+                    "learn_more_url",
+                ] {
+                    if let Some(raw) = map.get(key).and_then(Value::as_str)
+                        && let Some(valid) = validate_agy_appeal_or_help_url(raw)
+                    {
+                        learn_more_url = Some(valid);
+                        break;
+                    }
+                }
+                return Some(AgyVerificationChallenge {
+                    url: primary_url.expect("checked some"),
+                    link_text: link_text.or_else(|| Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string())),
+                    message: message.or_else(|| Some(DEFAULT_VERIFICATION_MESSAGE.to_string())),
+                    learn_more_url,
+                    detected_at: None,
+                });
+            }
+
+            if let Some(error_obj) = map.get("error")
+                && let Some(mut challenge) =
+                    extract_agy_verification_from_value_inner(error_obj, depth + 1)
+            {
+                if challenge.message.is_none()
+                    && let Some(msg) = map
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .and_then(sanitize_verification_message)
+                {
+                    challenge.message = Some(msg);
+                }
+                return Some(challenge);
+            }
+
+            if let Some(details) = map.get("details").and_then(Value::as_array) {
+                let mut from_details = None;
+                let mut help_link: Option<(String, Option<String>)> = None;
+                let mut help_learn_more: Option<String> = None;
+                for detail in details {
+                    if let Some(found) = extract_agy_verification_from_value_inner(detail, depth + 1)
+                    {
+                        from_details = Some(found);
+                        break;
+                    }
+                    if let Some(links) = detail.get("links").and_then(Value::as_array) {
+                        for link in links {
+                            let desc = link
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_string);
+                            let Some(raw_url) = link.get("url").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            if help_link.is_none()
+                                && let Some(valid) = validate_agy_verification_url(raw_url)
+                            {
+                                help_link = Some((valid, desc));
+                            } else if help_learn_more.is_none()
+                                && let Some(valid) = validate_agy_appeal_or_help_url(raw_url)
+                                && !valid.starts_with("https://accounts.google.com/")
+                            {
+                                help_learn_more = Some(valid);
+                            }
+                        }
+                    }
+                }
+                let fallback_msg = map
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_verification_message);
+                if let Some(mut found) = from_details {
+                    if found.message.is_none() {
+                        found.message = fallback_msg;
+                    }
+                    if found.learn_more_url.is_none() {
+                        found.learn_more_url = help_learn_more;
+                    }
+                    return Some(found);
+                }
+                if let Some((url, desc)) = help_link {
+                    return Some(AgyVerificationChallenge {
+                        url,
+                        link_text: desc.or_else(|| Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string())),
+                        message: fallback_msg
+                            .or_else(|| Some(DEFAULT_VERIFICATION_MESSAGE.to_string())),
+                        learn_more_url: help_learn_more,
+                        detected_at: None,
+                    });
+                }
+            }
+
+            for child in map.values() {
+                if let Some(found) = extract_agy_verification_from_value_inner(child, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items
+            .iter()
+            .rev()
+            .find_map(|item| extract_agy_verification_from_value_inner(item, depth + 1)),
+        Value::String(text) => extract_agy_verification_from_text(text),
+        _ => None,
+    }
+}
+
+/// Extracts a validated Google account verification challenge from structured JSON error data.
+pub fn extract_agy_verification_from_value(value: &Value) -> Option<AgyVerificationChallenge> {
+    extract_agy_verification_from_value_inner(value, 0)
+}
+
+fn looks_like_agy_verification_cue(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("validation_required")
+        || lower.contains("validation_url")
+        || lower.contains("verify your account")
+        || lower.contains("please verify your account")
+        || lower.contains("not eligible for antigravity")
+        || lower.contains("appeal_url")
+}
+
+fn looks_like_agy_verification_error(message: &str, data: Option<&Value>) -> bool {
+    if looks_like_agy_verification_cue(message) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("permission_denied") && lower.contains("403") {
+        return true;
+    }
+    data.is_some_and(|value| {
+        let serialized = value.to_string();
+        looks_like_agy_verification_cue(&serialized)
+            || (serialized.contains("PERMISSION_DENIED") && serialized.contains("403"))
+    })
+}
+
+fn find_balanced_json_object_end(text: &str, start: usize, max_len: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let limit = (start.saturating_add(max_len)).min(bytes.len());
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, &byte) in bytes.iter().enumerate().take(limit).skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extracts the most recent validated Google verification challenge from raw CLI/log text,
+/// handling both Google RPC `VALIDATION_REQUIRED` JSON payloads and plain-text `agy` CLI prompts.
+pub fn extract_agy_verification_from_text(text: &str) -> Option<AgyVerificationChallenge> {
+    let mut latest_json: Option<(usize, AgyVerificationChallenge)> = None;
+    if text.contains("validation_url")
+        || text.contains("validationUrl")
+        || text.contains("appeal_url")
+        || text.contains("appealUrl")
+        || text.contains("verificationUrl")
+        || text.contains("VALIDATION_REQUIRED")
+    {
+        let bytes = text.as_bytes();
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            let Some(rel) = text[cursor..].find('{') else {
+                break;
+            };
+            let start = cursor + rel;
+            let starts_block = start == 0
+                || matches!(bytes[start - 1], b'\n' | b'\r' | b' ' | b'\t' | b':');
+            if starts_block
+                && let Some(end) =
+                    find_balanced_json_object_end(text, start, MAX_VERIFICATION_JSON_SCAN_BYTES)
+            {
+                let slice = &text[start..end];
+                if (slice.contains("validation_url")
+                    || slice.contains("validationUrl")
+                    || slice.contains("appeal_url")
+                    || slice.contains("appealUrl")
+                    || slice.contains("verificationUrl")
+                    || slice.contains("VALIDATION_REQUIRED"))
+                    && let Ok(parsed) = serde_json::from_str::<Value>(slice)
+                    && let Some(challenge) = extract_agy_verification_from_value(&parsed)
+                {
+                    latest_json = Some((end, challenge));
+                    cursor = end;
+                    continue;
+                }
+            }
+            cursor = start + 1;
+        }
+    }
+
+    let mut latest_plain: Option<(usize, AgyVerificationChallenge)> = None;
+    if looks_like_agy_verification_cue(text) {
+        let mut search_from = 0usize;
+        while let Some(rel) = text[search_from..].find("https://accounts.google.com/") {
+            let start = search_from + rel;
+            let rest = &text[start..];
+            let token_len = rest
+                .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`'))
+                .unwrap_or(rest.len());
+            let candidate = &rest[..token_len];
+            if let Some(valid_url) = validate_agy_verification_url(candidate) {
+                let message = sanitize_verification_message(text)
+                    .unwrap_or_else(|| DEFAULT_VERIFICATION_MESSAGE.to_string());
+                latest_plain = Some((
+                    start + token_len,
+                    AgyVerificationChallenge {
+                        url: valid_url,
+                        link_text: Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string()),
+                        message: Some(message),
+                        learn_more_url: None,
+                        detected_at: None,
+                    },
+                ));
+            }
+            search_from = start + token_len.max(1);
+        }
+    }
+
+    match (latest_json, latest_plain) {
+        (Some((json_pos, json_val)), Some((plain_pos, mut plain_val))) => {
+            if json_pos >= plain_pos {
+                Some(json_val)
+            } else {
+                if plain_val.learn_more_url.is_none() {
+                    plain_val.learn_more_url = json_val.learn_more_url;
+                }
+                Some(plain_val)
+            }
+        }
+        (Some((_, json_val)), None) => Some(json_val),
+        (None, Some((_, plain_val))) => Some(plain_val),
+        (None, None) => None,
+    }
+}
+
+fn find_agy_pid_log_file(config: &AgyDriverConfig, pid: u32) -> Option<PathBuf> {
+    let suffix = format!("-{pid}.log");
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for data_dir in resolve_agy_data_dirs(config) {
+        let log_dir = data_dir.join("log");
+        let Ok(entries) = fs::read_dir(&log_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("acp-server-") || !name_str.ends_with(&suffix) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(prev, _)| modified >= *prev) {
+                best = Some((modified, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn snapshot_agy_pid_log_offset(config: &AgyDriverConfig, pid: Option<u32>) -> Option<u64> {
+    let pid = pid?;
+    match find_agy_pid_log_file(config, pid)
+        .and_then(|path| fs::metadata(path).ok())
+        .map(|meta| meta.len())
+    {
+        Some(len) => Some(len),
+        None => Some(0),
+    }
+}
+
+/// Reads bytes appended to the given `agy acp` subprocess's own `acp-server-*-<pid>.log`
+/// since `start_offset` (bounded to 256 KiB) and extracts the latest Google verification challenge.
+pub fn extract_agy_verification_from_pid_log(
+    config: &AgyDriverConfig,
+    pid: Option<u32>,
+    start_offset: u64,
+) -> Option<AgyVerificationChallenge> {
+    let pid = pid?;
+    let path = find_agy_pid_log_file(config, pid)?;
+    let mut file = File::open(&path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let effective_start = if file_len < start_offset {
+        0
+    } else {
+        start_offset
+    };
+    let seek_pos = effective_start.max(file_len.saturating_sub(MAX_VERIFICATION_LOG_READ_BYTES));
+    if seek_pos >= file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(seek_pos)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_VERIFICATION_LOG_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut challenge = extract_agy_verification_from_text(&text)?;
+    challenge.detected_at = Some(now_unix_millis());
+    Some(challenge)
+}
+
+fn extract_agy_verification_from_rpc(
+    method: &str,
+    code: i64,
+    message: &str,
+    data: Option<&Value>,
+) -> Option<AcpError> {
+    let mut challenge = data
+        .and_then(extract_agy_verification_from_value)
+        .or_else(|| extract_agy_verification_from_text(message))?;
+    if challenge.detected_at.is_none() {
+        challenge.detected_at = Some(now_unix_millis());
+    }
+    Some(AcpError::verification_required(
+        challenge.into_error_details(method, Some(code)),
+    ))
+}
+
+fn looks_like_verification_turn_banner(response_text: &str) -> bool {
+    let trimmed = response_text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().count() > MAX_VERIFICATION_BANNER_CHARS {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_banner_prefix = trimmed.starts_with('⚠')
+        || lower.starts_with("error:")
+        || lower.starts_with("eligibility check failed")
+        || lower.starts_with("permission_denied")
+        || lower.starts_with("verify your account")
+        || lower.starts_with("your current account is not eligible");
+    has_banner_prefix && looks_like_agy_verification_cue(trimmed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1173,10 +1787,103 @@ impl AcpDriver for AgyDriver {
         message: &str,
         data: Option<Value>,
     ) -> AcpError {
+        if let Some(verification) =
+            extract_agy_verification_from_rpc(method, code, message, data.as_ref())
+        {
+            return verification;
+        }
         if is_agy_auth_error(code, message, data.as_ref()) {
             return AcpError::authentication_required(method, code, message, data);
         }
         AcpError::rpc(method, code, message, data)
+    }
+
+    fn snapshot_log_offset(&self, pid: Option<u32>) -> Option<u64> {
+        snapshot_agy_pid_log_offset(&self.config, pid)
+    }
+
+    fn enrich_error(
+        &self,
+        error: AcpError,
+        pid: Option<u32>,
+        log_offset: Option<u64>,
+    ) -> AcpError {
+        match &error {
+            AcpError::VerificationRequired(_) => error,
+            AcpError::Rpc(details) | AcpError::AuthenticationRequired(details) => {
+                if let Some(verification) = extract_agy_verification_from_rpc(
+                    &details.method,
+                    details.code,
+                    &details.message,
+                    details.data.as_ref(),
+                ) {
+                    return verification;
+                }
+                if looks_like_agy_verification_error(&details.message, details.data.as_ref())
+                    && let Some(mut challenge) = extract_agy_verification_from_pid_log(
+                        &self.config,
+                        pid,
+                        log_offset.unwrap_or(0),
+                    )
+                {
+                    if challenge.message.is_none() {
+                        challenge.message = sanitize_verification_message(&details.message);
+                    }
+                    return AcpError::verification_required(
+                        challenge.into_error_details(&details.method, Some(details.code)),
+                    );
+                }
+                error
+            }
+            AcpError::Closed { stderr_tail, .. } => {
+                if let Some(tail) = stderr_tail.as_deref() {
+                    if let Some(mut challenge) = extract_agy_verification_from_text(tail) {
+                        challenge.detected_at = Some(now_unix_millis());
+                        return AcpError::verification_required(
+                            challenge.into_error_details("acp_subprocess", None),
+                        );
+                    }
+                    if looks_like_agy_verification_error(tail, None)
+                        && let Some(challenge) = extract_agy_verification_from_pid_log(
+                            &self.config,
+                            pid,
+                            log_offset.unwrap_or(0),
+                        )
+                    {
+                        return AcpError::verification_required(
+                            challenge.into_error_details("acp_subprocess", None),
+                        );
+                    }
+                }
+                error
+            }
+            _ => error,
+        }
+    }
+
+    fn detect_turn_error(
+        &self,
+        response_text: &str,
+        pid: Option<u32>,
+        log_offset: Option<u64>,
+    ) -> Option<AcpError> {
+        if !looks_like_verification_turn_banner(response_text) {
+            return None;
+        }
+        let trimmed = response_text.trim();
+        let mut challenge = if !trimmed.is_empty() {
+            extract_agy_verification_from_text(trimmed).or_else(|| {
+                extract_agy_verification_from_pid_log(&self.config, pid, log_offset.unwrap_or(0))
+            })
+        } else {
+            extract_agy_verification_from_pid_log(&self.config, pid, log_offset.unwrap_or(0))
+        }?;
+        if challenge.detected_at.is_none() {
+            challenge.detected_at = Some(now_unix_millis());
+        }
+        Some(AcpError::verification_required(
+            challenge.into_error_details("session/prompt", None),
+        ))
     }
 
     fn map_model_id(&self, model: &str) -> String {
@@ -1856,6 +2563,7 @@ pub enum AgyProbeStatus {
     Ready,
     BinaryNotFound,
     AuthenticationRequired,
+    VerificationRequired,
     Error,
 }
 
@@ -1869,6 +2577,8 @@ pub struct AgyProbeResult {
     pub account_email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<AgyVerificationChallenge>,
     pub auth_methods: Vec<AuthMethod>,
     pub models: Vec<ConfigOptionValue>,
     pub thought_levels: Vec<ConfigOptionValue>,
@@ -2208,6 +2918,7 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
             version: None,
             account_email: None,
             tier: None,
+            verification: None,
             auth_methods: Vec::new(),
             models: Vec::new(),
             thought_levels: Vec::new(),
@@ -2257,15 +2968,30 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
     {
         Ok(session) => session,
         Err(error) => {
-            return probe_error_result(Some(binary_str), None, Vec::new(), error, probed_at_ms);
+            return probe_error_result(
+                &effective_config,
+                Some(binary_str),
+                None,
+                Vec::new(),
+                error,
+                probed_at_ms,
+            );
         }
     };
+    let probe_pid = session.transport().pid();
 
     let init = match session.initialize().await {
         Ok(init) => init,
         Err(error) => {
             session.shutdown().await;
-            return probe_error_result(Some(binary_str), None, Vec::new(), error, probed_at_ms);
+            return probe_error_result(
+                &effective_config,
+                Some(binary_str),
+                None,
+                Vec::new(),
+                error,
+                probed_at_ms,
+            );
         }
     };
     let version = init.agent_info.as_ref().map(|info| info.version.clone());
@@ -2298,12 +3024,15 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
             let tier = extract_agy_tier_from_session_extra(&created.extra);
             let account_email = read_agy_profile_email(&effective_config)
                 .or_else(|| extract_agy_email_from_session_extra(&created.extra));
+            let verification =
+                extract_agy_verification_from_pid_log(&effective_config, probe_pid, 0);
             AgyProbeResult {
                 status: AgyProbeStatus::Ready,
                 binary_path: Some(binary_str),
                 version,
                 account_email,
                 tier,
+                verification,
                 auth_methods,
                 models,
                 thought_levels,
@@ -2313,30 +3042,45 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
                 probed_at_ms,
             }
         }
-        Err(error) => {
-            probe_error_result(Some(binary_str), version, auth_methods, error, probed_at_ms)
-        }
+        Err(error) => probe_error_result(
+            &effective_config,
+            Some(binary_str),
+            version,
+            auth_methods,
+            error,
+            probed_at_ms,
+        ),
     }
 }
 
 fn probe_error_result(
+    config: &AgyDriverConfig,
     binary_path: Option<String>,
     version: Option<String>,
     auth_methods: Vec<AuthMethod>,
     error: AcpError,
     probed_at_ms: i64,
 ) -> AgyProbeResult {
-    let status = if error.is_auth_required() {
+    let verification = error
+        .verification_details()
+        .map(AgyVerificationChallenge::from_error_details);
+    let status = if verification.is_some() {
+        AgyProbeStatus::VerificationRequired
+    } else if error.is_auth_required() {
         AgyProbeStatus::AuthenticationRequired
     } else {
         AgyProbeStatus::Error
     };
+    let account_email = verification
+        .as_ref()
+        .and_then(|_| read_agy_profile_email(config));
     AgyProbeResult {
         status,
         binary_path,
         version,
-        account_email: None,
+        account_email,
         tier: None,
+        verification,
         auth_methods,
         models: Vec::new(),
         thought_levels: Vec::new(),
@@ -2426,6 +3170,7 @@ pub enum AgyUsageQuotaError {
     Unsupported(String),
     BinaryNotFound(String),
     AuthenticationRequired(String),
+    VerificationRequired(AgyVerificationChallenge),
     Timeout(String),
     InvalidResponse(String),
     Failed(String),
@@ -2440,6 +3185,14 @@ impl std::fmt::Display for AgyUsageQuotaError {
             | Self::Timeout(msg)
             | Self::InvalidResponse(msg)
             | Self::Failed(msg) => write!(f, "{msg}"),
+            Self::VerificationRequired(challenge) => write!(
+                f,
+                "{}",
+                challenge
+                    .message
+                    .as_deref()
+                    .unwrap_or(DEFAULT_VERIFICATION_MESSAGE)
+            ),
         }
     }
 }
@@ -2550,6 +3303,10 @@ pub fn parse_agy_usage_quota_json(
         && !status.eq_ignore_ascii_case("SUCCESS")
     {
         let raw_detail = envelope.error.as_deref().or(envelope.response.as_deref());
+        if let Some(mut challenge) = raw_detail.and_then(extract_agy_verification_from_text) {
+            challenge.detected_at = Some(queried_at);
+            return Err(AgyUsageQuotaError::VerificationRequired(challenge));
+        }
         if raw_detail.is_some_and(looks_like_usage_auth_error_text) {
             return Err(AgyUsageQuotaError::AuthenticationRequired(
                 "Antigravity is not signed in. Sign in with Google OAuth before querying quota."
@@ -2898,14 +3655,20 @@ pub async fn query_agy_usage_quota(
                 return parse_agy_usage_quota_json(&stdout_text, now_unix_millis());
             }
 
-            let envelope_detail = decode_usage_envelope(&stdout_text).and_then(|envelope| {
-                envelope
-                    .error
-                    .as_deref()
-                    .or(envelope.response.as_deref())
-                    .and_then(sanitize_usage_error_detail)
-            });
+            let envelope_raw = decode_usage_envelope(&stdout_text)
+                .and_then(|envelope| envelope.error.or(envelope.response));
             let combined_for_match = format!("{stderr_text}\n{stdout_text}");
+            if let Some(mut challenge) = envelope_raw
+                .as_deref()
+                .and_then(extract_agy_verification_from_text)
+                .or_else(|| extract_agy_verification_from_text(&combined_for_match))
+            {
+                challenge.detected_at = Some(now_unix_millis());
+                return Err(AgyUsageQuotaError::VerificationRequired(challenge));
+            }
+            let envelope_detail = envelope_raw
+                .as_deref()
+                .and_then(sanitize_usage_error_detail);
             if looks_like_usage_auth_error_text(&combined_for_match) {
                 return Err(AgyUsageQuotaError::AuthenticationRequired(
                     auth_required_message.to_string(),

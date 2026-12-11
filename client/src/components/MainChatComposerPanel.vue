@@ -4,6 +4,9 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from "vue";
 import MainChatPendingImageViewer from "./MainChatPendingImageViewer.vue";
 import MainChatModelSelectors from "./MainChatModelSelectors.vue";
 import type { ModelConfig } from "../api/types";
+import type { LaneStatusAction } from "../app/controllerTypes";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { isValidAgyVerificationUrl, openExternalAuthUrl } from "../lib/agyVerification";
 import { resolveComposerImagePreview } from "./mainChat/attachmentPreview";
 import type { IncomingImage, QueuedPrompt } from "./mainChat/types";
 import { useMainChatComposer } from "./mainChat/useComposer";
@@ -51,6 +54,7 @@ const props = withDefaults(defineProps<{
   modelReasoningEffort?: string;
   connectionStatusKind?: "info" | "progress" | "disconnected" | "error" | null;
   connectionStatusMessage?: string | null;
+  connectionStatusAction?: LaneStatusAction | null;
   connectionPhase?: "connecting" | "syncing" | "reconnecting" | "error" | null;
   connectionPhaseMessage?: string | null;
   operationalError?: string | null;
@@ -76,6 +80,57 @@ const canInterrupt = computed(() => props.busy && props.connected);
 const visibleQueuedPrompts = computed(() => props.queuedPrompts.filter((prompt) => prompt.origin !== "system"));
 
 const normalizedConnectionStatusKind = computed(() => props.connectionStatusKind ?? "info");
+const validVerificationAction = computed<LaneStatusAction | null>(() => {
+  const action = props.connectionStatusAction;
+  if (!action || action.kind !== "agy_verification") return null;
+  if (!isValidAgyVerificationUrl(action.url)) return null;
+  return {
+    kind: "agy_verification",
+    url: action.url.trim(),
+    linkText: action.linkText?.trim() || undefined,
+    learnMoreUrl: isValidAgyVerificationUrl(action.learnMoreUrl) ? action.learnMoreUrl.trim() : undefined,
+  };
+});
+const verificationLinkCopied = ref(false);
+let verificationCopiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearVerificationCopiedState(): void {
+  verificationLinkCopied.value = false;
+  if (verificationCopiedTimer !== null) {
+    clearTimeout(verificationCopiedTimer);
+    verificationCopiedTimer = null;
+  }
+}
+
+function openVerificationLink(event: MouseEvent, url: string): void {
+  if (!isValidAgyVerificationUrl(url)) {
+    event.preventDefault();
+    return;
+  }
+  openExternalAuthUrl(event, url);
+}
+
+async function copyVerificationLink(url: string): Promise<void> {
+  if (!isValidAgyVerificationUrl(url)) return;
+  const ok = await copyTextToClipboard(url);
+  if (!ok) {
+    clearVerificationCopiedState();
+    return;
+  }
+  verificationLinkCopied.value = true;
+  if (verificationCopiedTimer !== null) clearTimeout(verificationCopiedTimer);
+  verificationCopiedTimer = setTimeout(() => {
+    verificationLinkCopied.value = false;
+    verificationCopiedTimer = null;
+  }, 2000);
+}
+
+watch(
+  () => validVerificationAction.value?.url ?? "",
+  () => {
+    clearVerificationCopiedState();
+  },
+);
 const latestPrompt = ref("");
 const latestPromptScopeKey = computed(() => String(props.latestPromptKey ?? "").trim());
 
@@ -511,6 +566,7 @@ async function wrapSelectedTextWithTripleQuotes(selectionOverride: TextSelection
 onBeforeUnmount(() => {
   clearActionMenuPointerCandidate();
   clearActionMenuClickSuppression();
+  clearVerificationCopiedState();
 });
 </script>
 
@@ -539,7 +595,33 @@ onBeforeUnmount(() => {
       data-testid="lane-connection-status"
     >
       <span class="laneStatusDot" aria-hidden="true" />
-      <span class="laneStatusText">{{ connectionStatusMessage }}</span>
+      <div class="laneStatusBody">
+        <span class="laneStatusText">{{ connectionStatusMessage }}</span>
+        <div
+          v-if="validVerificationAction"
+          class="laneStatusActions"
+          data-testid="lane-verification-actions"
+        >
+          <a
+            :href="validVerificationAction.url"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="laneStatusActionBtn laneStatusActionBtn--primary"
+            data-testid="lane-verification-open"
+            @click="openVerificationLink($event, validVerificationAction.url)"
+          >
+            打开验证页面
+          </a>
+          <button
+            type="button"
+            class="laneStatusActionBtn"
+            data-testid="lane-verification-copy"
+            @click="copyVerificationLink(validVerificationAction.url)"
+          >
+            {{ verificationLinkCopied ? "已复制链接" : "复制验证链接" }}
+          </button>
+        </div>
+      </div>
     </div>
 
     <div
@@ -1110,10 +1192,53 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
+.laneStatusBody {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .laneStatusText {
   min-width: 0;
   line-height: 1.35;
+  white-space: pre-line;
   word-break: break-word;
+}
+
+.laneStatusActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.laneStatusActionBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.laneStatusActionBtn--primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.laneStatusActionBtn:hover {
+  opacity: 0.9;
 }
 
 .pendingHandoffs {

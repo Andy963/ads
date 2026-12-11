@@ -7,12 +7,14 @@ pub use agy::{
     AGY_DRIVER_ID, AGY_HOST_CLI_DIR_NAME, AGY_NO_BROWSER_PREFIX, AGY_OAUTH_AUTH_METHOD,
     AgyAuthUrlKind, AgyAuthorizationUrl, AgyDriver, AgyDriverConfig, AgyLoginHandle, AgyProbeCache,
     AgyProbeResult, AgyProbeStatus, AgyUsageQuotaBucket, AgyUsageQuotaError, AgyUsageQuotaGroup,
-    AgyUsageQuotaSnapshot, DEFAULT_ACP_PROBE_TIMEOUT, DEFAULT_AGY_BINARY, DEFAULT_AGY_PROBE_TTL,
-    build_agy_launch_spec, clear_host_agy_oauth_credentials, extract_agy_tier_from_session_extra,
-    normalize_agy_tier, parse_agy_authorization_url, parse_agy_usage_quota_json, probe_agy_runtime,
+    AgyUsageQuotaSnapshot, AgyVerificationChallenge, DEFAULT_ACP_PROBE_TIMEOUT, DEFAULT_AGY_BINARY,
+    DEFAULT_AGY_PROBE_TTL, build_agy_launch_spec, clear_host_agy_oauth_credentials,
+    extract_agy_tier_from_session_extra, extract_agy_verification_from_pid_log,
+    extract_agy_verification_from_text, extract_agy_verification_from_value, normalize_agy_tier,
+    parse_agy_authorization_url, parse_agy_usage_quota_json, probe_agy_runtime,
     query_agy_usage_quota, read_agy_profile_email, resolve_acp_probe_timeout, resolve_agy_binary,
     resolve_agy_data_dirs, resolve_agy_host_gemini_dir, start_agy_login,
-    validate_agy_login_response,
+    validate_agy_appeal_or_help_url, validate_agy_login_response, validate_agy_verification_url,
 };
 pub use codex::{
     CODEX_ACP_BINARY_ENV, CODEX_DRIVER_ID, CodexDriver, CodexDriverConfig, CodexProbeCache,

@@ -136,6 +136,36 @@ pub trait AcpDriver: Send + Sync {
         }
         AcpError::rpc(method, code, message, data)
     }
+
+    /// Captures an optional per-process log byte offset before executing an RPC or turn so
+    /// [`Self::enrich_error`] and [`Self::detect_turn_error`] only inspect bytes written
+    /// during the current operation.
+    fn snapshot_log_offset(&self, _pid: Option<u32>) -> Option<u64> {
+        None
+    }
+
+    /// Allows concrete drivers to enrich or reclassify an RPC/transport error using structured
+    /// data or bytes appended to the subprocess's own log since `log_offset`.
+    fn enrich_error(
+        &self,
+        error: AcpError,
+        _pid: Option<u32>,
+        _log_offset: Option<u64>,
+    ) -> AcpError {
+        error
+    }
+
+    /// Inspects a non-cancelled completed turn for driver-specific terminal error banners
+    /// (for example account verification blocks surfaced as short warning prose alongside
+    /// a `VALIDATION_REQUIRED` log entry written after `log_offset`).
+    fn detect_turn_error(
+        &self,
+        _response_text: &str,
+        _pid: Option<u32>,
+        _log_offset: Option<u64>,
+    ) -> Option<AcpError> {
+        None
+    }
 }
 
 fn looks_like_auth_error(message: &str, data: Option<&Value>) -> bool {
