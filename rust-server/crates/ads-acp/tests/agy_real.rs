@@ -2435,3 +2435,689 @@ fn normalizes_schedule_and_manage_task_lifecycle_and_strips_spoofed_extras() {
     assert!(!huge_title.contains('\n'));
     assert!(huge_title.chars().count() < 100);
 }
+
+#[test]
+fn agy_verification_url_validation_and_extraction() {
+    use ads_acp::{
+        extract_agy_verification_from_text, extract_agy_verification_from_value,
+        validate_agy_appeal_or_help_url, validate_agy_verification_url,
+    };
+
+    let valid_verify = "https://accounts.google.com/v3/signin/continue?plt=abc123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1";
+    assert_eq!(
+        validate_agy_verification_url(valid_verify).as_deref(),
+        Some(valid_verify)
+    );
+    assert_eq!(
+        validate_agy_appeal_or_help_url("https://support.google.com/accounts?p=al_alert")
+            .as_deref(),
+        Some("https://support.google.com/accounts?p=al_alert")
+    );
+
+    // Reject OAuth login endpoints, non-HTTPS, ports, credentials, whitespace, and foreign hosts.
+    assert!(
+        validate_agy_verification_url(
+            "https://accounts.google.com/o/oauth2/auth?response_type=code&state=s1"
+        )
+        .is_none()
+    );
+    assert!(validate_agy_verification_url("http://accounts.google.com/v3/signin/continue").is_none());
+    assert!(
+        validate_agy_verification_url("https://accounts.google.com:8443/v3/signin/continue")
+            .is_none()
+    );
+    assert!(
+        validate_agy_verification_url("https://user@accounts.google.com/v3/signin/continue")
+            .is_none()
+    );
+    assert!(
+        validate_agy_verification_url("https://evil.example.com/v3/signin/continue").is_none()
+    );
+    assert!(
+        validate_agy_appeal_or_help_url("https://evil.example.com/accounts?p=al_alert").is_none()
+    );
+
+    // Structured Google RPC VALIDATION_REQUIRED JSON payload.
+    let rpc_json = json!({
+        "error": {
+            "code": 403,
+            "message": "Verify your account to continue.",
+            "status": "PERMISSION_DENIED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "domain": "cloudcode-pa.googleapis.com",
+                    "metadata": {
+                        "validation_error_message": "Verify your account to continue.",
+                        "validation_url_link_text": "Verify your account",
+                        "validation_url": valid_verify,
+                        "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert"
+                    }
+                }
+            ]
+        }
+    });
+    let extracted =
+        extract_agy_verification_from_value(&rpc_json).expect("extract from rpc json");
+    assert_eq!(extracted.url, valid_verify);
+    assert_eq!(extracted.link_text.as_deref(), Some("Verify your account"));
+    assert_eq!(
+        extracted.message.as_deref(),
+        Some("Verify your account to continue.")
+    );
+    assert_eq!(
+        extracted.learn_more_url.as_deref(),
+        Some("https://support.google.com/accounts?p=al_alert")
+    );
+
+    // Multi-block CLI text picks the freshest trailing URL and preserves learn_more_url.
+    let newer_verify = "https://accounts.google.com/v3/signin/continue?plt=fresher999&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
+    let combined_log = format!(
+        "I1210 18:20:47.717 http_helpers.go:1080] Failed request: {}\n\
+         E1210 18:20:49.159 printmode.go:298] Print mode: eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\n\
+         Alternatively, try signing in with another personal Google account.\n\n\
+         Please verify your account in your browser to continue:\n{}\n",
+        serde_json::to_string_pretty(&rpc_json).unwrap(),
+        newer_verify
+    );
+    let latest = extract_agy_verification_from_text(&combined_log).expect("extract latest");
+    assert_eq!(latest.url, newer_verify);
+    assert_eq!(
+        latest.learn_more_url.as_deref(),
+        Some("https://support.google.com/accounts?p=al_alert")
+    );
+    assert!(
+        latest
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("Verify your account")),
+        "expected clean message without glog noise, got {:?}",
+        latest.message
+    );
+
+    // Unrelated plain text with a Google URL but no verification cue must not match.
+    assert!(
+        extract_agy_verification_from_text(
+            "See https://accounts.google.com/v3/signin/continue?plt=unrelated"
+        )
+        .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_usage_and_acp_extract_verification_challenge_and_isolate_log_offsets() {
+    use ads_acp::{
+        AcpPromptRequest, AcpSession, AcpSessionConfig, AcpSessionContext,
+        AutoDenyPermissionHandler, extract_agy_verification_from_pid_log,
+        parse_agy_usage_quota_json,
+    };
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let fake_home = temp.path().join("home");
+    let fake_gemini = fake_home.join(".gemini");
+    let cli_dir = fake_gemini.join("antigravity-cli");
+    let log_dir = cli_dir.join("log");
+    fs::create_dir_all(&log_dir).expect("log dir");
+    fs::write(
+        cli_dir.join("antigravity-oauth-token"),
+        r#"{"id_token_email":"verify-me@example.com"}"#,
+    )
+    .expect("token meta");
+
+    let verify_url = "https://accounts.google.com/v3/signin/continue?plt=usageToken42&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
+
+    // 1. `/usage` JSON envelope error preserves verification link instead of stripping URL lines.
+    let err_envelope = json!({
+        "status": "ERROR",
+        "error": format!(
+            "Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\nPlease verify your account in your browser to continue:\n{verify_url}"
+        )
+    });
+    let parsed_err = parse_agy_usage_quota_json(&err_envelope.to_string(), 1_700_000_000_000)
+        .expect_err("verification envelope must fail");
+    match parsed_err {
+        AgyUsageQuotaError::VerificationRequired(challenge) => {
+            assert_eq!(challenge.url, verify_url);
+            assert!(
+                challenge
+                    .message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Verify your account"))
+            );
+        }
+        other => panic!("expected VerificationRequired, got {other:?}"),
+    }
+
+    // 2. `/usage` non-zero CLI exit with verification URL on stderr returns VerificationRequired.
+    let usage_script = temp.path().join("mock-agy-usage-verify.py");
+    write_executable_script(
+        &usage_script,
+        &format!(
+            r#"#!/usr/bin/env python3
+import sys
+print("Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.", file=sys.stderr)
+print("", file=sys.stderr)
+print("Please verify your account in your browser to continue:", file=sys.stderr)
+print("{verify_url}", file=sys.stderr)
+sys.exit(1)
+"#
+        ),
+    );
+    let mut usage_cfg = AgyDriverConfig::default()
+        .with_binary(usage_script.to_string_lossy())
+        .with_host_gemini_dir(&fake_gemini);
+    usage_cfg.probe_timeout = Duration::from_secs(10);
+    let err = query_agy_usage_quota(&usage_cfg, temp.path())
+        .await
+        .expect_err("usage verification must fail");
+    match err {
+        AgyUsageQuotaError::VerificationRequired(challenge) => {
+            assert_eq!(challenge.url, verify_url);
+        }
+        other => panic!("expected VerificationRequired, got {other:?}"),
+    }
+
+    // 3. ACP subprocess probe + prompt log-offset fallback + prose false-positive guard.
+    let acp_script = temp.path().join("mock-agy-acp-verify.py");
+    write_executable_script(
+        &acp_script,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+
+pid = os.getpid()
+gemini = pathlib.Path(os.environ["GEMINI_HOME"])
+log_dir = gemini / "antigravity-cli" / "log"
+log_dir.mkdir(parents=True, exist_ok=True)
+log_file = log_dir / f"acp-server-20261211_073000-{pid}.log"
+
+def append_validation_log(plt_token):
+    payload = {
+        "error": {
+            "code": 403,
+            "message": "Verify your account to continue.",
+            "status": "PERMISSION_DENIED",
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "VALIDATION_REQUIRED",
+                "metadata": {
+                    "validation_error_message": "Verify your account to continue.",
+                    "validation_url_link_text": "Verify your account",
+                    "validation_url": f"https://accounts.google.com/v3/signin/continue?plt={plt_token}&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini",
+                    "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert"
+                }
+            }]
+        }
+    }
+    with open(log_file, "a", encoding="utf-8") as fh:
+        fh.write("I1211 07:30:01.000 1 http_helpers.go:1080] Failed request: " + json.dumps(payload) + "\n")
+        fh.flush()
+
+mode = os.environ.get("MOCK_VERIFY_MODE", "probe_bg")
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.24"},
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [{"id": "oauth-personal", "name": "Log in with Google"}]
+            }
+        }
+    elif method == "session/new":
+        if mode == "probe_fail":
+            append_validation_log("probeFailPlt")
+            resp = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {
+                    "code": -32000,
+                    "message": "PERMISSION_DENIED (code 403): Verify your account to continue."
+                }
+            }
+        else:
+            if mode == "probe_bg":
+                append_validation_log("probeBgPlt")
+            resp = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "sessionId": "sess-verify-1",
+                    "configOptions": [{
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}]
+                    }]
+                }
+            }
+    elif method == "session/prompt":
+        prompt_text = ""
+        for block in req.get("params", {}).get("prompt", []):
+            if block.get("type") == "text":
+                prompt_text += block.get("text", "")
+        if "prose-discussion" in prompt_text:
+            # Normal assistant prose mentioning VALIDATION_REQUIRED must never false-positive.
+            notif = {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-verify-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Here is how VALIDATION_REQUIRED and Verify your account to continue. work in Google RPC."}
+                    }
+                }
+            }
+            print(json.dumps(notif), flush=True)
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}
+        elif "rpc-verify" in prompt_text:
+            append_validation_log("turnFreshPlt")
+            resp = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {
+                    "code": -32000,
+                    "message": "PERMISSION_DENIED (code 403): Verify your account to continue."
+                }
+            }
+        else:
+            # Error without new log entry after previous turn's log must NOT return stale URL.
+            resp = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {
+                    "code": -32000,
+                    "message": "PERMISSION_DENIED (code 403): Verify your account to continue."
+                }
+            }
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+    print(json.dumps(resp), flush=True)
+"#,
+    );
+
+    // 3a. Background probe VALIDATION_REQUIRED preserves Ready + models and surfaces verification.
+    let probe_bg_cfg = AgyDriverConfig::default()
+        .with_binary(acp_script.to_string_lossy())
+        .with_host_gemini_dir(&fake_gemini)
+        .with_env("MOCK_VERIFY_MODE", "probe_bg");
+    let bg_result = probe_agy_runtime(&probe_bg_cfg, temp.path()).await;
+    assert_eq!(bg_result.status, AgyProbeStatus::Ready);
+    assert_eq!(bg_result.models.len(), 1);
+    assert_eq!(
+        bg_result.verification.as_ref().map(|v| v.url.as_str()),
+        Some(
+            "https://accounts.google.com/v3/signin/continue?plt=probeBgPlt&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+        )
+    );
+
+    // 3b. Blocking probe failure upgrades to VerificationRequired and retains account_email.
+    let probe_fail_cfg = AgyDriverConfig::default()
+        .with_binary(acp_script.to_string_lossy())
+        .with_host_gemini_dir(&fake_gemini)
+        .with_env("MOCK_VERIFY_MODE", "probe_fail");
+    let fail_result = probe_agy_runtime(&probe_fail_cfg, temp.path()).await;
+    assert_eq!(fail_result.status, AgyProbeStatus::VerificationRequired);
+    assert_eq!(
+        fail_result.account_email.as_deref(),
+        Some("verify-me@example.com")
+    );
+    assert_eq!(
+        fail_result.verification.as_ref().map(|v| v.url.as_str()),
+        Some(
+            "https://accounts.google.com/v3/signin/continue?plt=probeFailPlt&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+        )
+    );
+
+    // 3c. Live session: prose discussion succeeds, rpc-verify extracts fresh PID log URL,
+    // and subsequent error without new log bytes does NOT leak stale URL from prior turn.
+    let live_cfg = AgyDriverConfig::default()
+        .with_binary(acp_script.to_string_lossy())
+        .with_host_gemini_dir(&fake_gemini)
+        .with_env("MOCK_VERIFY_MODE", "probe_bg");
+    let driver: Arc<dyn ads_acp::AcpDriver> = Arc::new(AgyDriver::new(live_cfg.clone()));
+    let launch_ctx = AcpLaunchContext {
+        session_key: "verify-live".to_string(),
+        workspace_root: temp.path().to_path_buf(),
+        working_directory: None,
+        env: HashMap::new(),
+    };
+    let session_ctx = AcpSessionContext {
+        session_key: "verify-live".to_string(),
+        workspace_root: temp.path().to_path_buf(),
+        working_directory: None,
+        mcp_servers: Vec::new(),
+    };
+    let session = AcpSession::spawn(
+        driver,
+        &launch_ctx,
+        Arc::new(AutoDenyPermissionHandler),
+        AcpSessionConfig::default(),
+    )
+    .await
+    .expect("spawn session");
+    session.initialize().await.expect("init");
+    session.new_session(&session_ctx).await.expect("new_session");
+    assert!(
+        extract_agy_verification_from_pid_log(&live_cfg, session.transport().pid(), 0).is_some()
+    );
+
+    // Turn 1: prose discussing VALIDATION_REQUIRED succeeds cleanly.
+    let prose_turn = session
+        .prompt(AcpPromptRequest::text("cm-prose", "prose-discussion"))
+        .await
+        .expect("prose discussion must not false-positive");
+    assert!(prose_turn.response_text.contains("VALIDATION_REQUIRED"));
+
+    // Turn 2: RPC error + fresh log entry upgrades to VerificationRequired with turnFreshPlt.
+    let rpc_err = session
+        .prompt(AcpPromptRequest::text("cm-verify", "rpc-verify"))
+        .await
+        .expect_err("rpc-verify must fail with VerificationRequired");
+    let details = rpc_err
+        .verification_details()
+        .expect("must classify as VerificationRequired");
+    assert!(details.url.contains("plt=turnFreshPlt"), "url={}", details.url);
+    assert!(!rpc_err.is_retryable());
+
+    // Turn 3: RPC error WITHOUT new log bytes must NOT reuse stale turnFreshPlt from Turn 2.
+    let stale_err = session
+        .prompt(AcpPromptRequest::text("cm-stale", "stale-check"))
+        .await
+        .expect_err("stale check fails");
+    assert!(
+        !stale_err.is_verification_required(),
+        "must not leak stale verification URL from prior turn: {stale_err:?}"
+    );
+
+    session.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_verification_review_regressions_supervisor_graceful_close_parser_and_probe_error_fallback()
+{
+    use ads_acp::{
+        AcpDriver, AcpError, AcpPromptRequest, AcpSessionSupervisor, AcpSupervisorConfig,
+        AutoDenyPermissionHandler, SupervisedSessionRequest,
+        extract_agy_verification_from_text, extract_agy_verification_from_value,
+        validate_agy_verification_url,
+    };
+
+    // 1. Parser edge cases:
+    //    - reject /.well-known and bare root on accounts.google.com
+    //    - preserve outer error.message instead of clobbering with DEFAULT_VERIFICATION_MESSAGE
+    //    - keep scanning details after ErrorInfo so trailing google.rpc.Help populates learn_more_url
+    //    - ignore unrelated trailing accounts.google.com URL without local cue after structured JSON
+    //    - support `=` prefix and snake_case `verification_url` in JSON extraction
+    assert!(
+        validate_agy_verification_url("https://accounts.google.com/.well-known/openid-configuration")
+            .is_none()
+    );
+    assert!(validate_agy_verification_url("https://accounts.google.com/").is_none());
+
+    let verify_url = "https://accounts.google.com/v3/signin/continue?plt=structuredPlt&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
+    let help_after_info = json!({
+        "error": {
+            "code": 403,
+            "message": "Custom account verification notice from Google.",
+            "status": "PERMISSION_DENIED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                    "reason": "VALIDATION_REQUIRED",
+                    "metadata": {
+                        "validation_url": verify_url,
+                        "validation_url_link_text": "Verify now"
+                    }
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.Help",
+                    "links": [
+                        {
+                            "description": "Learn more",
+                            "url": "https://support.google.com/accounts?p=help_after"
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    let parsed_help =
+        extract_agy_verification_from_value(&help_after_info).expect("extract with trailing Help");
+    assert_eq!(parsed_help.url, verify_url);
+    assert_eq!(
+        parsed_help.message.as_deref(),
+        Some("Custom account verification notice from Google.")
+    );
+    assert_eq!(
+        parsed_help.learn_more_url.as_deref(),
+        Some("https://support.google.com/accounts?p=help_after")
+    );
+
+    let json_then_unrelated = format!(
+        "payload={{\"verification_url\":\"{verify_url}\"}}\n{}\ninfo: fetched https://accounts.google.com/.well-known/openid-configuration and https://accounts.google.com/ServiceLogin?unrelated=1\n",
+        "x".repeat(700)
+    );
+    let parsed_text = extract_agy_verification_from_text(&json_then_unrelated)
+        .expect("structured JSON with = prefix and verification_url");
+    assert_eq!(parsed_text.url, verify_url);
+
+    // 2. AgyDriver::enrich_error must NOT reclassify graceful shutdown as VerificationRequired,
+    //    even if process-lifetime stderr_tail contained verification text; non-graceful exits still upgrade.
+    let temp = tempfile::tempdir().expect("temp dir");
+    let fake_home = temp.path().join("home");
+    let fake_gemini = fake_home.join(".gemini");
+    let cli_dir = fake_gemini.join("antigravity-cli");
+    let log_dir = cli_dir.join("log");
+    fs::create_dir_all(&log_dir).expect("log dir");
+    fs::write(
+        cli_dir.join("antigravity-oauth-token"),
+        r#"{"id_token_email":"resume-user@example.com"}"#,
+    )
+    .expect("token meta");
+
+    let stderr_with_verify = format!(
+        "Eligibility check failed: Verify your account to continue.\nPlease verify your account in your browser to continue:\n{verify_url}\n"
+    );
+    let driver = AgyDriver::new(AgyDriverConfig::default().with_host_gemini_dir(&fake_gemini));
+    let graceful_closed = driver.enrich_error(
+        AcpError::Closed {
+            exit_code: Some(0),
+            graceful: true,
+            stderr_tail: Some(stderr_with_verify.clone()),
+        },
+        None,
+        None,
+    );
+    assert!(
+        matches!(graceful_closed, AcpError::Closed { graceful: true, .. }),
+        "graceful shutdown must stay Closed, got {graceful_closed:?}"
+    );
+    let crash_closed = driver.enrich_error(
+        AcpError::Closed {
+            exit_code: Some(1),
+            graceful: false,
+            stderr_tail: Some(stderr_with_verify),
+        },
+        None,
+        None,
+    );
+    assert!(
+        crash_closed.is_verification_required(),
+        "non-graceful crash with verification stderr should upgrade, got {crash_closed:?}"
+    );
+
+    // 3. AcpSessionSupervisor must NOT fall back to session/new when session/resume or session/load
+    //    fails with AcpError::VerificationRequired.
+    let new_calls_file = temp.path().join("session-new-calls.txt");
+    let resume_script = temp.path().join("mock-agy-resume-verify.py");
+    write_executable_script(
+        &resume_script,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+
+new_calls = pathlib.Path({new_calls:?})
+mode = os.environ.get("MOCK_MODE", "resume_verify")
+log_dir = pathlib.Path(os.environ.get("HOME", "")) / ".gemini" / "antigravity-cli" / "log"
+log_dir.mkdir(parents=True, exist_ok=True)
+log_file = log_dir / f"acp-server-test-{{os.getpid()}}.log"
+
+verify_url = "https://accounts.google.com/v3/signin/continue?plt=resumePlt77&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+
+def write_verify_log():
+    payload = {{
+        "error": {{
+            "code": 403,
+            "message": "Verify your account before starting.",
+            "status": "PERMISSION_DENIED",
+            "details": [{{
+                "reason": "VALIDATION_REQUIRED",
+                "metadata": {{
+                    "validation_url": verify_url,
+                    "validation_url_link_text": "Verify your account"
+                }}
+            }}]
+        }}
+    }}
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload) + "\n")
+        fh.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        if mode == "probe_startup_log_then_new_fail":
+            # Logged during initialize (BEFORE session/new snapshots log_offset).
+            write_verify_log()
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "Antigravity ACP Server", "version": "1.5.24"}},
+                "agentCapabilities": {{
+                    "loadSession": True,
+                    "sessionCapabilities": {{"resume": {{}}}}
+                }},
+                "authMethods": [{{"id": "oauth-personal", "name": "Log in with Google"}}]
+            }}
+        }}
+    elif method in ("session/resume", "session/load"):
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "error": {{
+                "code": -32000,
+                "message": "Verify your account to continue.",
+                "data": {{
+                    "details": [{{
+                        "reason": "VALIDATION_REQUIRED",
+                        "metadata": {{
+                            "validation_url": verify_url,
+                            "validation_url_link_text": "Verify your account"
+                        }}
+                    }}]
+                }}
+            }}
+        }}
+    elif method == "session/new":
+        if mode == "probe_startup_log_then_new_fail":
+            resp = {{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {{
+                    "code": -32603,
+                    "message": "PERMISSION_DENIED (code 403): account eligibility denied."
+                }}
+            }}
+        else:
+            with new_calls.open("a", encoding="utf-8") as fh:
+                fh.write("called\n")
+            resp = {{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {{"sessionId": "unexpected-new-session"}}
+            }}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{}}}}
+    print(json.dumps(resp), flush=True)
+"#,
+            new_calls = new_calls_file.to_string_lossy()
+        ),
+    );
+
+    let resume_cfg = AgyDriverConfig::default()
+        .with_binary(resume_script.to_string_lossy())
+        .with_host_gemini_dir(&fake_gemini)
+        .with_env("MOCK_MODE", "resume_verify");
+    let supervisor = AcpSessionSupervisor::new(
+        Arc::new(AgyDriver::new(resume_cfg)),
+        Arc::new(AutoDenyPermissionHandler),
+        AcpSupervisorConfig::default(),
+    );
+    let mut resume_req = SupervisedSessionRequest::new("lane-verify-resume", temp.path());
+    resume_req.preferred_session_id = Some("preserved-session-123".to_string());
+    let err = supervisor
+        .run_turn(resume_req, AcpPromptRequest::text("cm-resume", "retry"))
+        .await
+        .expect_err("resume verification error must fail without falling back to session/new");
+    assert!(
+        err.is_verification_required(),
+        "expected VerificationRequired on session/resume, got {err:?}"
+    );
+    let mut load_req = SupervisedSessionRequest::new("lane-verify-load", temp.path());
+    load_req.preferred_session_id = Some("preserved-session-456".to_string());
+    load_req.prefer_load = true;
+    let load_err = supervisor
+        .run_turn(load_req, AcpPromptRequest::text("cm-load", "retry"))
+        .await
+        .expect_err("load verification error must fail without falling back to session/new");
+    assert!(
+        load_err.is_verification_required(),
+        "expected VerificationRequired on session/load, got {load_err:?}"
+    );
+    assert!(
+        !new_calls_file.exists(),
+        "supervisor must NOT fall back to session/new on VerificationRequired"
+    );
+    supervisor.shutdown_all().await;
+
+    // 4. probe_agy_runtime error branch recovers VALIDATION_REQUIRED written during startup/initialize
+    //    even when session/new fails with a generic 403 after log_offset was snapshotted.
+    let probe_err_cfg = AgyDriverConfig::default()
+        .with_binary(resume_script.to_string_lossy())
+        .with_host_gemini_dir(&fake_gemini)
+        .with_env("MOCK_MODE", "probe_startup_log_then_new_fail");
+    let probe_err_res = probe_agy_runtime(&probe_err_cfg, temp.path()).await;
+    assert_eq!(probe_err_res.status, AgyProbeStatus::VerificationRequired);
+    assert_eq!(
+        probe_err_res.account_email.as_deref(),
+        Some("resume-user@example.com")
+    );
+    assert!(
+        probe_err_res
+            .verification
+            .as_ref()
+            .is_some_and(|v| v.url.contains("plt=resumePlt77")),
+        "expected startup PID log verification fallback: {probe_err_res:?}"
+    );
+}

@@ -4,7 +4,7 @@ import MainChatComposerPanel from "./MainChatComposerPanel.vue";
 import MainChatMessageList from "./MainChatMessageList.vue";
 
 import type { ChatMessage, IncomingImage, QueuedPrompt } from "./mainChat/types";
-import type { SubagentCardData } from "../app/controllerTypes";
+import type { LaneStatusAction, SubagentCardData } from "../app/controllerTypes";
 import type { ModelConfig } from "../api/types";
 import { useCopyMessage } from "./mainChat/useCopyMessage";
 import { loadMarkdown, loadedMarkdown } from "../lib/markdown/loader";
@@ -50,6 +50,7 @@ const props = withDefaults(defineProps<{
   threadWarning?: string | null;
   connectionStatusKind?: "info" | "progress" | "disconnected" | "error" | null;
   connectionStatusMessage?: string | null;
+  connectionStatusAction?: LaneStatusAction | null;
   connectionPhase?: "connecting" | "syncing" | "reconnecting" | "error" | null;
   connectionPhaseMessage?: string | null;
   operationalError?: string | null;
@@ -1279,6 +1280,7 @@ onBeforeUnmount(() => {
       :model-reasoning-effort="modelReasoningEffort"
       :connection-status-kind="connectionStatusKind"
       :connection-status-message="connectionStatusMessage"
+      :connection-status-action="connectionStatusAction"
       :connection-phase="connectionPhase"
       :connection-phase-message="connectionPhaseMessage"
       :operational-error="operationalError"

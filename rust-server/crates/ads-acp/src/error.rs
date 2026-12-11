@@ -23,6 +23,17 @@ pub struct DriverErrorDetails {
     pub data: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationRequiredDetails {
+    pub method: String,
+    pub code: Option<i64>,
+    pub message: String,
+    pub url: String,
+    pub link_text: Option<String>,
+    pub learn_more_url: Option<String>,
+    pub detected_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Error)]
 pub enum AcpError {
     #[error("failed to spawn ACP subprocess: {0}")]
@@ -37,6 +48,8 @@ pub enum AcpError {
     Rpc(Box<RpcErrorDetails>),
     #[error("ACP authentication required on \"{}\" ({}): {}", .0.method, .0.code, .0.message)]
     AuthenticationRequired(Box<RpcErrorDetails>),
+    #[error("{}", .0.message)]
+    VerificationRequired(Box<VerificationRequiredDetails>),
     #[error("ACP driver \"{}\" error ({}): {}", .0.driver_id, .0.kind, .0.message)]
     Driver(Box<DriverErrorDetails>),
     #[error("ACP subprocess closed (exit={exit_code:?}, graceful={graceful})")]
@@ -84,6 +97,10 @@ impl AcpError {
         }))
     }
 
+    pub fn verification_required(details: VerificationRequiredDetails) -> Self {
+        Self::VerificationRequired(Box::new(details))
+    }
+
     pub fn driver(details: DriverErrorDetails) -> Self {
         Self::Driver(Box::new(details))
     }
@@ -94,6 +111,17 @@ impl AcpError {
 
     pub fn is_auth_required(&self) -> bool {
         matches!(self, Self::AuthenticationRequired(_))
+    }
+
+    pub fn is_verification_required(&self) -> bool {
+        matches!(self, Self::VerificationRequired(_))
+    }
+
+    pub fn verification_details(&self) -> Option<&VerificationRequiredDetails> {
+        match self {
+            Self::VerificationRequired(details) => Some(details),
+            _ => None,
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -118,6 +146,7 @@ impl AcpError {
             | Self::MalformedFrame { .. }
             | Self::Timeout { .. }
             | Self::AuthenticationRequired(_)
+            | Self::VerificationRequired(_)
             | Self::InvalidResponse { .. }
             | Self::UnsupportedCapability(_)
             | Self::InvalidState(_)
@@ -220,6 +249,22 @@ mod tests {
         assert!(
             !AcpError::authentication_required("initialize", -32000, "login required", None)
                 .is_retryable()
+        );
+        let verification_err = AcpError::verification_required(VerificationRequiredDetails {
+            method: "session/prompt".to_string(),
+            code: Some(-32000),
+            message: "Verify your account to continue.".to_string(),
+            url: "https://accounts.google.com/v3/signin/continue?plt=test".to_string(),
+            link_text: Some("Verify your account".to_string()),
+            learn_more_url: Some("https://support.google.com/accounts?p=al_alert".to_string()),
+            detected_at: Some(1_700_000_000_000),
+        });
+        assert!(verification_err.is_verification_required());
+        assert!(!verification_err.is_auth_required());
+        assert!(!verification_err.is_retryable());
+        assert_eq!(
+            verification_err.verification_details().map(|d| d.url.as_str()),
+            Some("https://accounts.google.com/v3/signin/continue?plt=test")
         );
         assert!(!AcpError::Cancelled.is_retryable());
         assert!(

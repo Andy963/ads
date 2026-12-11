@@ -4409,24 +4409,30 @@ async fn handle_prompt_message(
             .filter(|value| !value.is_empty())
             .map(str::to_string);
         let effective_agent_id = if let Some(explicit) = explicit_agent_id {
-            if let Err(message) = registry.is_agent_ready(&explicit) {
+            if let Err(message) = registry.is_agent_dispatchable(&explicit) {
                 return send_json(socket, json!({ "type": "error", "message": message })).await;
             }
             registry
                 .resolve_runtime_agent_id(&explicit)
                 .unwrap_or(explicit)
-        } else if registry.is_agent_ready(&connection.active_agent_id).is_ok() {
+        } else if registry
+            .is_agent_dispatchable(&connection.active_agent_id)
+            .is_ok()
+        {
             registry
                 .resolve_runtime_agent_id(&connection.active_agent_id)
                 .unwrap_or_else(|| connection.active_agent_id.clone())
         } else {
             let fallback = registry.default_active_agent_id();
-            if let Err(message) = registry.is_agent_ready(&fallback) {
+            if let Err(message) = registry.is_agent_dispatchable(&fallback) {
                 return send_json(socket, json!({ "type": "error", "message": message })).await;
             }
             fallback
         };
-        if !replay_incomplete && !retry_original && effective_agent_id != connection.active_agent_id
+        if !replay_incomplete
+            && !retry_original
+            && effective_agent_id != connection.active_agent_id
+            && registry.is_agent_ready(&effective_agent_id).is_ok()
         {
             connection.active_agent_id = effective_agent_id.clone();
             save_lane_agent_async(

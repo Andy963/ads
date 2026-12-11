@@ -2259,6 +2259,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 :model-reasoning-effort="activeLaneModelReasoningEffort"
                 :connection-status-kind="acopilotConnectionStatus?.kind ?? null"
                 :connection-status-message="acopilotConnectionStatus?.message ?? null"
+                :connection-status-action="acopilotConnectionStatus?.action ?? null"
                 :connection-phase="acopilotConnectionPhase?.phase ?? null"
                 :connection-phase-message="acopilotConnectionPhase?.message ?? null"
                 :operational-error="acopilotOperationalError"

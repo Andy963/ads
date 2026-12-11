@@ -3349,3 +3349,814 @@ async fn agy_logout_reconciles_active_ws_agent_and_model_override_to_ready_fallb
     server.abort();
     fixture.registry.shutdown_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_verification_challenge_propagates_across_usage_chat_and_clears_on_refresh() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
+
+    let host_gemini_dir = dir.path().join("host-gemini");
+    seed_host_agy_credentials(&host_gemini_dir, "verify-user@example.com", "tok-1");
+    let mode_file = dir.path().join("verify-mode.txt");
+    fs::write(&mode_file, "verify_usage_and_prompt").expect("write mode");
+
+    let script_path = dir.path().join("mock-agy-verification-flow.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+
+mode_file = pathlib.Path({mode_file:?})
+mode = mode_file.read_text(encoding="utf-8").strip() if mode_file.exists() else "ok"
+
+usage_url = "https://accounts.google.com/v3/signin/continue?plt=usagePlt01&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+prompt_url = "https://accounts.google.com/v3/signin/continue?plt=promptPlt02&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+
+if len(sys.argv) >= 3 and sys.argv[1] == "-p" and sys.argv[2] == "/usage":
+    if mode in ("verify_usage_and_prompt", "verify_blocking"):
+        print("Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.", file=sys.stderr)
+        print("", file=sys.stderr)
+        print("Please verify your account in your browser to continue:", file=sys.stderr)
+        print(usage_url, file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({{
+        "status": "SUCCESS",
+        "command": {{
+            "name": "usage",
+            "data": {{
+                "groups": [{{
+                    "name": "Gemini",
+                    "buckets": [{{
+                        "id": "5h",
+                        "name": "5h",
+                        "window": "5h",
+                        "remaining_fraction": 0.9
+                    }}]
+                }}]
+            }}
+        }}
+    }}), flush=True)
+    sys.exit(0)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "Antigravity ACP Server", "version": "1.5.24"}},
+                "agentCapabilities": {{"loadSession": True}},
+                "authMethods": [{{"id": "oauth-personal", "name": "Log in with Google"}}]
+            }}
+        }}
+    elif method == "session/new":
+        if mode == "verify_blocking":
+            resp = {{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {{
+                    "code": -32000,
+                    "message": "Verify your account to continue.",
+                    "data": {{
+                        "details": [{{
+                            "reason": "VALIDATION_REQUIRED",
+                            "metadata": {{
+                                "validation_error_message": "Verify your account to continue.",
+                                "validation_url_link_text": "Verify your account",
+                                "validation_url": prompt_url,
+                                "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert"
+                            }}
+                        }}]
+                    }}
+                }}
+            }}
+        else:
+            resp = {{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {{
+                    "sessionId": "sess-verify-http",
+                    "configOptions": [{{
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}]
+                    }}]
+                }}
+            }}
+    elif method == "session/prompt":
+        current_mode = mode_file.read_text(encoding="utf-8").strip() if mode_file.exists() else "ok"
+        if current_mode in ("verify_usage_and_prompt", "verify_blocking"):
+            resp = {{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {{
+                    "code": -32000,
+                    "message": "Verify your account to continue.",
+                    "data": {{
+                        "details": [{{
+                            "reason": "VALIDATION_REQUIRED",
+                            "metadata": {{
+                                "validation_error_message": "Verify your account to continue.",
+                                "validation_url_link_text": "Verify your account",
+                                "validation_url": prompt_url,
+                                "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert"
+                            }}
+                        }}]
+                    }}
+                }}
+            }}
+        else:
+            notif = {{
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {{
+                    "sessionId": "sess-verify-http",
+                    "update": {{
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {{"type": "text", "text": "Verified reply ok"}}
+                    }}
+                }}
+            }}
+            print(json.dumps(notif), flush=True)
+            resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{}}}}
+    print(json.dumps(resp), flush=True)
+"#,
+        mode_file = mode_file.to_string_lossy()
+    );
+    fs::write(&script_path, &script).expect("write mock script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod mock script");
+    }
+
+    let mut reg_cfg =
+        RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    reg_cfg.preferred_default_agent_id = AGY_DEFAULT_AGENT_ID.to_string();
+    reg_cfg.codex_acp_binary = dir
+        .path()
+        .join("missing-codex")
+        .to_string_lossy()
+        .to_string();
+    reg_cfg.agy_binary = script_path.to_string_lossy().to_string();
+    reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+    reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir);
+    let registry = RuntimeRegistry::new(reg_cfg);
+
+    let mut origins = HashSet::new();
+    origins.insert("http://localhost".to_string());
+    let app = build_router(
+        Arc::clone(&auth),
+        RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![workspace.clone()],
+            origins,
+            Arc::clone(&workspace_db),
+            workspace.clone(),
+        )
+        .with_workspace_state_dir(state_dir)
+        .with_runtime_registry(Arc::clone(&registry)),
+    );
+    let cookie = login_cookie(&app).await;
+    registry.probe_all().await;
+
+    // 1. `/usage` failing with VALIDATION_REQUIRED records verification on account and runtime views.
+    let (status, usage_err) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{usage_err}");
+    let (status, accounts) =
+        authed_request(&app, "GET", "/api/runtimes/agy/accounts", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        accounts[0]["verification"]["url"]
+            .as_str()
+            .is_some_and(|u| u.contains("plt=usagePlt01")),
+        "expected usage verification URL: {accounts}"
+    );
+
+    // 2. Chat turn hitting VALIDATION_REQUIRED emits structured WS errorInfo and updates verification URL.
+    let routing_runner = RoutingPromptRunner::new(Arc::clone(&registry));
+    let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let events_sink = Arc::clone(&events);
+    let mut payload = serde_json::Map::new();
+    payload.insert("text".to_string(), json!("hello after usage error"));
+    payload.insert("agentId".to_string(), json!(AGY_DEFAULT_AGENT_ID));
+    let turn = LaneTurn {
+        key: LaneTurnKey::PromptQueue(901),
+        kind: ads_runtime::LaneTurnKind::UserPrompt,
+        client_message_id: "cm-verify-1".to_string(),
+        auth_user_id: "user-1".to_string(),
+        user_id: 1,
+        session_id: "sess-1".to_string(),
+        chat_session_id: "main".to_string(),
+        history_key: "hist-verify-1".to_string(),
+        logical_history_key: "hist-verify-1".to_string(),
+        lane_namespace: "web_acopilot".to_string(),
+        lane_generation: 1,
+        workspace_root: workspace.to_string_lossy().to_string(),
+        payload,
+        history_display_text: None,
+        created_at: 1_700_000_000_000,
+        started_at: Some(1_700_000_000_000),
+    };
+    let outcome = routing_runner
+        .run_lane_turn(
+            turn,
+            PromptRunContext::new(Arc::new(move |ev| {
+                events_sink.lock().unwrap().push(ev);
+            })),
+        )
+        .await
+        .expect("turn outcome");
+    assert!(!outcome.ok);
+    let err_event = events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|ev| ev["type"] == "error")
+        .cloned()
+        .expect("error event emitted");
+    assert_eq!(
+        err_event["errorInfo"]["code"],
+        json!("agy_verification_required")
+    );
+    assert_eq!(err_event["errorInfo"]["retryable"], json!(true));
+    assert!(
+        err_event["errorInfo"]["verificationUrl"]
+            .as_str()
+            .is_some_and(|u| u.contains("plt=promptPlt02")),
+        "expected prompt verificationUrl: {err_event}"
+    );
+    assert_eq!(
+        err_event["errorInfo"]["learnMoreUrl"],
+        json!("https://support.google.com/accounts?p=al_alert")
+    );
+
+    // Runtime descriptor and account view now expose the freshest promptPlt02 URL.
+    let (status, runtimes_snap) = authed_request(&app, "GET", "/api/runtimes", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let agy_desc = runtimes_snap["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == AGY_DEFAULT_AGENT_ID)
+        .unwrap();
+    assert!(
+        agy_desc["verification"]["url"]
+            .as_str()
+            .is_some_and(|u| u.contains("plt=promptPlt02")),
+        "expected runtime descriptor verification: {agy_desc}"
+    );
+
+    // 3. Blocking probe state -> user completes verification -> retry auto-recovers cleanly.
+    fs::write(&mode_file, "verify_blocking").expect("set blocking");
+    let (status, blocked_view) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/refresh",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked_view}");
+    assert_eq!(blocked_view["status"], json!("verification_required"));
+    assert_eq!(blocked_view["ready"], json!(false));
+    assert_eq!(
+        blocked_view["accountEmail"],
+        json!("verify-user@example.com")
+    );
+    assert!(
+        blocked_view["verification"]["url"]
+            .as_str()
+            .is_some_and(|u| u.contains("plt=promptPlt02"))
+    );
+
+    // User finishes verification in browser -> flips backend mode to ok -> retries prompt directly!
+    fs::write(&mode_file, "ok").expect("clear verification");
+    let retry_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let retry_sink = Arc::clone(&retry_events);
+    let mut retry_payload = serde_json::Map::new();
+    retry_payload.insert("text".to_string(), json!("retry after verification"));
+    retry_payload.insert("agentId".to_string(), json!(AGY_DEFAULT_AGENT_ID));
+    let retry_turn = LaneTurn {
+        key: LaneTurnKey::PromptQueue(902),
+        kind: ads_runtime::LaneTurnKind::UserPrompt,
+        client_message_id: "cm-verify-2".to_string(),
+        auth_user_id: "user-1".to_string(),
+        user_id: 1,
+        session_id: "sess-1".to_string(),
+        chat_session_id: "main".to_string(),
+        history_key: "hist-verify-1".to_string(),
+        logical_history_key: "hist-verify-1".to_string(),
+        lane_namespace: "web_acopilot".to_string(),
+        lane_generation: 1,
+        workspace_root: workspace.to_string_lossy().to_string(),
+        payload: retry_payload,
+        history_display_text: None,
+        created_at: 1_700_000_000_500,
+        started_at: Some(1_700_000_000_500),
+    };
+    let retry_outcome = routing_runner
+        .run_lane_turn(
+            retry_turn,
+            PromptRunContext::new(Arc::new(move |ev| {
+                retry_sink.lock().unwrap().push(ev);
+            })),
+        )
+        .await
+        .expect("retry outcome");
+    assert!(retry_outcome.ok, "retry must succeed after verification");
+
+    let (status, recovered_accounts) =
+        authed_request(&app, "GET", "/api/runtimes/agy/accounts", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recovered_accounts[0]["ready"], json!(true));
+    assert!(
+        recovered_accounts[0].get("verification").is_none(),
+        "verification must clear after recovery: {recovered_accounts}"
+    );
+
+    registry.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_verification_ws_prompt_retry_recovery_and_logout_generation_guards() {
+    use ads_acp::AgyVerificationChallenge;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
+
+    let host_gemini_dir = dir.path().join("host-gemini");
+    seed_host_agy_credentials(&host_gemini_dir, "ws-verify@example.com", "tok-ws-1");
+    let mode_file = dir.path().join("ws-verify-mode.txt");
+    let pid_log_file = dir.path().join("ws-verify-pids.txt");
+    fs::write(&mode_file, "verify_blocking").expect("write blocking mode");
+
+    let script_path = dir.path().join("mock-agy-ws-verify.py");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+
+mode_file = pathlib.Path({mode_file:?})
+pid_log = pathlib.Path({pid_log:?})
+verify_url = "https://accounts.google.com/v3/signin/continue?plt=wsBlockPlt99&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+
+def cur_mode():
+    return mode_file.read_text(encoding="utf-8").strip() if mode_file.exists() else "ok"
+
+if len(sys.argv) >= 3 and sys.argv[1] == "-p" and sys.argv[2] == "/usage":
+    if cur_mode() == "verify_blocking":
+        print("Verify your account to continue.", file=sys.stderr)
+        print(verify_url, file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({{
+        "status": "SUCCESS",
+        "command": {{
+            "name": "usage",
+            "data": {{
+                "groups": [{{
+                    "name": "Gemini",
+                    "buckets": [{{
+                        "id": "5h",
+                        "name": "5h",
+                        "window": "5h",
+                        "remaining_fraction": 0.85
+                    }}]
+                }}]
+            }}
+        }}
+    }}), flush=True)
+    sys.exit(0)
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    rid = req.get("id")
+    method = req.get("method")
+    if method == "initialize":
+        resp = {{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "Antigravity ACP Server", "version": "1.5.24"}},
+                "agentCapabilities": {{"loadSession": True}},
+                "authMethods": [{{"id": "oauth-personal", "name": "Log in with Google"}}]
+            }}
+        }}
+    elif method == "session/new":
+        if cur_mode() == "verify_blocking":
+            resp = {{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {{
+                    "code": -32000,
+                    "message": "Verify your account to continue.",
+                    "data": {{
+                        "details": [{{
+                            "reason": "VALIDATION_REQUIRED",
+                            "metadata": {{
+                                "validation_error_message": "Verify your account to continue.",
+                                "validation_url_link_text": "Verify your account",
+                                "validation_url": verify_url,
+                                "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert"
+                            }}
+                        }}]
+                    }}
+                }}
+            }}
+        else:
+            resp = {{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {{
+                    "sessionId": f"sess-ws-{{os.getpid()}}",
+                    "configOptions": [{{
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [{{"value": "gemini-4-neon", "name": "Gemini 4 Neon"}}]
+                    }}]
+                }}
+            }}
+    elif method == "session/prompt":
+        with pid_log.open("a", encoding="utf-8") as fh:
+            fh.write(f"{{os.getpid()}}\n")
+        notif = {{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": f"sess-ws-{{os.getpid()}}",
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": f"WS verified ok pid={{os.getpid()}}"}}
+                }}
+            }}
+        }}
+        print(json.dumps(notif), flush=True)
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}}
+    else:
+        resp = {{"jsonrpc": "2.0", "id": rid, "result": {{}}}}
+    print(json.dumps(resp), flush=True)
+"#,
+        mode_file = mode_file.to_string_lossy(),
+        pid_log = pid_log_file.to_string_lossy(),
+    );
+    fs::write(&script_path, &script).expect("write ws mock script");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod ws mock script");
+    }
+
+    let mut reg_cfg =
+        RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    reg_cfg.preferred_default_agent_id = AGY_DEFAULT_AGENT_ID.to_string();
+    reg_cfg.codex_acp_binary = dir
+        .path()
+        .join("missing-codex")
+        .to_string_lossy()
+        .to_string();
+    reg_cfg.agy_binary = script_path.to_string_lossy().to_string();
+    reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+    reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir.clone());
+    let registry = RuntimeRegistry::new(reg_cfg);
+    registry.probe_all().await;
+
+    let routing_runner = Arc::new(RoutingPromptRunner::new(Arc::clone(&registry)));
+    let ws_hub = Arc::new(WebSocketHub::new(WebSocketConfig::default()));
+    registry.attach_ws_hub(Arc::clone(&ws_hub));
+    let mut origins = HashSet::new();
+    origins.insert("http://localhost".to_string());
+    let app = build_router(
+        Arc::clone(&auth),
+        RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![workspace.clone()],
+            origins,
+            Arc::clone(&workspace_db),
+            workspace.clone(),
+        )
+        .with_workspace_state_dir(state_dir)
+        .with_websocket_hub(ws_hub)
+        .with_prompt_queue_runner(routing_runner)
+        .with_runtime_registry(Arc::clone(&registry)),
+    );
+    let cookie = login_cookie(&app).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let serve_app = app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
+
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "ws://{addr}/ws?session=proj-ws-verify&chat_session_id=main"
+        ))
+        .header(header::HOST, addr.to_string())
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "ads-session.proj-ws-verify, ads-chat.main",
+        )
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, "http://localhost")
+        .body(())
+        .expect("ws req");
+    let (mut ws, _) = connect_async(req).await.expect("ws connect");
+    let initial_agents = recv_frame_of_type(&mut ws, "agents").await;
+    assert_eq!(initial_agents["activeAgentId"], json!(AGY_DEFAULT_AGENT_ID));
+
+    // 1. Real WebSocket prompt while agy is in blocking VerificationRequired (ready=false)
+    //    must enqueue into PromptQueue -> RoutingPromptRunner -> emit structured errorInfo + clientMessageId.
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-ws-verify-1",
+            "payload": { "text": "hello while blocked", "agentId": AGY_DEFAULT_AGENT_ID }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send blocked prompt");
+
+    let mut saw_ack = false;
+    let mut err_frame = None;
+    for _ in 0..40 {
+        let frame = recv_json_frame(&mut ws).await;
+        if frame["type"] == "ack" && frame["client_message_id"] == "cm-ws-verify-1" {
+            saw_ack = true;
+        }
+        if frame["type"] == "error"
+            && (frame["clientMessageId"] == "cm-ws-verify-1"
+                || frame["client_message_id"] == "cm-ws-verify-1")
+        {
+            err_frame = Some(frame);
+            break;
+        }
+    }
+    assert!(saw_ack, "blocked prompt must be enqueued and acknowledged");
+    let err_frame = err_frame.expect("structured verification error frame over WebSocket");
+    assert_eq!(
+        err_frame["errorInfo"]["code"],
+        json!("agy_verification_required")
+    );
+    assert_eq!(err_frame["errorInfo"]["retryable"], json!(true));
+    assert!(
+        err_frame["errorInfo"]["verificationUrl"]
+            .as_str()
+            .is_some_and(|u| u.contains("plt=wsBlockPlt99")),
+        "expected structured verificationUrl over WS: {err_frame}"
+    );
+
+    // 2. Also verify an implicit active-lane prompt (no explicit agentId) while VerificationRequired
+    //    still hits RoutingPromptRunner and emits structured errorInfo.
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-ws-verify-implicit",
+            "payload": { "text": "implicit active lane prompt" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send implicit blocked prompt");
+    let mut implicit_err = None;
+    for _ in 0..40 {
+        let frame = recv_json_frame(&mut ws).await;
+        if frame["type"] == "error"
+            && (frame["clientMessageId"] == "cm-ws-verify-implicit"
+                || frame["client_message_id"] == "cm-ws-verify-implicit")
+        {
+            implicit_err = Some(frame);
+            break;
+        }
+    }
+    let implicit_err = implicit_err.expect("structured error frame for implicit agy lane");
+    assert_eq!(
+        implicit_err["errorInfo"]["code"],
+        json!("agy_verification_required")
+    );
+
+    // 3. User finishes browser verification -> backend flips to ok -> WS retry recovers automatically!
+    fs::write(&mode_file, "ok").expect("clear blocking mode");
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-ws-verify-1",
+            "payload": {
+                "text": "hello while blocked",
+                "agentId": AGY_DEFAULT_AGENT_ID,
+                "retry_original": true,
+                "replay_incomplete": true
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send ws retry");
+
+    let mut recovered_result = None;
+    for _ in 0..50 {
+        let frame = recv_json_frame(&mut ws).await;
+        if frame["type"] == "result"
+            && (frame["clientMessageId"] == "cm-ws-verify-1"
+                || frame["client_message_id"] == "cm-ws-verify-1")
+        {
+            recovered_result = Some(frame);
+            break;
+        }
+    }
+    let recovered_result = recovered_result.expect("WS retry result after browser verification");
+    assert_eq!(recovered_result["ok"], json!(true));
+    assert!(
+        recovered_result["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("WS verified ok"),
+        "unexpected retry output: {recovered_result}"
+    );
+
+    // 4. When status is Ready with a pending verification, succeeding `/usage` clears verification
+    //    AND recycles the cached idle agy subprocess so the next turn spawns a fresh PID.
+    let gen_before_usage = registry.agy_generation();
+    registry.record_agy_verification_for_generation(
+        AgyVerificationChallenge {
+            url: "https://accounts.google.com/v3/signin/continue?plt=readyPending01".to_string(),
+            link_text: Some("Verify your account".to_string()),
+            message: Some("Verify your account to continue.".to_string()),
+            learn_more_url: None,
+            detected_at: Some(1_700_000_000_000),
+        },
+        Some(gen_before_usage),
+    );
+    let (status, usage_ok) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{usage_ok}");
+    assert!(
+        usage_ok.get("verification").is_none(),
+        "usage success must clear pending verification: {usage_ok}"
+    );
+
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-ws-post-usage",
+            "payload": { "text": "after usage recycle", "agentId": AGY_DEFAULT_AGENT_ID }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send post-usage prompt");
+    let mut post_usage_ok = false;
+    for _ in 0..40 {
+        let frame = recv_json_frame(&mut ws).await;
+        if frame["type"] == "result"
+            && (frame["clientMessageId"] == "cm-ws-post-usage"
+                || frame["client_message_id"] == "cm-ws-post-usage")
+        {
+            assert_eq!(frame["ok"], json!(true));
+            post_usage_ok = true;
+            break;
+        }
+    }
+    assert!(post_usage_ok, "post-usage prompt must succeed");
+    let pids: Vec<String> = fs::read_to_string(&pid_log_file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(pids.len(), 2, "expected two prompt executions: {pids:?}");
+    assert_ne!(
+        pids[0], pids[1],
+        "clearing verification on /usage success must recycle the idle agy subprocess"
+    );
+
+    // 5. Stale generation or signed-out account must reject record_agy_verification callbacks.
+    let stale_gen = registry.agy_generation();
+    let (status, logged_out) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/logout",
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{logged_out}");
+    assert_eq!(logged_out["status"], json!("authentication_required"));
+
+    let stale_challenge = AgyVerificationChallenge {
+        url: "https://accounts.google.com/v3/signin/continue?plt=staleRace99".to_string(),
+        link_text: Some("Verify your account".to_string()),
+        message: Some("Verify your account to continue.".to_string()),
+        learn_more_url: None,
+        detected_at: Some(1_700_000_000_123),
+    };
+    registry.record_agy_verification_for_generation(stale_challenge.clone(), Some(stale_gen));
+    registry.record_agy_verification(stale_challenge);
+
+    let (status, accounts_after_logout) =
+        authed_request(&app, "GET", "/api/runtimes/agy/accounts", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        accounts_after_logout[0]["status"],
+        json!("authentication_required")
+    );
+    assert!(
+        accounts_after_logout[0].get("verification").is_none(),
+        "signed-out account must never receive stale verification: {accounts_after_logout}"
+    );
+
+    drop(ws);
+    server.abort();
+    registry.shutdown_all().await;
+}

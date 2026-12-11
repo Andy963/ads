@@ -49,6 +49,14 @@ export interface ModelProvider {
   hasCredential: boolean;
 }
 
+export interface AgyVerificationChallenge {
+  url: string;
+  linkText?: string | null;
+  message?: string | null;
+  learnMoreUrl?: string | null;
+  detectedAt?: number | null;
+}
+
 export interface RuntimeAgentDescriptor {
   id: string;
   name: string;
@@ -60,6 +68,7 @@ export interface RuntimeAgentDescriptor {
   version?: string | null;
   accountEmail?: string | null;
   tier?: string | null;
+  verification?: AgyVerificationChallenge | null;
 }
 
 export interface RuntimesSnapshot {
@@ -103,6 +112,7 @@ export interface AgyAccountView {
   modelCount: number;
   loginPending: boolean;
   authorizationUrl?: string | null;
+  verification?: AgyVerificationChallenge | null;
   usageQuota?: AgyUsageQuotaSnapshot | null;
 }
 

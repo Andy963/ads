@@ -1,5 +1,6 @@
 import type { Ref } from "vue";
 
+import type { AgyVerificationChallenge } from "../api/types";
 import type { createLiveActivityWindow } from "../lib/live_activity";
 import type { TurnTiming } from "../lib/workDuration";
 import type { TranscriptViewport } from "./transcriptCache";
@@ -103,11 +104,20 @@ export type AgentDescriptor = {
   error?: string;
   accountEmail?: string;
   tier?: string;
+  verification?: AgyVerificationChallenge | null;
+};
+
+export type LaneStatusAction = {
+  kind: "agy_verification";
+  url: string;
+  linkText?: string;
+  learnMoreUrl?: string;
 };
 
 export type LaneStatus = {
   kind: "info" | "progress" | "disconnected" | "error";
   message: string;
+  action?: LaneStatusAction;
 };
 
 export type ChatPatchFile = {

@@ -28,6 +28,7 @@ use tokio::sync::watch;
 
 use crate::bridge::{AcpStreamEvent, AutoApprovePermissionHandler};
 use crate::driver::AcpDriver;
+use crate::error::VerificationRequiredDetails;
 use crate::protocol::{ConfigOptionsState, ContentBlock, SessionMode, StopReason};
 use crate::session::{
     AcpPromptRequest, AcpTurnLiveness, BackgroundSubagentState, DesiredConfigAlignment,
@@ -48,6 +49,11 @@ const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_INJECTED_HISTORY_ENTRIES: usize = 16;
 const MAX_INJECTED_HISTORY_CHARS: usize = 12_000;
 
+pub type TurnGenerationReader = Arc<dyn Fn() -> u64 + Send + Sync>;
+pub type VerificationRequiredCallback =
+    Arc<dyn Fn(VerificationRequiredDetails, Option<u64>) + Send + Sync>;
+pub type TurnSucceededCallback = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AcpPromptRunnerConfig {
     pub driver: Arc<dyn AcpDriver>,
@@ -62,6 +68,9 @@ pub struct AcpPromptRunnerConfig {
     pub retry_backoff_ms: Option<Vec<u64>>,
     pub max_history_entries_per_session: usize,
     pub max_history_text_length: usize,
+    pub turn_generation_reader: Option<TurnGenerationReader>,
+    pub on_verification_required: Option<VerificationRequiredCallback>,
+    pub on_turn_succeeded: Option<TurnSucceededCallback>,
 }
 
 impl AcpPromptRunnerConfig {
@@ -80,6 +89,9 @@ impl AcpPromptRunnerConfig {
             retry_backoff_ms: None,
             max_history_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
             max_history_text_length: DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+            turn_generation_reader: None,
+            on_verification_required: None,
+            on_turn_succeeded: None,
         }
     }
 
@@ -128,6 +140,24 @@ impl AcpPromptRunnerConfig {
 
     pub fn with_supervisor_config(mut self, config: AcpSupervisorConfig) -> Self {
         self.supervisor_config = config;
+        self
+    }
+
+    pub fn with_turn_generation_reader(mut self, reader: TurnGenerationReader) -> Self {
+        self.turn_generation_reader = Some(reader);
+        self
+    }
+
+    pub fn with_on_verification_required(
+        mut self,
+        callback: VerificationRequiredCallback,
+    ) -> Self {
+        self.on_verification_required = Some(callback);
+        self
+    }
+
+    pub fn with_on_turn_succeeded(mut self, callback: TurnSucceededCallback) -> Self {
+        self.on_turn_succeeded = Some(callback);
         self
     }
 }
@@ -272,6 +302,30 @@ impl AcpPromptRunner {
         auth_required: bool,
         retryable: bool,
     ) -> StateResult<PromptQueueRunOutcome> {
+        self.fail_after_user_persisted_with_verification(
+            entry,
+            context,
+            turn_started_at,
+            message,
+            code,
+            auth_required,
+            retryable,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fail_after_user_persisted_with_verification(
+        &self,
+        entry: &LaneTurn,
+        context: &PromptRunContext,
+        turn_started_at: i64,
+        message: String,
+        code: &str,
+        auth_required: bool,
+        retryable: bool,
+        verification: Option<&VerificationRequiredDetails>,
+    ) -> StateResult<PromptQueueRunOutcome> {
         let completed_at = now_unix_millis().max(turn_started_at);
         let is_stopped = code == "turn_cancelled";
         let outcome = if is_stopped { "stopped" } else { "failed" };
@@ -302,6 +356,7 @@ impl AcpPromptRunner {
             outcome,
             turn_started_at,
             completed_at,
+            verification,
         );
         Ok(PromptQueueRunOutcome::failure(message))
     }
@@ -335,6 +390,7 @@ impl AcpPromptRunner {
                         "failed",
                         turn_started_at,
                         now_unix_millis(),
+                        None,
                     );
                     return Ok(PromptQueueRunOutcome::failure(message));
                 }
@@ -356,6 +412,7 @@ impl AcpPromptRunner {
                 "failed",
                 turn_started_at,
                 now_unix_millis(),
+                None,
             );
             return Ok(PromptQueueRunOutcome::failure(message));
         }
@@ -445,6 +502,7 @@ impl AcpPromptRunner {
                             "failed",
                             turn_started_at,
                             now_unix_millis(),
+                            None,
                         );
                         return Ok(PromptQueueRunOutcome::failure(message));
                     }
@@ -744,6 +802,11 @@ impl AcpPromptRunner {
     where
         F: Fn(SessionAttachMode) -> Vec<ContentBlock>,
     {
+        let turn_generation = self
+            .config
+            .turn_generation_reader
+            .as_ref()
+            .map(|reader| reader());
         let attempts = ads_native::max_attempts(self.config.upstream_retry_count);
         let turn_cancel_rx = cancel_rx.clone();
         let timeout_message = |kind: WatchdogTimeoutKind| match kind {
@@ -934,6 +997,27 @@ impl AcpPromptRunner {
 
                     let is_cancelled =
                         !is_timed_out && (error.is_cancelled() || is_signal_cancelled);
+                    if !is_timed_out
+                        && !is_cancelled
+                        && let Some(verification) = error.verification_details().cloned()
+                    {
+                        // Recycle the blocked ACP subprocess while preserving `acp_session_id`
+                        // so retrying after browser verification resumes on a clean process.
+                        supervisor.shutdown_session(storage_key).await;
+                        if let Some(callback) = self.config.on_verification_required.as_ref() {
+                            callback(verification.clone(), turn_generation);
+                        }
+                        return Ok(Err(self.fail_after_user_persisted_with_verification(
+                            entry,
+                            context,
+                            turn_started_at,
+                            verification.message.clone(),
+                            "agy_verification_required",
+                            false,
+                            true,
+                            Some(&verification),
+                        )?));
+                    }
                     let message = if is_timed_out {
                         timeout_message(timeout_kind)
                     } else if is_cancelled {
@@ -1043,6 +1127,10 @@ impl AcpPromptRunner {
                 false,
                 false,
             )?));
+        }
+
+        if let Some(callback) = self.config.on_turn_succeeded.as_ref() {
+            callback(turn_generation);
         }
 
         Ok(Ok((supervised, emitted_assistant_items)))
@@ -1423,9 +1511,32 @@ fn emit_error_event(
     outcome: &str,
     started_at: i64,
     completed_at: i64,
+    verification: Option<&VerificationRequiredDetails>,
 ) {
     let completed_at = completed_at.max(started_at);
     let elapsed_ms = completed_at.saturating_sub(started_at);
+    let mut error_info = Map::new();
+    error_info.insert("code".to_string(), Value::String(code.to_string()));
+    error_info.insert("retryable".to_string(), Value::Bool(retryable));
+    error_info.insert("needsReset".to_string(), Value::Bool(false));
+    if let Some(details) = verification {
+        error_info.insert(
+            "verificationUrl".to_string(),
+            Value::String(details.url.clone()),
+        );
+        if let Some(link_text) = details.link_text.as_deref() {
+            error_info.insert(
+                "verificationLinkText".to_string(),
+                Value::String(link_text.to_string()),
+            );
+        }
+        if let Some(learn_more_url) = details.learn_more_url.as_deref() {
+            error_info.insert(
+                "learnMoreUrl".to_string(),
+                Value::String(learn_more_url.to_string()),
+            );
+        }
+    }
     context.emit(json!({
         "type": "error",
         "clientMessageId": client_message_id,
@@ -1436,11 +1547,7 @@ fn emit_error_event(
         "startedAt": started_at,
         "completedAt": completed_at,
         "elapsedMs": elapsed_ms,
-        "errorInfo": {
-            "code": code,
-            "retryable": retryable,
-            "needsReset": false,
-        },
+        "errorInfo": Value::Object(error_info),
         "ts": completed_at,
     }));
 }

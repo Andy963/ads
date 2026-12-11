@@ -29,6 +29,10 @@ import {
 } from "../../lib/preferencesStore";
 import { splitUnifiedDiffByPath } from "../../lib/patchDiff";
 import { normalizeTurnSemanticOrder } from "../../lib/chat_sync";
+import {
+  isValidAgyVerificationUrl,
+  normalizeAgyVerificationChallenge,
+} from "../../lib/agyVerification";
 import { isNoActiveTurnNotice, isUserAbortFailure, upsertTurnFailureCard } from "../../lib/turnFailure";
 import { diagAlert } from "../../lib/diagAlert";
 import { crumb } from "../../lib/diagBreadcrumbs";
@@ -1741,6 +1745,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           const accountEmail = typeof rawEmail === "string" && rawEmail.trim() ? rawEmail.trim() : undefined;
           const rawTier = obj.tier;
           const tier = typeof rawTier === "string" && rawTier.trim() ? rawTier.trim() : undefined;
+          const verification = normalizeAgyVerificationChallenge(obj.verification);
           return {
             id,
             name,
@@ -1748,6 +1753,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
             error,
             ...(accountEmail ? { accountEmail } : {}),
             ...(tier ? { tier } : {}),
+            ...(verification ? { verification } : {}),
           };
         })
         .filter(Boolean) as Array<{
@@ -1757,6 +1763,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           error?: string;
           accountEmail?: string;
           tier?: string;
+          verification?: ReturnType<typeof normalizeAgyVerificationChallenge>;
         }>;
 
       const previousActiveAgentId = String(rt.activeAgentId.value ?? "").trim();
@@ -3413,20 +3420,52 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       finalizeAssistant("", rt);
 
       const errorInfo = msg.errorInfo && typeof msg.errorInfo === "object"
-        ? (msg.errorInfo as { code?: string; retryable?: boolean; needsReset?: boolean })
+        ? (msg.errorInfo as {
+          code?: string;
+          retryable?: boolean;
+          needsReset?: boolean;
+          verificationUrl?: string;
+          verificationLinkText?: string;
+          learnMoreUrl?: string;
+        })
         : undefined;
 
       const userMessage = normalizeWireText(msg.message) || "error";
       const isUserAbort = isUserAbortFailure(userMessage, (msg as { aborted?: unknown }).aborted);
       const isNoActiveTurn = errorInfo?.code === "no_active_turn" || isNoActiveTurnNotice(userMessage);
-      const errorContent = errorInfo
-        ? `⚠️ ${userMessage}\n\n` +
-          `错误类型: ${errorInfo.code ?? "unknown"}\n` +
-          (errorInfo.retryable ? "💡 可以重试\n" : "") +
-          (errorInfo.needsReset ? "⚠️ 建议使用 /reset 重置会话\n" : "")
-        : userMessage;
+      const verificationUrl =
+        errorInfo?.code === "agy_verification_required" && isValidAgyVerificationUrl(errorInfo.verificationUrl)
+          ? errorInfo.verificationUrl.trim()
+          : "";
+      const verificationAction = verificationUrl
+        ? {
+          kind: "agy_verification" as const,
+          url: verificationUrl,
+          linkText:
+            typeof errorInfo?.verificationLinkText === "string" && errorInfo.verificationLinkText.trim()
+              ? errorInfo.verificationLinkText.trim()
+              : undefined,
+          learnMoreUrl: isValidAgyVerificationUrl(errorInfo?.learnMoreUrl)
+            ? errorInfo.learnMoreUrl.trim()
+            : undefined,
+        }
+        : undefined;
+      const errorContent = verificationAction
+        ? `⚠️ ${userMessage}\n请在浏览器中完成 Google 账号验证后点击重试。`
+        : errorInfo
+          ? `⚠️ ${userMessage}\n\n` +
+            `错误类型: ${errorInfo.code ?? "unknown"}\n` +
+            (errorInfo.retryable ? "💡 可以重试\n" : "") +
+            (errorInfo.needsReset ? "⚠️ 建议使用 /reset 重置会话\n" : "")
+          : userMessage;
 
-      rt.laneStatus.value = isNoActiveTurn ? null : { kind: "error", message: errorContent };
+      rt.laneStatus.value = isNoActiveTurn
+        ? null
+        : {
+          kind: "error",
+          message: errorContent,
+          ...(verificationAction ? { action: verificationAction } : {}),
+        };
       const runningPromptId = firstWireText(
         rt.queuedPrompts.value.find((prompt) => prompt.deliveryStatus === "running")?.clientMessageId,
       ).trim();
