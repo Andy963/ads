@@ -134,8 +134,11 @@ struct RawToolCall {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ParentReportSendState {
-    NotParentReport,
+enum SendMessageTrack {
+    NotSendMessage,
+    /// A `send_message` call that cannot confirm parent delivery (peer recipient,
+    /// empty/unhydrated payload, parallel non-report tool, or non-DONE planner turn).
+    DisqualifiedSendMessage,
     /// `send_message` explicitly named the expected parent conversation in `Recipient`.
     ExplicitParentRecipient,
     /// `send_message` omitted `Recipient`; require the paired `GENERIC` confirmation to name the parent.
@@ -149,7 +152,7 @@ struct PendingToolCall {
     title: String,
     detail: Option<String>,
     skip_generic_card: bool,
-    parent_report_send: ParentReportSendState,
+    send_message_track: SendMessageTrack,
     patch: Option<Value>,
 }
 
@@ -1217,11 +1220,18 @@ pub fn sync_agy_transcript(
             }
             let idx = step.step_index.unwrap_or(pos as i64);
             let is_new = (pos as i64) >= already_ingested_steps;
-            let has_send_message = step.tool_calls.iter().any(|tc| tc.name == "send_message")
+            let has_send_message = step
+                .tool_calls
+                .iter()
+                .any(|tc| tc.name.trim() == "send_message")
                 || (step.tool_calls.is_empty()
                     && step.truncated_fields.iter().any(|f| f == "tool_calls"));
+            let is_truncated_system_message = step.step_type.as_deref().map(str::trim)
+                == Some("SYSTEM_MESSAGE")
+                && step.truncated_fields.iter().any(|f| f == "content");
             let is_last_content = last_truncated_content_idx == Some(idx);
-            (is_new || has_send_message || is_last_content).then_some(idx)
+            (is_new || has_send_message || is_truncated_system_message || is_last_content)
+                .then_some(idx)
         })
         .collect();
     let full_map = if !needed_full.is_empty() {
@@ -1261,6 +1271,7 @@ pub fn sync_agy_transcript(
     let mut latest_send_message_report: Option<String> = None;
     let mut latest_assistant_content: Option<String> = None;
     let mut delivered_to_parent_in_latest_round = false;
+    let mut planner_turn_disqualified = false;
     let mut last_step_is_system_message = false;
     let mut persisted_until = already_ingested_steps.max(0);
     let mut deferred_for_full_hydration = false;
@@ -1382,6 +1393,7 @@ pub fn sync_agy_transcript(
                 // Drop any unmatched tool calls from a previous planner turn so a missing
                 // GENERIC step can never shift subsequent tool outputs out of alignment.
                 pending_tools.clear();
+                planner_turn_disqualified = false;
 
                 let planner_has_non_report_tool = step
                     .tool_calls
@@ -1393,7 +1405,9 @@ pub fn sync_agy_transcript(
                     .any(|tc| tc.name.trim() == "send_message");
                 let planner_tool_calls_unhydrated =
                     step.truncated_fields.iter().any(|f| f == "tool_calls")
-                        && !full_map.contains_key(&step_idx_label);
+                        && full_map
+                            .get(&step_idx_label)
+                            .is_none_or(|full| full.tool_calls.is_empty());
                 let planner_has_non_parent_send = step.tool_calls.iter().any(|tc| {
                     if tc.name.trim() != "send_message" {
                         return false;
@@ -1412,8 +1426,12 @@ pub fn sync_agy_transcript(
                 });
                 if step_status_upper != "DONE"
                     || planner_has_non_report_tool
-                    || planner_has_send_message
+                    || planner_has_non_parent_send
+                    || planner_tool_calls_unhydrated
                 {
+                    planner_turn_disqualified = true;
+                    delivered_to_parent_in_latest_round = false;
+                } else if planner_has_send_message {
                     delivered_to_parent_in_latest_round = false;
                 }
 
@@ -1505,21 +1523,23 @@ pub fn sync_agy_transcript(
                             && report_msg
                                 .as_deref()
                                 .is_some_and(|msg| msg != "truncated...");
-                        let parent_report_send = if step_status_upper == "DONE"
-                            && !planner_has_non_report_tool
-                            && !planner_has_non_parent_send
+                        let send_message_track = if !planner_turn_disqualified
                             && has_hydrated_report
                             && let Some(parent_id) = expected_parent_id.as_deref()
                         {
                             match recipient.as_deref() {
                                 Some(rcpt) if rcpt == parent_id => {
-                                    ParentReportSendState::ExplicitParentRecipient
+                                    SendMessageTrack::ExplicitParentRecipient
                                 }
-                                Some(_) => ParentReportSendState::NotParentReport,
-                                None => ParentReportSendState::AwaitingGenericConfirmation,
+                                Some(_) => {
+                                    planner_turn_disqualified = true;
+                                    SendMessageTrack::DisqualifiedSendMessage
+                                }
+                                None => SendMessageTrack::AwaitingGenericConfirmation,
                             }
                         } else {
-                            ParentReportSendState::NotParentReport
+                            planner_turn_disqualified = true;
+                            SendMessageTrack::DisqualifiedSendMessage
                         };
                         pending_tools.push_back(PendingToolCall {
                             step_id,
@@ -1527,7 +1547,7 @@ pub fn sync_agy_transcript(
                             title: "send_message".to_string(),
                             detail: None,
                             skip_generic_card: true,
-                            parent_report_send,
+                            send_message_track,
                             patch: None,
                         });
                         continue;
@@ -1540,7 +1560,7 @@ pub fn sync_agy_transcript(
                             title: "update_steps".to_string(),
                             detail: None,
                             skip_generic_card: true,
-                            parent_report_send: ParentReportSendState::NotParentReport,
+                            send_message_track: SendMessageTrack::NotSendMessage,
                             patch: None,
                         });
                         continue;
@@ -1645,18 +1665,26 @@ pub fn sync_agy_transcript(
 
                 if let Some(pending) = pending_tools.pop_front() {
                     if pending.skip_generic_card {
-                        if pending.parent_report_send != ParentReportSendState::NotParentReport {
-                            let confirmed = !is_trailing_running
+                        if pending.send_message_track != SendMessageTrack::NotSendMessage {
+                            let confirmed = !planner_turn_disqualified
+                                && pending.send_message_track
+                                    != SendMessageTrack::DisqualifiedSendMessage
+                                && !is_trailing_running
                                 && step_status == "completed"
                                 && step_status_upper == "DONE"
                                 && expected_parent_id.as_deref().is_some_and(|parent_id| {
                                     generic_confirms_parent_send(
                                         &cleaned_output,
                                         parent_id,
-                                        pending.parent_report_send,
+                                        pending.send_message_track,
                                     )
                                 });
-                            delivered_to_parent_in_latest_round = confirmed;
+                            if confirmed {
+                                delivered_to_parent_in_latest_round = true;
+                            } else {
+                                planner_turn_disqualified = true;
+                                delivered_to_parent_in_latest_round = false;
+                            }
                         }
                         if is_new && !is_trailing_running {
                             persisted_until = persisted_until.max(pos_i64 + 1);
@@ -2063,7 +2091,7 @@ fn describe_agy_tool_call(
         title,
         detail,
         skip_generic_card: false,
-        parent_report_send: ParentReportSendState::NotParentReport,
+        send_message_track: SendMessageTrack::NotSendMessage,
         patch,
     }
 }
@@ -2071,15 +2099,13 @@ fn describe_agy_tool_call(
 fn generic_confirms_parent_send(
     cleaned_output: &str,
     expected_parent_id: &str,
-    send_state: ParentReportSendState,
+    send_track: SendMessageTrack,
 ) -> bool {
     let expected_marker = format!("Message sent to \"{expected_parent_id}\"");
-    match send_state {
-        ParentReportSendState::NotParentReport => false,
-        ParentReportSendState::AwaitingGenericConfirmation => {
-            cleaned_output.contains(&expected_marker)
-        }
-        ParentReportSendState::ExplicitParentRecipient => {
+    match send_track {
+        SendMessageTrack::NotSendMessage | SendMessageTrack::DisqualifiedSendMessage => false,
+        SendMessageTrack::AwaitingGenericConfirmation => cleaned_output.contains(&expected_marker),
+        SendMessageTrack::ExplicitParentRecipient => {
             if cleaned_output.contains("Message sent to \"") {
                 cleaned_output.contains(&expected_marker)
             } else {
@@ -3591,5 +3617,590 @@ mod tests {
             &[step0, send_parent_step(1), sent_parent_generic(2)],
         );
         assert_eq!(still_running.terminal_status, None);
+    }
+
+    #[test]
+    fn rejects_disqualified_multi_send_message_turns_regardless_of_order_and_allows_update_steps_pairing()
+     {
+        let dir = tempdir().expect("tempdir");
+        let acp_dir = dir.path().join("antigravity-cli");
+        fs::create_dir_all(&acp_dir).expect("mkdir acp_dir");
+        let parent_id = "parent-conv-870-multi";
+        let conn = create_summary_db(&acp_dir);
+
+        let run_case = |case_id: &str, lines: &[Value]| -> AgyTranscriptSyncResult {
+            let logs_dir = acp_dir
+                .join("brain")
+                .join(case_id)
+                .join(".system_generated")
+                .join("logs");
+            fs::create_dir_all(&logs_dir).expect("mkdir case");
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_summaries (
+                    conversation_id, status, agent_name, parent_conversation_id,
+                    not_fully_idle, killed, step_count, last_modified_time
+                 ) VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?2, 1, 0, ?3, '2026-12-12 06:16:00.000+00:00')",
+                params![case_id, parent_id, lines.len() as i64],
+            )
+            .expect("insert summary");
+            let transcript_path = logs_dir.join("transcript.jsonl");
+            fs::write(
+                &transcript_path,
+                lines
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .expect("write transcript");
+            sync_agy_transcript(
+                &transcript_path,
+                Some(&acp_dir),
+                Some(case_id),
+                "call_multi",
+                "subagent-multi",
+                "Audit PR",
+                0,
+                None,
+                false,
+            )
+        };
+
+        let step0 = json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:00:00Z",
+            "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-12T06:00:00Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=Audit PR\n</SYSTEM_MESSAGE>")
+        });
+        let parent_msg = json!({
+            "name": "send_message",
+            "args": { "Message": "\"PASS report\"", "Recipient": format!("\"{parent_id}\"") }
+        });
+        let omitted_rcpt_msg = json!({
+            "name": "send_message",
+            "args": { "Message": "\"Note to peer\"" }
+        });
+        let empty_msg = json!({
+            "name": "send_message",
+            "args": { "Message": "\"\"", "Recipient": format!("\"{parent_id}\"") }
+        });
+        let generic_parent = |idx: i64| {
+            json!({
+                "step_index": idx,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-12T06:01:01Z",
+                "content": format!("Message sent to \"{parent_id}\".")
+            })
+        };
+        let generic_peer = |idx: i64| {
+            json!({
+                "step_index": idx,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-12T06:01:01Z",
+                "content": "Message sent to \"peer-99\"."
+            })
+        };
+        let generic_error = |idx: i64| {
+            json!({
+                "step_index": idx,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "ERROR",
+                "created_at": "2026-12-12T06:01:01Z",
+                "content": "Encountered error in step execution: delivery failed"
+            })
+        };
+
+        // 1a. Omitted-recipient peer send BEFORE parent send in same planner turn must stay running.
+        let peer_then_parent = run_case(
+            "multi-peer-then-parent",
+            &[
+                step0.clone(),
+                json!({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:01:00Z",
+                    "tool_calls": [omitted_rcpt_msg.clone(), parent_msg.clone()]
+                }),
+                generic_peer(2),
+                generic_parent(3),
+            ],
+        );
+        assert_eq!(peer_then_parent.terminal_status, None);
+
+        // 1b. Parent send BEFORE omitted-recipient peer send must also stay running.
+        let parent_then_peer = run_case(
+            "multi-parent-then-peer",
+            &[
+                step0.clone(),
+                json!({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:01:00Z",
+                    "tool_calls": [parent_msg.clone(), omitted_rcpt_msg]
+                }),
+                generic_parent(2),
+                generic_peer(3),
+            ],
+        );
+        assert_eq!(parent_then_peer.terminal_status, None);
+
+        // 2. Failed send_message BEFORE succeeded parent send_message must stay running.
+        let failed_then_ok = run_case(
+            "multi-failed-then-ok",
+            &[
+                step0.clone(),
+                json!({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:01:00Z",
+                    "tool_calls": [parent_msg.clone(), parent_msg.clone()]
+                }),
+                generic_error(2),
+                generic_parent(3),
+            ],
+        );
+        assert_eq!(failed_then_ok.terminal_status, None);
+
+        // 3. Succeeded parent send_message BEFORE empty/disqualified send_message must stay running.
+        let ok_then_empty_err = run_case(
+            "multi-ok-then-empty-err",
+            &[
+                step0.clone(),
+                json!({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:01:00Z",
+                    "tool_calls": [parent_msg.clone(), empty_msg]
+                }),
+                generic_parent(2),
+                generic_error(3),
+            ],
+        );
+        assert_eq!(ok_then_empty_err.terminal_status, None);
+
+        // 4. Positive control: parent send_message paired with update_steps completes cleanly.
+        let with_update_steps = run_case(
+            "multi-parent-and-update-steps",
+            &[
+                step0,
+                json!({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:01:00Z",
+                    "tool_calls": [
+                        parent_msg,
+                        { "name": "update_steps", "args": { "steps": "[]" } }
+                    ]
+                }),
+                generic_parent(2),
+                json!({
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:01:02Z",
+                    "content": "OK"
+                }),
+            ],
+        );
+        assert_eq!(with_update_steps.terminal_status, Some("completed"));
+    }
+
+    #[test]
+    fn hydrates_truncated_system_messages_across_incremental_ticks_for_parent_fallback_and_task_notifications()
+     {
+        let dir = tempdir().expect("tempdir");
+        let acp_dir = dir.path().join("antigravity-cli");
+        fs::create_dir_all(&acp_dir).expect("mkdir acp_dir");
+        let parent_id = "parent-conv-870-inc";
+        let conn = create_summary_db(&acp_dir);
+
+        let write_lines = |path: &Path, lines: &[Value]| {
+            fs::write(
+                path,
+                lines
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .expect("write jsonl");
+        };
+
+        // 1. Empty DB parent_conversation_id + truncated step 0 SYSTEM_MESSAGE synced incrementally.
+        let child_fb = "child-870-inc-step0";
+        let fb_logs = acp_dir
+            .join("brain")
+            .join(child_fb)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&fb_logs).expect("mkdir fb");
+        conn.execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time
+             ) VALUES (?1, 'CASCADE_RUN_STATUS_RUNNING', 'research', '', 1, 0, 1, '2026-12-12 06:00:00.000+00:00')",
+            params![child_fb],
+        )
+        .expect("insert fb summary");
+
+        let step0_compact = json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:00:00Z",
+            "content": "truncated...",
+            "truncated_fields": ["content"]
+        });
+        let step0_full = json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:00:00Z",
+            "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-12T06:00:00Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=Review PR #871\n</SYSTEM_MESSAGE>")
+        });
+        let fb_compact_path = fb_logs.join("transcript.jsonl");
+        let fb_full_path = fb_logs.join("transcript_full.jsonl");
+        write_lines(&fb_compact_path, std::slice::from_ref(&step0_compact));
+        write_lines(&fb_full_path, std::slice::from_ref(&step0_full));
+
+        let tick1 = sync_agy_transcript(
+            &fb_compact_path,
+            Some(&acp_dir),
+            Some(child_fb),
+            "call_inc_fb",
+            "subagent-inc-fb",
+            "Review PR #871",
+            0,
+            None,
+            false,
+        );
+        assert_eq!(tick1.new_ingested_step_count, 1);
+        assert_eq!(tick1.terminal_status, None);
+
+        // Tick 2 with already_ingested_steps = 1 must still hydrate step 0 to recover expected_parent_id.
+        let step1 = json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:01:00Z",
+            "tool_calls": [{
+                "name": "send_message",
+                "args": { "Message": "\"PASS review\"" }
+            }]
+        });
+        let step2 = json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:01:01Z",
+            "content": format!("Message sent to \"{parent_id}\".")
+        });
+        write_lines(
+            &fb_compact_path,
+            &[step0_compact, step1.clone(), step2.clone()],
+        );
+        write_lines(&fb_full_path, &[step0_full, step1, step2]);
+        conn.execute(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', step_count = 3 WHERE conversation_id = ?1",
+            params![child_fb],
+        )
+        .expect("update fb summary");
+
+        let tick2 = sync_agy_transcript(
+            &fb_compact_path,
+            Some(&acp_dir),
+            Some(child_fb),
+            "call_inc_fb",
+            "subagent-inc-fb",
+            "Review PR #871",
+            tick1.new_ingested_step_count,
+            None,
+            false,
+        );
+        assert_eq!(tick2.terminal_status, Some("completed"));
+
+        // 2. Truncated post-report background task notification SYSTEM_MESSAGE synced incrementally.
+        let child_task = "child-870-inc-task-notif";
+        let task_logs = acp_dir
+            .join("brain")
+            .join(child_task)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&task_logs).expect("mkdir task");
+        conn.execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time
+             ) VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?2, 1, 0, 5, '2026-12-12 06:02:00.000+00:00')",
+            params![child_task, parent_id],
+        )
+        .expect("insert task summary");
+
+        let report_body = "### Independent Code Review\n\n- **Verdict**: `PASS`\n- **Summary**: All checks verified.";
+        let base_steps = vec![
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-12T06:00:00Z",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-12T06:00:00Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=Review PR #871\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-12T06:01:00Z",
+                "tool_calls": [{
+                    "name": "send_message",
+                    "args": {
+                        "Message": serde_json::to_string(report_body).expect("encode"),
+                        "Recipient": format!("\"{parent_id}\"")
+                    }
+                }]
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-12T06:01:01Z",
+                "content": format!("Message sent to \"{parent_id}\".")
+            }),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-12T06:01:02Z",
+                "content": "Review report sent."
+            }),
+        ];
+        let notif_compact = json!({
+            "step_index": 4,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:01:30Z",
+            "content": "truncated...",
+            "truncated_fields": ["content"]
+        });
+        let notif_full = json!({
+            "step_index": 4,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:01:30Z",
+            "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-12T06:01:30Z sender={child_task}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{child_task}/task-2\" finished.\n</SYSTEM_MESSAGE>")
+        });
+        let mut compact_t1 = base_steps.clone();
+        compact_t1.push(notif_compact);
+        let mut full_t1 = base_steps;
+        full_t1.push(notif_full);
+
+        let task_compact_path = task_logs.join("transcript.jsonl");
+        let task_full_path = task_logs.join("transcript_full.jsonl");
+        write_lines(&task_compact_path, &compact_t1);
+        write_lines(&task_full_path, &full_t1);
+
+        // Tick N: trailing truncated SYSTEM_MESSAGE holds completion and advances ingested count to 5.
+        let notif_tick1 = sync_agy_transcript(
+            &task_compact_path,
+            Some(&acp_dir),
+            Some(child_task),
+            "call_inc_task",
+            "subagent-inc-task",
+            "Review PR #871",
+            4,
+            None,
+            false,
+        );
+        assert_eq!(notif_tick1.new_ingested_step_count, 5);
+        assert_eq!(notif_tick1.terminal_status, None);
+
+        // Tick N+1: wrap-up PLANNER_RESPONSE arrives while already_ingested_steps == 5; step 4
+        // must still be hydrated from transcript_full.jsonl as a task notification so completion succeeds.
+        let wrapup = json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:01:32Z",
+            "content": "Earlier background grep finished; report already sent."
+        });
+        compact_t1.push(wrapup.clone());
+        full_t1.push(wrapup);
+        write_lines(&task_compact_path, &compact_t1);
+        write_lines(&task_full_path, &full_t1);
+        conn.execute(
+            "UPDATE conversation_summaries SET step_count = 6 WHERE conversation_id = ?1",
+            params![child_task],
+        )
+        .expect("update task summary");
+
+        let notif_tick2 = sync_agy_transcript(
+            &task_compact_path,
+            Some(&acp_dir),
+            Some(child_task),
+            "call_inc_task",
+            "subagent-inc-task",
+            "Review PR #871",
+            notif_tick1.new_ingested_step_count,
+            None,
+            false,
+        );
+        assert_eq!(notif_tick2.terminal_status, Some("completed"));
+        assert_eq!(notif_tick2.final_output.as_deref(), Some(report_body));
+    }
+
+    #[test]
+    fn fails_closed_on_unhydrated_or_empty_full_tool_calls_after_parent_delivery_on_incremental_tick()
+     {
+        let dir = tempdir().expect("tempdir");
+        let acp_dir = dir.path().join("antigravity-cli");
+        fs::create_dir_all(&acp_dir).expect("mkdir acp_dir");
+        let parent_id = "parent-conv-870-unhyd";
+        let conn = create_summary_db(&acp_dir);
+
+        let write_lines = |path: &Path, lines: &[Value]| {
+            fs::write(
+                path,
+                lines
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .expect("write jsonl");
+        };
+
+        let make_steps = || {
+            vec![
+                json!({
+                    "step_index": 0,
+                    "source": "SYSTEM",
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:00:00Z",
+                    "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-12T06:00:00Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=Audit\n</SYSTEM_MESSAGE>")
+                }),
+                json!({
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:01:00Z",
+                    "tool_calls": [{
+                        "name": "send_message",
+                        "args": { "Message": "\"PASS\"", "Recipient": format!("\"{parent_id}\"") }
+                    }]
+                }),
+                json!({
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:01:01Z",
+                    "content": format!("Message sent to \"{parent_id}\".")
+                }),
+                json!({
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:01:05Z",
+                    "tool_calls": [],
+                    "truncated_fields": ["tool_calls"]
+                }),
+            ]
+        };
+
+        // 1. Missing transcript_full.jsonl on a non-deferred incremental tick (already_ingested_steps=4).
+        let child_missing = "child-870-unhyd-missing";
+        let missing_logs = acp_dir
+            .join("brain")
+            .join(child_missing)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&missing_logs).expect("mkdir missing");
+        conn.execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time
+             ) VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?2, 1, 0, 4, '2026-12-12 06:01:05.000+00:00')",
+            params![child_missing, parent_id],
+        )
+        .expect("insert missing summary");
+        let missing_path = missing_logs.join("transcript.jsonl");
+        write_lines(&missing_path, &make_steps());
+        let res_missing = sync_agy_transcript(
+            &missing_path,
+            Some(&acp_dir),
+            Some(child_missing),
+            "call_unhyd_missing",
+            "subagent-unhyd-missing",
+            "Audit",
+            4,
+            None,
+            false,
+        );
+        assert_eq!(res_missing.terminal_status, None);
+
+        // 2. Present transcript_full.jsonl entry whose tool_calls is empty still counts as unhydrated.
+        let child_empty_full = "child-870-unhyd-empty-full";
+        let empty_logs = acp_dir
+            .join("brain")
+            .join(child_empty_full)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&empty_logs).expect("mkdir empty");
+        conn.execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time
+             ) VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?2, 1, 0, 4, '2026-12-12 06:01:05.000+00:00')",
+            params![child_empty_full, parent_id],
+        )
+        .expect("insert empty summary");
+        let empty_path = empty_logs.join("transcript.jsonl");
+        let empty_full_path = empty_logs.join("transcript_full.jsonl");
+        let steps = make_steps();
+        write_lines(&empty_path, &steps);
+        write_lines(&empty_full_path, &steps);
+        let res_empty_full = sync_agy_transcript(
+            &empty_path,
+            Some(&acp_dir),
+            Some(child_empty_full),
+            "call_unhyd_empty",
+            "subagent-unhyd-empty",
+            "Audit",
+            4,
+            None,
+            false,
+        );
+        assert_eq!(res_empty_full.terminal_status, None);
     }
 }

@@ -2362,7 +2362,8 @@ mod tests {
         );
         assert!(
             AGY_ADS_HOST_SYSTEM_PROMPT_APPEND.contains("manage_task")
-                && AGY_ADS_HOST_SYSTEM_PROMPT_APPEND.contains("target/"),
+                && AGY_ADS_HOST_SYSTEM_PROMPT_APPEND.contains("target/")
+                && AGY_ADS_HOST_SYSTEM_PROMPT_APPEND.contains("node_modules/"),
             "host prompt should instruct agy to cancel unneeded background tasks and scope searches"
         );
     }
