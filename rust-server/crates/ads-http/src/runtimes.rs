@@ -374,7 +374,10 @@ impl RuntimeRegistry {
         self.clear_agy_verification_if_present_for_generation(None);
     }
 
-    pub fn clear_agy_verification_if_present_for_generation(&self, expected_generation: Option<u64>) {
+    pub fn clear_agy_verification_if_present_for_generation(
+        &self,
+        expected_generation: Option<u64>,
+    ) {
         let cleared = {
             let mut state = self.agy_state.write().expect("agy state write lock");
             if expected_generation.is_some_and(|generation| state.generation != generation) {
@@ -412,9 +415,9 @@ impl RuntimeRegistry {
     async fn sweep_expired_logins(&self) {
         let expired = {
             let mut guard = self.active_agy_login.lock().await;
-            let is_expired = guard
-                .as_ref()
-                .is_some_and(|login| Instant::now().duration_since(login.created_at) >= ACTIVE_LOGIN_TTL);
+            let is_expired = guard.as_ref().is_some_and(|login| {
+                Instant::now().duration_since(login.created_at) >= ACTIVE_LOGIN_TTL
+            });
             if is_expired { guard.take() } else { None }
         };
         if let Some(login) = expired {
@@ -457,7 +460,11 @@ impl RuntimeRegistry {
             probe_codex_runtime(&self.codex_driver_config, &self.default_workspace_root).await;
         *self.codex_probe.write().expect("codex probe lock") = codex_probe;
 
-        let captured_generation = self.agy_state.read().expect("agy state read lock").generation;
+        let captured_generation = self
+            .agy_state
+            .read()
+            .expect("agy state read lock")
+            .generation;
         let agy_probe =
             probe_agy_runtime(&self.agy_driver_config, &self.default_workspace_root).await;
         {
@@ -955,7 +962,12 @@ impl RuntimeRegistry {
             return Some(Arc::clone(&self.codex_runner) as Arc<dyn ScheduleExecutor>);
         }
         if is_agy_agent_id(&target)
-            && self.agy_state.read().expect("agy state read lock").probe.status
+            && self
+                .agy_state
+                .read()
+                .expect("agy state read lock")
+                .probe
+                .status
                 == AgyProbeStatus::Ready
         {
             return Some(Arc::clone(&self.agy_runner) as Arc<dyn ScheduleExecutor>);
@@ -1112,7 +1124,11 @@ impl RuntimeRegistry {
             previous.handle.cancel().await;
         }
 
-        let captured_generation = self.agy_state.read().expect("agy state read lock").generation;
+        let captured_generation = self
+            .agy_state
+            .read()
+            .expect("agy state read lock")
+            .generation;
         let handle = start_agy_login(&self.agy_driver_config, &HashMap::new())
             .await
             .map_err(|error| {
@@ -1125,7 +1141,11 @@ impl RuntimeRegistry {
         let auth = handle.authorization().clone();
         let flow_id = format!("agy-login-{}", uuid::Uuid::new_v4().simple());
 
-        let still_valid = self.agy_state.read().expect("agy state read lock").generation
+        let still_valid = self
+            .agy_state
+            .read()
+            .expect("agy state read lock")
+            .generation
             == captured_generation;
         if !still_valid {
             handle.cancel().await;
@@ -1284,10 +1304,20 @@ impl RuntimeRegistry {
         account_id: &str,
     ) -> Result<AgyAccountView, RuntimeApiError> {
         validate_single_account_id(account_id)?;
-        let captured_generation = self.agy_state.read().expect("agy state read lock").generation;
+        let captured_generation = self
+            .agy_state
+            .read()
+            .expect("agy state read lock")
+            .generation;
 
         let _usage_guard = self.usage_query_lock.lock().await;
-        if self.agy_state.read().expect("agy state read lock").generation != captured_generation {
+        if self
+            .agy_state
+            .read()
+            .expect("agy state read lock")
+            .generation
+            != captured_generation
+        {
             return Err(RuntimeApiError::Conflict(
                 "Antigravity account state changed while querying usage. Please try again."
                     .to_string(),
@@ -1341,7 +1371,11 @@ impl RuntimeRegistry {
                     if should_reset_probe {
                         self.agy_runner.recycle().await;
                     }
-                    if self.agy_state.read().expect("agy state read lock").generation
+                    if self
+                        .agy_state
+                        .read()
+                        .expect("agy state read lock")
+                        .generation
                         == captured_generation
                     {
                         let db = self.db.clone();
@@ -1678,7 +1712,11 @@ fn cleanup_legacy_agy_db_state(db: &StateDb) -> StateResult<()> {
         "UPDATE kv_state
          SET value = ?1, updated_at = ?2
          WHERE namespace = ?3 AND lower(substr(value, 1, 4)) = 'agy:'",
-        params![AGY_DEFAULT_AGENT_ID, now_unix_millis(), LANE_AGENT_NAMESPACE],
+        params![
+            AGY_DEFAULT_AGENT_ID,
+            now_unix_millis(),
+            LANE_AGENT_NAMESPACE
+        ],
     )?;
     tx.commit()?;
     Ok(())
@@ -2239,10 +2277,7 @@ fn load_default_agy_usage_quota(db: &StateDb) -> StateResult<Option<AgyUsageQuot
     Ok(raw.and_then(|value| serde_json::from_str::<AgyUsageQuotaSnapshot>(&value).ok()))
 }
 
-fn save_default_agy_usage_quota(
-    db: &StateDb,
-    snapshot: &AgyUsageQuotaSnapshot,
-) -> StateResult<()> {
+fn save_default_agy_usage_quota(db: &StateDb, snapshot: &AgyUsageQuotaSnapshot) -> StateResult<()> {
     let connection = db.connect()?;
     let encoded = serde_json::to_string(snapshot)?;
     connection.execute(
@@ -2324,6 +2359,11 @@ mod tests {
         assert!(
             AGY_ADS_HOST_SYSTEM_PROMPT_APPEND.contains("file://"),
             "host prompt should instruct agy not to emit file:// links in ADS Web"
+        );
+        assert!(
+            AGY_ADS_HOST_SYSTEM_PROMPT_APPEND.contains("manage_task")
+                && AGY_ADS_HOST_SYSTEM_PROMPT_APPEND.contains("target/"),
+            "host prompt should instruct agy to cancel unneeded background tasks and scope searches"
         );
     }
 }

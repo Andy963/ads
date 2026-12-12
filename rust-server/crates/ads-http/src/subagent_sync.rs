@@ -11,8 +11,8 @@ use ads_contract::time::now_unix_millis;
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind};
 use ads_state::{
     SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON, SUBAGENT_SYNC_TIMEOUT_WATCH_REASON,
-    SUBAGENT_TRANSCRIPT_ACP_BRIDGED, StateDb, SubagentSessionRecord,
-    SubagentTimeoutDiscoveryGuard, UpdateSyncedSubagentSession, advance_subagent_ingested_steps,
+    SUBAGENT_TRANSCRIPT_ACP_BRIDGED, StateDb, SubagentSessionRecord, SubagentTimeoutDiscoveryGuard,
+    UpdateSyncedSubagentSession, advance_subagent_ingested_steps,
     fail_running_subagent_session_on_timeout, get_subagent_session, history_key_for_generation,
     list_all_claimed_upstream_session_ids, update_synced_subagent_session,
 };
@@ -347,15 +347,9 @@ async fn settle_timed_out_watcher(
     );
     let lock = registry.lock_for(&lock_key);
     let guard = lock.lock().await;
-    let outcome = settle_timed_out_watcher_locked(
-        db,
-        ws,
-        target,
-        cancel_rx,
-        timeout_kind,
-        discovery_guard,
-    )
-    .await;
+    let outcome =
+        settle_timed_out_watcher_locked(db, ws, target, cancel_rx, timeout_kind, discovery_guard)
+            .await;
     drop(guard);
     drop(lock);
     registry.prune_lock_if_uncontended(&lock_key);
@@ -379,9 +373,7 @@ async fn settle_timed_out_watcher_locked(
     let sess = target.session_id.clone();
     let child_id = target.child_session_id.clone();
     let owned_guard = match timeout_kind {
-        WatcherTimeoutKind::DiscoveryGrace => {
-            Some(discovery_guard.cloned().unwrap_or_default())
-        }
+        WatcherTimeoutKind::DiscoveryGrace => Some(discovery_guard.cloned().unwrap_or_default()),
         WatcherTimeoutKind::WatchLifetime => None,
     };
     let clear_active_on_error = timeout_kind == WatcherTimeoutKind::WatchLifetime;
@@ -1350,7 +1342,8 @@ mod tests {
         let user_id = "user-1";
         let session_id = "proj-865";
         let child_timeout_id = "subagent-timeout-865";
-        let child_timeout_key = ads_state::logical_history_key(user_id, session_id, child_timeout_id);
+        let child_timeout_key =
+            ads_state::logical_history_key(user_id, session_id, child_timeout_id);
         let parent_key = ads_state::logical_history_key(user_id, session_id, "acopilot");
         let started_at = now_unix_millis().saturating_sub(120_000);
 
@@ -1675,10 +1668,15 @@ mod tests {
         .await;
         assert_eq!(cancelled_outcome, TimeoutSettlementOutcome::Cancelled);
         assert_eq!(
-            get_subagent_session(&db.connect().expect("conn"), user_id, session_id, child_live_id)
-                .expect("get after cancelled settle")
-                .expect("row")
-                .status,
+            get_subagent_session(
+                &db.connect().expect("conn"),
+                user_id,
+                session_id,
+                child_live_id
+            )
+            .expect("get after cancelled settle")
+            .expect("row")
+            .status,
             "running"
         );
 
@@ -1710,7 +1708,7 @@ mod tests {
 
     #[tokio::test]
     async fn watcher_handles_prepopulated_missing_transcript_and_aborted_discovery_grace_continuation()
-    {
+     {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = StateDb::open(dir.path().join("state.db")).expect("state db");
         let ws = Arc::new(WebSocketHub::new(WebSocketConfig::default()));
@@ -1821,10 +1819,11 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let status = get_subagent_session(&db.connect().expect("conn"), user_id, session_id, prepop_id)
-                .expect("get prepop")
-                .expect("row")
-                .status;
+            let status =
+                get_subagent_session(&db.connect().expect("conn"), user_id, session_id, prepop_id)
+                    .expect("get prepop")
+                    .expect("row")
+                    .status;
             if status == "failed" && !ws.subagent_sync().has_watcher(&prepop_key) {
                 break;
             }
@@ -2046,9 +2045,10 @@ mod tests {
         // Wait for the watcher to sync the live running transcript (`acp_bridged`) and stay alive.
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let row = get_subagent_session(&db.connect().expect("conn"), user_id, session_id, race_id)
-                .expect("get race")
-                .expect("row");
+            let row =
+                get_subagent_session(&db.connect().expect("conn"), user_id, session_id, race_id)
+                    .expect("get race")
+                    .expect("row");
             if row.transcript_mode == SUBAGENT_TRANSCRIPT_ACP_BRIDGED {
                 assert_eq!(row.status, "running");
                 break;
@@ -2103,9 +2103,10 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let row = get_subagent_session(&db.connect().expect("conn"), user_id, session_id, race_id)
-                .expect("get completed race")
-                .expect("row");
+            let row =
+                get_subagent_session(&db.connect().expect("conn"), user_id, session_id, race_id)
+                    .expect("get completed race")
+                    .expect("row");
             if row.status == "completed" && !ws.subagent_sync().has_watcher(&race_key) {
                 break;
             }
@@ -2185,9 +2186,10 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let row = get_subagent_session(&db.connect().expect("conn"), user_id, session_id, watch_id)
-                .expect("get watch lifetime")
-                .expect("row");
+            let row =
+                get_subagent_session(&db.connect().expect("conn"), user_id, session_id, watch_id)
+                    .expect("get watch lifetime")
+                    .expect("row");
             if row.status == "failed" && !ws.subagent_sync().has_watcher(&watch_key) {
                 assert_eq!(
                     row.summary.as_deref(),
@@ -2205,5 +2207,327 @@ mod tests {
         }
         assert!(!ws.is_subagent_active(&watch_key));
         assert!(!ws.subagent_sync().has_watcher(&watch_key));
+    }
+
+    #[tokio::test]
+    async fn watcher_completes_idle_not_fully_idle_child_after_parent_send_message_and_keeps_undelivered_running()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let ws = Arc::new(WebSocketHub::new(WebSocketConfig::default()));
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let acp_dir = dir.path().join("antigravity-cli");
+        std::fs::create_dir_all(&acp_dir).expect("acp dir");
+
+        let parent_conv = "parent-conv-870-sync";
+        let delivered_conv = "child-conv-870-sync-done";
+        let waiting_conv = "child-conv-870-sync-wait";
+
+        let summary_conn =
+            rusqlite::Connection::open(acp_dir.join("conversation_summaries.db")).expect("db");
+        summary_conn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id text PRIMARY KEY,
+                    title text NOT NULL DEFAULT '',
+                    status text NOT NULL DEFAULT '',
+                    agent_name text NOT NULL DEFAULT '',
+                    parent_conversation_id text NOT NULL DEFAULT '',
+                    not_fully_idle integer NOT NULL DEFAULT 0,
+                    killed integer NOT NULL DEFAULT 0,
+                    step_count integer NOT NULL DEFAULT 0,
+                    last_modified_time text NOT NULL DEFAULT '',
+                    workspace_uris text NOT NULL DEFAULT ''
+                );",
+            )
+            .expect("schema");
+        summary_conn
+            .execute(
+                "INSERT INTO conversation_summaries (
+                    conversation_id, status, agent_name, parent_conversation_id,
+                    not_fully_idle, killed, step_count, last_modified_time
+                 ) VALUES
+                   (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?3, 1, 0, 5, '2026-12-12 06:14:23.000+00:00'),
+                   (?2, 'CASCADE_RUN_STATUS_IDLE', 'research', ?3, 1, 0, 3, '2026-12-12 06:14:23.000+00:00')",
+                rusqlite::params![delivered_conv, waiting_conv, parent_conv],
+            )
+            .expect("seed summaries");
+        drop(summary_conn);
+
+        let delivered_transcript = agy_transcript_path_for(&acp_dir, delivered_conv).unwrap();
+        let waiting_transcript = agy_transcript_path_for(&acp_dir, waiting_conv).unwrap();
+        std::fs::create_dir_all(delivered_transcript.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(waiting_transcript.parent().unwrap()).unwrap();
+
+        let started_ts = "2026-12-12T06:05:28Z";
+        let started_at = ads_acp::parse_agy_timestamp_ms(started_ts).unwrap();
+        let write_steps = |path: &Path, steps: &[Value]| {
+            std::fs::write(
+                path,
+                steps
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+        };
+
+        write_steps(
+            &delivered_transcript,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": started_ts,
+                    "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp={started_ts} sender={parent_conv} priority=HIGH content=Audit PR #869\n</SYSTEM_MESSAGE>")
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:08:50Z",
+                    "model": "gemini-4-neon-xhigh",
+                    "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"grep -rn USER_REQUEST rust-server/\"" } }]
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": "2026-12-12T06:08:54Z",
+                    "content": format!("Tool is running as a background task with task id: {delivered_conv}/task-2")
+                }),
+                json!({
+                    "step_index": 3,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:14:20Z",
+                    "model": "gemini-4-neon-xhigh",
+                    "tool_calls": [{
+                        "name": "send_message",
+                        "args": {
+                            "Message": "\"### Review Verdict: PASS\"",
+                            "Recipient": format!("\"{parent_conv}\"")
+                        }
+                    }]
+                }),
+                json!({
+                    "step_index": 4,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:14:23Z",
+                    "content": format!("Message sent to \"{parent_conv}\".")
+                }),
+            ],
+        );
+
+        write_steps(
+            &waiting_transcript,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": started_ts,
+                    "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp={started_ts} sender={parent_conv} priority=HIGH content=Run test suite\n</SYSTEM_MESSAGE>")
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-12T06:08:50Z",
+                    "model": "gemini-4-neon-xhigh",
+                    "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"cargo test\"" } }]
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "RUNNING",
+                    "created_at": "2026-12-12T06:08:55Z",
+                    "content": format!("Tool is running as a background task with task id: {waiting_conv}/task-2")
+                }),
+            ],
+        );
+
+        let user_id = "user-1";
+        let session_id = "proj-870";
+        let parent_key = ads_state::logical_history_key(user_id, session_id, "acopilot");
+        let delivered_child_id = "subagent-870-delivered";
+        let delivered_child_key =
+            ads_state::logical_history_key(user_id, session_id, delivered_child_id);
+        let waiting_child_id = "subagent-870-waiting";
+        let waiting_child_key =
+            ads_state::logical_history_key(user_id, session_id, waiting_child_id);
+        {
+            let conn = db.connect().expect("conn");
+            upsert_subagent_session_checked(
+                &conn,
+                &UpsertSubagentSession {
+                    child_session_id: delivered_child_id,
+                    subagent_id: "call_870_done",
+                    auth_user_id: user_id,
+                    session_id,
+                    parent_namespace: "web-acopilot",
+                    parent_chat_session_id: "acopilot",
+                    parent_logical_history_key: &parent_key,
+                    parent_lane_generation: 1,
+                    parent_client_message_id: "cm-870-done",
+                    child_history_key: &delivered_child_key,
+                    role: "research",
+                    title: "Reviewer",
+                    prompt: "Audit PR #869",
+                    runtime_id: Some("agy"),
+                    model_id: None,
+                    reasoning_effort: None,
+                    read_only: true,
+                    transcript_mode: SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                    status: "running",
+                    summary: None,
+                    output: None,
+                    started_at,
+                    completed_at: None,
+                    elapsed_ms: None,
+                    upstream_session_id: Some(delivered_conv),
+                    parent_upstream_session_id: Some(parent_conv),
+                    transcript_path: Some(&delivered_transcript.to_string_lossy()),
+                    background_async: true,
+                    ingested_step_count: 0,
+                    revision: 1,
+                    updated_at: started_at + 1000,
+                },
+            )
+            .expect("seed delivered child");
+            upsert_subagent_session_checked(
+                &conn,
+                &UpsertSubagentSession {
+                    child_session_id: waiting_child_id,
+                    subagent_id: "call_870_wait",
+                    auth_user_id: user_id,
+                    session_id,
+                    parent_namespace: "web-acopilot",
+                    parent_chat_session_id: "acopilot",
+                    parent_logical_history_key: &parent_key,
+                    parent_lane_generation: 1,
+                    parent_client_message_id: "cm-870-wait",
+                    child_history_key: &waiting_child_key,
+                    role: "research",
+                    title: "Test Runner",
+                    prompt: "Run test suite",
+                    runtime_id: Some("agy"),
+                    model_id: None,
+                    reasoning_effort: None,
+                    read_only: true,
+                    transcript_mode: SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                    status: "running",
+                    summary: None,
+                    output: None,
+                    started_at,
+                    completed_at: None,
+                    elapsed_ms: None,
+                    upstream_session_id: Some(waiting_conv),
+                    parent_upstream_session_id: Some(parent_conv),
+                    transcript_path: Some(&waiting_transcript.to_string_lossy()),
+                    background_async: true,
+                    ingested_step_count: 0,
+                    revision: 1,
+                    updated_at: started_at + 1000,
+                },
+            )
+            .expect("seed waiting child");
+        }
+
+        // Delivered child transitions to `completed` via watcher and unblocks parent watchdog query.
+        ws.set_subagent_active(&delivered_child_key, true);
+        ws.subagent_sync().ensure_watching_with_timeouts(
+            db.clone(),
+            Arc::clone(&ws),
+            state_dir.clone(),
+            AgyWatcherTarget {
+                auth_user_id: user_id.to_string(),
+                session_id: session_id.to_string(),
+                child_session_id: delivered_child_id.to_string(),
+                child_history_key: delivered_child_key.clone(),
+                parent_upstream_session_id: Some(parent_conv.to_string()),
+                workspace_root: None,
+                explicit_data_dirs: vec![acp_dir.clone()],
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            Duration::from_millis(15),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let conn = db.connect().expect("conn");
+            let row = get_subagent_session(&conn, user_id, session_id, delivered_child_id)
+                .expect("get delivered")
+                .expect("row");
+            if row.status == "completed" && !ws.subagent_sync().has_watcher(&delivered_child_key) {
+                assert!(
+                    row.output
+                        .as_deref()
+                        .is_some_and(|out| out.contains("PASS")),
+                    "expected delivered report output: {:?}",
+                    row.output
+                );
+                let bg = ads_state::background_subagent_activity_for_parent_turn(
+                    &conn,
+                    user_id,
+                    session_id,
+                    &parent_key,
+                    "cm-870-done",
+                )
+                .expect("bg activity");
+                assert!(
+                    !bg.has_running,
+                    "completed child must release has_running for parent PostOutputSilence watchdog"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "delivered not_fully_idle child did not complete: status={} has_watcher={}",
+                row.status,
+                ws.subagent_sync().has_watcher(&delivered_child_key)
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!ws.is_subagent_active(&delivered_child_key));
+
+        // Undelivered child (waiting on its own background task) stays `running`.
+        let mut tick_state = WatcherTickState::default();
+        let outcome = sync_child_once(
+            ws.subagent_sync(),
+            &db,
+            ws.as_ref(),
+            &state_dir,
+            user_id,
+            session_id,
+            waiting_child_id,
+            Some(parent_conv),
+            None,
+            std::slice::from_ref(&acp_dir),
+            None,
+            &mut tick_state,
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, SyncTickOutcome::SyncedContinue));
+        let conn = db.connect().expect("conn");
+        let waiting_row = get_subagent_session(&conn, user_id, session_id, waiting_child_id)
+            .expect("get waiting")
+            .expect("row");
+        assert_eq!(waiting_row.status, "running");
+        let waiting_bg = ads_state::background_subagent_activity_for_parent_turn(
+            &conn,
+            user_id,
+            session_id,
+            &parent_key,
+            "cm-870-wait",
+        )
+        .expect("waiting bg activity");
+        assert!(waiting_bg.has_running);
     }
 }
