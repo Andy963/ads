@@ -45,6 +45,7 @@ pub const AGY_ADS_HOST_SYSTEM_PROMPT_APPEND: &str = concat!(
     "Do not create out-of-turn daemon schedules (schedule with IsDaemon=true); ",
     "for recurring or persisted background jobs, ask the user to configure ADS's built-in Scheduler. ",
     "When waiting for subagents or async commands within a turn, avoid tight manage_task polling loops. ",
+    "Before ending a turn or reporting back from a subagent, cancel unneeded background tasks via manage_task and scope recursive searches away from build/dependency directories (prefer git grep or exclude target/ and node_modules/) so orphaned tasks do not block turn completion. ",
     "ADS Web does not open file:// links; do not format file references as file:// URLs, and use short filenames (or minimal relative paths only when needed for disambiguation)."
 );
 pub const DEFAULT_AGY_PROBE_TTL: Duration = Duration::from_secs(300);
@@ -318,10 +319,7 @@ fn build_host_default_env(
     if let Some(dir) = host_gemini_dir
         && !dir.as_os_str().is_empty()
     {
-        env.insert(
-            "GEMINI_HOME".to_string(),
-            dir.to_string_lossy().to_string(),
-        );
+        env.insert("GEMINI_HOME".to_string(), dir.to_string_lossy().to_string());
         if dir.file_name() == Some(OsStr::new(".gemini"))
             && let Some(parent) = dir.parent()
             && !parent.as_os_str().is_empty()
@@ -444,7 +442,11 @@ fn trim_extracted_url_token(raw: &str) -> &str {
     })
 }
 
-fn parse_validated_google_url(raw: &str, allowed_hosts: &[&str], reject_oauth_path: bool) -> Option<String> {
+fn parse_validated_google_url(
+    raw: &str,
+    allowed_hosts: &[&str],
+    reject_oauth_path: bool,
+) -> Option<String> {
     let cleaned = trim_extracted_url_token(raw);
     if cleaned.is_empty()
         || cleaned.len() > MAX_AUTHORIZATION_URL_LEN
@@ -576,7 +578,12 @@ fn extract_agy_verification_from_value_inner(
             let mut message: Option<String> = None;
             let mut learn_more_url: Option<String> = None;
 
-            for key in ["validation_url", "validationUrl", "verificationUrl", "verification_url"] {
+            for key in [
+                "validation_url",
+                "validationUrl",
+                "verificationUrl",
+                "verification_url",
+            ] {
                 if let Some(raw) = map.get(key).and_then(Value::as_str)
                     && let Some(valid) = validate_agy_verification_url(raw)
                 {
@@ -641,7 +648,8 @@ fn extract_agy_verification_from_value_inner(
                 }
                 return Some(AgyVerificationChallenge {
                     url: primary_url.expect("checked some"),
-                    link_text: link_text.or_else(|| Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string())),
+                    link_text: link_text
+                        .or_else(|| Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string())),
                     message,
                     learn_more_url,
                     detected_at: None,
@@ -715,7 +723,8 @@ fn extract_agy_verification_from_value_inner(
                 if let Some((url, desc)) = help_link {
                     return Some(AgyVerificationChallenge {
                         url,
-                        link_text: desc.or_else(|| Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string())),
+                        link_text: desc
+                            .or_else(|| Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string())),
                         message: fallback_msg,
                         learn_more_url: help_learn_more,
                         detected_at: None,
@@ -876,8 +885,10 @@ pub fn extract_agy_verification_from_text(text: &str) -> Option<AgyVerificationC
                 .iter()
                 .any(|(j_start, j_end)| start >= *j_start && end <= *j_end);
             if !inside_json {
-                let context_start =
-                    floor_char_boundary_idx(text, start.saturating_sub(PLAIN_VERIFICATION_CUE_WINDOW_BYTES));
+                let context_start = floor_char_boundary_idx(
+                    text,
+                    start.saturating_sub(PLAIN_VERIFICATION_CUE_WINDOW_BYTES),
+                );
                 let local_prefix = &text[context_start..start];
                 if looks_like_agy_verification_cue(local_prefix)
                     && let Some(valid_url) = validate_agy_verification_url(&rest[..token_len])
@@ -1684,10 +1695,7 @@ impl AgyDriver {
                 // Never store or look up blank IDs in the tracker so malformed frames cannot collide.
                 detected_kind.map(|kind| TrackedInternalTool {
                     kind,
-                    formatted: format_agy_internal_tool(
-                        kind,
-                        raw_input_obj.unwrap_or(&Map::new()),
-                    ),
+                    formatted: format_agy_internal_tool(kind, raw_input_obj.unwrap_or(&Map::new())),
                 })
             } else {
                 let key = format!("{session_id}\0{trimmed_id}");
@@ -1855,12 +1863,7 @@ impl AcpDriver for AgyDriver {
         snapshot_agy_pid_log_offset(&self.config, pid)
     }
 
-    fn enrich_error(
-        &self,
-        error: AcpError,
-        pid: Option<u32>,
-        log_offset: Option<u64>,
-    ) -> AcpError {
+    fn enrich_error(&self, error: AcpError, pid: Option<u32>, log_offset: Option<u64>) -> AcpError {
         match &error {
             AcpError::VerificationRequired(_) => error,
             AcpError::Rpc(details) | AcpError::AuthenticationRequired(details) => {
@@ -2194,7 +2197,10 @@ fn is_manage_task_title(title: &str) -> bool {
 
 fn detect_internal_scheduler_tool(info: &ToolCallInfo) -> Option<AgyInternalToolKind> {
     if !info.kind.as_deref().is_none_or(|k| {
-        matches!(k.trim().to_ascii_lowercase().as_str(), "" | "other" | "tool")
+        matches!(
+            k.trim().to_ascii_lowercase().as_str(),
+            "" | "other" | "tool"
+        )
     }) {
         return None;
     }

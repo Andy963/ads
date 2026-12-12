@@ -985,7 +985,12 @@ for raw in sys.stdin:
         let storage_key = format!("{history_key}::{workspace_str}::{driver_id}::default::acopilot");
         conn.execute(
             "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, ?4)",
-            params![ACP_THREAD_NAMESPACE, storage_key, stale_sid, 1_700_000_000_003_i64],
+            params![
+                ACP_THREAD_NAMESPACE,
+                storage_key,
+                stale_sid,
+                1_700_000_000_003_i64
+            ],
         )
         .expect("seed stale acp session id");
     };
@@ -1041,7 +1046,13 @@ for raw in sys.stdin:
     let resume_runner = make_resume_runner();
     let fallback_result = run_turn_and_capture(
         &resume_runner,
-        lane_turn(1, "cm-resume-fallback", resume_key, &workspace_str, "after stale resume"),
+        lane_turn(
+            1,
+            "cm-resume-fallback",
+            resume_key,
+            &workspace_str,
+            "after stale resume",
+        ),
     )
     .await;
     assert_eq!(fallback_result["contextMode"], json!("fresh"));
@@ -1077,7 +1088,13 @@ for raw in sys.stdin:
     // Next turn on live session (`ReusedLive`) sends only `user_text`.
     let live_result = run_turn_and_capture(
         &resume_runner,
-        lane_turn(2, "cm-reused-live", resume_key, &workspace_str, "live followup turn"),
+        lane_turn(
+            2,
+            "cm-reused-live",
+            resume_key,
+            &workspace_str,
+            "live followup turn",
+        ),
     )
     .await;
     assert_eq!(live_result["contextMode"], json!("resumed"));
@@ -1097,7 +1114,13 @@ for raw in sys.stdin:
     let resumed_runner = make_resume_runner();
     let resumed_result = run_turn_and_capture(
         &resumed_runner,
-        lane_turn(3, "cm-resumed", resume_key, &workspace_str, "resumed followup turn"),
+        lane_turn(
+            3,
+            "cm-resumed",
+            resume_key,
+            &workspace_str,
+            "resumed followup turn",
+        ),
     )
     .await;
     assert_eq!(resumed_result["contextMode"], json!("resumed"));
@@ -1141,7 +1164,13 @@ for raw in sys.stdin:
     let load_runner = make_load_runner();
     let load_fallback_result = run_turn_and_capture(
         &load_runner,
-        lane_turn(4, "cm-load-fallback", load_key, &workspace_str, "after stale load"),
+        lane_turn(
+            4,
+            "cm-load-fallback",
+            load_key,
+            &workspace_str,
+            "after stale load",
+        ),
     )
     .await;
     assert_eq!(load_fallback_result["contextMode"], json!("fresh"));
@@ -1179,7 +1208,13 @@ for raw in sys.stdin:
     let loaded_runner = make_load_runner();
     let loaded_result = run_turn_and_capture(
         &loaded_runner,
-        lane_turn(5, "cm-loaded", load_key, &workspace_str, "loaded followup turn"),
+        lane_turn(
+            5,
+            "cm-loaded",
+            load_key,
+            &workspace_str,
+            "loaded followup turn",
+        ),
     )
     .await;
     assert_eq!(loaded_result["contextMode"], json!("loaded"));
@@ -1474,7 +1509,7 @@ fn write_post_output_mock(dir: &TempDir, name: &str) -> PathBuf {
 
 #[tokio::test]
 async fn post_output_silence_watchdog_recovers_after_text_and_stray_usage_preserving_output_and_unblocking_next_turn()
-{
+ {
     let temp = TempDir::new().expect("temp dir");
     let script = write_post_output_mock(&temp, "mock_post_output.py");
     let state_file = temp.path().join("events.jsonl");
@@ -1575,7 +1610,11 @@ async fn post_output_silence_watchdog_recovers_after_text_and_stray_usage_preser
         )
         .await
         .expect("run followup");
-    assert!(next_out.ok, "followup turn must succeed: {:?}", next_out.error);
+    assert!(
+        next_out.ok,
+        "followup turn must succeed: {:?}",
+        next_out.error
+    );
     let next_result = next_events
         .lock()
         .expect("evs")
@@ -1601,7 +1640,11 @@ async fn post_output_silence_watchdog_recovers_after_text_and_stray_usage_preser
         .filter(|ev| ev["method"] == "session/prompt")
         .filter_map(|ev| ev["pid"].as_i64())
         .collect();
-    assert_eq!(prompt_pids.len(), 2, "expected 2 session/prompt records: {state_lines:?}");
+    assert_eq!(
+        prompt_pids.len(),
+        2,
+        "expected 2 session/prompt records: {state_lines:?}"
+    );
     assert_ne!(
         prompt_pids[0], prompt_pids[1],
         "post-output timeout must recycle the stalled subprocess onto a fresh PID"
@@ -1610,7 +1653,8 @@ async fn post_output_silence_watchdog_recovers_after_text_and_stray_usage_preser
 }
 
 #[tokio::test]
-async fn post_output_silence_resets_on_new_thought_and_pauses_while_background_subagent_is_running() {
+async fn post_output_silence_resets_on_new_thought_and_pauses_while_background_subagent_is_running()
+{
     let temp = TempDir::new().expect("temp dir");
     let script = write_post_output_mock(&temp, "mock_post_output_safe.py");
     let workspace = temp.path().join("ws");
@@ -1923,7 +1967,7 @@ async fn post_output_silence_grants_full_window_after_background_subagent_comple
 
 #[tokio::test]
 async fn post_output_silence_preserves_output_when_subprocess_ignores_cancel_and_hits_drain_timeout()
-{
+ {
     let temp = TempDir::new().expect("temp dir");
     let script = write_post_output_mock(&temp, "mock_post_output_hard_hang.py");
     let workspace = temp.path().join("ws");
@@ -2197,6 +2241,270 @@ async fn inactivity_watchdog_defers_for_actively_progressing_background_subagent
         out.ok,
         "actively progressing background subagent must prevent inactivity timeout: {:?}",
         out.error
+    );
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn post_output_silence_unblocks_after_not_fully_idle_agy_child_delivers_parent_report() {
+    let temp = TempDir::new().expect("temp dir");
+    let script = write_post_output_mock(&temp, "mock_post_output_not_fully_idle.py");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let db = StateDb::open(temp.path().join("state.db")).expect("db");
+
+    let acp_dir = temp.path().join("antigravity-cli");
+    fs::create_dir_all(&acp_dir).expect("acp dir");
+    let parent_conv = "parent-conv-870-e2e";
+    let child_conv = "child-conv-870-e2e";
+    let summary_conn =
+        rusqlite::Connection::open(acp_dir.join("conversation_summaries.db")).expect("summary db");
+    summary_conn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT '',
+                status text NOT NULL DEFAULT '',
+                agent_name text NOT NULL DEFAULT '',
+                parent_conversation_id text NOT NULL DEFAULT '',
+                not_fully_idle integer NOT NULL DEFAULT 0,
+                killed integer NOT NULL DEFAULT 0,
+                step_count integer NOT NULL DEFAULT 0,
+                last_modified_time text NOT NULL DEFAULT '',
+                workspace_uris text NOT NULL DEFAULT ''
+            );",
+        )
+        .expect("summary schema");
+    summary_conn
+        .execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time
+             ) VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?2, 1, 0, 5, '2026-12-12 06:14:23.000+00:00')",
+            params![child_conv, parent_conv],
+        )
+        .expect("seed summary");
+    drop(summary_conn);
+
+    let transcript_path =
+        ads_acp::agy_transcript_path_for(&acp_dir, child_conv).expect("transcript path");
+    fs::create_dir_all(transcript_path.parent().expect("parent")).expect("mkdir transcript");
+    let transcript_lines = [
+        json!({
+            "step_index": 0,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:05:28Z",
+            "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-12T06:05:28Z sender={parent_conv} priority=HIGH content=Audit PR\n</SYSTEM_MESSAGE>")
+        }),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:08:50Z",
+            "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"grep -rn USER_REQUEST rust-server/\"" } }]
+        }),
+        json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "created_at": "2026-12-12T06:08:54Z",
+            "content": format!("Tool is running as a background task with task id: {child_conv}/task-2")
+        }),
+        json!({
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:14:20Z",
+            "tool_calls": [{
+                "name": "send_message",
+                "args": {
+                    "Message": "\"### Review Verdict: PASS\"",
+                    "Recipient": format!("\"{parent_conv}\"")
+                }
+            }]
+        }),
+        json!({
+            "step_index": 4,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-12T06:14:23Z",
+            "content": format!("Message sent to \"{parent_conv}\".")
+        }),
+    ];
+    fs::write(
+        &transcript_path,
+        transcript_lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write transcript");
+
+    let lane_key = "user-1::proj-1::post-output-870";
+    let cmid = "cm-post-output-870";
+    let child_id = ads_state::subagent_chat_session_id(cmid, "sub-bg-870");
+    let child_key = ads_state::logical_history_key("user-1", "proj-1", &child_id);
+    let start_ts = ads_contract::time::now_unix_millis().saturating_sub(10_000);
+    {
+        let conn = db.connect().expect("conn");
+        ads_state::upsert_subagent_session(
+            &conn,
+            &ads_state::UpsertSubagentSession {
+                child_session_id: &child_id,
+                subagent_id: "sub-bg-870",
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                parent_namespace: WEB_ACOPILOT_NAMESPACE,
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: lane_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: cmid,
+                child_history_key: &child_key,
+                role: "research",
+                title: "Clean-Room Reviewer",
+                prompt: "Audit PR",
+                runtime_id: Some("agy"),
+                model_id: None,
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: start_ts,
+                completed_at: None,
+                elapsed_ms: None,
+                upstream_session_id: Some(child_conv),
+                parent_upstream_session_id: Some(parent_conv),
+                transcript_path: Some(&transcript_path.to_string_lossy()),
+                background_async: true,
+                ingested_step_count: 0,
+                revision: 1,
+                updated_at: start_ts,
+            },
+        )
+        .expect("seed running bg subagent");
+
+        let synced = ads_acp::sync_agy_transcript(
+            &transcript_path,
+            Some(&acp_dir),
+            Some(child_conv),
+            "sub-bg-870",
+            &child_id,
+            "Audit PR",
+            0,
+            None,
+            false,
+        );
+        assert_eq!(
+            synced.terminal_status,
+            Some("completed"),
+            "delivered not_fully_idle child must finalize to completed"
+        );
+        let done_ts = start_ts + 2_000;
+        ads_state::update_synced_subagent_session(
+            &conn,
+            &ads_state::UpdateSyncedSubagentSession {
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                child_session_id: &child_id,
+                model_id: Some("gemini-4-neon-xhigh"),
+                reasoning_effort: None,
+                transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "completed",
+                summary: synced.card_summary.as_deref(),
+                output: synced.final_output.as_deref(),
+                started_at: start_ts,
+                completed_at: Some(done_ts),
+                elapsed_ms: Some(done_ts.saturating_sub(start_ts)),
+                upstream_session_id: Some(child_conv),
+                parent_upstream_session_id: Some(parent_conv),
+                transcript_path: Some(&transcript_path.to_string_lossy()),
+                ingested_step_count: synced.new_ingested_step_count,
+                updated_at: done_ts,
+                clear_restart_error_summary: false,
+            },
+        )
+        .expect("persist completed child");
+    }
+
+    let driver: Arc<dyn AcpDriver> = Arc::new(GenericAcpDriver::new(
+        "mock-post-output-870",
+        script.to_string_lossy().to_string(),
+    ));
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(driver)
+            .with_agent_id("mock-post-output-870")
+            .with_idle_timeout(Some(Duration::from_secs(30)))
+            .with_post_output_idle_timeout(Some(Duration::from_millis(200))),
+    );
+
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events_h = Arc::clone(&events);
+    let first_delta_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+    let first_delta_at_h = Arc::clone(&first_delta_at);
+    let out = runner
+        .run_lane_turn(
+            lane_turn(
+                35,
+                cmid,
+                lane_key,
+                &workspace_str,
+                "stall_after_output_with_usage",
+            ),
+            PromptRunContext::new(Arc::new(move |ev| {
+                if ev["type"] == "delta" {
+                    let mut guard = first_delta_at_h.lock().expect("first delta lock");
+                    if guard.is_none() {
+                        *guard = Some(std::time::Instant::now());
+                    }
+                }
+                events_h.lock().expect("evs").push(ev);
+            })),
+        )
+        .await
+        .expect("run stalled turn");
+
+    assert!(!out.ok, "post-output stall must terminate with acp_timeout");
+    let captured = events.lock().expect("evs").clone();
+    let err_ev = captured
+        .iter()
+        .find(|ev| ev["type"] == "error")
+        .expect("expected error event");
+    assert_eq!(err_ev["errorInfo"]["code"], json!("acp_timeout"));
+    assert!(
+        err_ev["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("finished streaming output")),
+        "expected PostOutputSilence message, got: {:?}",
+        err_ev["message"]
+    );
+    let post_delta_elapsed = first_delta_at
+        .lock()
+        .expect("first delta lock")
+        .expect("expected delta event")
+        .elapsed();
+    assert!(
+        post_delta_elapsed < Duration::from_secs(10),
+        "must fire post_output_idle_timeout well before 30s idle_timeout (post_delta_elapsed={post_delta_elapsed:?})"
+    );
+    assert!(
+        captured.iter().any(|ev| {
+            ev["type"] == "assistant_item"
+                && ev["assistantItemText"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Complete answer before stall"))
+        }),
+        "expected streamed output to be preserved: {captured:?}"
     );
     runner.shutdown().await;
 }
