@@ -1734,6 +1734,8 @@ struct Bootstrap {
     effective_model: Option<String>,
     effective_model_reasoning_effort: Option<String>,
     authoritative: bool,
+    thread_id: Option<String>,
+    context_mode: &'static str,
     workspace: Value,
 }
 
@@ -1843,6 +1845,8 @@ fn load_bootstrap_for_lane(
         effective_model,
         effective_model_reasoning_effort,
         authoritative,
+        thread_id: None,
+        context_mode: "fresh",
         workspace: if is_subagent_lane {
             json!({ "cwd": workspace_root.to_string_lossy() })
         } else {
@@ -3735,7 +3739,14 @@ fn build_welcome(
         json!(state.ws.config().max_clients),
     );
     frame.insert("laneGeneration".to_string(), json!(bootstrap.generation));
-    frame.insert("threadId".to_string(), Value::Null);
+    frame.insert(
+        "threadId".to_string(),
+        bootstrap
+            .thread_id
+            .as_deref()
+            .map(|id| json!(id))
+            .unwrap_or(Value::Null),
+    );
     if let Some(model) = bootstrap.effective_model.as_deref() {
         frame.insert("effectiveModel".to_string(), json!(model));
     }
@@ -3746,7 +3757,7 @@ fn build_welcome(
         frame.insert("authoritative".to_string(), json!(true));
     }
     frame.insert("activeAgentId".to_string(), json!(active_agent_id));
-    frame.insert("contextMode".to_string(), json!("fresh"));
+    frame.insert("contextMode".to_string(), json!(bootstrap.context_mode));
     frame.insert(
         "serverNowMs".to_string(),
         json!(ads_contract::time::now_unix_millis()),
@@ -4107,12 +4118,27 @@ async fn handle_text_frame(
         "clear_history" => {
             supersede_prompt_queue_lane(connection);
             finish_delta_stream(connection);
+            let is_new_session = frame
+                .get("payload")
+                .and_then(|p| p.get("mode"))
+                .and_then(Value::as_str)
+                .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("new_session"));
             let scope =
                 resolve_clear_history_scope(&connection.lane.chat_session_id, frame.get("payload"));
             match scope {
-                ClearHistoryScope::Lane => reset_lane_and_reply(socket, connection).await,
-                ClearHistoryScope::Shared => reset_shared_and_reply(socket, connection).await,
+                ClearHistoryScope::Lane => {
+                    reset_lane_and_reply(socket, connection, is_new_session).await
+                }
+                ClearHistoryScope::Shared => {
+                    reset_shared_and_reply(socket, connection, is_new_session).await
+                }
             }
+        }
+        "session_list" => {
+            handle_session_list(socket, connection, frame.get("payload")).await
+        }
+        "task_resume" => {
+            handle_task_resume(socket, connection, frame.get("payload")).await
         }
         "prompt" => {
             handle_prompt_message(
@@ -4235,21 +4261,32 @@ fn supersede_prompt_queue_lane(connection: &ConnectionContext<'_>) -> usize {
         .map_or(0, |service| service.abort_lane(&lane))
 }
 
-fn derive_web_user_id(lane: &LaneBinding) -> i64 {
-    let generation_suffix = if lane.generation > 1 {
-        format!(":generation:{}", lane.generation)
+pub(crate) fn derive_web_user_id_for_parts(
+    auth_user_id: &str,
+    session_id: &str,
+    chat_session_id: &str,
+    generation: i64,
+) -> i64 {
+    let generation_suffix = if generation > 1 {
+        format!(":generation:{generation}")
     } else {
         String::new()
     };
-    let storage_chat_key = format!(
-        "{}:{}{generation_suffix}",
-        lane.session_id, lane.chat_session_id
-    );
-    let digest = Sha256::digest(format!("{}::{storage_chat_key}", lane.auth_user_id).as_bytes());
+    let storage_chat_key = format!("{session_id}:{chat_session_id}{generation_suffix}");
+    let digest = Sha256::digest(format!("{auth_user_id}::{storage_chat_key}").as_bytes());
     let value = digest[..6]
         .iter()
         .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte));
     WEB_USER_ID_PREFIX + i64::try_from(value).unwrap_or(0)
+}
+
+fn derive_web_user_id(lane: &LaneBinding) -> i64 {
+    derive_web_user_id_for_parts(
+        &lane.auth_user_id,
+        &lane.session_id,
+        &lane.chat_session_id,
+        lane.generation,
+    )
 }
 
 fn saved_thread_workspace(db: &StateDb, lane: &LaneBinding) -> Option<String> {
@@ -5950,6 +5987,7 @@ fn reset_barrier_key(
 async fn reset_shared_and_reply(
     socket: &mut LaneSocket<'_>,
     connection: &mut ConnectionContext<'_>,
+    is_new_session: bool,
 ) -> bool {
     let state = connection.state;
     let _barrier = Arc::clone(&state.ws).begin_reset_barrier(reset_barrier_key(
@@ -5962,6 +6000,15 @@ async fn reset_shared_and_reply(
         &connection.lane.session_id,
     ));
     let _shared_guard = shared_gate.lock().await;
+    discard_active_acp_session_for_lane(
+        state.runtime_registry.as_deref(),
+        state.auth.db(),
+        &connection.lane,
+        &connection.current_cwd,
+        &connection.active_agent_id,
+        !is_new_session,
+    )
+    .await;
     let chat_session_ids = state
         .ws
         .shared_chat_session_ids(&connection.lane.auth_user_id, &connection.lane.session_id);
@@ -5971,6 +6018,12 @@ async fn reset_shared_and_reply(
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
     let reset = tokio::task::spawn_blocking(move || {
+        finalize_native_session_before_reset(
+            &db,
+            &source_lane,
+            &workspace_root,
+            is_new_session,
+        );
         reset_shared_state(
             &db,
             registry_for_db.as_deref(),
@@ -6063,6 +6116,7 @@ async fn reset_shared_and_reply(
 async fn reset_lane_and_reply(
     socket: &mut LaneSocket<'_>,
     connection: &mut ConnectionContext<'_>,
+    is_new_session: bool,
 ) -> bool {
     let state = connection.state;
     let _barrier = Arc::clone(&state.ws).begin_reset_barrier(reset_barrier_key(
@@ -6079,12 +6133,27 @@ async fn reset_lane_and_reply(
         .ws
         .lane_reset_lock(&connection.lane.logical_history_key);
     let _reset_guard = reset_lock.lock().await;
+    discard_active_acp_session_for_lane(
+        state.runtime_registry.as_deref(),
+        state.auth.db(),
+        &connection.lane,
+        &connection.current_cwd,
+        &connection.active_agent_id,
+        !is_new_session,
+    )
+    .await;
     let db = state.auth.db().clone();
     let registry_for_db = state.runtime_registry.clone();
     let current_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
     let reset = tokio::task::spawn_blocking(move || {
+        finalize_native_session_before_reset(
+            &db,
+            &current_lane,
+            &workspace_root,
+            is_new_session,
+        );
         reset_lane_state(
             &db,
             registry_for_db.as_deref(),
@@ -6202,7 +6271,7 @@ async fn apply_lane_reset(
         )
     })
     .await;
-    let bootstrap = match loaded {
+    let mut bootstrap = match loaded {
         Ok(Ok(bootstrap)) => bootstrap,
         Ok(Err(error)) => {
             eprintln!("[ads-ws] lane reset bootstrap failed: {error}");
@@ -6221,9 +6290,439 @@ async fn apply_lane_reset(
             .await;
         }
     };
+    if event.payload.get("source").and_then(Value::as_str) == Some("task_resume") {
+        let resumed_thread_id = event
+            .payload
+            .get("threadId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        decorate_resumed_bootstrap(&mut bootstrap, resumed_thread_id.as_deref());
+    }
     send_bootstrap_frames(
         socket,
         connection.state,
+        &bootstrap,
+        None,
+        &connection.active_agent_id,
+        &mut connection.bootstrap_guard,
+    )
+    .await
+}
+
+fn lane_session_context(connection: &ConnectionContext<'_>) -> crate::session_resume::LaneSessionContext {
+    crate::session_resume::LaneSessionContext {
+        auth_user_id: connection.lane.auth_user_id.clone(),
+        project_id: connection.lane.session_id.clone(),
+        chat_session_id: connection.lane.chat_session_id.clone(),
+        namespace: connection.lane.namespace.clone(),
+        history_key: connection.lane.history_key.clone(),
+        generation: connection.lane.generation,
+        workspace_root: connection.current_cwd.clone(),
+        active_agent_id: connection.active_agent_id.clone(),
+    }
+}
+
+fn decorate_resumed_bootstrap(bootstrap: &mut Bootstrap, thread_id: Option<&str>) {
+    bootstrap.authoritative = true;
+    bootstrap.bootstrap_history = true;
+    bootstrap.context_mode = "thread_resumed";
+    bootstrap.thread_id = thread_id.map(str::to_string);
+    let mut history_payload = bootstrap.history_payload.take().unwrap_or_else(|| {
+        json!({
+            "type": "history",
+            "items": [],
+            "laneGeneration": bootstrap.generation,
+        })
+    });
+    if let Some(obj) = history_payload.as_object_mut() {
+        obj.insert("authoritative".to_string(), json!(true));
+        obj.insert("contextMode".to_string(), json!("thread_resumed"));
+        if let Some(tid) = thread_id {
+            obj.insert("threadId".to_string(), json!(tid));
+        }
+    }
+    bootstrap.history_payload = Some(history_payload);
+}
+
+async fn discard_active_acp_session_for_lane(
+    registry: Option<&crate::runtimes::RuntimeRegistry>,
+    db: &StateDb,
+    lane: &LaneBinding,
+    workspace_root: &Path,
+    active_agent_id: &str,
+    clear_persisted_state: bool,
+) {
+    let Some(registry) = registry else {
+        return;
+    };
+    let Some(runner) = registry.acp_runner_for_agent(active_agent_id) else {
+        return;
+    };
+    let storage_key = ads_acp::build_acp_session_storage_key(
+        &lane.history_key,
+        &workspace_root.to_string_lossy(),
+        runner.driver_id(),
+        runner.account_id(),
+        &lane.namespace,
+    );
+    runner.discard_session(&storage_key).await;
+    if clear_persisted_state {
+        let _ = ads_acp::clear_acp_session_state(db, &storage_key);
+    }
+}
+
+fn finalize_native_session_before_reset(
+    db: &StateDb,
+    lane: &LaneBinding,
+    workspace_root: &Path,
+    archive_instead_of_delete: bool,
+) {
+    let Ok(mut conn) = db.connect() else {
+        return;
+    };
+    let ctx = crate::session_resume::LaneSessionContext {
+        auth_user_id: lane.auth_user_id.clone(),
+        project_id: lane.session_id.clone(),
+        chat_session_id: lane.chat_session_id.clone(),
+        namespace: lane.namespace.clone(),
+        history_key: lane.history_key.clone(),
+        generation: lane.generation,
+        workspace_root: workspace_root.to_path_buf(),
+        active_agent_id: crate::runtimes::NATIVE_AGENT_ID.to_string(),
+    };
+    let transcript_id = crate::session_resume::resolve_active_native_transcript_id(&conn, &ctx);
+    let now = ads_contract::time::now_unix_millis();
+    if archive_instead_of_delete {
+        crate::session_resume::backfill_legacy_native_sessions_for_user(
+            &mut conn,
+            &lane.auth_user_id,
+            &lane.session_id,
+            workspace_root,
+        );
+        let _ = ads_state::archive_native_session(&conn, &lane.auth_user_id, &transcript_id, now);
+    } else {
+        let store = ads_state::NativeTranscriptStore::new(&conn, &[]);
+        let _ = store.clear(&transcript_id, None);
+        let _ = ads_state::delete_native_session(&conn, &lane.auth_user_id, &transcript_id);
+        let _ = ads_state::clear_native_transcript_override(&conn, &lane.history_key);
+    }
+}
+
+async fn handle_session_list(
+    socket: &mut LaneSocket<'_>,
+    connection: &mut ConnectionContext<'_>,
+    payload: Option<&Value>,
+) -> bool {
+    connection.active_agent_id = resolve_lane_active_agent_async(
+        connection.state,
+        &connection.lane.namespace,
+        &connection.lane.logical_history_key,
+    )
+    .await;
+    let query: crate::session_resume::SessionListQuery = payload
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let db = connection.state.auth.db().clone();
+    let registry = connection.state.runtime_registry.clone();
+    let ctx = lane_session_context(connection);
+
+    let result = tokio::task::spawn_blocking(move || {
+        crate::session_resume::list_resumable_sessions_for_lane(&db, registry.as_deref(), &ctx, &query)
+    })
+    .await;
+
+    let response = match result {
+        Ok(resp) => resp,
+        Err(error) => crate::session_resume::SessionListResponse {
+            items: Vec::new(),
+            next_cursor: None,
+            appended: false,
+            hidden: crate::session_resume::ResumableSessionsHiddenDto::default(),
+            degraded: Vec::new(),
+            error: Some(format!("Failed to list sessions: {error}")),
+        },
+    };
+    send_json(
+        socket,
+        json!({
+            "type": "session_list_result",
+            "items": response.items,
+            "nextCursor": response.next_cursor,
+            "appended": response.appended,
+            "hidden": response.hidden,
+            "degraded": response.degraded,
+            "error": response.error,
+        }),
+    )
+    .await
+}
+
+async fn handle_task_resume(
+    socket: &mut LaneSocket<'_>,
+    connection: &mut ConnectionContext<'_>,
+    payload: Option<&Value>,
+) -> bool {
+    connection.active_agent_id = resolve_lane_active_agent_async(
+        connection.state,
+        &connection.lane.namespace,
+        &connection.lane.logical_history_key,
+    )
+    .await;
+    let state = connection.state;
+    let requested_session_id = payload
+        .and_then(|p| {
+            p.get("threadId")
+                .or_else(|| p.get("thread_id"))
+                .or_else(|| p.get("sessionId"))
+                .or_else(|| p.get("session_id"))
+                .or_else(|| p.get("thread"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+
+    if bootstrap_in_flight(state, Some(&connection.lane)) {
+        return send_json(
+            socket,
+            json!({
+                "type": "error",
+                "message": "当前对话正在生成，结束后才能恢复其它会话",
+                "errorInfo": {
+                    "code": "resume_busy",
+                    "retryable": true,
+                    "needsReset": false,
+                },
+            }),
+        )
+        .await;
+    }
+
+    let _barrier = Arc::clone(&state.ws).begin_reset_barrier(reset_barrier_key(
+        &connection.lane.auth_user_id,
+        &connection.lane.session_id,
+        Some(&connection.lane.chat_session_id),
+    ));
+    let shared_gate = state.ws.lane_reset_lock(&reset_gate_key(
+        &connection.lane.auth_user_id,
+        &connection.lane.session_id,
+    ));
+    let _shared_guard = shared_gate.lock().await;
+    let reset_lock = state
+        .ws
+        .lane_reset_lock(&connection.lane.logical_history_key);
+    let _reset_guard = reset_lock.lock().await;
+
+    if bootstrap_in_flight(state, Some(&connection.lane)) {
+        return send_json(
+            socket,
+            json!({
+                "type": "error",
+                "message": "当前对话正在生成，结束后才能恢复其它会话",
+                "errorInfo": {
+                    "code": "resume_busy",
+                    "retryable": true,
+                    "needsReset": false,
+                },
+            }),
+        )
+        .await;
+    }
+
+    let db = state.auth.db().clone();
+    let registry_for_prepare = state.runtime_registry.clone();
+    let ctx = lane_session_context(connection);
+    let history_config = connection.history_config;
+    let prepared_res = tokio::task::spawn_blocking(move || {
+        crate::session_resume::prepare_session_resume(
+            &db,
+            registry_for_prepare.as_deref(),
+            &ctx,
+            requested_session_id.as_deref(),
+            history_config.max_entries_per_session,
+            history_config.max_text_length,
+        )
+    })
+    .await;
+
+    let prepared = match prepared_res {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(message)) => {
+            return send_json(
+                socket,
+                json!({
+                    "type": "error",
+                    "message": message,
+                    "errorInfo": {
+                        "code": "resume_failed",
+                        "retryable": false,
+                        "needsReset": false,
+                    },
+                }),
+            )
+            .await;
+        }
+        Err(error) => {
+            return send_json(
+                socket,
+                json!({
+                    "type": "error",
+                    "message": format!("恢复会话失败：{error}"),
+                    "errorInfo": {
+                        "code": "resume_failed",
+                        "retryable": true,
+                        "needsReset": false,
+                    },
+                }),
+            )
+            .await;
+        }
+    };
+
+    supersede_prompt_queue_lane(connection);
+    finish_delta_stream(connection);
+
+    if let (Some(old_key), Some(registry)) = (
+        prepared.old_acp_storage_key.as_deref(),
+        state.runtime_registry.as_deref(),
+    ) {
+        if let Some(runner) = registry.acp_runner_for_agent(&prepared.agent_id) {
+            runner.discard_session(old_key).await;
+        }
+    }
+
+    let db = state.auth.db().clone();
+    let registry_for_db = state.runtime_registry.clone();
+    let current_lane = connection.lane.clone();
+    let workspace_root = connection.current_cwd.clone();
+    let target_session_id = prepared.target_session_id.clone();
+    let target_title = prepared.target_title.clone();
+    let backfill_entries = prepared.backfill_entries;
+    let agent_id = prepared.agent_id.clone();
+    let acp_driver_id = prepared.acp_driver_id;
+    let acp_account_id = prepared.acp_account_id;
+
+    let applied = tokio::task::spawn_blocking(move || -> Result<(LaneBinding, Bootstrap, Vec<String>), StateError> {
+        finalize_native_session_before_reset(&db, &current_lane, &workspace_root, true);
+        let (next_lane, _, deleted_subagent_keys) = reset_lane_state(
+            &db,
+            registry_for_db.as_deref(),
+            &current_lane,
+            history_config,
+            &workspace_root,
+        )?;
+
+        let mut db_conn = db.connect()?;
+        if !backfill_entries.is_empty() {
+            let history_store = HistoryStore::new(
+                &next_lane.namespace,
+                history_config.max_entries_per_session,
+                history_config.max_text_length,
+            );
+            history_store.replace_entries(&db_conn, &next_lane.history_key, &backfill_entries)?;
+        }
+
+        if let Some(driver_id) = acp_driver_id.as_deref() {
+            let new_storage_key = ads_acp::build_acp_session_storage_key(
+                &next_lane.history_key,
+                &workspace_root.to_string_lossy(),
+                driver_id,
+                acp_account_id.as_deref(),
+                &next_lane.namespace,
+            );
+            if let Some(runner) = registry_for_db
+                .as_deref()
+                .and_then(|reg| reg.acp_runner_for_agent(&agent_id))
+            {
+                runner.bind_session_id(&new_storage_key, &target_session_id)?;
+            } else {
+                ads_acp::save_acp_session_id(&db, &new_storage_key, &target_session_id)?;
+            }
+        } else if agent_id == crate::runtimes::NATIVE_AGENT_ID {
+            let now = ads_contract::time::now_unix_millis();
+            ads_state::save_native_transcript_override(
+                &db_conn,
+                &next_lane.history_key,
+                &target_session_id,
+                now,
+            )?;
+        }
+
+        let mut bootstrap = load_bootstrap_for_lane(
+            &mut db_conn,
+            registry_for_db.as_deref(),
+            &next_lane,
+            history_config,
+            &workspace_root,
+            None,
+            BootstrapWorkspaceMode::PathOnly,
+        )?;
+        decorate_resumed_bootstrap(&mut bootstrap, Some(&target_session_id));
+        Ok((next_lane, bootstrap, deleted_subagent_keys))
+    })
+    .await;
+
+    let (next_lane, bootstrap, deleted_subagent_keys) = match applied {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            eprintln!("[ads-ws] task_resume failed: {error}");
+            return send_json(
+                socket,
+                json!({
+                    "type": "error",
+                    "message": format!("恢复会话失败：{error}"),
+                    "errorInfo": { "code": "resume_failed", "retryable": true, "needsReset": false },
+                }),
+            )
+            .await;
+        }
+        Err(error) => {
+            eprintln!("[ads-ws] task_resume worker failed: {error}");
+            return send_json(
+                socket,
+                json!({
+                    "type": "error",
+                    "message": format!("恢复会话失败：{error}"),
+                    "errorInfo": { "code": "resume_failed", "retryable": true, "needsReset": false },
+                }),
+            )
+            .await;
+        }
+    };
+
+    if !deleted_subagent_keys.is_empty() {
+        state.ws.retire_subagent_lanes(&deleted_subagent_keys);
+    }
+
+    connection.lane = next_lane;
+    state
+        .ws
+        .update_lane_generation(connection.connection_id, connection.lane.generation);
+    let generation = connection.lane.generation;
+    let reset_payload = json!({
+        "type": "session_reset",
+        "source": "task_resume",
+        "sourceChatSessionId": connection.lane.chat_session_id,
+        "scope": ClearHistoryScope::Lane.as_str(),
+        "laneGeneration": generation,
+        "threadId": prepared.target_session_id,
+        "title": target_title,
+    });
+    state.ws.broadcast_lane_reset(
+        &connection.lane,
+        connection.connection_id,
+        &reset_payload,
+        generation,
+    );
+    if !send_json(socket, reset_payload).await {
+        return false;
+    }
+    send_bootstrap_frames(
+        socket,
+        state,
         &bootstrap,
         None,
         &connection.active_agent_id,

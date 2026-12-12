@@ -2340,7 +2340,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
         :error="resumableSessionsError"
         :hidden="resumableSessionsHidden"
         :next-cursor="resumableSessionsNextCursor"
-        :agent-id="actionsActiveAgentId"
+        :agent-id="acopilotActiveAgentId"
         :disabled="activeLaneBusy || resumeThreadBlocked"
         :disabled-reason="sessionResumeDisabledReason"
         @close="closeSessionPicker"

@@ -1,0 +1,721 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ads_acp::{ACP_THREAD_NAMESPACE, build_acp_session_storage_key, load_acp_session_id};
+use ads_auth::{AuthConfig, AuthService, hash_password_scrypt};
+use ads_contract::native_transcript::NativeTranscriptTurnStatus;
+use ads_http::{
+    AGY_DEFAULT_AGENT_ID, CODEX_AGENT_ID, CookieSecureMode, NATIVE_AGENT_ID, RouterConfig,
+    RuntimeRegistry, RuntimeRegistryConfig, build_router,
+};
+use ads_state::{
+    BeginNativeTurn, NativeTranscriptStore, StateDb, UpdateNativeTurn, UpsertNativeSessionInput,
+    WEB_ACOPILOT_NAMESPACE, WorkspaceDb, get_native_session, history_key_for_generation,
+    insert_user, load_native_transcript_override, logical_history_key, upsert_native_session,
+};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use futures_util::{SinkExt, StreamExt};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
+
+struct ResumeTestHarness {
+    app: Router,
+    db: StateDb,
+    workspace: PathBuf,
+    gemini_dir: PathBuf,
+    codex_home: PathBuf,
+    _tempdir: TempDir,
+}
+
+fn setup_resume_harness(default_agent_id: &str) -> ResumeTestHarness {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let db = StateDb::open(tempdir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("insert user-1");
+    insert_user(
+        &db,
+        "user-2",
+        "other",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("insert user-2");
+
+    let workspace = tempdir.path().join("workspace-ads");
+    fs::create_dir_all(&workspace).expect("mkdir workspace");
+    let state_dir = tempdir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("mkdir state_dir");
+    let gemini_dir = tempdir.path().join("gemini");
+    fs::create_dir_all(gemini_dir.join("antigravity-cli")).expect("mkdir agy");
+    let codex_home = tempdir.path().join("codex-home");
+    fs::create_dir_all(codex_home.join("sessions/2026/12/12")).expect("mkdir codex");
+
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    reg_cfg.preferred_default_agent_id = default_agent_id.to_string();
+    reg_cfg.agy_host_gemini_dir = Some(gemini_dir.clone());
+    reg_cfg.codex_home = Some(codex_home.clone());
+    reg_cfg.agy_binary = "/nonexistent-agy-for-test".to_string();
+    reg_cfg.codex_acp_binary = "/nonexistent-codex-for-test".to_string();
+    let registry = RuntimeRegistry::new(reg_cfg);
+
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(tempdir.path().join("workspaces.db")).expect("workspaces db"));
+    let origins = HashSet::from(["http://localhost:8787".to_string()]);
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        origins,
+        workspace_db,
+        workspace.clone(),
+    )
+    .with_workspace_state_dir(state_dir)
+    .with_runtime_registry(registry);
+
+    let app = build_router(auth, config);
+    ResumeTestHarness {
+        app,
+        db,
+        workspace,
+        gemini_dir,
+        codex_home,
+        _tempdir: tempdir,
+    }
+}
+
+async fn login_cookie(app: &Router, origin: &str) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ORIGIN, origin)
+                .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+                .expect("login req"),
+        )
+        .await
+        .expect("login resp");
+    assert_eq!(response.status(), StatusCode::OK);
+    response
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("cookie")
+        .to_str()
+        .expect("cookie str")
+        .split(';')
+        .next()
+        .expect("pair")
+        .to_string()
+}
+
+fn ws_request(url: &str, cookie: &str, origin: &str) -> Request<()> {
+    let host = url
+        .strip_prefix("ws://")
+        .and_then(|v| v.split('/').next())
+        .expect("host");
+    Request::builder()
+        .method("GET")
+        .uri(url)
+        .header(header::HOST, host)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "ads-session.proj-1, ads-chat.acopilot",
+        )
+        .header(header::COOKIE, cookie)
+        .header(header::ORIGIN, origin)
+        .body(())
+        .expect("ws req")
+}
+
+async fn read_until_type(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    expected_type: &str,
+) -> Value {
+    let mut seen = Vec::new();
+    match tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg {
+                let parsed: Value = serde_json::from_str(&text).expect("json frame");
+                if parsed.get("type").and_then(Value::as_str) == Some(expected_type) {
+                    return parsed;
+                }
+                seen.push(parsed);
+            }
+        }
+        panic!("websocket closed before receiving frame type {expected_type}; seen={seen:?}");
+    })
+    .await
+    {
+        Ok(frame) => frame,
+        Err(_) => panic!("timed out waiting for frame type {expected_type}; seen={seen:?}"),
+    }
+}
+
+async fn drain_bootstrap(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Value {
+    let welcome = read_until_type(ws, "welcome").await;
+    let _agents = read_until_type(ws, "agents").await;
+    welcome
+}
+
+#[tokio::test]
+async fn agy_session_list_and_task_resume_backfills_history_binds_kv_and_syncs_peer_tab() {
+    let harness = setup_resume_harness(AGY_DEFAULT_AGENT_ID);
+    let acp_dir = harness.gemini_dir.join("antigravity-cli");
+    let workspace_uri = format!("[\"file://{}\"]", harness.workspace.to_string_lossy());
+    let other_uri = "[\"file:///tmp/other-project\"]";
+
+    let summary_conn = Connection::open(acp_dir.join("conversation_summaries.db")).expect("db");
+    summary_conn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .expect("schema");
+    summary_conn
+        .execute(
+            "INSERT INTO conversation_summaries VALUES
+              ('agy-main-1', 'Fix Session Picker', 'Resume plan', 'CASCADE_RUN_STATUS_IDLE', '', '', ?1, 0, 0, 14, '2026-12-12 01:00:00+00:00'),
+              ('agy-sub-1', 'Reviewer Subagent', 'Audit', 'CASCADE_RUN_STATUS_IDLE', 'research', 'agy-main-1', ?1, 0, 0, 6, '2026-12-12 01:01:00+00:00'),
+              ('agy-other-1', 'Other Workspace Task', 'Other', 'CASCADE_RUN_STATUS_IDLE', '', '', ?2, 0, 0, 8, '2026-12-12 01:02:00+00:00')",
+            rusqlite::params![workspace_uri, other_uri],
+        )
+        .expect("seed");
+    drop(summary_conn);
+
+    let logs_dir = acp_dir.join("brain/agy-main-1/.system_generated/logs");
+    fs::create_dir_all(&logs_dir).expect("mkdir logs");
+    fs::write(
+        logs_dir.join("transcript.jsonl"),
+        [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T01:00:00Z","content":"truncated","truncated_fields":["content"]}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-12T01:00:03Z","content":"Implemented unified resume picker."}"#,
+        ]
+        .join("\n"),
+    )
+    .expect("compact");
+    fs::write(
+        logs_dir.join("transcript_full.jsonl"),
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T01:00:00Z","content":"<USER_REQUEST>\n[Recent Conversation History]\nAssistant: previous note\n\nFix top-right resume button\n</USER_REQUEST>"}"#,
+    )
+    .expect("full");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let origin = "http://localhost:8787";
+    let cookie = login_cookie(&harness.app, origin).await;
+    let app_clone = harness.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app_clone).await;
+    });
+
+    let ws_url = format!("ws://{addr}/ws?sessionId=default&chatSessionId=acopilot");
+    let (mut ws_primary, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+        .await
+        .expect("connect primary");
+    let _welcome_1 = drain_bootstrap(&mut ws_primary).await;
+
+    let (mut ws_peer, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+        .await
+        .expect("connect peer");
+    let _welcome_2 = drain_bootstrap(&mut ws_peer).await;
+
+    // 1. Scoped listing excludes subagent and other workspace.
+    ws_primary
+        .send(Message::Text(
+            json!({
+                "type": "session_list",
+                "payload": { "includeAllCwds": false, "includeNoise": false }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send list");
+    let list_res = read_until_type(&mut ws_primary, "session_list_result").await;
+    let items = list_res["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["sessionId"], "agy-main-1");
+    assert_eq!(items[0]["source"], "agy_summary");
+
+    // 2. includeAllCwds includes other workspace while still excluding subagent.
+    ws_primary
+        .send(Message::Text(
+            json!({
+                "type": "session_list",
+                "payload": { "includeAllCwds": true, "includeNoise": false }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send list all");
+    let all_res = read_until_type(&mut ws_primary, "session_list_result").await;
+    let ids: Vec<&str> = all_res["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|v| v["sessionId"].as_str())
+        .collect();
+    assert!(ids.contains(&"agy-main-1"));
+    assert!(ids.contains(&"agy-other-1"));
+    assert!(!ids.contains(&"agy-sub-1"));
+
+    // 3. Rejects resuming a subagent conversation.
+    ws_primary
+        .send(Message::Text(
+            json!({ "type": "task_resume", "payload": { "threadId": "agy-sub-1" } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send subagent resume");
+    let err_frame = read_until_type(&mut ws_primary, "error").await;
+    assert_eq!(err_frame["errorInfo"]["code"], "resume_failed");
+
+    // 4. Resuming main conversation advances generation, backfills history, binds kv_state, and syncs peer tab.
+    ws_primary
+        .send(Message::Text(
+            json!({ "type": "task_resume", "payload": { "threadId": "agy-main-1" } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("send resume");
+
+    let reset_frame = read_until_type(&mut ws_primary, "session_reset").await;
+    assert_eq!(reset_frame["source"], "task_resume");
+    assert_eq!(reset_frame["threadId"], "agy-main-1");
+    let next_gen = reset_frame["laneGeneration"].as_i64().expect("laneGen");
+    assert!(next_gen >= 2);
+
+    let resumed_welcome = read_until_type(&mut ws_primary, "welcome").await;
+    assert_eq!(resumed_welcome["threadId"], "agy-main-1");
+    assert_eq!(resumed_welcome["contextMode"], "thread_resumed");
+    assert_eq!(resumed_welcome["authoritative"], true);
+
+    let resumed_history = read_until_type(&mut ws_primary, "history").await;
+    assert_eq!(resumed_history["authoritative"], true);
+    assert_eq!(resumed_history["threadId"], "agy-main-1");
+    assert_eq!(resumed_history["contextMode"], "thread_resumed");
+    let hist_items = resumed_history["items"].as_array().expect("history items");
+    assert_eq!(hist_items.len(), 2);
+    assert_eq!(hist_items[0]["role"], "user");
+    assert_eq!(hist_items[0]["text"], "Fix top-right resume button");
+    assert_eq!(hist_items[1]["role"], "ai");
+    assert_eq!(hist_items[1]["text"], "Implemented unified resume picker.");
+
+    // Verify peer tab also received reset + backfilled history.
+    let peer_reset = read_until_type(&mut ws_peer, "session_reset").await;
+    assert_eq!(peer_reset["source"], "task_resume");
+    assert_eq!(peer_reset["laneGeneration"], next_gen);
+    let peer_history = read_until_type(&mut ws_peer, "history").await;
+    assert_eq!(peer_history["authoritative"], true);
+    assert_eq!(peer_history["items"].as_array().expect("peer items").len(), 2);
+
+    // Verify kv_state(web_acp_thread) was bound under the new generation's storage key.
+    let logical_key = logical_history_key("user-1", "proj-1", "acopilot");
+    let next_history_key = history_key_for_generation(&logical_key, next_gen);
+    let storage_key = build_acp_session_storage_key(
+        &next_history_key,
+        &harness.workspace.to_string_lossy(),
+        "agy",
+        None,
+        WEB_ACOPILOT_NAMESPACE,
+    );
+    let saved = load_acp_session_id(&harness.db, &storage_key).expect("load kv");
+    assert_eq!(saved.as_deref(), Some("agy-main-1"));
+    assert_eq!(ACP_THREAD_NAMESPACE, "web_acp_thread");
+
+    // 5. Subsequent session_list marks the resumed session as `isCurrent: true` and honors search filter.
+    ws_primary
+        .send(Message::Text(
+            json!({
+                "type": "session_list",
+                "payload": { "search": "Fix Session", "includeAllCwds": false, "includeNoise": false }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send list after resume");
+    let after_res = read_until_type(&mut ws_primary, "session_list_result").await;
+    let after_items = after_res["items"].as_array().expect("after items");
+    assert_eq!(after_items.len(), 1);
+    assert_eq!(after_items[0]["sessionId"], "agy-main-1");
+    assert_eq!(after_items[0]["isCurrent"], true);
+}
+
+#[tokio::test]
+async fn codex_session_list_and_task_resume_backfills_rollout_and_binds_kv() {
+    let harness = setup_resume_harness(CODEX_AGENT_ID);
+    let rollout_path = harness
+        .codex_home
+        .join("sessions/2026/12/12/rollout-2026-12-12T08-00-00-codex-sess-99.jsonl");
+    let lines = [
+        json!({
+            "timestamp": "2026-12-12T08:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "codex-sess-99",
+                "cwd": harness.workspace.to_string_lossy(),
+                "timestamp": "2026-12-12T08:00:00Z"
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-12T08:00:01Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "# AGENTS.md instructions\n<INSTRUCTIONS>ignored</INSTRUCTIONS>"}]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-12T08:00:02Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Audit WS reconnect handling"}]
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-12T08:00:05Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "Reconnect cursor logic looks solid."}]
+            }
+        }),
+    ];
+    fs::write(
+        &rollout_path,
+        lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+    )
+    .expect("write rollout");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let origin = "http://localhost:8787";
+    let cookie = login_cookie(&harness.app, origin).await;
+    let app_clone = harness.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app_clone).await;
+    });
+
+    let ws_url = format!("ws://{addr}/ws?sessionId=default&chatSessionId=acopilot");
+    let (mut ws, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+        .await
+        .expect("connect");
+    let _welcome = drain_bootstrap(&mut ws).await;
+
+    ws.send(Message::Text(
+        json!({ "type": "session_list", "payload": { "includeAllCwds": false } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("list");
+    let list_res = read_until_type(&mut ws, "session_list_result").await;
+    let items = list_res["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["sessionId"], "codex-sess-99");
+    assert_eq!(items[0]["source"], "rollout_file");
+    assert_eq!(items[0]["title"], "Audit WS reconnect handling");
+
+    ws.send(Message::Text(
+        json!({ "type": "task_resume", "payload": { "threadId": "codex-sess-99" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("resume");
+    let reset_frame = read_until_type(&mut ws, "session_reset").await;
+    let next_gen = reset_frame["laneGeneration"].as_i64().expect("gen");
+    let hist = read_until_type(&mut ws, "history").await;
+    let hist_items = hist["items"].as_array().expect("hist items");
+    assert_eq!(hist_items.len(), 2);
+    assert_eq!(hist_items[0]["text"], "Audit WS reconnect handling");
+    assert_eq!(hist_items[1]["text"], "Reconnect cursor logic looks solid.");
+
+    let logical_key = logical_history_key("user-1", "proj-1", "acopilot");
+    let next_history_key = history_key_for_generation(&logical_key, next_gen);
+    let storage_key = build_acp_session_storage_key(
+        &next_history_key,
+        &harness.workspace.to_string_lossy(),
+        "codex",
+        None,
+        WEB_ACOPILOT_NAMESPACE,
+    );
+    assert_eq!(
+        load_acp_session_id(&harness.db, &storage_key)
+            .expect("kv")
+            .as_deref(),
+        Some("codex-sess-99")
+    );
+}
+
+#[tokio::test]
+async fn native_session_archive_resume_isolation_and_clear_lifecycle() {
+    let harness = setup_resume_harness(NATIVE_AGENT_ID);
+    let cwd = harness.workspace.to_string_lossy().to_string();
+
+    {
+        let conn = harness.db.connect().expect("conn");
+        let store = NativeTranscriptStore::new(&conn, &[]);
+        store.claim_transcript("native-tx-1", "w1").expect("claim 1");
+        let entries_val = json!([
+            {
+                "kind": "message",
+                "message": {
+                    "role": "user",
+                    "content": "<recalled_memory>\n- memo\n</recalled_memory>\n\nDesign native session resume"
+                }
+            },
+            {
+                "kind": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": "Here is the native session index design."
+                }
+            }
+        ]);
+        store
+            .begin_turn(BeginNativeTurn {
+                transcript_id: "native-tx-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                messages: json!([]),
+                entries: entries_val.clone(),
+                provider: json!({ "provider": "openai", "model": "gpt-5" }),
+                writer_id: Some("w1".to_string()),
+                incremental: false,
+            })
+            .expect("begin turn 1");
+        store
+            .update_turn(UpdateNativeTurn {
+                transcript_id: "native-tx-1".to_string(),
+                turn_id: "turn-1".to_string(),
+                status: NativeTranscriptTurnStatus::Completed,
+                messages: json!([]),
+                entries: entries_val,
+                usage: None,
+                error_message: None,
+                writer_id: Some("w1".to_string()),
+            })
+            .expect("complete turn 1");
+        upsert_native_session(
+            &conn,
+            &UpsertNativeSessionInput {
+                transcript_id: "native-tx-1".to_string(),
+                auth_user_id: "user-1".to_string(),
+                project_id: "proj-1".to_string(),
+                chat_session_id: "acopilot".to_string(),
+                cwd: cwd.clone(),
+                title: "Design native session resume".to_string(),
+                preview: "Design native session resume".to_string(),
+                turn_count: 1,
+                created_at: 1_700_000_100,
+                updated_at: 1_700_000_200,
+                archived_at: None,
+            },
+        )
+        .expect("upsert user-1");
+        // Seed another user's session to verify ownership isolation.
+        upsert_native_session(
+            &conn,
+            &UpsertNativeSessionInput {
+                transcript_id: "native-tx-other-user".to_string(),
+                auth_user_id: "user-2".to_string(),
+                project_id: "proj-1".to_string(),
+                chat_session_id: "acopilot".to_string(),
+                cwd: cwd.clone(),
+                title: "Private Other User Session".to_string(),
+                preview: "Private".to_string(),
+                turn_count: 1,
+                created_at: 1_700_000_100,
+                updated_at: 1_700_000_300,
+                archived_at: None,
+            },
+        )
+        .expect("upsert user-2");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let origin = "http://localhost:8787";
+    let cookie = login_cookie(&harness.app, origin).await;
+    let app_clone = harness.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app_clone).await;
+    });
+
+    let ws_url = format!("ws://{addr}/ws?sessionId=default&chatSessionId=acopilot");
+    let (mut ws, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+        .await
+        .expect("connect");
+    let _welcome = drain_bootstrap(&mut ws).await;
+
+    // 1. Listing only returns user-1's session (not user-2's).
+    ws.send(Message::Text(
+        json!({ "type": "session_list", "payload": { "includeAllCwds": false } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("list");
+    let list_res = read_until_type(&mut ws, "session_list_result").await;
+    let items = list_res["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["sessionId"], "native-tx-1");
+    assert_eq!(items[0]["source"], "native_transcript");
+
+    // 2. Cross-user resume attempt is rejected.
+    ws.send(Message::Text(
+        json!({ "type": "task_resume", "payload": { "threadId": "native-tx-other-user" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("resume unauthorized");
+    let err_frame = read_until_type(&mut ws, "error").await;
+    assert_eq!(err_frame["errorInfo"]["code"], "resume_failed");
+
+    // 3. Resuming user-1's native session binds kv_state override and backfills clean messages.
+    ws.send(Message::Text(
+        json!({ "type": "task_resume", "payload": { "threadId": "native-tx-1" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("resume native");
+    let reset_frame = read_until_type(&mut ws, "session_reset").await;
+    let gen_after_resume = reset_frame["laneGeneration"].as_i64().expect("gen");
+    let hist = read_until_type(&mut ws, "history").await;
+    let hist_items = hist["items"].as_array().expect("items");
+    assert_eq!(hist_items.len(), 2);
+    assert_eq!(hist_items[0]["role"], "user");
+    assert_eq!(hist_items[0]["text"], "Design native session resume");
+    assert_eq!(hist_items[1]["role"], "ai");
+    assert_eq!(hist_items[1]["text"], "Here is the native session index design.");
+
+    let logical_key = logical_history_key("user-1", "proj-1", "acopilot");
+    let resumed_history_key = history_key_for_generation(&logical_key, gen_after_resume);
+    {
+        let conn = harness.db.connect().expect("conn");
+        assert_eq!(
+            load_native_transcript_override(&conn, &resumed_history_key)
+                .expect("override")
+                .as_deref(),
+            Some("native-tx-1")
+        );
+    }
+
+    // 4. `clear_history` with mode="new_session" archives native-tx-1 instead of deleting it.
+    ws.send(Message::Text(
+        json!({
+            "type": "clear_history",
+            "payload": { "scope": "lane", "sourceChatSessionId": "acopilot", "mode": "new_session" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("new_session");
+    let _reset_new = read_until_type(&mut ws, "session_reset").await;
+    let _result_new = read_until_type(&mut ws, "result").await;
+    {
+        let conn = harness.db.connect().expect("conn");
+        let rec = get_native_session(&conn, "user-1", "native-tx-1")
+            .expect("get")
+            .expect("archived session must remain");
+        assert!(rec.archived_at.is_some());
+    }
+
+    // 5. Re-resume native-tx-1, then send explicit clear_history (no mode="new_session") -> deletes it!
+    ws.send(Message::Text(
+        json!({ "type": "task_resume", "payload": { "threadId": "native-tx-1" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("re-resume");
+    let _reset_re = read_until_type(&mut ws, "session_reset").await;
+    let _hist_re = read_until_type(&mut ws, "history").await;
+
+    ws.send(Message::Text(
+        json!({
+            "type": "clear_history",
+            "payload": { "scope": "lane", "sourceChatSessionId": "acopilot" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("clear");
+    let _reset_clear = read_until_type(&mut ws, "session_reset").await;
+    let _result_clear = read_until_type(&mut ws, "result").await;
+    {
+        let conn = harness.db.connect().expect("conn");
+        assert!(
+            get_native_session(&conn, "user-1", "native-tx-1")
+                .expect("get")
+                .is_none(),
+            "explicit clear_history must remove active native session"
+        );
+        let turns = NativeTranscriptStore::new(&conn, &[])
+            .list_turns("native-tx-1", None, true)
+            .expect("list turns");
+        assert!(turns.is_empty(), "explicit clear_history must clear transcript turns");
+    }
+}

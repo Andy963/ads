@@ -23,7 +23,6 @@ use ads_state::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::tools::{
     CommandArtifact, NativeToolExecutionResult, NativeToolExecutor, ReadHistory, SubagentContext,
@@ -326,7 +325,7 @@ impl NativePromptRunner {
         let budget = ContextBudget::new(model.context_window, request_options.max_tokens);
         request_options.max_tokens = Some(budget.reserved_tokens);
 
-        let transcript_id = build_transcript_id(&entry);
+        let transcript_id = self.resolve_transcript_id(&entry, &cancellation).await?;
         let writer_id = format!("native-rust-{}", uuid::Uuid::new_v4());
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
         self.claim_transcript(&transcript_id, &writer_id, &cancellation)
@@ -384,6 +383,14 @@ impl NativePromptRunner {
             &cancellation,
         )
         .await?;
+        self.record_native_session_index(
+            &entry,
+            &transcript_id,
+            &history_text,
+            &history_text,
+            turn_started_at,
+        )
+        .await;
 
         let history_db = self.options.db.clone();
         let history_transcript_id = transcript_id.clone();
@@ -1105,6 +1112,14 @@ impl NativePromptRunner {
         let effective_effort = request_effort(&model, saved_effort);
         let turn_completed_at = now_ms().max(turn_started_at);
         let elapsed_ms = turn_completed_at.saturating_sub(turn_started_at);
+        self.record_native_session_index(
+            &entry,
+            &transcript_id,
+            &history_text,
+            &history_text,
+            turn_completed_at,
+        )
+        .await;
         retry_sqlite_busy(|| {
             let connection = self.options.db.connect()?;
             history.update_prompt_execution_metadata(
@@ -1359,6 +1374,66 @@ impl NativePromptRunner {
 
     fn system_prompt(&self, _entry: &LaneTurn) -> NativeResult<Option<String>> {
         Ok(None)
+    }
+
+    async fn resolve_transcript_id(
+        &self,
+        entry: &LaneTurn,
+        cancellation: &Cancellation,
+    ) -> Result<String, NativeError> {
+        let override_id = retry_sqlite_busy_cancellable(cancellation, None, || {
+            let connection = self.options.db.connect()?;
+            ads_state::load_native_transcript_override(&connection, &entry.history_key)
+                .map_err(NativeError::Storage)
+        })
+        .await?;
+        Ok(override_id.unwrap_or_else(|| build_transcript_id(entry)))
+    }
+
+    async fn record_native_session_index(
+        &self,
+        entry: &LaneTurn,
+        transcript_id: &str,
+        title: &str,
+        preview: &str,
+        now: i64,
+    ) {
+        let db = self.options.db.clone();
+        let transcript_id = transcript_id.to_string();
+        let auth_user_id = entry.auth_user_id.clone();
+        let project_id = entry.session_id.clone();
+        let chat_session_id = entry.chat_session_id.clone();
+        let cwd = entry.workspace_root.clone();
+        let title = title.to_string();
+        let preview = preview.to_string();
+        let _ = retry_sqlite_busy(|| {
+            let connection = db.connect()?;
+            let turn_count: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM native_transcript_turns WHERE transcript_id = ?1",
+                    rusqlite::params![&transcript_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            ads_state::upsert_native_session(
+                &connection,
+                &ads_state::UpsertNativeSessionInput {
+                    transcript_id: transcript_id.clone(),
+                    auth_user_id: auth_user_id.clone(),
+                    project_id: project_id.clone(),
+                    chat_session_id: chat_session_id.clone(),
+                    cwd: cwd.clone(),
+                    title: title.clone(),
+                    preview: preview.clone(),
+                    turn_count: turn_count.max(1),
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                },
+            )?;
+            Ok::<_, NativeError>(())
+        })
+        .await;
     }
 
     async fn claim_transcript(
@@ -2027,22 +2102,12 @@ fn detect_media_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn build_transcript_id(entry: &LaneTurn) -> String {
-    let project_id = ads_state::derive_project_session_id(&entry.workspace_root);
-    let lane = if entry.lane_namespace == "web-actions" {
-        "actions"
-    } else {
-        "acopilot"
-    };
-    let value = json!({
-        "version": 2,
-        "owner": entry.auth_user_id,
-        "sessionKey": entry.user_id.to_string(),
-        "projectId": project_id,
-        "domain": "default",
-        "lane": lane,
-        "lifecycle": "durable",
-    });
-    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+    ads_state::derive_native_transcript_id(
+        &entry.auth_user_id,
+        entry.user_id,
+        &entry.workspace_root,
+        &entry.lane_namespace,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

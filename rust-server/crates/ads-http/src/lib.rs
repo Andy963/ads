@@ -13,6 +13,7 @@ mod ws;
 
 mod routes;
 pub mod runtimes;
+mod session_resume;
 mod skills;
 mod state;
 mod task_notifications;

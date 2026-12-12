@@ -51,6 +51,18 @@ pub struct AgyChildDiscovery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyResumableConversation {
+    pub conversation_id: String,
+    pub title: String,
+    pub preview: String,
+    pub cwd: Option<String>,
+    pub workspace_paths: Vec<String>,
+    pub step_count: i64,
+    pub updated_at_ms: i64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyConversationSummary {
     pub conversation_id: String,
     pub title: String,
@@ -93,6 +105,8 @@ pub struct AgyTranscriptSyncResult {
 struct RawTranscriptStep {
     #[serde(default)]
     step_index: Option<i64>,
+    #[serde(default)]
+    source: Option<String>,
     #[serde(rename = "type", default)]
     step_type: Option<String>,
     #[serde(default)]
@@ -308,6 +322,218 @@ fn summary_table_has_workspace_uris(conn: &Connection) -> bool {
     )
     .unwrap_or(0)
         > 0
+}
+
+fn summary_table_has_column(conn: &Connection, column: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('conversation_summaries') WHERE name = ?1",
+        params![column],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+        > 0
+}
+
+pub fn parse_agy_workspace_paths(raw_uris: &str) -> Vec<String> {
+    let trimmed = raw_uris.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let raw_items: Vec<String> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<String>>(trimmed).unwrap_or_default()
+    } else {
+        trimmed
+            .split([',', '\n'])
+            .map(|token| {
+                token
+                    .trim()
+                    .trim_matches(|c| matches!(c, '"' | '\'' | '[' | ']'))
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let mut paths = Vec::new();
+    for item in raw_items {
+        let converted = crate::bridge::file_uri_to_path_string(&item)
+            .unwrap_or_else(|| item.clone());
+        let normalized = converted.trim().trim_end_matches('/').to_string();
+        if !normalized.is_empty() && !paths.contains(&normalized) {
+            paths.push(normalized);
+        }
+    }
+    paths
+}
+
+/// Lists top-level (non-subagent) Antigravity conversations from `<acp_dir>/conversation_summaries.db`.
+pub fn list_agy_resumable_conversations(
+    acp_dir: &Path,
+    limit: usize,
+) -> Result<Vec<AgyResumableConversation>, String> {
+    let db_path = acp_dir.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = open_readonly_sqlite(&db_path)
+        .ok_or_else(|| format!("Failed to open {}", db_path.display()))?;
+    let has_workspace_uris = summary_table_has_workspace_uris(&conn);
+    let has_preview = summary_table_has_column(&conn, "preview");
+    let has_parent = summary_table_has_column(&conn, "parent_conversation_id");
+    let has_killed = summary_table_has_column(&conn, "killed");
+
+    let workspace_expr = if has_workspace_uris {
+        "COALESCE(workspace_uris, '')"
+    } else {
+        "''"
+    };
+    let preview_expr = if has_preview {
+        "COALESCE(preview, '')"
+    } else {
+        "''"
+    };
+    let mut predicates = Vec::new();
+    if has_parent {
+        predicates.push("TRIM(COALESCE(parent_conversation_id, '')) = ''");
+    }
+    if has_killed {
+        predicates.push("COALESCE(killed, 0) = 0");
+    }
+    let where_clause = if predicates.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", predicates.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT conversation_id, COALESCE(title, ''), {preview_expr}, COALESCE(status, ''),
+                COALESCE(step_count, 0), COALESCE(last_modified_time, ''), {workspace_expr}
+         FROM conversation_summaries
+         {where_clause}
+         ORDER BY last_modified_time DESC
+         LIMIT ?1"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|error| format!("Failed to query {}: {error}", db_path.display()))?;
+    let rows = stmt
+        .query_map(params![limit.max(1) as i64], |row| {
+            let conversation_id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let preview: String = row.get(2)?;
+            let status: String = row.get(3)?;
+            let step_count: i64 = row.get(4)?;
+            let last_mod: String = row.get(5)?;
+            let workspace_uris: String = row.get(6)?;
+            let workspace_paths = parse_agy_workspace_paths(&workspace_uris);
+            let cwd = workspace_paths.first().cloned();
+            let updated_at_ms = parse_agy_timestamp_ms(&last_mod).unwrap_or(0);
+            Ok(AgyResumableConversation {
+                conversation_id,
+                title,
+                preview,
+                cwd,
+                workspace_paths,
+                step_count,
+                updated_at_ms,
+                status,
+            })
+        })
+        .map_err(|error| format!("Failed to iterate {}: {error}", db_path.display()))?;
+    let mut results = Vec::new();
+    for row in rows.flatten() {
+        if is_safe_agy_conversation_id(&row.conversation_id) {
+            results.push(row);
+        }
+    }
+    Ok(results)
+}
+
+/// Extracts readable user/assistant conversation turns from `<acp_dir>/brain/<id>/.system_generated/logs/transcript.jsonl`
+/// (hydrating truncated `content` entries from `transcript_full.jsonl`) for Web UI history backfill.
+pub fn read_agy_backfill_messages(
+    acp_dir: &Path,
+    conversation_id: &str,
+    max_messages: usize,
+    max_text_len: usize,
+) -> Vec<crate::session_catalog::BackfillChatMessage> {
+    let Some(transcript_path) = agy_transcript_path_for(acp_dir, conversation_id) else {
+        return Vec::new();
+    };
+    if !transcript_path.is_file() {
+        return Vec::new();
+    }
+    let mut steps = read_raw_steps(&transcript_path);
+    if steps.is_empty() {
+        return Vec::new();
+    }
+    let needed_full: HashSet<i64> = steps
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, step)| {
+            let st = step.step_type.as_deref().map(str::trim);
+            let is_relevant = matches!(st, Some("USER_INPUT" | "PLANNER_RESPONSE"));
+            let has_trunc_content = step.truncated_fields.iter().any(|f| f == "content");
+            (is_relevant && has_trunc_content).then(|| step.step_index.unwrap_or(pos as i64))
+        })
+        .collect();
+    if !needed_full.is_empty() {
+        let full_map = load_full_steps_for(&transcript_path, &needed_full);
+        for (pos, step) in steps.iter_mut().enumerate() {
+            let idx = step.step_index.unwrap_or(pos as i64);
+            if let Some(full) = full_map.get(&idx) {
+                if step.truncated_fields.iter().any(|f| f == "content") && full.content.is_some() {
+                    step.content = full.content.clone();
+                }
+            }
+        }
+    }
+
+    let mut messages = Vec::new();
+    for step in steps {
+        let Some(step_type) = step.step_type.as_deref().map(str::trim) else {
+            continue;
+        };
+        let ts = step
+            .created_at
+            .as_deref()
+            .and_then(parse_agy_timestamp_ms)
+            .unwrap_or(0);
+        match step_type {
+            "USER_INPUT" => {
+                let source = step.source.as_deref().unwrap_or("").trim();
+                if source.eq_ignore_ascii_case("SYSTEM") {
+                    continue;
+                }
+                let raw = step.content.as_deref().unwrap_or("");
+                let cleaned = crate::session_catalog::strip_ads_bootstrap_history_prefix(raw);
+                let text = crate::session_catalog::truncate_text_chars(&cleaned, max_text_len);
+                if !text.is_empty() {
+                    messages.push(crate::session_catalog::BackfillChatMessage {
+                        role: "user".to_string(),
+                        text,
+                        ts,
+                    });
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                let raw = step.content.as_deref().unwrap_or("");
+                let text = crate::session_catalog::truncate_text_chars(raw, max_text_len);
+                if !text.is_empty() {
+                    messages.push(crate::session_catalog::BackfillChatMessage {
+                        role: "assistant".to_string(),
+                        text,
+                        ts,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if max_messages > 0 && messages.len() > max_messages {
+        let drop_count = messages.len() - max_messages;
+        messages.drain(0..drop_count);
+    }
+    messages
 }
 
 /// Opens `<acp_dir>/conversation_summaries.db` in read-only, non-blocking mode and queries a row.
@@ -2574,5 +2800,75 @@ mod tests {
         )
         .expect("discover reviewer with head-truncated prompt");
         assert_eq!(found_head.upstream_conversation_id, reviewer_id);
+    }
+
+    #[test]
+    fn list_agy_resumable_conversations_excludes_subagents_and_backfills_messages() {
+        let dir = tempdir().expect("tempdir");
+        let acp_dir = dir.path().join("antigravity-cli");
+        fs::create_dir_all(&acp_dir).expect("mkdir acp_dir");
+
+        let conn = Connection::open(acp_dir.join("conversation_summaries.db")).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .expect("schema");
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES
+              ('conv-main-1', 'Main Session', 'Fix picker', 'CASCADE_RUN_STATUS_IDLE', '', '', '[\"file:///repo/ads\"]', 0, 0, 12, '2026-12-12 01:00:00+00:00'),
+              ('conv-child-1', 'Child Subagent', 'Audit', 'CASCADE_RUN_STATUS_IDLE', 'research', 'conv-main-1', '[\"file:///repo/ads\"]', 0, 0, 5, '2026-12-12 01:01:00+00:00'),
+              ('conv-killed-1', 'Killed Session', '', 'CASCADE_RUN_STATUS_IDLE', '', '', '[\"file:///repo/ads\"]', 0, 1, 2, '2026-12-12 01:02:00+00:00')",
+            [],
+        )
+        .expect("seed");
+        drop(conn);
+
+        let listed = list_agy_resumable_conversations(&acp_dir, 50).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].conversation_id, "conv-main-1");
+        assert_eq!(listed[0].cwd.as_deref(), Some("/repo/ads"));
+        assert_eq!(listed[0].title, "Main Session");
+
+        let logs_dir = acp_dir
+            .join("brain")
+            .join("conv-main-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        fs::write(
+            logs_dir.join("transcript.jsonl"),
+            [
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T01:00:00Z","content":"truncated","truncated_fields":["content"]}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-12T01:00:02Z","thinking":"internal","tool_calls":[{"name":"read_file"}]}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-12T01:00:03Z","content":"tool stdout"}"#,
+                r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-12T01:00:05Z","content":"Done fixing session resume."}"#,
+            ]
+            .join("\n"),
+        )
+        .expect("write compact");
+        fs::write(
+            logs_dir.join("transcript_full.jsonl"),
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T01:00:00Z","content":"<USER_REQUEST>\n[Recent Conversation History]\nAssistant: previous turn\n\nPlease fix session resume\n</USER_REQUEST>"}"#,
+        )
+        .expect("write full");
+
+        let messages = read_agy_backfill_messages(&acp_dir, "conv-main-1", 100, 4000);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].text, "Please fix session resume");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].text, "Done fixing session resume.");
     }
 }

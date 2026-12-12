@@ -1511,6 +1511,33 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       rt.turnInFlight ||
       rt.busy.value;
 
+    const resetSource = String(payload.source ?? "").trim();
+    if (resetSource === "task_resume") {
+      // A session switch via `task_resume` immediately follows with an
+      // authoritative `welcome` + `history` bootstrap carrying the resumed
+      // session's transcript. Clear old streaming state without flashing the
+      // unrelated cross-pane reset notice or dropping the incoming history.
+      rt.busy.value = false;
+      rt.turnInFlight = false;
+      rt.turnHasPatch = false;
+      rt.awaitingBootstrapHistory = false;
+      rt.pendingAckClientMessageId = null;
+      rt.queuedPrompts.value = [];
+      if (rt.pendingAgentHandoffs) {
+        rt.pendingAgentHandoffs.value = [];
+      }
+      clearStreamTracking();
+      pendingTurnTimingByMessageId.clear();
+      resetTurnPatchSummary();
+      clearPendingPrompt(rt);
+      clearStepLive(rt);
+      finalizeCommandBlock(rt);
+      rt.ignoreNextHistory = false;
+      rt.ignoreNextHistoryGeneration = undefined;
+      rt.resumeReplacePending = true;
+      return;
+    }
+
     cancelPendingResume(rt);
     rt.busy.value = false;
     rt.turnInFlight = false;
@@ -2609,10 +2636,18 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       }
       const historyThreadId = String((msg as { threadId?: unknown }).threadId ?? "").trim();
       const historyContextMode = String((msg as { contextMode?: unknown }).contextMode ?? "").trim();
+      const isAuthoritativeHistory = Boolean((msg as Record<string, unknown>).authoritative);
       const restoreNotice = showsContextRestoreNotices ? contextModeNotice(historyContextMode) : "";
-      const restoredContextStatus: LaneStatus | null = restoreNotice && !resumeReplacePending
-        ? { kind: "info", message: restoreNotice }
-        : null;
+      const restoredContextStatus: LaneStatus | null =
+        restoreNotice && (!resumeReplacePending || (isAuthoritativeHistory && historyContextMode === "thread_resumed"))
+          ? {
+              kind: "info",
+              message:
+                items.length === 0 && isAuthoritativeHistory && historyContextMode === "thread_resumed"
+                  ? "已切换至目标会话（本地暂无可回填的聊天记录）。"
+                  : restoreNotice,
+            }
+          : null;
       let restoredHistoryStatus: LaneStatus | null = null;
       let replayedExecuteActivity = false;
       if (historyThreadId) {
@@ -3392,6 +3427,19 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       const isTransientRetry = Boolean(msg.transient) && Boolean(msg.retryable);
       if (isTransientRetry) {
         upsertTransientRetryNotice(normalizeWireText(msg.message), msg.retryCount);
+        return;
+      }
+
+      const rawErrorCode =
+        msg.errorInfo && typeof msg.errorInfo === "object"
+          ? String((msg.errorInfo as { code?: unknown }).code ?? "").trim()
+          : "";
+      if (rawErrorCode === "resume_busy") {
+        cancelPendingResume(rt);
+        rt.laneStatus.value = {
+          kind: "error",
+          message: normalizeWireText(msg.message) || "当前对话正在生成，结束后才能恢复其它会话",
+        };
         return;
       }
 
