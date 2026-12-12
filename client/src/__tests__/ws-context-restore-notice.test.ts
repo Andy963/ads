@@ -126,4 +126,81 @@ describe("context restoration notices are lane scoped", () => {
     expect(rt.laneStatus.value?.kind).toBe("info");
     expect(rt.laneStatus.value?.message).toContain("已注入最近 4 条聊天历史");
   });
+
+  it("handles task_resume session_reset + authoritative history backfill cleanly without cross-pane warning", () => {
+    const { rt, handler } = setup("acopilot");
+    rt.messages.value = [{ id: "old-1", role: "user", kind: "text", content: "old message" }];
+    rt.activeThreadId.value = "conv-previous-0";
+    rt.resumeReplacePending = true;
+    rt.inputLocked.value = true;
+
+    handler({
+      type: "session_reset",
+      source: "task_resume",
+      sourceChatSessionId: "acopilot",
+      scope: "lane",
+      laneGeneration: 4,
+      threadId: "conv-resumed-1",
+    });
+
+    expect(rt.apiNotice.value).toBeNull();
+    expect(rt.activeThreadId.value).toBeNull();
+    expect(rt.threadWarning.value).toBeNull();
+    expect(rt.resumeReplacePending).toBe(true);
+
+    handler({
+      type: "welcome",
+      chatSessionId: "acopilot",
+      inFlight: false,
+      contextMode: "thread_resumed",
+      threadId: "conv-resumed-1",
+      historyMode: "snapshot",
+      bootstrapHistory: true,
+      authoritative: true,
+      laneGeneration: 4,
+    });
+    handler({
+      type: "history",
+      authoritative: true,
+      contextMode: "thread_resumed",
+      threadId: "conv-resumed-1",
+      laneGeneration: 4,
+      items: [
+        { role: "user", text: "Resumed user question", ts: 1000 },
+        { role: "ai", text: "Resumed assistant answer", ts: 1001 },
+      ],
+    });
+
+    expect(rt.resumeReplacePending).toBe(false);
+    expect(rt.inputLocked.value).toBe(false);
+    expect(rt.activeThreadId.value).toBe("conv-resumed-1");
+    expect(rt.messages.value.map((m) => m.content)).toEqual([
+      "Resumed user question",
+      "Resumed assistant answer",
+    ]);
+    expect(rt.laneStatus.value).toEqual({ kind: "info", message: THREAD_RESUMED_STATUS });
+  });
+
+  it("preserves active turn state when backend rejects task_resume with resume_busy", () => {
+    const { rt, handler } = setup("acopilot");
+    rt.busy.value = true;
+    rt.turnInFlight = true;
+    rt.resumeReplacePending = true;
+    rt.inputLocked.value = true;
+
+    handler({
+      type: "error",
+      message: "当前对话正在生成，结束后才能恢复其它会话",
+      errorInfo: { code: "resume_busy", retryable: true, needsReset: false },
+    });
+
+    expect(rt.resumeReplacePending).toBe(false);
+    expect(rt.inputLocked.value).toBe(false);
+    expect(rt.busy.value).toBe(true);
+    expect(rt.turnInFlight).toBe(true);
+    expect(rt.laneStatus.value).toEqual({
+      kind: "error",
+      message: "当前对话正在生成，结束后才能恢复其它会话",
+    });
+  });
 });

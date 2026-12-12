@@ -247,6 +247,9 @@ pub(crate) fn migrate_state(connection: &Connection, from: i64, to: i64) -> Stat
     if from < 55 {
         migrate_state_55(&transaction)?;
     }
+    if from < 56 {
+        migrate_state_56(&transaction)?;
+    }
     transaction.execute(
         "UPDATE schema_version SET version = ?1, updated_at = datetime('now') WHERE id = 1",
         params![to],
@@ -2341,6 +2344,11 @@ fn migrate_state_55(connection: &Connection) -> StateResult<()> {
         "ingested_step_count",
         "INTEGER NOT NULL DEFAULT 0 CHECK(ingested_step_count >= 0)",
     )?;
+    Ok(())
+}
+
+fn migrate_state_56(connection: &Connection) -> StateResult<()> {
+    crate::ensure_native_session_tables(connection)?;
     Ok(())
 }
 fn migrate_legacy_review_wakes(connection: &Connection) -> StateResult<Vec<String>> {

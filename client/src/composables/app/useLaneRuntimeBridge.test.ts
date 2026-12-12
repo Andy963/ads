@@ -333,4 +333,38 @@ describe("useLaneRuntimeBridge", () => {
       expect(lane.every((prompt) => !("images" in prompt))).toBe(true);
     }
   });
+
+  it("opens the session picker on acopilot and resumes selected sessions via resumeAcopilotThread", () => {
+    const resumeAcopilotThread = vi.fn();
+    const resumeTaskThread = vi.fn();
+    const listResumableSessions = vi.fn();
+
+    const bridge = useLaneRuntimeBridge({
+      activeProjectId: ref("p1"),
+      activeProject: ref({ chatSessionId: "main" }),
+      activeRuntime: shallowRef(createRuntime()),
+      activeAcopilotRuntime: shallowRef(createRuntime()),
+      queuedPrompts: ref([]),
+      pendingImages: ref([]),
+      agentBusy: ref(false),
+      clearAcopilotChat: () => {},
+      startNewChatSession: () => {},
+      resumeAcopilotThread,
+      resumeTaskThread,
+      listResumableSessions,
+    });
+
+    expect(bridge.activeChatLane.value).toBe("acopilot");
+    expect(bridge.sessionPickerSupported.value).toBe(true);
+    expect(bridge.sessionPickerOpen.value).toBe(false);
+
+    bridge.openSessionPicker();
+    expect(bridge.sessionPickerOpen.value).toBe(true);
+    expect(resumeAcopilotThread).not.toHaveBeenCalled();
+
+    bridge.resumeSelectedSession("conv-123");
+    expect(bridge.sessionPickerOpen.value).toBe(false);
+    expect(resumeAcopilotThread).toHaveBeenCalledWith(undefined, { sessionId: "conv-123" });
+    expect(resumeTaskThread).not.toHaveBeenCalled();
+  });
 });

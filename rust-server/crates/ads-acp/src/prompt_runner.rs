@@ -207,6 +207,27 @@ impl AcpPromptRunner {
         self.config.account_id.as_deref()
     }
 
+    pub fn driver_id(&self) -> &str {
+        self.config.driver.id()
+    }
+
+    /// Shuts down any live subprocess and forgets the in-memory cached ACP session ID for a
+    /// specific lane storage key (used when switching or resetting a single lane without
+    /// recycling unrelated projects).
+    pub async fn discard_session(&self, storage_key: &str) {
+        self.workspace_supervisor.discard_session(storage_key).await;
+    }
+
+    /// Persists an explicit ACP session ID for `storage_key` under `session_persist_lock`
+    /// so the next turn on that lane attaches via native `session/resume` or `session/load`.
+    pub fn bind_session_id(&self, storage_key: &str, session_id: &str) -> StateResult<()> {
+        let _persist = self
+            .session_persist_lock
+            .lock()
+            .expect("acp session persist lock");
+        save_acp_session_id(&self.db, storage_key, session_id)
+    }
+
     /// Cancels currently active turns, recycles all live ACP subprocesses, and clears both
     /// in-memory and persisted SQLite (`web_acp_thread`) session IDs for this runner so
     /// subsequent turns spawn fresh subprocesses with new sessions (for example after OAuth
@@ -1552,27 +1573,43 @@ fn emit_error_event(
     }));
 }
 
-fn session_storage_key(
-    entry: &LaneTurn,
+pub fn build_acp_session_storage_key(
+    history_key: &str,
+    workspace_root: &str,
     driver_id: &str,
     account_id: Option<&str>,
+    lane_namespace: &str,
 ) -> String {
-    let lane_suffix = if entry.lane_namespace.trim() == ads_state::WEB_ACOPILOT_NAMESPACE {
+    let lane_suffix = if lane_namespace.trim() == ads_state::WEB_ACOPILOT_NAMESPACE {
         "acopilot"
     } else {
         "default"
     };
     format!(
         "{}::{}::{}::{}::{}",
-        entry.history_key,
-        entry.workspace_root,
+        history_key,
+        workspace_root,
         driver_id,
         account_id.unwrap_or("default"),
         lane_suffix,
     )
 }
 
-fn load_acp_session_id(db: &StateDb, key: &str) -> StateResult<Option<String>> {
+fn session_storage_key(
+    entry: &LaneTurn,
+    driver_id: &str,
+    account_id: Option<&str>,
+) -> String {
+    build_acp_session_storage_key(
+        &entry.history_key,
+        &entry.workspace_root,
+        driver_id,
+        account_id,
+        &entry.lane_namespace,
+    )
+}
+
+pub fn load_acp_session_id(db: &StateDb, key: &str) -> StateResult<Option<String>> {
     let connection = db.connect()?;
     connection
         .query_row(
@@ -1584,7 +1621,7 @@ fn load_acp_session_id(db: &StateDb, key: &str) -> StateResult<Option<String>> {
         .map_err(StateError::from)
 }
 
-fn save_acp_session_id(db: &StateDb, key: &str, session_id: &str) -> StateResult<()> {
+pub fn save_acp_session_id(db: &StateDb, key: &str, session_id: &str) -> StateResult<()> {
     let connection = db.connect()?;
     connection.execute(
         "INSERT INTO kv_state (namespace, key, value, updated_at)
@@ -1597,7 +1634,7 @@ fn save_acp_session_id(db: &StateDb, key: &str, session_id: &str) -> StateResult
     Ok(())
 }
 
-fn clear_acp_session_state(db: &StateDb, key: &str) -> StateResult<()> {
+pub fn clear_acp_session_state(db: &StateDb, key: &str) -> StateResult<()> {
     let connection = db.connect()?;
     connection.execute(
         "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",

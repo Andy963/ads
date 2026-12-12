@@ -45,10 +45,32 @@ describe("SessionResumePicker", () => {
     expect(wrapper.emitted("resume")?.[0]).toEqual(["abc-123"]);
   });
 
-  it("emits an undefined id for the latest-session shortcut", async () => {
+  it("does not render the legacy blind auto-pick latest row", () => {
     const wrapper = mountPicker({ sessions: [makeSession()] });
-    await wrapper.get('[data-testid="session-picker-latest"]').trigger("click");
-    expect(wrapper.emitted("resume")?.[0]).toEqual([undefined]);
+    expect(wrapper.find('[data-testid="session-picker-latest"]').exists()).toBe(false);
+  });
+
+  it("displays runtime-specific source badges and subtitle names for agy, codex, and native", () => {
+    const agyWrapper = mountPicker({
+      agentId: "agy",
+      sessions: [makeSession({ sessionId: "agy-1", agentId: "agy", source: "agy_summary", messageCount: 24 })],
+    });
+    expect(agyWrapper.text()).toContain("Antigravity");
+    expect(agyWrapper.get('[data-testid="session-picker-item-agy-1"]').text()).toContain("24 步");
+
+    const nativeWrapper = mountPicker({
+      agentId: "native",
+      sessions: [makeSession({ sessionId: "nat-1", agentId: "native", source: "native_transcript", userTurns: 3 })],
+    });
+    expect(nativeWrapper.text()).toContain("Native");
+    expect(nativeWrapper.get('[data-testid="session-picker-item-nat-1"]').text()).toContain("3 轮");
+
+    const codexWrapper = mountPicker({
+      agentId: "codex",
+      sessions: [makeSession({ sessionId: "cdx-1", agentId: "codex", source: "rollout_file", userTurns: 2 })],
+    });
+    expect(codexWrapper.get('[data-testid="session-picker-item-cdx-1"]').text()).toContain("Codex");
+    expect(codexWrapper.get('[data-testid="session-picker-item-cdx-1"]').text()).toContain("2 轮");
   });
 
   it("does not emit resume while the lane is busy", async () => {

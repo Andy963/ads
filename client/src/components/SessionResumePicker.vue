@@ -24,11 +24,22 @@ const emit = defineEmits<{
 }>();
 
 const SOURCE_LABELS: Record<ResumableSession["source"], string> = {
+  agy_summary: "Antigravity",
   app_server: "Codex",
-  rollout_file: "本地文件",
+  rollout_file: "Codex",
+  native_transcript: "Native",
   ads_link: "ADS 记录",
   claude_transcript: "本地文件",
 };
+
+const agentDisplayName = computed(() => {
+  const id = props.agentId.trim();
+  if (!id) return "代理";
+  if (id === "agy" || id.startsWith("agy:")) return "Antigravity";
+  if (id === "codex") return "Codex";
+  if (id === "native") return "Native";
+  return id;
+});
 
 const search = ref("");
 const includeAllCwds = ref(false);
@@ -109,7 +120,7 @@ function onResume(session: ResumableSession): void {
       <div>
         <div class="pickerTitle">恢复会话</div>
         <div class="pickerSubtitle">
-          选择一个此前的 {{ agentId || "代理" }} 会话，恢复已保存的对话上下文
+          选择一个此前的 {{ agentDisplayName }} 会话，恢复已保存的对话上下文
         </div>
       </div>
       <button class="pickerIconBtn" type="button" title="关闭" data-testid="session-picker-close" @click="emit('close')">
@@ -159,19 +170,6 @@ function onResume(session: ResumableSession): void {
     </div>
 
     <div class="pickerBody">
-      <button
-        class="sessionRow sessionRowLatest"
-        type="button"
-        :disabled="disabled"
-        data-testid="session-picker-latest"
-        @click="emit('resume', undefined)"
-      >
-        <div class="sessionMain">
-          <div class="sessionTitle">恢复最近一次会话</div>
-          <div class="sessionMeta">由 ADS 自动挑选，等同于旧的恢复按钮</div>
-        </div>
-      </button>
-
       <div v-if="busy && !hasSessions" class="pickerEmpty">正在加载会话列表…</div>
       <div v-else-if="!hasSessions" class="pickerEmpty" data-testid="session-picker-empty">
         当前目录下没有找到可恢复的会话
@@ -201,8 +199,10 @@ function onResume(session: ResumableSession): void {
           <div class="sessionMeta">
             <span class="sessionBadge">{{ SOURCE_LABELS[session.source] }}</span>
             <span>{{ formatRelativeTime(session.updatedAt) }}</span>
-            <span v-if="session.messageCount">· {{ session.messageCount }} 条</span>
-            <span v-else-if="session.userTurns">· {{ session.userTurns }} 轮</span>
+            <span v-if="session.userTurns">· {{ session.userTurns }} 轮</span>
+            <span v-else-if="session.messageCount">
+              · {{ session.messageCount }} {{ session.source === "agy_summary" ? "步" : "条" }}
+            </span>
             <span class="sessionCwd" :title="session.cwd">{{ session.cwd }}</span>
           </div>
         </div>
@@ -406,10 +406,6 @@ function onResume(session: ResumableSession): void {
 .sessionRow:disabled {
   opacity: 0.55;
   cursor: not-allowed;
-}
-
-.sessionRowLatest {
-  border-style: dashed;
 }
 
 .sessionMain {

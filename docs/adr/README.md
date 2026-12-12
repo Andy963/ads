@@ -93,4 +93,5 @@
 - 0082 - [ADR 0082: Full ACP Subagent Conversations and Asynchronous Transcript Synchronization](0082-full-acp-subagent-conversations-and-async-transcript-sync.md)
 - 0083 - [ADR 0083: Uniform Isolated Antigravity Accounts, Switchable Default Account, Host Credential Sync, and Per-Account Usage Quota](0083-uniform-isolated-antigravity-accounts-and-switchable-default.md)
 - 0084 - [ADR 0084: Single Host-Default Google OAuth Antigravity Account](0084-single-host-default-oauth-antigravity-account.md)
+- 0085 - [ADR 0085: Unified Acopilot Session Resume Picker and Transcript Backfill Across Antigravity, Codex, and Native Runtimes](0085-unified-acopilot-session-resume-and-transcript-backfill.md)
 <!-- ADS:ADR_INDEX_END -->

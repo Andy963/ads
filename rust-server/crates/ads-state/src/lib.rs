@@ -9,6 +9,7 @@ mod migrations;
 mod model_config_store;
 mod model_provider_store;
 mod model_service_store;
+mod native_session_store;
 mod native_transcript_store;
 mod note_store;
 mod project_store;
@@ -79,6 +80,13 @@ pub use model_service_store::{
     initialize_model_services, list_model_services, list_service_models,
     remove_model_service_references, remove_provider_service_references,
     resolve_conversation_model, save_model_service, save_model_service_in_tx,
+};
+pub use native_session_store::{
+    NativeSessionRecord, UpsertNativeSessionInput, WEB_NATIVE_TRANSCRIPT_NAMESPACE,
+    archive_native_session, clear_native_transcript_override, delete_native_session,
+    derive_native_transcript_id, ensure_native_session_tables, get_native_session,
+    list_native_sessions, load_native_transcript_override, normalize_session_snippet,
+    save_native_transcript_override, strip_recalled_memory_prefix, upsert_native_session,
 };
 pub use native_transcript_store::{
     AppendNativeTurn, BeginNativeTurn, NativeTranscriptStore, UpdateNativeTurn,
@@ -206,7 +214,7 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 );
 "#;
 
-pub const STATE_SCHEMA_VERSION: i64 = 55;
+pub const STATE_SCHEMA_VERSION: i64 = 56;
 pub const WORKSPACE_SCHEMA_VERSION: i64 = 29;
 pub const SESSION_BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 
@@ -289,6 +297,7 @@ impl StateDb {
         ensure_prompt_queue_tables(&connection)?;
         ensure_web_push_tables(&connection)?;
         ensure_subagent_session_tables(&connection)?;
+        ensure_native_session_tables(&connection)?;
         Ok(db)
     }
 

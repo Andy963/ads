@@ -327,6 +327,21 @@ impl RuntimeRegistry {
         resolve_agy_data_dirs(&self.agy_driver_config)
     }
 
+    pub fn codex_home_dir(&self) -> Option<PathBuf> {
+        ads_acp::resolve_codex_home_dir(&self.codex_driver_config)
+    }
+
+    pub fn acp_runner_for_agent(&self, agent_id: &str) -> Option<Arc<AcpPromptRunner>> {
+        let target = agent_id.trim();
+        if target == CODEX_AGENT_ID {
+            return Some(Arc::clone(&self.codex_runner));
+        }
+        if is_agy_agent_id(target) {
+            return Some(Arc::clone(&self.agy_runner));
+        }
+        None
+    }
+
     pub fn record_agy_verification(&self, challenge: AgyVerificationChallenge) {
         self.record_agy_verification_for_generation(challenge, None);
     }

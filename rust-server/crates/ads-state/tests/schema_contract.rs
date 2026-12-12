@@ -125,6 +125,41 @@ fn migrates_state_54_to_55_with_subagent_upstream_columns() {
 }
 
 #[test]
+fn migrates_state_55_to_56_with_native_sessions_table() {
+    let directory = tempdir().expect("temp dir");
+    let path = directory.path().join("state.db");
+    StateDb::open(&path).expect("state db");
+    let connection = Connection::open(&path).expect("connection");
+    connection
+        .execute_batch(
+            "DROP INDEX IF EXISTS idx_native_sessions_user_updated;
+             DROP TABLE IF EXISTS native_sessions;
+             UPDATE schema_version SET version = 55 WHERE id = 1;",
+        )
+        .expect("version 55 fixture");
+    drop(connection);
+
+    let db = StateDb::open(&path).expect("migrated state db");
+    let connection = db.connect().expect("connection");
+    let version: i64 = connection
+        .query_row(
+            "SELECT version FROM schema_version WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("version");
+    assert_eq!(version, STATE_SCHEMA_VERSION);
+    let table_exists: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'native_sessions'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("native_sessions check");
+    assert_eq!(table_exists, 1);
+}
+
+#[test]
 fn migrates_state_48_to_51_with_rework_lineage_columns() {
     let directory = tempdir().expect("temp dir");
     let path = directory.path().join("state.db");
@@ -529,13 +564,14 @@ fn checked_in_state_contract_matches_the_runtime_version() {
         STATE_SCHEMA_VERSION
     );
     assert!(
-        manifest.contains("\"rust_state_contract_migration_count\": 13"),
+        manifest.contains("\"rust_state_contract_migration_count\": 14"),
         "checked-in manifest must record the Rust-only state contract migrations"
     );
     assert!(contract_sql.contains("rework_declaration_json TEXT"));
     assert!(contract_sql.contains("rework_root_job_id TEXT"));
     assert!(contract_sql.contains("CREATE TABLE project_notes"));
     assert!(contract_sql.contains("CREATE TABLE subagent_sessions"));
+    assert!(contract_sql.contains("CREATE TABLE native_sessions"));
 
     let contract_connection = Connection::open_in_memory().expect("contract database");
     contract_connection

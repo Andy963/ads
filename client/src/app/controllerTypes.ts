@@ -84,7 +84,7 @@ export type ResumableSession = {
   forkCount?: number;
   createdAt?: number;
   updatedAt: number;
-  source: "app_server" | "rollout_file" | "ads_link" | "claude_transcript";
+  source: "app_server" | "rollout_file" | "ads_link" | "claude_transcript" | "agy_summary" | "native_transcript";
   isCurrent?: boolean;
   linkedHistoryKey?: string;
 };

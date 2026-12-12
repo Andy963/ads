@@ -80,7 +80,7 @@ export function useLaneRuntimeBridge(params: {
   clearAcopilotChat: () => void;
   startNewAcopilotSession?: () => void;
   startNewChatSession: () => void;
-  resumeAcopilotThread: () => void;
+  resumeAcopilotThread: (projectId?: string, options?: { sessionId?: string }) => void;
   resumeTaskThread: (projectId?: string, options?: { sessionId?: string }) => void;
   listResumableSessions: (
     projectId?: string,
@@ -289,18 +289,14 @@ export function useLaneRuntimeBridge(params: {
   }
 
   /**
-   * The picker only backs the Actions lane, where provider sessions are tracked.
-   * The Acopilot lane keeps the original one-click resume.
+   * Session picker always backs the unified Acopilot lane across all runtimes
+   * (`agy`, `codex`, and `native`).
    */
   const sessionPickerOpen = ref(false);
-  const sessionPickerSupported = computed(() => activeChatLane.value === "actions");
+  const sessionPickerSupported = computed(() => true);
   let lastSessionQuery: { search?: string; includeAllCwds?: boolean; includeNoise?: boolean } = {};
 
   function openSessionPicker(): void {
-    if (!sessionPickerSupported.value) {
-      params.resumeAcopilotThread();
-      return;
-    }
     sessionPickerOpen.value = true;
   }
 
@@ -329,7 +325,7 @@ export function useLaneRuntimeBridge(params: {
 
   function resumeSelectedSession(sessionId: string | undefined): void {
     sessionPickerOpen.value = false;
-    params.resumeTaskThread(undefined, sessionId ? { sessionId } : undefined);
+    params.resumeAcopilotThread(undefined, sessionId ? { sessionId } : undefined);
   }
 
   return {
