@@ -297,6 +297,7 @@ impl StateDb {
         ensure_prompt_queue_tables(&connection)?;
         ensure_web_push_tables(&connection)?;
         ensure_subagent_session_tables(&connection)?;
+        ensure_native_session_tables(&connection)?;
         Ok(db)
     }
 

@@ -535,21 +535,16 @@ pub fn list_resumable_sessions_for_lane(
     } else if effective_agent_id == CODEX_AGENT_ID {
         let codex_home = registry.and_then(RuntimeRegistry::codex_home_dir);
         if let Some(home) = codex_home {
-            match list_codex_resumable_sessions(&home, MAX_CODEX_ROLLOUT_SCAN) {
+            let workspace_filter = (!query.include_all_cwds).then_some(ctx.workspace_root.as_path());
+            match list_codex_resumable_sessions(&home, MAX_CODEX_ROLLOUT_SCAN, workspace_filter) {
                 Ok(sessions) => {
                     for session in sessions {
-                        if !query.include_all_cwds {
-                            let matched = session.cwd.as_deref().is_some_and(|p| {
-                                candidate_matches_workspace(p, &raw_cwd, canonical_cwd.as_deref())
-                            });
-                            if !matched {
-                                continue;
-                            }
-                        }
                         let is_current =
                             current_session_id.as_deref() == Some(session.session_id.as_str());
-                        let is_noise =
-                            session.message_count < 2 && session.user_turns <= 1 && !is_current;
+                        let is_noise = session.scan_complete
+                            && session.message_count < 2
+                            && session.user_turns <= 1
+                            && !is_current;
                         raw_items.push(ResumableSessionDto {
                             agent_id: effective_agent_id.clone(),
                             session_id: session.session_id,

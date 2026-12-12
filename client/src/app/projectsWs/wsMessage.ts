@@ -1532,6 +1532,8 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       clearPendingPrompt(rt);
       clearStepLive(rt);
       finalizeCommandBlock(rt);
+      rt.activeThreadId.value = null;
+      rt.threadWarning.value = null;
       rt.ignoreNextHistory = false;
       rt.ignoreNextHistoryGeneration = undefined;
       rt.resumeReplacePending = true;

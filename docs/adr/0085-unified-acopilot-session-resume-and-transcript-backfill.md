@@ -21,7 +21,7 @@ After migrating to the Rust server (`rust-server`) and consolidating chat into t
 2. **Read-Only Multi-Runtime Session Catalog (`session_list` -> `session_list_result`)**:
    - Implement zero-model-call, locally backed session enumeration in `ads-http/src/session_resume.rs` and `ads-acp` scoped to the lane's active runtime (`agy`, `codex`, or `native`), workspace `cwd` (with optional `includeAllCwds`), search query, and offset cursor pagination:
      - `agy`: read-only SQLite query against `<acp_dir>/conversation_summaries.db`, filtering `parent_conversation_id = ''` and `killed = 0` to exclude subagent child conversations.
-     - `codex`: scan `$CODEX_HOME/sessions/**/rollout-*.jsonl` for `session_meta` and user/assistant messages while filtering synthetic instruction/environment wrappers.
+     - `codex`: scan `$CODEX_HOME/sessions/**/rollout-*.jsonl` for `session_meta` (excluding child subagent rollouts where `source` carries `subagent` and skipping non-matching workspaces after header parsing) and user/assistant messages within a bounded scan budget while filtering synthetic instruction/environment wrappers; exact `session_meta` ID verification is enforced on resume.
      - `native`: query a new SQLite `native_sessions` index table (state schema v56) scoped strictly to `auth_user_id`, with opportunistic legacy discovery of existing `native_transcript_turns` belonging to the authenticated user's projects.
 
 3. **Native Runtime Rebinding and Authoritative Transcript Backfill (`task_resume`)**:

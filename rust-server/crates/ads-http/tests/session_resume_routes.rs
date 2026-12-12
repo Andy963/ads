@@ -11,10 +11,14 @@ use ads_http::{
     AGY_DEFAULT_AGENT_ID, CODEX_AGENT_ID, CookieSecureMode, NATIVE_AGENT_ID, RouterConfig,
     RuntimeRegistry, RuntimeRegistryConfig, build_router,
 };
+use ads_runtime::{
+    LaneTurn, PromptQueueFuture, PromptQueueRunOutcome, PromptQueueRunner, PromptRunContext,
+};
 use ads_state::{
-    BeginNativeTurn, NativeTranscriptStore, StateDb, UpdateNativeTurn, UpsertNativeSessionInput,
-    WEB_ACOPILOT_NAMESPACE, WorkspaceDb, get_native_session, history_key_for_generation,
-    insert_user, load_native_transcript_override, logical_history_key, upsert_native_session,
+    BeginNativeTurn, NativeTranscriptStore, StateDb, StateResult, UpdateNativeTurn,
+    UpsertNativeSessionInput, WEB_ACOPILOT_NAMESPACE, WorkspaceDb, get_native_session,
+    history_key_for_generation, insert_user, load_native_transcript_override, logical_history_key,
+    upsert_native_session,
 };
 use axum::Router;
 use axum::body::Body;
@@ -244,7 +248,7 @@ async fn agy_session_list_and_task_resume_backfills_history_binds_kv_and_syncs_p
     .expect("compact");
     fs::write(
         logs_dir.join("transcript_full.jsonl"),
-        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T01:00:00Z","content":"<USER_REQUEST>\n[Recent Conversation History]\nAssistant: previous note\n\nFix top-right resume button\n</USER_REQUEST>"}"#,
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-12T01:00:00Z","content":"<USER_REQUEST>\n[Recent Conversation History]\nAssistant: previous note\n\nFix top-right resume button\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-12T01:00:00+08:00.\n\nUploaded: /tmp/.user_uploaded/secret.png\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nModel changed.\n</USER_SETTINGS_CHANGE>"}"#,
     )
     .expect("full");
 
@@ -399,14 +403,16 @@ async fn codex_session_list_and_task_resume_backfills_rollout_and_binds_kv() {
     let harness = setup_resume_harness(CODEX_AGENT_ID);
     let rollout_path = harness
         .codex_home
-        .join("sessions/2026/12/12/rollout-2026-12-12T08-00-00-codex-sess-99.jsonl");
+        .join("sessions/2026/12/12/rollout-2026-12-12T08-00-00-01a25b24-5177-7261-af12-codex-sess-99.jsonl");
+    let full_codex_id = "01a25b24-5177-7261-af12-codex-sess-99";
     let lines = [
         json!({
             "timestamp": "2026-12-12T08:00:00Z",
             "type": "session_meta",
             "payload": {
-                "id": "codex-sess-99",
+                "id": full_codex_id,
                 "cwd": harness.workspace.to_string_lossy(),
+                "source": "vscode",
                 "timestamp": "2026-12-12T08:00:00Z"
             }
         }),
@@ -445,6 +451,26 @@ async fn codex_session_list_and_task_resume_backfills_rollout_and_binds_kv() {
     )
     .expect("write rollout");
 
+    // Seed a Codex child subagent rollout that must be excluded from listing and resume.
+    let sub_rollout = harness
+        .codex_home
+        .join("sessions/2026/12/12/rollout-2026-12-12T08-01-00-codex-sub-1.jsonl");
+    fs::write(
+        &sub_rollout,
+        json!({
+            "timestamp": "2026-12-12T08:01:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "codex-sub-1",
+                "cwd": harness.workspace.to_string_lossy(),
+                "source": { "subagent": { "thread_spawn": {} } },
+                "timestamp": "2026-12-12T08:01:00Z"
+            }
+        })
+        .to_string(),
+    )
+    .expect("write sub rollout");
+
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let origin = "http://localhost:8787";
@@ -470,12 +496,34 @@ async fn codex_session_list_and_task_resume_backfills_rollout_and_binds_kv() {
     let list_res = read_until_type(&mut ws, "session_list_result").await;
     let items = list_res["items"].as_array().expect("items");
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["sessionId"], "codex-sess-99");
+    assert_eq!(items[0]["sessionId"], full_codex_id);
     assert_eq!(items[0]["source"], "rollout_file");
     assert_eq!(items[0]["title"], "Audit WS reconnect handling");
 
+    // Partial trailing fragment of the UUID filename must be rejected.
     ws.send(Message::Text(
         json!({ "type": "task_resume", "payload": { "threadId": "codex-sess-99" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("resume partial");
+    let partial_err = read_until_type(&mut ws, "error").await;
+    assert_eq!(partial_err["errorInfo"]["code"], "resume_failed");
+
+    // Subagent rollout must be rejected.
+    ws.send(Message::Text(
+        json!({ "type": "task_resume", "payload": { "threadId": "codex-sub-1" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("resume subagent");
+    let sub_err = read_until_type(&mut ws, "error").await;
+    assert_eq!(sub_err["errorInfo"]["code"], "resume_failed");
+
+    ws.send(Message::Text(
+        json!({ "type": "task_resume", "payload": { "threadId": full_codex_id } })
             .to_string()
             .into(),
     ))
@@ -502,7 +550,7 @@ async fn codex_session_list_and_task_resume_backfills_rollout_and_binds_kv() {
         load_acp_session_id(&harness.db, &storage_key)
             .expect("kv")
             .as_deref(),
-        Some("codex-sess-99")
+        Some(full_codex_id)
     );
 }
 
@@ -718,4 +766,172 @@ async fn native_session_archive_resume_isolation_and_clear_lifecycle() {
             .expect("list turns");
         assert!(turns.is_empty(), "explicit clear_history must clear transcript turns");
     }
+}
+
+struct BlockingRunner {
+    started_tx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+impl PromptQueueRunner for BlockingRunner {
+    fn run_lane_turn<'a>(
+        &'a self,
+        _entry: LaneTurn,
+        _context: PromptRunContext,
+    ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
+        let started_tx = self.started_tx.try_lock().ok().and_then(|mut g| g.take());
+        let release_rx = self.release_rx.try_lock().ok().and_then(|mut g| g.take());
+        Box::pin(async move {
+            if let Some(tx) = started_tx {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx {
+                let _ = rx.await;
+            }
+            Ok(PromptQueueRunOutcome::success())
+        })
+    }
+}
+
+#[tokio::test]
+async fn task_resume_refreshes_stale_lane_generation_and_rejects_in_flight_turn() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let db = StateDb::open(tempdir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("insert user-1");
+    let workspace = tempdir.path().join("workspace-ads");
+    fs::create_dir_all(&workspace).expect("mkdir workspace");
+    let state_dir = tempdir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let runner: Arc<dyn PromptQueueRunner> = Arc::new(BlockingRunner {
+        started_tx: tokio::sync::Mutex::new(Some(started_tx)),
+        release_rx: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    reg_cfg.preferred_default_agent_id = NATIVE_AGENT_ID.to_string();
+    reg_cfg.native_runner = Some(Arc::clone(&runner));
+    reg_cfg.agy_binary = "/nonexistent-agy-for-test".to_string();
+    reg_cfg.codex_acp_binary = "/nonexistent-codex-for-test".to_string();
+    let registry = RuntimeRegistry::new(reg_cfg);
+
+    {
+        let conn = db.connect().expect("conn");
+        upsert_native_session(
+            &conn,
+            &UpsertNativeSessionInput {
+                transcript_id: "native-tx-existing".to_string(),
+                auth_user_id: "user-1".to_string(),
+                project_id: "proj-1".to_string(),
+                chat_session_id: "acopilot".to_string(),
+                cwd: workspace.to_string_lossy().to_string(),
+                title: "Existing Native Session".to_string(),
+                preview: "Existing".to_string(),
+                turn_count: 1,
+                created_at: 1_700_000_100,
+                updated_at: 1_700_000_200,
+                archived_at: None,
+            },
+        )
+        .expect("seed native session");
+    }
+
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(tempdir.path().join("workspaces.db")).expect("workspaces db"));
+    let origins = HashSet::from(["http://localhost:8787".to_string()]);
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        origins,
+        workspace_db,
+        workspace.clone(),
+    )
+    .with_workspace_state_dir(state_dir)
+    .with_runtime_registry(registry)
+    .with_prompt_queue_runner(Arc::clone(&runner));
+
+    let app = build_router(auth, config);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let origin = "http://localhost:8787";
+    let cookie = login_cookie(&app, origin).await;
+    let app_clone = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app_clone).await;
+    });
+
+    let ws_url = format!("ws://{addr}/ws");
+    let (mut ws_a, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+        .await
+        .expect("connect A");
+    let _ = drain_bootstrap(&mut ws_a).await;
+
+    let (mut ws_b, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+        .await
+        .expect("connect B");
+    let _ = drain_bootstrap(&mut ws_b).await;
+
+    // Tab A bumps generation 1 -> 2 via clear_history, then immediately starts a turn on generation 2.
+    ws_a.send(Message::Text(
+        json!({
+            "type": "clear_history",
+            "payload": { "scope": "lane", "sourceChatSessionId": "acopilot", "mode": "new_session" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send clear_history");
+    let _ = read_until_type(&mut ws_a, "session_reset").await;
+    let _ = read_until_type(&mut ws_a, "result").await;
+
+    ws_a.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cmid-busy-1",
+            "payload": { "text": "Hold the turn open" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send prompt");
+    tokio::time::timeout(Duration::from_secs(5), started_rx)
+        .await
+        .expect("turn start timeout")
+        .expect("turn started");
+
+    // Tab B (without having drained its reset/generation bump first) sends task_resume;
+    // server must refresh generation under lock and reject with `resume_busy`.
+    ws_b.send(Message::Text(
+        json!({ "type": "task_resume", "payload": { "threadId": "native-tx-existing" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send task_resume on stale tab");
+    let err = read_until_type(&mut ws_b, "error").await;
+    assert_eq!(err["errorInfo"]["code"], "resume_busy");
+
+    let _ = release_tx.send(());
 }

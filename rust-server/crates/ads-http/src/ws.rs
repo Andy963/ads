@@ -6000,6 +6000,13 @@ async fn reset_shared_and_reply(
         &connection.lane.session_id,
     ));
     let _shared_guard = shared_gate.lock().await;
+    refresh_lane_generation(connection).await;
+    connection.active_agent_id = resolve_lane_active_agent_async(
+        connection.state,
+        &connection.lane.namespace,
+        &connection.lane.logical_history_key,
+    )
+    .await;
     discard_active_acp_session_for_lane(
         state.runtime_registry.as_deref(),
         state.auth.db(),
@@ -6017,12 +6024,13 @@ async fn reset_shared_and_reply(
     let source_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
+    let archive_native = is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
     let reset = tokio::task::spawn_blocking(move || {
         finalize_native_session_before_reset(
             &db,
             &source_lane,
             &workspace_root,
-            is_new_session,
+            archive_native,
         );
         reset_shared_state(
             &db,
@@ -6133,6 +6141,13 @@ async fn reset_lane_and_reply(
         .ws
         .lane_reset_lock(&connection.lane.logical_history_key);
     let _reset_guard = reset_lock.lock().await;
+    refresh_lane_generation(connection).await;
+    connection.active_agent_id = resolve_lane_active_agent_async(
+        connection.state,
+        &connection.lane.namespace,
+        &connection.lane.logical_history_key,
+    )
+    .await;
     discard_active_acp_session_for_lane(
         state.runtime_registry.as_deref(),
         state.auth.db(),
@@ -6147,12 +6162,13 @@ async fn reset_lane_and_reply(
     let current_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
+    let archive_native = is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
     let reset = tokio::task::spawn_blocking(move || {
         finalize_native_session_before_reset(
             &db,
             &current_lane,
             &workspace_root,
-            is_new_session,
+            archive_native,
         );
         reset_lane_state(
             &db,
@@ -6249,6 +6265,12 @@ async fn apply_lane_reset(
         .state
         .ws
         .update_lane_generation(connection.connection_id, connection.lane.generation);
+    connection.active_agent_id = resolve_lane_active_agent_async(
+        connection.state,
+        &connection.lane.namespace,
+        &connection.lane.logical_history_key,
+    )
+    .await;
     if !send_json(socket, event.payload.clone()).await {
         return false;
     }
@@ -6415,6 +6437,7 @@ async fn handle_session_list(
     connection: &mut ConnectionContext<'_>,
     payload: Option<&Value>,
 ) -> bool {
+    refresh_lane_generation(connection).await;
     connection.active_agent_id = resolve_lane_active_agent_async(
         connection.state,
         &connection.lane.namespace,
@@ -6465,6 +6488,7 @@ async fn handle_task_resume(
     connection: &mut ConnectionContext<'_>,
     payload: Option<&Value>,
 ) -> bool {
+    refresh_lane_generation(connection).await;
     connection.active_agent_id = resolve_lane_active_agent_async(
         connection.state,
         &connection.lane.namespace,
@@ -6515,6 +6539,17 @@ async fn handle_task_resume(
         .ws
         .lane_reset_lock(&connection.lane.logical_history_key);
     let _reset_guard = reset_lock.lock().await;
+
+    // Re-read the authoritative lane generation and active agent under the reset
+    // locks so a concurrent peer-tab reset + turn start cannot be missed on a stale
+    // generation.
+    refresh_lane_generation(connection).await;
+    connection.active_agent_id = resolve_lane_active_agent_async(
+        connection.state,
+        &connection.lane.namespace,
+        &connection.lane.logical_history_key,
+    )
+    .await;
 
     if bootstrap_in_flight(state, Some(&connection.lane)) {
         return send_json(

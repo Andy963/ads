@@ -130,6 +130,7 @@ describe("context restoration notices are lane scoped", () => {
   it("handles task_resume session_reset + authoritative history backfill cleanly without cross-pane warning", () => {
     const { rt, handler } = setup("acopilot");
     rt.messages.value = [{ id: "old-1", role: "user", kind: "text", content: "old message" }];
+    rt.activeThreadId.value = "conv-previous-0";
     rt.resumeReplacePending = true;
     rt.inputLocked.value = true;
 
@@ -143,6 +144,8 @@ describe("context restoration notices are lane scoped", () => {
     });
 
     expect(rt.apiNotice.value).toBeNull();
+    expect(rt.activeThreadId.value).toBeNull();
+    expect(rt.threadWarning.value).toBeNull();
     expect(rt.resumeReplacePending).toBe(true);
 
     handler({
