@@ -12,11 +12,12 @@ pub mod transport;
 
 pub use agy_transcript::{
     AgyChildDiscovery, AgyChildEvent, AgyConversationSummary, AgyResumableConversation,
-    AgyTranscriptSyncResult, agy_account_id_from_runtime_id, agy_transcript_path_for,
-    bound_command_json_for_history, bound_patch_json_for_history, derive_acp_dir_and_conv_id,
-    discover_agy_child_transcript, is_agy_runtime_id, is_safe_agy_conversation_id,
-    list_agy_resumable_conversations, parse_agy_timestamp_ms, parse_agy_workspace_paths,
-    query_agy_conversation_summary, read_agy_backfill_messages, sync_agy_transcript,
+    AgyTranscriptSyncOptions, AgyTranscriptSyncResult, agy_account_id_from_runtime_id,
+    agy_transcript_path_for, bound_command_json_for_history, bound_patch_json_for_history,
+    derive_acp_dir_and_conv_id, discover_agy_child_transcript, is_agy_runtime_id,
+    is_safe_agy_conversation_id, list_agy_resumable_conversations, parse_agy_timestamp_ms,
+    parse_agy_workspace_paths, query_agy_conversation_summary, read_agy_backfill_messages,
+    sync_agy_transcript, sync_agy_transcript_with_options,
 };
 
 pub use bridge::{
