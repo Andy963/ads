@@ -37,7 +37,7 @@ Previously:
 
 ### 3. Preemption, WebSocket Protocol, and UI Controls (`ads-http`, `client`)
 - Expose `notBeforeMs`, `resumeOrigin`, `resumeMode`, `resumeAttempt`, `maxResumeAttempts`, and `quotaResetNotice` on `prompt_queue` and `prompt_queue_snapshot` frames, and split `prompt_queue_event_revision` between delayed `Queued` (`1`) and ready `Queued` (`2`) so promotion updates are never deduplicated by `sync_events`.
-- Automatically cancel pending `quota_reset` entries on any user intervention during the wait window: sending a new prompt, switching runtime agent (`set_agent` to a different agent), switching model (`model_override`), `/reset` / `clear_history`, session switch, or explicit `cancel_prompt` / `interrupt`.
+- Automatically cancel pending `quota_reset` entries on any explicit user intervention during the wait window: sending a new prompt, switching runtime agent (`set_agent` to a different agent after refreshing persisted lane state), explicitly switching model/effort (`model_override` without `source: "sync"`), `/reset` / `clear_history` (including shared resets across sibling lanes), session switch, or explicit `cancel_prompt` / `interrupt`; passive client selector normalization syncs (`source: "sync"`) preserve pending auto-resumes.
 - Render scheduled quota-resume items in the composer queue with the local target time (`HH:MM`), live countdown, attempt progress, and explicit **Retry now** (`promote_prompt`) and **Cancel** (`cancel_prompt`) actions.
 
 ## Consequences

@@ -173,6 +173,40 @@ for line in sys.stdin:
                 },
             })
             send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        elif mode == "rpc_quota_after_tool" and call_num == 1:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-rpc-1",
+                        "title": "cargo check",
+                        "status": "in_progress",
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-rpc-1",
+                        "status": "completed",
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3m.",
+                },
+            })
         elif mode == "banner_no_duration":
             send({
                 "jsonrpc": "2.0",
@@ -772,4 +806,165 @@ async fn max_auto_resumes_cap_and_precheck_reschedule_and_manual_promote_bypass(
             .expect("json");
     assert_eq!(state["calls"].as_u64(), Some(1));
     runner_precheck.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_quota_exhausted_persists_session_id_and_cannot_schedule_never_marks_completed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = write_mock_agy_script(dir.path());
+    let state_file = dir.path().join("state-rpc.json");
+    let gemini_dir = dir.path().join("gemini");
+    fs::create_dir_all(&gemini_dir).expect("gemini dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+
+    // Part A: RPC QuotaExhausted on a fresh session after tool calls must persist acp_session_id
+    // to kv_state so a fresh runner (post-restart) resumes the exact same ACP session.
+    let config_1 = build_runner(
+        db.clone(),
+        &script,
+        &state_file,
+        "rpc_quota_after_tool",
+        "sess-rpc-1",
+        &gemini_dir,
+    );
+    let runner_1 = AcpPromptRunner::new(db.clone(), config_1);
+    let outcome_1 = runner_1
+        .run_lane_turn(
+            lane_turn(
+                dir.path(),
+                "cm-rpc-1",
+                json!({
+                    "text": "run check and fix",
+                    "images": [],
+                    "agentId": "agy",
+                    "model": "gemini-3-pro"
+                }),
+            ),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("rpc quota run");
+    assert!(outcome_1.ok);
+    let deferred = outcome_1.deferred_resume.expect("deferred continuation");
+    assert_eq!(
+        deferred.payload.get("resumeMode").and_then(Value::as_str),
+        Some("continue_session")
+    );
+
+    let storage_key = build_acp_session_storage_key(
+        "user-1::proj-1::acopilot",
+        &dir.path().to_string_lossy(),
+        "agy",
+        None,
+        WEB_ACOPILOT_NAMESPACE,
+    );
+    assert_eq!(
+        load_acp_session_id(&db, &storage_key).expect("load persisted session id"),
+        Some("sess-rpc-1".to_string()),
+        "RPC QuotaExhausted must persist newly created acp_session_id to kv_state"
+    );
+    runner_1.shutdown().await;
+
+    // Simulate server restart with a brand-new AcpPromptRunner instance and execute deferred payload.
+    let config_2 = build_runner(
+        db.clone(),
+        &script,
+        &state_file,
+        "ok",
+        "sess-should-not-be-created",
+        &gemini_dir,
+    );
+    let runner_2 = AcpPromptRunner::new(db.clone(), config_2);
+    let outcome_2 = runner_2
+        .run_lane_turn(
+            lane_turn(
+                dir.path(),
+                "quota-resume:rpc-1",
+                Value::Object(deferred.payload),
+            ),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("post-restart resume");
+    assert!(outcome_2.ok);
+    assert!(outcome_2.deferred_resume.is_none());
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(&state_file).expect("state")).expect("json");
+    assert_eq!(
+        state["resumed_ids"],
+        json!(["sess-rpc-1"]),
+        "fresh runner after restart must resume persisted sess-rpc-1"
+    );
+    runner_2.shutdown().await;
+
+    // Part B: Unschedulable mid-turn quota exhaustion (max_quota_auto_resumes = 0) must preserve
+    // partial prose as non-terminal history and never record turn_outcome = "completed".
+    let state_file_cap = dir.path().join("state-cap-history.json");
+    let config_cap = build_runner(
+        db.clone(),
+        &script,
+        &state_file_cap,
+        "mid_turn_quota_then_ok",
+        "sess-cap-hist",
+        &gemini_dir,
+    )
+    .with_max_quota_auto_resumes(0);
+    let runner_cap = AcpPromptRunner::new(db.clone(), config_cap);
+    let cap_turn = lane_turn(
+        dir.path(),
+        "cm-cannot-schedule-1",
+        json!({ "text": "do work", "images": [], "model": "gemini-3-pro" }),
+    );
+    let cap_outcome = runner_cap
+        .run_lane_turn(cap_turn.clone(), PromptRunContext::new(Arc::new(|_| {})))
+        .await
+        .expect("cannot schedule run");
+    assert!(!cap_outcome.ok);
+    assert!(cap_outcome.deferred_resume.is_none());
+
+    let reconciled = runner_cap
+        .reconcile_lane_turn(&cap_turn)
+        .await
+        .expect("reconcile");
+    assert!(
+        reconciled.as_ref().is_some_and(|outcome| !outcome.ok),
+        "history reconciliation must treat unschedulable quota exhaustion as failed, not completed: {reconciled:?}"
+    );
+    let history = HistoryStore::new(WEB_ACOPILOT_NAMESPACE, 200, 100_000);
+    let entries = history
+        .get(&db.connect().expect("conn"), "user-1::proj-1::acopilot")
+        .expect("history");
+    let user_row = entries
+        .iter()
+        .find(|row| {
+            row.role == "user"
+                && row
+                    .kind
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("cm-cannot-schedule-1")
+        })
+        .expect("user row");
+    assert!(
+        user_row
+            .kind
+            .as_deref()
+            .unwrap_or("")
+            .contains("outcome=failed"),
+        "user metadata must record failed outcome: {:?}",
+        user_row.kind
+    );
+    assert!(
+        entries.iter().any(|row| {
+            row.role == "ai"
+                && row.text.contains("PR #417 opened")
+                && row
+                    .kind
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("assistant_phase:")
+        }),
+        "partial non-banner prose must be preserved as an intermediate assistant phase"
+    );
+    runner_cap.shutdown().await;
 }

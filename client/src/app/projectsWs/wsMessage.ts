@@ -2140,6 +2140,20 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           activeIds.add(clientMessageId);
           continue;
         }
+        if (matchesCurrentGeneration && status === "running") {
+          const isQuotaResumeRunning =
+            String(record.resumeOrigin ?? "").trim() === "quota_reset" ||
+            rt.queuedPrompts.value.some(
+              (prompt) => prompt.clientMessageId === clientMessageId && prompt.resumeOrigin === "quota_reset",
+            );
+          if (
+            isQuotaResumeRunning &&
+            rt.laneStatus.value?.kind === "info" &&
+            rt.laneStatus.value.message.includes("自动恢复")
+          ) {
+            rt.laneStatus.value = null;
+          }
+        }
         if (status === "running" || status === "completed" || Number(record.attempts) > 0) {
           markPromptConsumed(rt, clientMessageId);
         }
@@ -2189,6 +2203,21 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
             : undefined;
         const quotaResetNotice = String(record.quotaResetNotice ?? "").trim() || undefined;
 
+        if (
+          status === "queued" &&
+          resumeOrigin === "quota_reset" &&
+          notBeforeMs !== undefined &&
+          rt.laneStatus.value?.kind === "info" &&
+          rt.laneStatus.value.message.includes("自动恢复")
+        ) {
+          const formattedTime = formatQuotaLocalTime(notBeforeMs);
+          if (formattedTime) {
+            rt.laneStatus.value = {
+              kind: "info",
+              message: `额度已耗尽，将于 ${formattedTime} 自动恢复`,
+            };
+          }
+        }
         if (existing) {
           rt.queuedPrompts.value = rt.queuedPrompts.value.map((prompt) => prompt.clientMessageId === clientMessageId
             ? {
@@ -3329,6 +3358,14 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
               msg.effectiveModelReasoningEffort ?? msg.model_reasoning_effort,
           };
           applyEffectiveState(effectivePayload);
+          const isPassiveSync = String((msg as { source?: unknown }).source ?? "").trim().toLowerCase() === "sync";
+          if (
+            isPassiveSync &&
+            rt.laneStatus.value?.kind === "info" &&
+            rt.laneStatus.value.message.includes("自动恢复")
+          ) {
+            return;
+          }
           const modelLabel = normalizeWireText(msg.model_display_name).trim();
           const effort = normalizeReasoningEffort(effectivePayload.effectiveModelReasoningEffort);
           rt.laneStatus.value = {

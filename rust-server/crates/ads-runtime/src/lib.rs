@@ -444,6 +444,23 @@ impl PromptQueueService {
         Ok(cancelled)
     }
 
+    pub fn cancel_pending_quota_resumes_for_session(
+        &self,
+        auth_user_id: &str,
+        session_id: &str,
+    ) -> PromptQueueServiceResult<Vec<String>> {
+        if !self.is_owner() {
+            return Err(PromptQueueServiceError::NotOwner);
+        }
+        let cancelled = self.with_store(|store| {
+            store.cancel_pending_quota_resumes_for_session(auth_user_id, session_id, now_ms())
+        })?;
+        if !cancelled.is_empty() {
+            self.delayed_wakeup_notify.notify_one();
+        }
+        Ok(cancelled)
+    }
+
     pub fn promote(
         self: &Arc<Self>,
         input: PromotePromptInput,
@@ -725,6 +742,16 @@ impl PromptQueueService {
             let running = self
                 .with_store(|store| store.get_by_client_message_id(&next.client_message_id))?
                 .unwrap_or_else(|| next.clone());
+            // Starting any non-quota turn supersedes stale pending quota auto-resumes on the lane.
+            if running.payload.get("resumeOrigin").and_then(Value::as_str) != Some("quota_reset") {
+                let _ = self.with_store(|store| {
+                    store.cancel_pending_quota_resumes_for_lane(
+                        &lane_from_entry(&running),
+                        running.user_id,
+                        now_ms(),
+                    )
+                });
+            }
             lock(&self.active_entries).insert(running.id, running.clone());
             (self.emit_snapshot)(running.clone());
 
@@ -772,8 +799,7 @@ impl PromptQueueService {
                                 now,
                             )
                         }) {
-                            Ok(Some(entry)) => (Ok(true), Some(entry)),
-                            Ok(None) => (Ok(false), None),
+                            Ok((completed, entry)) => (Ok(completed), entry),
                             Err(error) => {
                                 self.report_error(format!(
                                     "Failed to atomically complete and enqueue deferred resume (attempt {}, reason: {}): {error}",

@@ -725,7 +725,8 @@ onBeforeUnmount(() => {
               v-if="q.deliveryStatus !== 'failed' && q.deliveryStatus !== 'running'"
               class="queue-pill-action queue-pill-action--retry"
               type="button"
-              title="忽略等待时间并立即尝试恢复"
+              :disabled="!connected"
+              :title="connected ? '忽略等待时间并立即尝试恢复' : '当前未连接，重连后可立即重试'"
               aria-label="立即重试"
               :data-testid="`quota-retry-now-${q.id}`"
               @click="emit('promoteQueued', q.id)"
@@ -1569,10 +1570,15 @@ onBeforeUnmount(() => {
   transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
 }
 
-.queue-pill-action--retry:hover {
+.queue-pill-action--retry:hover:not(:disabled) {
   color: var(--accent);
   border-color: var(--accent);
   background: var(--selection-bg);
+}
+
+.queue-pill-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .queue-pill-action--cancel:hover {

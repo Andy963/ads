@@ -4121,7 +4121,15 @@ async fn handle_text_frame(
 
     if matches!(
         frame_type,
-        "prompt" | "command" | "cancel_prompt" | "prompt_reconcile" | "retry_agent_message"
+        "prompt"
+            | "command"
+            | "cancel_prompt"
+            | "promote_prompt"
+            | "interrupt"
+            | "set_agent"
+            | "model_override"
+            | "prompt_reconcile"
+            | "retry_agent_message"
     ) {
         connection
             .state
@@ -4676,6 +4684,12 @@ async fn handle_set_agent(
         let canonical = registry
             .resolve_runtime_agent_id(&requested)
             .unwrap_or(requested);
+        connection.active_agent_id = resolve_lane_active_agent_async(
+            connection.state,
+            &connection.lane.namespace,
+            &connection.lane.logical_history_key,
+        )
+        .await;
         if canonical != connection.active_agent_id {
             let _ = cancel_pending_quota_resumes_for_connection(connection);
         }
@@ -4698,6 +4712,12 @@ async fn handle_set_agent(
             return false;
         }
     } else {
+        connection.active_agent_id = resolve_lane_active_agent_async(
+            connection.state,
+            &connection.lane.namespace,
+            &connection.lane.logical_history_key,
+        )
+        .await;
         if requested != connection.active_agent_id {
             let _ = cancel_pending_quota_resumes_for_connection(connection);
         }
@@ -4716,6 +4736,12 @@ async fn handle_model_override(
     payload: Option<&Value>,
     client_message_id: Option<&str>,
 ) -> bool {
+    let is_passive_sync = payload.and_then(Value::as_object).is_some_and(|map| {
+        map.get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("sync"))
+            || map.get("userInitiated").and_then(Value::as_bool) == Some(false)
+    });
     let requested_model = payload
         .and_then(Value::as_object)
         .and_then(|map| {
@@ -4849,11 +4875,16 @@ async fn handle_model_override(
 
     match resolved {
         Ok(Ok((resolved_id, label))) => {
-            let _ = cancel_pending_quota_resumes_for_connection(connection);
+            if !is_passive_sync {
+                let _ = cancel_pending_quota_resumes_for_connection(connection);
+            }
             let mut frame = Map::new();
             frame.insert("type".to_string(), json!("result"));
             frame.insert("ok".to_string(), json!(true));
             frame.insert("kind".to_string(), json!("model_override"));
+            if is_passive_sync {
+                frame.insert("source".to_string(), json!("sync"));
+            }
             frame.insert("model".to_string(), json!(resolved_id));
             frame.insert("model_display_name".to_string(), json!(label));
             frame.insert(
@@ -4967,6 +4998,7 @@ async fn handle_command_message(
                 return true;
             }
             "clear" => {
+                supersede_prompt_queue_lane(connection);
                 clear_command_history(connection).await;
                 emit_lane_event(
                     connection,
@@ -5830,7 +5862,7 @@ async fn switch_chat_and_reply(
         }
     };
 
-    abort_prompt_queue_lane(connection);
+    supersede_prompt_queue_lane(connection);
     connection.lane = next_lane;
     // Update the live lane binding before reading bootstrap state so broadcasts on the
     // destination session cannot slip between SyncEventStore snapshotting and subscription.
@@ -5918,7 +5950,7 @@ async fn apply_session_switch(
         "{}::{}::{}",
         connection.lane.auth_user_id, connection.lane.session_id, chat_session_id
     );
-    abort_prompt_queue_lane(connection);
+    supersede_prompt_queue_lane(connection);
     connection.lane = LaneBinding::new(
         connection.lane.auth_user_id.clone(),
         connection.lane.session_id.clone(),
@@ -6110,6 +6142,12 @@ async fn reset_shared_and_reply(
     let chat_session_ids = state
         .ws
         .shared_chat_session_ids(&connection.lane.auth_user_id, &connection.lane.session_id);
+    if let Some(service) = state.prompt_queue.as_ref() {
+        let _ = service.cancel_pending_quota_resumes_for_session(
+            &connection.lane.auth_user_id,
+            &connection.lane.session_id,
+        );
+    }
     let db = state.auth.db().clone();
     let registry_for_db = state.runtime_registry.clone();
     let source_lane = connection.lane.clone();

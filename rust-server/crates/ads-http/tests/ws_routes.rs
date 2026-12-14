@@ -1091,6 +1091,53 @@ async fn websocket_delayed_quota_resume_exposes_metadata_promotes_without_self_a
     .await
     .expect("resume 3 timeout");
 
+    // 4a. Passive sync model_override (`source: "sync"`) must NOT cancel pending quota resume.
+    ws.send(Message::Text(
+        json!({
+            "type": "model_override",
+            "payload": {
+                "model": available_model_id,
+                "model_reasoning_effort": "high",
+                "source": "sync"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send passive sync model_override");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            assert!(
+                !(parsed["type"] == "prompt_queue_cancelled"
+                    && parsed["clientMessageId"] == resume_id_3),
+                "passive sync model_override must not cancel pending quota resume"
+            );
+            if parsed["type"] == "result"
+                && parsed["kind"] == "model_override"
+                && parsed["ok"] == true
+            {
+                assert_eq!(parsed["source"], "sync");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("passive sync model_override timeout");
+    {
+        let conn = db_check.connect().expect("db conn");
+        let store = ads_state::PromptQueueStore::new(&conn).expect("store");
+        assert!(
+            store
+                .get_by_client_message_id(&resume_id_3)
+                .expect("lookup")
+                .is_some(),
+            "passive sync model_override must keep pending quota resume in prompt_queue"
+        );
+    }
+
+    // 4b. Explicit user model_override cancels pending delayed quota resume.
     ws.send(Message::Text(
         json!({
             "type": "model_override",
