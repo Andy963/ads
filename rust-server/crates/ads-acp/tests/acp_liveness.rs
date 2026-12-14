@@ -2653,6 +2653,7 @@ async fn stale_cross_process_summary_overwrite_keeps_bg_subagent_running_and_def
         None,
         ads_acp::AgyTranscriptSyncOptions {
             allow_short_step_count_finalize: true,
+            confirmed_short_step_count: Some(4),
             allow_idle_confirmation_finalize: true,
             confirmed_idle_step_count: Some(4),
         },

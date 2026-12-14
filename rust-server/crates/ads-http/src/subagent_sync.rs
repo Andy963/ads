@@ -357,6 +357,7 @@ struct WatcherTickState {
     last_card_fingerprint: Option<String>,
     last_running_step_key: Option<String>,
     flush_lag_ticks: u8,
+    flush_lag_step_count: Option<i64>,
     last_observed_step_count: Option<i64>,
     idle_confirmation_marker: Option<IdleConfirmationMarker>,
     idle_confirmation_since: Option<Instant>,
@@ -760,13 +761,12 @@ async fn sync_child_once_locked(
     let parent_upstream_override = parent_upstream_session_id.map(str::to_string);
     let workspace_root_owned = workspace_root.map(Path::to_path_buf);
     let last_running_key_owned = tick_state.last_running_step_key.clone();
-    let allow_short_finalize =
-        is_on_demand_backfill || tick_state.flush_lag_ticks >= FLUSH_LAG_GRACE_TICKS;
+    let prev_flush_lag_ticks = tick_state.flush_lag_ticks;
+    let prev_flush_lag_step_count = tick_state.flush_lag_step_count;
     let prev_idle_marker = tick_state.idle_confirmation_marker.clone();
     let prev_idle_elapsed = tick_state
         .idle_confirmation_since
         .is_some_and(|since| since.elapsed() >= idle_confirmation_window);
-    let idle_window_ms = i64::try_from(idle_confirmation_window.as_millis()).unwrap_or(i64::MAX);
 
     // Phase 1 (offloaded to blocking pool): read DB record + discover & parse disk transcript.
     let read_phase = tokio::task::spawn_blocking(move || {
@@ -825,26 +825,34 @@ async fn sync_child_once_locked(
             ""
         };
         let file_sig = read_transcript_file_signature(&discovery.transcript_path);
-        let (allow_idle_confirmation_finalize, confirmed_idle_step_count) = if is_on_demand_backfill
-        {
+        // Reserve immediate flush-lag and quiet-idle confirmation bypass for historical
+        // (non-running) records during on-demand backfill. Live `running` rows always defer to
+        // the background watcher's `FLUSH_LAG_GRACE_TICKS` and `IDLE_CONFIRMATION_QUIET_WINDOW`
+        // (re-armed by `backfill_subagent_from_disk`), preventing a user opening a drawer during
+        // a >=30s tool call from finalizing a sibling-clobbered running child.
+        let (
+            allow_short_step_count_finalize,
+            confirmed_short_step_count,
+            allow_idle_confirmation_finalize,
+            confirmed_idle_step_count,
+        ) = if is_on_demand_backfill {
             if record.status != "running" {
-                (true, None)
+                (true, None, true, None)
             } else {
-                let quiet_on_disk = file_sig
-                    .as_ref()
-                    .and_then(|sig| sig.modified_ms)
-                    .is_some_and(|mtime| now_unix_millis().saturating_sub(mtime) >= idle_window_ms);
-                (quiet_on_disk, None)
+                (false, None, false, None)
             }
         } else {
+            let allow_short = prev_flush_lag_ticks >= FLUSH_LAG_GRACE_TICKS;
+            let confirmed_short = allow_short.then_some(prev_flush_lag_step_count).flatten();
             let file_sig_unchanged = prev_idle_marker
                 .as_ref()
                 .is_some_and(|m| m.file_sig.is_some() && m.file_sig == file_sig);
-            if prev_idle_elapsed && file_sig_unchanged {
+            let (allow_idle, confirmed_idle) = if prev_idle_elapsed && file_sig_unchanged {
                 (true, prev_idle_marker.as_ref().map(|m| m.total_step_count))
             } else {
                 (false, None)
-            }
+            };
+            (allow_short, confirmed_short, allow_idle, confirmed_idle)
         };
 
         let synced = sync_agy_transcript_with_options(
@@ -857,7 +865,8 @@ async fn sync_child_once_locked(
             record.ingested_step_count,
             last_running_key_owned.as_deref(),
             AgyTranscriptSyncOptions {
-                allow_short_step_count_finalize: allow_short_finalize,
+                allow_short_step_count_finalize,
+                confirmed_short_step_count,
                 allow_idle_confirmation_finalize,
                 confirmed_idle_step_count,
             },
@@ -921,8 +930,10 @@ async fn sync_child_once_locked(
         } else {
             tick_state.flush_lag_ticks.saturating_add(1)
         };
+        tick_state.flush_lag_step_count = Some(synced.total_step_count);
     } else if step_count_changed || !synced.awaiting_idle_confirmation {
         tick_state.flush_lag_ticks = 0;
+        tick_state.flush_lag_step_count = None;
     }
 
     if synced.awaiting_idle_confirmation {
@@ -2873,7 +2884,19 @@ mod tests {
             &aborted_path,
         );
 
-        // 1. On-demand backfill while running must NOT finalize either clobbered or fresh same-step child.
+        // 1. On-demand backfill while running must NOT finalize either clobbered or same-step
+        //    clobbered children, even when `transcript.jsonl`'s mtime is older than
+        //    `IDLE_CONFIRMATION_QUIET_WINDOW` (for example, during a >=30s tool call).
+        let old_mtime = std::time::SystemTime::now()
+            .checked_sub(IDLE_CONFIRMATION_QUIET_WINDOW + Duration::from_secs(90))
+            .expect("old mtime");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&same_step_path)
+            .expect("open same_step_path")
+            .set_modified(old_mtime)
+            .expect("set old mtime");
+
         let bf_clobbered = backfill_subagent_from_disk(
             &db,
             &ws,
@@ -2899,7 +2922,10 @@ mod tests {
         )
         .await
         .expect("backfill same step");
-        assert_eq!(bf_same.status, "running");
+        assert_eq!(
+            bf_same.status, "running",
+            "on-demand backfill on a running child must not bypass quiet confirmation even when mtime > 30s"
+        );
         ws.subagent_sync()
             .cancel_for_keys(std::slice::from_ref(&same_step_key));
 
@@ -2998,7 +3024,7 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_secs(30),
             Duration::from_millis(20),
-            Duration::from_millis(250),
+            Duration::from_millis(600),
         );
         tokio::time::sleep(Duration::from_millis(120)).await;
         {
@@ -3009,7 +3035,7 @@ mod tests {
             assert_eq!(row.status, "running");
         }
         // Append step 3 before quiet window expires -> now summary step_count (3) < total (4),
-        // so child stays `running` indefinitely until finished.
+        // so child ingests step 3 and stays `running` indefinitely even well past idle window.
         same_step_lines.push(json!({
             "step_index": 3,
             "type": "PLANNER_RESPONSE",
@@ -3019,11 +3045,28 @@ mod tests {
             "tool_calls": [{ "name": "read_file", "args": { "Path": "\"src/app.ts\"" } }]
         }));
         write_lines(&same_step_path, &same_step_lines);
-        tokio::time::sleep(Duration::from_millis(320)).await;
-        {
+        let growth_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
             let conn = db.connect().expect("conn");
             let row = get_subagent_session(&conn, user_id, session_id, same_step_id)
                 .expect("get same step after growth")
+                .expect("row");
+            assert_eq!(row.status, "running");
+            if row.ingested_step_count == 4 {
+                break;
+            }
+            assert!(
+                Instant::now() < growth_deadline,
+                "watcher did not ingest appended step 3: ingested_step_count={}",
+                row.ingested_step_count
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        {
+            let conn = db.connect().expect("conn");
+            let row = get_subagent_session(&conn, user_id, session_id, same_step_id)
+                .expect("get same step past idle window")
                 .expect("row");
             assert_eq!(row.status, "running");
             assert_eq!(row.ingested_step_count, 4);

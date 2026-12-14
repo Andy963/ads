@@ -27,6 +27,10 @@ const SUMMARY_STALE_TIMESTAMP_TOLERANCE_MS: i64 = 2_000;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AgyTranscriptSyncOptions {
     pub allow_short_step_count_finalize: bool,
+    /// When set alongside `allow_short_step_count_finalize`, only honor flush-lag grace
+    /// expiry if `total_step_count` still matches this observed count so a newly appended
+    /// step invalidates stale grace counts on the same tick.
+    pub confirmed_short_step_count: Option<i64>,
     pub allow_idle_confirmation_finalize: bool,
     /// When set alongside `allow_idle_confirmation_finalize`, only honor quiet-idle
     /// confirmation if `total_step_count` still matches this observed count so a newly
@@ -1684,8 +1688,11 @@ pub fn sync_agy_transcript_with_options(
                     .filter(|v| !v.is_empty())
                 {
                     let content_unhydrated = step.truncated_fields.iter().any(|f| f == "content")
-                        && !full_map.contains_key(&step_idx_label)
-                        && content == "truncated...";
+                        && full_map
+                            .get(&step_idx_label)
+                            .and_then(|full| full.content.as_deref())
+                            .map(str::trim)
+                            .is_none_or(|c| c.is_empty() || c == "truncated...");
                     if step_status_upper == "DONE"
                         && step.tool_calls.is_empty()
                         && !planner_tool_calls_unhydrated
@@ -1908,6 +1915,10 @@ pub fn sync_agy_transcript_with_options(
     if !deferred_for_full_hydration && let Some(row) = summary_row.as_ref() {
         let upper = row.status.trim().to_ascii_uppercase();
         let transcript_lagging_summary = row.step_count > result.total_step_count;
+        let short_step_count_honored = options.allow_short_step_count_finalize
+            && options
+                .confirmed_short_step_count
+                .is_none_or(|expected| expected == result.total_step_count);
         let idle_confirmation_honored = options.allow_idle_confirmation_finalize
             && options
                 .confirmed_idle_step_count
@@ -1920,6 +1931,7 @@ pub fn sync_agy_transcript_with_options(
         let transcript_has_terminal_completion = pending_tools.is_empty()
             && !last_step_is_system_message
             && result.final_output.is_some()
+            && result.new_ingested_step_count >= result.total_step_count
             && (delivered_to_parent_in_latest_round || last_step_is_terminal_planner_reply);
         // When an AGY child subagent has already delivered its latest-round `send_message`
         // report to the parent and its planner is `CASCADE_RUN_STATUS_IDLE`, an orphaned
@@ -1929,11 +1941,13 @@ pub fn sync_agy_transcript_with_options(
             && row.not_fully_idle
             && !summary_step_count_behind
             && transcript_has_delivered_parent_report;
-        let effective_terminal_idle = summary_is_terminal_idle || idle_with_delivered_parent_report;
-        if effective_terminal_idle
-            && transcript_lagging_summary
-            && !options.allow_short_step_count_finalize
-        {
+        // Gate flush-lag grace across every terminal-idle path that can finalize, including
+        // `!row.not_fully_idle` rows whose `last_modified_ms` lags behind the latest step, so
+        // unflushed trailing steps are never dropped on the first tick.
+        let summary_can_flush_lag = summary_is_terminal_idle
+            || idle_with_delivered_parent_report
+            || (upper == "CASCADE_RUN_STATUS_IDLE" && !row.not_fully_idle);
+        if summary_can_flush_lag && transcript_lagging_summary && !short_step_count_honored {
             result.awaiting_transcript_flush = true;
         } else {
             let all_known_steps_ingested =
@@ -1970,7 +1984,15 @@ pub fn sync_agy_transcript_with_options(
                     }
                 } else if row.step_count > 0 || result.final_output.is_some() {
                     if transcript_has_terminal_completion {
-                        result.terminal_status = Some("completed");
+                        if summary_timestamp_behind {
+                            if idle_confirmation_honored {
+                                result.terminal_status = Some("completed");
+                            } else {
+                                result.awaiting_idle_confirmation = true;
+                            }
+                        } else {
+                            result.terminal_status = Some("completed");
+                        }
                     } else if !summary_timestamp_behind {
                         // Same-step `IDLE` with no terminal output (either a same-step sibling
                         // overwrite race or a genuinely aborted output-less child): hold for
@@ -4421,6 +4443,7 @@ mod tests {
             None,
             AgyTranscriptSyncOptions {
                 allow_short_step_count_finalize: true,
+                confirmed_short_step_count: Some(5),
                 allow_idle_confirmation_finalize: true,
                 confirmed_idle_step_count: Some(5),
             },
@@ -4506,6 +4529,7 @@ mod tests {
             None,
             AgyTranscriptSyncOptions {
                 allow_short_step_count_finalize: false,
+                confirmed_short_step_count: None,
                 allow_idle_confirmation_finalize: true,
                 confirmed_idle_step_count: Some(5),
             },
@@ -4546,6 +4570,7 @@ mod tests {
             None,
             AgyTranscriptSyncOptions {
                 allow_short_step_count_finalize: false,
+                confirmed_short_step_count: None,
                 allow_idle_confirmation_finalize: true,
                 confirmed_idle_step_count: Some(4),
             },
@@ -4564,6 +4589,7 @@ mod tests {
             None,
             AgyTranscriptSyncOptions {
                 allow_short_step_count_finalize: false,
+                confirmed_short_step_count: None,
                 allow_idle_confirmation_finalize: true,
                 confirmed_idle_step_count: Some(5),
             },
@@ -4631,6 +4657,7 @@ mod tests {
             None,
             AgyTranscriptSyncOptions {
                 allow_short_step_count_finalize: false,
+                confirmed_short_step_count: None,
                 allow_idle_confirmation_finalize: true,
                 confirmed_idle_step_count: Some(7),
             },
@@ -4638,7 +4665,91 @@ mod tests {
         assert_eq!(delivered_done.terminal_status, Some("completed"));
         assert_eq!(delivered_done.final_output.as_deref(), Some(report));
 
-        // 5. Normal completed child (`step_count == total_step_count`, fresh lmt, terminal
+        // 5. Flush-lag with stale `last_modified_time` and already-present terminal completion
+        //    (`row.step_count = 8 > total_step_count = 7`, `!not_fully_idle`, `lmt < last_step_ts`):
+        //    must still honor `awaiting_transcript_flush` on tick 1, reject mismatched
+        //    `confirmed_short_step_count`, then require quiet confirmation before completing.
+        conn.execute(
+            "UPDATE conversation_summaries SET step_count = 8, last_modified_time = '2026-12-13 19:18:20.000+00:00' WHERE conversation_id = ?1",
+            params![child_stale],
+        )
+        .expect("set lagging step_count with stale lmt");
+        let lag_stale_tick1 = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            7,
+            None,
+            AgyTranscriptSyncOptions::default(),
+        );
+        assert_eq!(lag_stale_tick1.terminal_status, None);
+        assert!(
+            lag_stale_tick1.awaiting_transcript_flush,
+            "stale lmt must not bypass awaiting_transcript_flush when row.step_count > total_step_count"
+        );
+
+        let lag_stale_mismatch = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            7,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: true,
+                confirmed_short_step_count: Some(6),
+                allow_idle_confirmation_finalize: true,
+                confirmed_idle_step_count: Some(7),
+            },
+        );
+        assert_eq!(lag_stale_mismatch.terminal_status, None);
+        assert!(lag_stale_mismatch.awaiting_transcript_flush);
+
+        let lag_stale_need_idle_confirm = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            7,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: true,
+                confirmed_short_step_count: Some(7),
+                allow_idle_confirmation_finalize: false,
+                confirmed_idle_step_count: None,
+            },
+        );
+        assert_eq!(lag_stale_need_idle_confirm.terminal_status, None);
+        assert!(!lag_stale_need_idle_confirm.awaiting_transcript_flush);
+        assert!(lag_stale_need_idle_confirm.awaiting_idle_confirmation);
+
+        let lag_stale_confirmed = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            7,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: true,
+                confirmed_short_step_count: Some(7),
+                allow_idle_confirmation_finalize: true,
+                confirmed_idle_step_count: Some(7),
+            },
+        );
+        assert_eq!(lag_stale_confirmed.terminal_status, Some("completed"));
+        assert_eq!(lag_stale_confirmed.final_output.as_deref(), Some(report));
+
+        // 6. Normal completed child (`step_count == total_step_count`, fresh lmt, terminal
         //    no-tool PLANNER_RESPONSE): completes immediately with zero quiet delay.
         delivered_steps.push(json!({
             "step_index": 7,
