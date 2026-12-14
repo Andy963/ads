@@ -78,6 +78,79 @@ const emit = defineEmits<{
 
 const canInterrupt = computed(() => props.busy && props.connected);
 const visibleQueuedPrompts = computed(() => props.queuedPrompts.filter((prompt) => prompt.origin !== "system"));
+const hasScheduledQuotaResume = computed(() =>
+  visibleQueuedPrompts.value.some(
+    (prompt) => prompt.resumeOrigin === "quota_reset" && typeof prompt.notBeforeMs === "number" && prompt.notBeforeMs > 0,
+  ),
+);
+const quotaNowMs = ref(Date.now());
+let quotaCountdownTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopQuotaCountdownTimer(): void {
+  if (quotaCountdownTimer !== null) {
+    clearInterval(quotaCountdownTimer);
+    quotaCountdownTimer = null;
+  }
+}
+
+watch(
+  hasScheduledQuotaResume,
+  (active) => {
+    stopQuotaCountdownTimer();
+    if (!active) return;
+    quotaNowMs.value = Date.now();
+    quotaCountdownTimer = setInterval(() => {
+      quotaNowMs.value = Date.now();
+    }, 15_000);
+  },
+  { immediate: true },
+);
+
+function isQuotaResumePrompt(prompt: QueuedPrompt): boolean {
+  return prompt.resumeOrigin === "quota_reset";
+}
+
+function formatQuotaResumeTime(targetMs: number): string {
+  const date = new Date(targetMs);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date(quotaNowMs.value);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${month}-${day} ${hh}:${mm}`;
+}
+
+function formatQuotaCountdown(targetMs: number, nowMs: number): string {
+  const remainingMs = targetMs - nowMs;
+  if (remainingMs <= 0) return "即将恢复";
+  const totalMinutes = Math.ceil(remainingMs / 60_000);
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+}
+
+function formatQuotaResumeSummary(prompt: QueuedPrompt): string {
+  if (typeof prompt.notBeforeMs === "number" && prompt.notBeforeMs > 0) {
+    const localTime = formatQuotaResumeTime(prompt.notBeforeMs);
+    if (prompt.notBeforeMs > quotaNowMs.value) {
+      const countdown = formatQuotaCountdown(prompt.notBeforeMs, quotaNowMs.value);
+      return localTime
+        ? `额度已耗尽，将于 ${localTime} 自动恢复（剩余 ${countdown}）`
+        : `额度已耗尽，将在 ${countdown} 后自动恢复`;
+    }
+    return "额度重置时间已到，正在等待自动恢复…";
+  }
+  return "正在立即恢复任务…";
+}
 
 const normalizedConnectionStatusKind = computed(() => props.connectionStatusKind ?? "info");
 const validVerificationAction = computed<LaneStatusAction | null>(() => {
@@ -564,6 +637,7 @@ async function wrapSelectedTextWithTripleQuotes(selectionOverride: TextSelection
 }
 
 onBeforeUnmount(() => {
+  stopQuotaCountdownTimer();
   clearActionMenuPointerCandidate();
   clearActionMenuClickSuppression();
   clearVerificationCopiedState();
@@ -635,54 +709,97 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="visibleQueuedPrompts.length" class="queue" aria-label="排队消息">
-      <div v-for="(q, idx) in visibleQueuedPrompts" :key="q.id" class="queue-item">
-        <span class="queue-badge" :title="`第 ${idx + 1} 条排队消息`">#{{ idx + 1 }}</span>
-        <span class="queue-controls">
-          <button
-            v-if="q.deliveryStatus !== 'failed' && q.deliveryStatus !== 'running'"
-            class="queue-action queue-action--promote"
-            type="button"
-            title="立即交给 AI（中断当前并置顶执行）"
-            aria-label="立即交给 AI"
-            :data-testid="`queue-promote-${q.id}`"
-            @click="emit('promoteQueued', q.id)"
-          >
-            <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-              <path d="M11.3 1.046A1 1 0 0 1 12 2v5h4a1 1 0 0 1 .82 1.573l-7 10A1 1 0 0 1 8 18v-5H4a1 1 0 0 1-.82-1.573l7-10a1 1 0 0 1 1.12-.38Z" />
-            </svg>
-          </button>
-          <button
-            v-if="q.deliveryStatus === 'failed'"
-            class="queue-action queue-action--retry"
-            type="button"
-            :title="q.queueError || '重试'"
-            aria-label="重试排队消息"
-            @click="emit('retryQueued', q.id)"
-          >
-            <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-              <path d="M10 3.5a6.5 6.5 0 1 1-6.26 8.33.75.75 0 1 1 1.44-.43A5 5 0 1 0 7.2 6.7H5.25V5.2a.75.75 0 0 1 1.5 0v.8h.8a.75.75 0 0 1 0 1.5H5.25V6a.75.75 0 0 1 1.5 0v.9A6.48 6.48 0 0 1 10 3.5Z" />
-            </svg>
-          </button>
-          <button
-            class="queue-action queue-action--remove"
-            type="button"
-            title="移除"
-            aria-label="移除排队消息"
-            @click="emit('removeQueued', q.id)"
-          >
-            <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
-              <path
-                fill-rule="evenodd"
-                d="M4.22 4.22a.75.75 0 0 1 1.06 0L10 8.94l4.72-4.72a.75.75 0 1 1 1.06 1.06L11.06 10l4.72 4.72a.75.75 0 1 1-1.06 1.06L10 11.06l-4.72 4.72a.75.75 0 1 1-1.06-1.06L8.94 10 4.22 5.28a.75.75 0 0 1 0-1.06Z"
-                clip-rule="evenodd"
-              />
-            </svg>
-          </button>
-        </span>
-        <div class="queue-text">
-          <span>{{ q.text || `[图片 x${q.imagesCount}]` }}</span>
-          <span v-if="q.text && q.imagesCount" class="queue-sub"> · 图片 x{{ q.imagesCount }}</span>
-        </div>
+      <div
+        v-for="(q, idx) in visibleQueuedPrompts"
+        :key="q.id"
+        class="queue-item"
+        :class="{ 'queue-item--quota': isQuotaResumePrompt(q) }"
+        :data-testid="isQuotaResumePrompt(q) ? 'quota-resume-item' : undefined"
+      >
+        <template v-if="isQuotaResumePrompt(q)">
+          <span class="queue-badge queue-badge--quota" title="额度重置后自动恢复">
+            自动恢复<template v-if="q.resumeAttempt && q.maxResumeAttempts"> {{ q.resumeAttempt }}/{{ q.maxResumeAttempts }}</template>
+          </span>
+          <span class="queue-controls queue-controls--quota">
+            <button
+              v-if="q.deliveryStatus !== 'failed' && q.deliveryStatus !== 'running'"
+              class="queue-pill-action queue-pill-action--retry"
+              type="button"
+              title="忽略等待时间并立即尝试恢复"
+              aria-label="立即重试"
+              :data-testid="`quota-retry-now-${q.id}`"
+              @click="emit('promoteQueued', q.id)"
+            >
+              立即重试
+            </button>
+            <button
+              class="queue-pill-action queue-pill-action--cancel"
+              type="button"
+              title="取消自动恢复"
+              aria-label="取消自动恢复"
+              :data-testid="`quota-cancel-${q.id}`"
+              @click="emit('removeQueued', q.id)"
+            >
+              取消
+            </button>
+          </span>
+          <div class="queue-text">
+            <span>{{ formatQuotaResumeSummary(q) }}</span>
+            <span
+              v-if="q.resumeMode === 'retry_original' && q.text"
+              class="queue-sub"
+            > · {{ q.text }}</span>
+          </div>
+        </template>
+        <template v-else>
+          <span class="queue-badge" :title="`第 ${idx + 1} 条排队消息`">#{{ idx + 1 }}</span>
+          <span class="queue-controls">
+            <button
+              v-if="q.deliveryStatus !== 'failed' && q.deliveryStatus !== 'running'"
+              class="queue-action queue-action--promote"
+              type="button"
+              title="立即交给 AI（中断当前并置顶执行）"
+              aria-label="立即交给 AI"
+              :data-testid="`queue-promote-${q.id}`"
+              @click="emit('promoteQueued', q.id)"
+            >
+              <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                <path d="M11.3 1.046A1 1 0 0 1 12 2v5h4a1 1 0 0 1 .82 1.573l-7 10A1 1 0 0 1 8 18v-5H4a1 1 0 0 1-.82-1.573l7-10a1 1 0 0 1 1.12-.38Z" />
+              </svg>
+            </button>
+            <button
+              v-if="q.deliveryStatus === 'failed'"
+              class="queue-action queue-action--retry"
+              type="button"
+              :title="q.queueError || '重试'"
+              aria-label="重试排队消息"
+              @click="emit('retryQueued', q.id)"
+            >
+              <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                <path d="M10 3.5a6.5 6.5 0 1 1-6.26 8.33.75.75 0 1 1 1.44-.43A5 5 0 1 0 7.2 6.7H5.25V5.2a.75.75 0 0 1 1.5 0v.8h.8a.75.75 0 0 1 0 1.5H5.25V6a.75.75 0 0 1 1.5 0v.9A6.48 6.48 0 0 1 10 3.5Z" />
+              </svg>
+            </button>
+            <button
+              class="queue-action queue-action--remove"
+              type="button"
+              title="移除"
+              aria-label="移除排队消息"
+              @click="emit('removeQueued', q.id)"
+            >
+              <svg width="14" height="14" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                <path
+                  fill-rule="evenodd"
+                  d="M4.22 4.22a.75.75 0 0 1 1.06 0L10 8.94l4.72-4.72a.75.75 0 1 1 1.06 1.06L11.06 10l4.72 4.72a.75.75 0 1 1-1.06 1.06L10 11.06l-4.72 4.72a.75.75 0 1 1-1.06-1.06L8.94 10 4.22 5.28a.75.75 0 0 1 0-1.06Z"
+                  clip-rule="evenodd"
+                />
+              </svg>
+            </button>
+          </span>
+          <div class="queue-text">
+            <span>{{ q.text || `[图片 x${q.imagesCount}]` }}</span>
+            <span v-if="q.text && q.imagesCount" class="queue-sub"> · 图片 x{{ q.imagesCount }}</span>
+          </div>
+        </template>
       </div>
     </div>
 
@@ -1421,6 +1538,47 @@ onBeforeUnmount(() => {
 .queue-action--promote:hover {
   color: var(--accent);
   background: var(--selection-bg);
+}
+
+.queue-item--quota {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--selection-bg) 45%, var(--surface));
+}
+
+.queue-badge--quota {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.queue-controls--quota {
+  gap: 6px;
+}
+
+.queue-pill-action {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.queue-pill-action--retry:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--selection-bg);
+}
+
+.queue-pill-action--cancel:hover {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: var(--hover-bg);
 }
 
 .inputWrap {

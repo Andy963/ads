@@ -2151,10 +2151,15 @@ fn build_agy_runner_with_hooks(
     on_verification_required: Option<ads_acp::prompt_runner::VerificationRequiredCallback>,
     on_turn_succeeded: Option<ads_acp::prompt_runner::TurnSucceededCallback>,
 ) -> Arc<AcpPromptRunner> {
+    let usage_cfg = driver_config.clone();
     let driver: Arc<dyn AcpDriver> = Arc::new(AgyDriver::new(driver_config));
     let mut runner_cfg = AcpPromptRunnerConfig::new(driver)
         .with_agent_id(AGY_DEFAULT_AGENT_ID)
-        .with_account_id(AGY_DEFAULT_ACCOUNT_ID);
+        .with_account_id(AGY_DEFAULT_ACCOUNT_ID)
+        .with_quota_usage_checker(Arc::new(move |workspace_root| {
+            let cfg = usage_cfg.clone();
+            Box::pin(async move { query_agy_usage_quota(&cfg, &workspace_root).await })
+        }));
     if let Some(reader) = turn_generation_reader {
         runner_cfg = runner_cfg.with_turn_generation_reader(reader);
     }

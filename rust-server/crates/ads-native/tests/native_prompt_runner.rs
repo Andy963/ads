@@ -159,6 +159,7 @@ impl Harness {
                     retry_failed: false,
                     retry_original: false,
                     created_at: Some(now),
+                    not_before_ms: None,
                 },
                 now,
             )
@@ -1888,7 +1889,12 @@ async fn executes_generic_invoke_subagent_and_streams_subagent_events() {
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0]["kind"], "read");
     assert_eq!(steps[0]["status"], "completed");
-    assert!(steps[0]["title"].as_str().unwrap_or("").contains("hello.txt"));
+    assert!(
+        steps[0]["title"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hello.txt")
+    );
 
     // Verify full-fidelity child thread events streamed to childSessionId.
     let child_events = harness.events_of("subagent_child_event");
@@ -2242,9 +2248,17 @@ async fn retries_subsequent_round_without_replaying_prior_tool_calls() {
         .run_prompt(entry, harness.context())
         .await
         .expect("run prompt");
-    assert!(outcome.ok, "expected round 2 retry to recover: {:?}", outcome.error);
+    assert!(
+        outcome.ok,
+        "expected round 2 retry to recover: {:?}",
+        outcome.error
+    );
     let bodies = harness.request_bodies();
-    assert_eq!(bodies.len(), 3, "round 0 tool + round 1 500 + round 1 retry");
+    assert_eq!(
+        bodies.len(),
+        3,
+        "round 0 tool + round 1 500 + round 1 retry"
+    );
     assert_eq!(harness.events_of("retry").len(), 1);
     // Round 0 tool result is preserved in round 1 retry without re-invoking the tool.
     let tool_messages = bodies[2]["messages"]

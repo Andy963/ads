@@ -34,6 +34,16 @@ pub struct VerificationRequiredDetails {
     pub detected_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaExhaustedDetails {
+    pub method: String,
+    pub code: Option<i64>,
+    pub message: String,
+    pub reset_after_ms: Option<i64>,
+    pub reset_at_ms: Option<i64>,
+    pub detected_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Error)]
 pub enum AcpError {
     #[error("failed to spawn ACP subprocess: {0}")]
@@ -50,6 +60,8 @@ pub enum AcpError {
     AuthenticationRequired(Box<RpcErrorDetails>),
     #[error("{}", .0.message)]
     VerificationRequired(Box<VerificationRequiredDetails>),
+    #[error("{}", .0.message)]
+    QuotaExhausted(Box<QuotaExhaustedDetails>),
     #[error("ACP driver \"{}\" error ({}): {}", .0.driver_id, .0.kind, .0.message)]
     Driver(Box<DriverErrorDetails>),
     #[error("ACP subprocess closed (exit={exit_code:?}, graceful={graceful})")]
@@ -101,6 +113,10 @@ impl AcpError {
         Self::VerificationRequired(Box::new(details))
     }
 
+    pub fn quota_exhausted(details: QuotaExhaustedDetails) -> Self {
+        Self::QuotaExhausted(Box::new(details))
+    }
+
     pub fn driver(details: DriverErrorDetails) -> Self {
         Self::Driver(Box::new(details))
     }
@@ -120,6 +136,17 @@ impl AcpError {
     pub fn verification_details(&self) -> Option<&VerificationRequiredDetails> {
         match self {
             Self::VerificationRequired(details) => Some(details),
+            _ => None,
+        }
+    }
+
+    pub fn is_quota_exhausted(&self) -> bool {
+        matches!(self, Self::QuotaExhausted(_))
+    }
+
+    pub fn quota_exhausted_details(&self) -> Option<&QuotaExhaustedDetails> {
+        match self {
+            Self::QuotaExhausted(details) => Some(details),
             _ => None,
         }
     }
@@ -147,6 +174,7 @@ impl AcpError {
             | Self::Timeout { .. }
             | Self::AuthenticationRequired(_)
             | Self::VerificationRequired(_)
+            | Self::QuotaExhausted(_)
             | Self::InvalidResponse { .. }
             | Self::UnsupportedCapability(_)
             | Self::InvalidState(_)
@@ -263,8 +291,26 @@ mod tests {
         assert!(!verification_err.is_auth_required());
         assert!(!verification_err.is_retryable());
         assert_eq!(
-            verification_err.verification_details().map(|d| d.url.as_str()),
+            verification_err
+                .verification_details()
+                .map(|d| d.url.as_str()),
             Some("https://accounts.google.com/v3/signin/continue?plt=test")
+        );
+        let quota_err = AcpError::quota_exhausted(QuotaExhaustedDetails {
+            method: "session/prompt".to_string(),
+            code: Some(429),
+            message: "Individual quota reached. Resets in 2h42m8s.".to_string(),
+            reset_after_ms: Some(9_728_000),
+            reset_at_ms: Some(1_700_009_728_000),
+            detected_at: Some(1_700_000_000_000),
+        });
+        assert!(quota_err.is_quota_exhausted());
+        assert!(!quota_err.is_retryable());
+        assert_eq!(
+            quota_err
+                .quota_exhausted_details()
+                .and_then(|d| d.reset_after_ms),
+            Some(9_728_000)
         );
         assert!(!AcpError::Cancelled.is_retryable());
         assert!(

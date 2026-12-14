@@ -43,6 +43,7 @@ fn prompt_input(id: &str, generation: i64, text: &str, now: i64) -> EnqueuePromp
         retry_failed: false,
         retry_original: false,
         created_at: Some(now),
+        not_before_ms: None,
     }
 }
 
@@ -578,13 +579,28 @@ fn promote_moves_queued_entry_to_front_while_preserving_running_and_remaining_or
     let store = PromptQueueStore::new(&connection).expect("store");
     let lane = lane(1);
 
-    let first = store.enqueue(prompt_input("cm-1", 1, "first", 100), 100).expect("first").entry;
-    store.enqueue(prompt_input("cm-2", 1, "second", 101), 101).expect("second");
-    store.enqueue(prompt_input("cm-3", 1, "third", 102), 102).expect("third");
-    store.enqueue(prompt_input("cm-4", 1, "fourth", 103), 103).expect("fourth");
+    let first = store
+        .enqueue(prompt_input("cm-1", 1, "first", 100), 100)
+        .expect("first")
+        .entry;
+    store
+        .enqueue(prompt_input("cm-2", 1, "second", 101), 101)
+        .expect("second");
+    store
+        .enqueue(prompt_input("cm-3", 1, "third", 102), 102)
+        .expect("third");
+    store
+        .enqueue(prompt_input("cm-4", 1, "fourth", 103), 103)
+        .expect("fourth");
 
-    store.claim_ownership("owner-1", 10, 105, 60_000, |_| true).expect("claim");
-    assert!(store.mark_running(first.id, "owner-1", 110, 60_000).expect("running"));
+    store
+        .claim_ownership("owner-1", 10, 105, 60_000, |_| true)
+        .expect("claim");
+    assert!(
+        store
+            .mark_running(first.id, "owner-1", 110, 60_000)
+            .expect("running")
+    );
 
     // Promoting with a mismatched user scope must fail cleanly.
     assert!(
@@ -629,7 +645,7 @@ fn promote_moves_queued_entry_to_front_while_preserving_running_and_remaining_or
     assert_eq!(promoted.reason, PromptQueuePromoteReason::Promoted);
 
     let recoverable: Vec<String> = store
-        .list_recoverable()
+        .list_recoverable(200)
         .expect("recoverable")
         .into_iter()
         .map(|entry| entry.client_message_id)
@@ -665,4 +681,202 @@ fn promote_moves_queued_entry_to_front_while_preserving_running_and_remaining_or
         .expect("promote missing");
     assert!(!missing.promoted);
     assert_eq!(missing.reason, PromptQueuePromoteReason::NotQueued);
+}
+
+#[test]
+fn migrates_legacy_prompt_queue_without_not_before_ms_column() {
+    let (_directory, _db, connection) = open_store();
+    connection
+        .execute_batch(
+            "DROP INDEX IF EXISTS idx_prompt_queue_due;
+             DROP TABLE IF EXISTS prompt_queue;
+             CREATE TABLE prompt_queue (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               client_message_id TEXT NOT NULL UNIQUE,
+               auth_user_id TEXT NOT NULL,
+               user_id INTEGER NOT NULL,
+               session_id TEXT NOT NULL,
+               chat_session_id TEXT NOT NULL,
+               history_key TEXT NOT NULL,
+               logical_history_key TEXT NOT NULL,
+               lane_namespace TEXT NOT NULL,
+               lane_generation INTEGER NOT NULL CHECK(lane_generation >= 1),
+               workspace_root TEXT NOT NULL,
+               payload_json TEXT NOT NULL,
+               payload_hash TEXT NOT NULL,
+               status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'failed')),
+               priority INTEGER NOT NULL DEFAULT 0,
+               attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+               last_error TEXT,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL,
+               started_at INTEGER,
+               completed_at INTEGER,
+               lease_owner TEXT,
+               lease_expires_at INTEGER
+             );
+             INSERT INTO prompt_queue (
+               client_message_id, auth_user_id, user_id, session_id, chat_session_id,
+               history_key, logical_history_key, lane_namespace, lane_generation,
+               workspace_root, payload_json, payload_hash, status, created_at, updated_at
+             ) VALUES (
+               'legacy-1', 'user-1', 42, 'session-1', 'main',
+               'user-1::session-1::main', 'user-1::session-1::main', 'web-actions', 1,
+               '/work/ads', '{\"text\":\"legacy\"}', 'hash-legacy', 'queued', 100, 100
+             );",
+        )
+        .expect("legacy table setup");
+
+    let store = PromptQueueStore::new(&connection).expect("migrated store");
+    let has_column: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('prompt_queue') WHERE name = 'not_before_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("column check");
+    assert_eq!(has_column, 1);
+
+    let has_index: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_prompt_queue_due'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("index check");
+    assert_eq!(has_index, 1);
+
+    let recoverable = store.list_recoverable(150).expect("recoverable");
+    assert_eq!(recoverable.len(), 1);
+    assert_eq!(recoverable[0].client_message_id, "legacy-1");
+    assert_eq!(recoverable[0].not_before_ms, None);
+}
+
+#[test]
+fn delayed_entries_gate_recoverability_mark_running_promote_and_quota_cancel() {
+    let (_directory, _db, connection) = open_store();
+    let store = PromptQueueStore::new(&connection).expect("store");
+    let lane_1 = lane(1);
+
+    store
+        .enqueue(prompt_input("cm-now", 1, "immediate", 100), 100)
+        .expect("immediate");
+
+    let mut quota_1_input = prompt_input("quota-1", 1, "resume 1", 101);
+    quota_1_input.payload = payload(json!({
+        "text": "resume 1",
+        "resumeOrigin": "quota_reset",
+        "resumeAttempt": 1
+    }));
+    quota_1_input.not_before_ms = Some(1_000);
+    let quota_1 = store.enqueue(quota_1_input, 101).expect("quota-1").entry;
+    assert_eq!(quota_1.not_before_ms, Some(1_000));
+
+    let mut delayed_ordinary = prompt_input("cm-later", 1, "later", 102);
+    delayed_ordinary.not_before_ms = Some(2_000);
+    store.enqueue(delayed_ordinary, 102).expect("cm-later");
+
+    let mut quota_2_input = prompt_input("quota-2", 2, "resume 2", 103);
+    quota_2_input.payload = payload(json!({
+        "text": "resume 2",
+        "resumeOrigin": "quota_reset",
+        "resumeAttempt": 2
+    }));
+    quota_2_input.not_before_ms = Some(3_000);
+    store.enqueue(quota_2_input, 103).expect("quota-2");
+
+    store
+        .claim_ownership("owner-1", 10, 500, 60_000, |_| true)
+        .expect("claim");
+
+    let due_at_500: Vec<String> = store
+        .list_recoverable(500)
+        .expect("due at 500")
+        .into_iter()
+        .map(|entry| entry.client_message_id)
+        .collect();
+    assert_eq!(due_at_500, vec!["cm-now"]);
+    assert_eq!(
+        store.next_delayed_wakeup_ms(500).expect("wakeup"),
+        Some(1_000)
+    );
+    assert!(
+        !store
+            .mark_running(quota_1.id, "owner-1", 500, 60_000)
+            .expect("mark running future"),
+        "future delayed entry must not transition to running before not_before_ms"
+    );
+
+    let due_at_1000: Vec<String> = store
+        .list_recoverable(1_000)
+        .expect("due at 1000")
+        .into_iter()
+        .map(|entry| entry.client_message_id)
+        .collect();
+    assert_eq!(due_at_1000, vec!["cm-now", "quota-1"]);
+    assert_eq!(
+        store.next_delayed_wakeup_ms(1_000).expect("wakeup at 1000"),
+        Some(2_000)
+    );
+
+    let promoted = store
+        .promote(
+            PromotePromptInput {
+                client_message_id: "quota-1".to_string(),
+                lane: lane_1.clone(),
+                user_id: 42,
+            },
+            600,
+        )
+        .expect("promote quota-1");
+    assert!(promoted.promoted);
+    let promoted_entry = promoted.entry.expect("promoted entry");
+    assert_eq!(promoted_entry.not_before_ms, None);
+    assert_eq!(
+        promoted_entry.payload.get("manualPromote"),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(
+        promoted_entry.payload_hash,
+        hash_prompt_queue_payload(&promoted_entry.payload)
+    );
+    let due_after_promote: Vec<String> = store
+        .list_recoverable(600)
+        .expect("due after promote")
+        .into_iter()
+        .map(|entry| entry.client_message_id)
+        .collect();
+    assert_eq!(due_after_promote, vec!["quota-1", "cm-now"]);
+
+    let cancelled = store
+        .cancel_pending_quota_resumes_for_lane(&lane_1, 42, 650)
+        .expect("cancel pending quota resumes");
+    assert_eq!(
+        cancelled,
+        vec!["quota-1".to_string(), "quota-2".to_string()]
+    );
+    assert!(
+        store
+            .get_by_client_message_id("quota-1")
+            .expect("quota-1 gone")
+            .is_none()
+    );
+    assert!(
+        store
+            .get_by_client_message_id("quota-2")
+            .expect("quota-2 gone")
+            .is_none()
+    );
+    assert!(
+        store
+            .get_by_client_message_id("cm-now")
+            .expect("cm-now kept")
+            .is_some()
+    );
+    assert!(
+        store
+            .get_by_client_message_id("cm-later")
+            .expect("cm-later kept")
+            .is_some()
+    );
 }

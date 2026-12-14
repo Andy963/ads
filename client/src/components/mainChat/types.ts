@@ -71,4 +71,10 @@ export type QueuedPrompt = {
   deliveryStatus?: "offline" | "awaiting_ack" | "queued" | "running" | "failed";
   queueError?: string;
   origin?: "user" | "system";
+  notBeforeMs?: number;
+  resumeOrigin?: string;
+  resumeMode?: string;
+  resumeAttempt?: number;
+  maxResumeAttempts?: number;
+  quotaResetNotice?: string;
 };

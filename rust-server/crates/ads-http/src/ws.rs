@@ -12,13 +12,12 @@ use ads_state::{
     AppendSyncEvent, CancelPromptInput, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
     DEFAULT_HISTORY_MAX_TEXT_LENGTH, EnqueuePromptInput, HistoryStore, PromotePromptInput,
     PromptQueueCancelReason, PromptQueueEntry, PromptQueueLane, PromptQueuePromoteReason,
-    PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS,
-    ReconcilePromptIdentitiesInput, SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, StateDb, StateError,
-    SyncEventStore, UpdateWebProject, UpsertSubagentSession, WEB_SUBAGENT_NAMESPACE,
-    bump_lane_generation, delete_subagent_sessions_for_parent,
-    finalize_running_subagent_sessions_for_parent_turn, get_lane_generation, get_subagent_session,
-    get_web_project, history_client_message_id, initialize_model_services,
-    is_subagent_chat_session_id, lane_history_keys, logical_history_key,
+    PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS, ReconcilePromptIdentitiesInput,
+    SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, StateDb, StateError, SyncEventStore, UpdateWebProject,
+    UpsertSubagentSession, WEB_SUBAGENT_NAMESPACE, bump_lane_generation,
+    delete_subagent_sessions_for_parent, finalize_running_subagent_sessions_for_parent_turn,
+    get_lane_generation, get_subagent_session, get_web_project, history_client_message_id,
+    initialize_model_services, is_subagent_chat_session_id, lane_history_keys, logical_history_key,
     resolve_conversation_model, subagent_chat_session_id, update_web_project,
     upsert_subagent_session_checked,
 };
@@ -2045,11 +2044,64 @@ fn public_prompt_queue_entry(entry: PromptQueueEntry) -> Value {
         "clientMessageId".to_string(),
         json!(entry.client_message_id),
     );
-    if let Some(text) = prompt_history_text(&entry.payload) {
+    let resume_origin = entry
+        .payload
+        .get("resumeOrigin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let resume_mode = entry
+        .payload
+        .get("resumeMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let display_text =
+        if resume_origin == Some("quota_reset") && resume_mode == Some("continue_session") {
+            entry
+                .payload
+                .get("historyDisplayText")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| prompt_history_text(&entry.payload))
+        } else {
+            prompt_history_text(&entry.payload)
+        };
+    if let Some(text) = display_text {
         frame.insert("text".to_string(), json!(text));
     }
     if entry.payload.get("origin").and_then(Value::as_str) == Some("system") {
         frame.insert("origin".to_string(), json!("system"));
+    }
+    if let Some(not_before_ms) = entry.not_before_ms {
+        frame.insert("notBeforeMs".to_string(), json!(not_before_ms));
+    }
+    if let Some(origin) = resume_origin {
+        frame.insert("resumeOrigin".to_string(), json!(origin));
+    }
+    if let Some(mode) = resume_mode {
+        frame.insert("resumeMode".to_string(), json!(mode));
+    }
+    if let Some(attempt) = entry.payload.get("resumeAttempt").and_then(Value::as_u64) {
+        frame.insert("resumeAttempt".to_string(), json!(attempt));
+    }
+    if let Some(max_attempts) = entry
+        .payload
+        .get("maxResumeAttempts")
+        .and_then(Value::as_u64)
+    {
+        frame.insert("maxResumeAttempts".to_string(), json!(max_attempts));
+    }
+    if let Some(notice) = entry
+        .payload
+        .get("quotaResetNotice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        frame.insert("quotaResetNotice".to_string(), json!(notice));
     }
     frame.insert("status".to_string(), json!(entry.status.as_str()));
     frame.insert("position".to_string(), json!(entry.position));
@@ -2065,10 +2117,11 @@ fn public_prompt_queue_entry(entry: PromptQueueEntry) -> Value {
 
 fn prompt_queue_event_revision(entry: &PromptQueueEntry) -> i64 {
     let status_revision = match entry.status {
-        PromptQueueStatus::Queued => 1,
-        PromptQueueStatus::Running => 2,
-        PromptQueueStatus::Completed => 3,
-        PromptQueueStatus::Failed => 4,
+        PromptQueueStatus::Queued if entry.not_before_ms.is_some() => 1,
+        PromptQueueStatus::Queued => 2,
+        PromptQueueStatus::Running => 3,
+        PromptQueueStatus::Completed => 4,
+        PromptQueueStatus::Failed => 5,
     };
     (entry.attempts.max(0) + 1) * 10 + status_revision
 }
@@ -4091,7 +4144,8 @@ async fn handle_text_frame(
                         .state
                         .ws
                         .cancel_command(&connection.lane.history_key),
-                );
+                )
+                + cancel_pending_quota_resumes_for_connection(connection);
             if aborted == 0 {
                 send_json(
                     socket,
@@ -4134,12 +4188,8 @@ async fn handle_text_frame(
                 }
             }
         }
-        "session_list" => {
-            handle_session_list(socket, connection, frame.get("payload")).await
-        }
-        "task_resume" => {
-            handle_task_resume(socket, connection, frame.get("payload")).await
-        }
+        "session_list" => handle_session_list(socket, connection, frame.get("payload")).await,
+        "task_resume" => handle_task_resume(socket, connection, frame.get("payload")).await,
         "prompt" => {
             handle_prompt_message(
                 socket,
@@ -4252,13 +4302,44 @@ fn abort_prompt_queue_lane(connection: &ConnectionContext<'_>) -> usize {
         .map_or(0, |service| service.abort_lane(&lane))
 }
 
-fn supersede_prompt_queue_lane(connection: &ConnectionContext<'_>) -> usize {
+fn abort_prompt_queue_lane_except(
+    connection: &ConnectionContext<'_>,
+    exclude_client_message_id: &str,
+) -> usize {
     let lane = prompt_queue_lane(&connection.lane);
-    connection
-        .state
-        .prompt_queue
-        .as_ref()
-        .map_or(0, |service| service.abort_lane(&lane))
+    connection.state.prompt_queue.as_ref().map_or(0, |service| {
+        service.abort_lane_except(&lane, exclude_client_message_id)
+    })
+}
+
+fn cancel_pending_quota_resumes_for_connection(connection: &ConnectionContext<'_>) -> usize {
+    let Some(service) = connection.state.prompt_queue.as_ref() else {
+        return 0;
+    };
+    let lane = prompt_queue_lane(&connection.lane);
+    let user_id = derive_web_user_id(&connection.lane);
+    match service.cancel_pending_quota_resumes(&lane, user_id) {
+        Ok(cancelled_ids) => {
+            for cancelled_id in &cancelled_ids {
+                prompt_queue_cancelled_payload(
+                    connection.state,
+                    &connection.lane,
+                    cancelled_id,
+                    true,
+                );
+            }
+            cancelled_ids.len()
+        }
+        Err(error) => {
+            eprintln!("[ads-ws] failed to cancel pending quota resumes: {error}");
+            0
+        }
+    }
+}
+
+fn supersede_prompt_queue_lane(connection: &ConnectionContext<'_>) -> usize {
+    let _ = cancel_pending_quota_resumes_for_connection(connection);
+    abort_prompt_queue_lane(connection)
 }
 
 pub(crate) fn derive_web_user_id_for_parts(
@@ -4399,7 +4480,11 @@ async fn handle_prompt_message(
     let mut queue_payload = normalize_prompt_queue_payload(payload);
     let interrupt_mode = queue_payload
         .remove("mode")
-        .and_then(|value| value.as_str().map(|raw| raw.eq_ignore_ascii_case("interrupt")))
+        .and_then(|value| {
+            value
+                .as_str()
+                .map(|raw| raw.eq_ignore_ascii_case("interrupt"))
+        })
         .unwrap_or(false);
     let text = prompt_history_text(&queue_payload);
     let replay_incomplete = queue_payload.get("replay_incomplete") == Some(&Value::Bool(true));
@@ -4482,6 +4567,7 @@ async fn handle_prompt_message(
         queue_payload.insert("agentId".to_string(), json!(effective_agent_id));
     }
 
+    let _ = cancel_pending_quota_resumes_for_connection(connection);
     let lane = prompt_queue_lane(&connection.lane);
     let enqueued = service.enqueue(EnqueuePromptInput {
         client_message_id: client_message_id.to_string(),
@@ -4492,6 +4578,7 @@ async fn handle_prompt_message(
         retry_failed: replay_incomplete,
         retry_original,
         created_at: Some(received_at),
+        not_before_ms: None,
     });
     let enqueued = match enqueued {
         Ok(enqueued) => enqueued,
@@ -4503,17 +4590,14 @@ async fn handle_prompt_message(
             .await;
         }
     };
-    if interrupt_mode
-        && !enqueued.duplicate
-        && enqueued.entry.status == PromptQueueStatus::Queued
-    {
+    if interrupt_mode && !enqueued.duplicate && enqueued.entry.status == PromptQueueStatus::Queued {
         if let Ok(promoted) = service.promote(PromotePromptInput {
             client_message_id: client_message_id.to_string(),
             lane: lane.clone(),
             user_id: derive_web_user_id(&connection.lane),
         }) {
             if promoted.promoted {
-                let _ = abort_prompt_queue_lane(connection);
+                let _ = abort_prompt_queue_lane_except(connection, client_message_id);
                 let _ = connection
                     .state
                     .ws
@@ -4592,6 +4676,9 @@ async fn handle_set_agent(
         let canonical = registry
             .resolve_runtime_agent_id(&requested)
             .unwrap_or(requested);
+        if canonical != connection.active_agent_id {
+            let _ = cancel_pending_quota_resumes_for_connection(connection);
+        }
         connection.active_agent_id = canonical.clone();
         save_lane_agent_async(registry, &connection.lane.logical_history_key, &canonical).await;
         return send_json(
@@ -4611,6 +4698,9 @@ async fn handle_set_agent(
             return false;
         }
     } else {
+        if requested != connection.active_agent_id {
+            let _ = cancel_pending_quota_resumes_for_connection(connection);
+        }
         connection.active_agent_id = requested;
     }
     send_json(
@@ -4759,6 +4849,7 @@ async fn handle_model_override(
 
     match resolved {
         Ok(Ok((resolved_id, label))) => {
+            let _ = cancel_pending_quota_resumes_for_connection(connection);
             let mut frame = Map::new();
             frame.insert("type".to_string(), json!("result"));
             frame.insert("ok".to_string(), json!(true));
@@ -5517,7 +5608,7 @@ async fn handle_promote_prompt(
         }
     };
     if result.promoted {
-        let _ = abort_prompt_queue_lane(connection);
+        let _ = abort_prompt_queue_lane_except(connection, &client_message_id);
         let _ = connection
             .state
             .ws
@@ -6024,14 +6115,10 @@ async fn reset_shared_and_reply(
     let source_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
-    let archive_native = is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
+    let archive_native =
+        is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
     let reset = tokio::task::spawn_blocking(move || {
-        finalize_native_session_before_reset(
-            &db,
-            &source_lane,
-            &workspace_root,
-            archive_native,
-        );
+        finalize_native_session_before_reset(&db, &source_lane, &workspace_root, archive_native);
         reset_shared_state(
             &db,
             registry_for_db.as_deref(),
@@ -6162,14 +6249,10 @@ async fn reset_lane_and_reply(
     let current_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
-    let archive_native = is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
+    let archive_native =
+        is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
     let reset = tokio::task::spawn_blocking(move || {
-        finalize_native_session_before_reset(
-            &db,
-            &current_lane,
-            &workspace_root,
-            archive_native,
-        );
+        finalize_native_session_before_reset(&db, &current_lane, &workspace_root, archive_native);
         reset_lane_state(
             &db,
             registry_for_db.as_deref(),
@@ -6333,7 +6416,9 @@ async fn apply_lane_reset(
     .await
 }
 
-fn lane_session_context(connection: &ConnectionContext<'_>) -> crate::session_resume::LaneSessionContext {
+fn lane_session_context(
+    connection: &ConnectionContext<'_>,
+) -> crate::session_resume::LaneSessionContext {
     crate::session_resume::LaneSessionContext {
         auth_user_id: connection.lane.auth_user_id.clone(),
         project_id: connection.lane.session_id.clone(),
@@ -6453,7 +6538,12 @@ async fn handle_session_list(
     let ctx = lane_session_context(connection);
 
     let result = tokio::task::spawn_blocking(move || {
-        crate::session_resume::list_resumable_sessions_for_lane(&db, registry.as_deref(), &ctx, &query)
+        crate::session_resume::list_resumable_sessions_for_lane(
+            &db,
+            registry.as_deref(),
+            &ctx,
+            &query,
+        )
     })
     .await;
 
@@ -6640,64 +6730,70 @@ async fn handle_task_resume(
     let acp_driver_id = prepared.acp_driver_id;
     let acp_account_id = prepared.acp_account_id;
 
-    let applied = tokio::task::spawn_blocking(move || -> Result<(LaneBinding, Bootstrap, Vec<String>), StateError> {
-        finalize_native_session_before_reset(&db, &current_lane, &workspace_root, true);
-        let (next_lane, _, deleted_subagent_keys) = reset_lane_state(
-            &db,
-            registry_for_db.as_deref(),
-            &current_lane,
-            history_config,
-            &workspace_root,
-        )?;
-
-        let mut db_conn = db.connect()?;
-        if !backfill_entries.is_empty() {
-            let history_store = HistoryStore::new(
-                &next_lane.namespace,
-                history_config.max_entries_per_session,
-                history_config.max_text_length,
-            );
-            history_store.replace_entries(&db_conn, &next_lane.history_key, &backfill_entries)?;
-        }
-
-        if let Some(driver_id) = acp_driver_id.as_deref() {
-            let new_storage_key = ads_acp::build_acp_session_storage_key(
-                &next_lane.history_key,
-                &workspace_root.to_string_lossy(),
-                driver_id,
-                acp_account_id.as_deref(),
-                &next_lane.namespace,
-            );
-            if let Some(runner) = registry_for_db
-                .as_deref()
-                .and_then(|reg| reg.acp_runner_for_agent(&agent_id))
-            {
-                runner.bind_session_id(&new_storage_key, &target_session_id)?;
-            } else {
-                ads_acp::save_acp_session_id(&db, &new_storage_key, &target_session_id)?;
-            }
-        } else if agent_id == crate::runtimes::NATIVE_AGENT_ID {
-            let now = ads_contract::time::now_unix_millis();
-            ads_state::save_native_transcript_override(
-                &db_conn,
-                &next_lane.history_key,
-                &target_session_id,
-                now,
+    let applied = tokio::task::spawn_blocking(
+        move || -> Result<(LaneBinding, Bootstrap, Vec<String>), StateError> {
+            finalize_native_session_before_reset(&db, &current_lane, &workspace_root, true);
+            let (next_lane, _, deleted_subagent_keys) = reset_lane_state(
+                &db,
+                registry_for_db.as_deref(),
+                &current_lane,
+                history_config,
+                &workspace_root,
             )?;
-        }
 
-        let mut bootstrap = load_bootstrap_for_lane(
-            &mut db_conn,
-            registry_for_db.as_deref(),
-            &next_lane,
-            history_config,
-            &workspace_root,
-            None,
-            BootstrapWorkspaceMode::PathOnly,
-        )?;
-        decorate_resumed_bootstrap(&mut bootstrap, Some(&target_session_id));
-        Ok((next_lane, bootstrap, deleted_subagent_keys))
-    })
+            let mut db_conn = db.connect()?;
+            if !backfill_entries.is_empty() {
+                let history_store = HistoryStore::new(
+                    &next_lane.namespace,
+                    history_config.max_entries_per_session,
+                    history_config.max_text_length,
+                );
+                history_store.replace_entries(
+                    &db_conn,
+                    &next_lane.history_key,
+                    &backfill_entries,
+                )?;
+            }
+
+            if let Some(driver_id) = acp_driver_id.as_deref() {
+                let new_storage_key = ads_acp::build_acp_session_storage_key(
+                    &next_lane.history_key,
+                    &workspace_root.to_string_lossy(),
+                    driver_id,
+                    acp_account_id.as_deref(),
+                    &next_lane.namespace,
+                );
+                if let Some(runner) = registry_for_db
+                    .as_deref()
+                    .and_then(|reg| reg.acp_runner_for_agent(&agent_id))
+                {
+                    runner.bind_session_id(&new_storage_key, &target_session_id)?;
+                } else {
+                    ads_acp::save_acp_session_id(&db, &new_storage_key, &target_session_id)?;
+                }
+            } else if agent_id == crate::runtimes::NATIVE_AGENT_ID {
+                let now = ads_contract::time::now_unix_millis();
+                ads_state::save_native_transcript_override(
+                    &db_conn,
+                    &next_lane.history_key,
+                    &target_session_id,
+                    now,
+                )?;
+            }
+
+            let mut bootstrap = load_bootstrap_for_lane(
+                &mut db_conn,
+                registry_for_db.as_deref(),
+                &next_lane,
+                history_config,
+                &workspace_root,
+                None,
+                BootstrapWorkspaceMode::PathOnly,
+            )?;
+            decorate_resumed_bootstrap(&mut bootstrap, Some(&target_session_id));
+            Ok((next_lane, bootstrap, deleted_subagent_keys))
+        },
+    )
     .await;
 
     let (next_lane, bootstrap, deleted_subagent_keys) = match applied {
@@ -8530,6 +8626,7 @@ mod tests {
                 updated_at: 1,
                 started_at: Some(1),
                 completed_at: None,
+                not_before_ms: None,
             }
         };
 

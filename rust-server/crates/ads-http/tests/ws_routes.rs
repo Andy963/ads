@@ -1,5 +1,6 @@
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ads_auth::{AuthConfig, AuthService, hash_password_scrypt};
@@ -8,9 +9,12 @@ use ads_http::{
     WebSocketHub, build_router,
 };
 use ads_runtime::{
-    LaneTurn, PromptQueueFuture, PromptQueueRunOutcome, PromptQueueRunner, PromptRunContext,
+    LaneTurn, PromptQueueDeferredResume, PromptQueueFuture, PromptQueueRunOutcome,
+    PromptQueueRunner, PromptRunContext,
 };
-use ads_state::{StateDb, StateResult, WorkspaceDb, insert_user};
+use ads_state::{
+    StateDb, StateResult, WorkspaceDb, initialize_model_services, insert_user, list_service_models,
+};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -706,6 +710,490 @@ async fn multiplexed_acopilot_clear_history_resets_in_band_without_closing_socke
     .await
     .expect("pong timeout");
     assert_eq!(pong["type"], "pong");
+
+    drop(ws);
+    server.abort();
+}
+
+struct QuotaPauseRunner {
+    executed_payloads: Mutex<Vec<(String, serde_json::Map<String, Value>)>>,
+    aborted_count: AtomicUsize,
+}
+
+impl QuotaPauseRunner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            executed_payloads: Mutex::new(Vec::new()),
+            aborted_count: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl PromptQueueRunner for QuotaPauseRunner {
+    fn run_lane_turn<'a>(
+        &'a self,
+        entry: LaneTurn,
+        context: PromptRunContext,
+    ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
+        Box::pin(async move {
+            let started_at = entry
+                .started_at
+                .unwrap_or_else(ads_contract::time::now_unix_millis);
+            self.executed_payloads
+                .lock()
+                .expect("executed payloads")
+                .push((entry.client_message_id.clone(), entry.payload.clone()));
+            let text = entry
+                .payload
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if text.contains("TRIGGER_QUOTA") {
+                let not_before_ms = ads_contract::time::now_unix_millis() + 60_000;
+                context.emit(json!({
+                    "type": "result",
+                    "ok": true,
+                    "clientMessageId": entry.client_message_id,
+                    "output": "Partial progress saved.",
+                    "outcome": "completed",
+                    "quotaPaused": true,
+                    "quotaResetAtMs": not_before_ms - 5_000,
+                    "resumeAtMs": not_before_ms,
+                    "resumeMode": "continue_session",
+                    "resumeAttempt": 1,
+                    "maxResumeAttempts": 2,
+                    "quotaResetNotice": "⚠ Individual quota reached. Resets in 1m.",
+                    "startedAt": started_at,
+                    "completedAt": started_at + 10,
+                    "elapsedMs": 10,
+                    "ts": started_at + 10,
+                }));
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    "text".to_string(),
+                    Value::String("Resume from current workspace state.".to_string()),
+                );
+                payload.insert(
+                    "historyDisplayText".to_string(),
+                    Value::String("Auto-resumed after Antigravity quota reset".to_string()),
+                );
+                payload.insert(
+                    "resumeOrigin".to_string(),
+                    Value::String("quota_reset".to_string()),
+                );
+                payload.insert(
+                    "resumeMode".to_string(),
+                    Value::String("continue_session".to_string()),
+                );
+                payload.insert("resumeAttempt".to_string(), json!(1));
+                payload.insert("maxResumeAttempts".to_string(), json!(2));
+                payload.insert("scheduledForMs".to_string(), json!(not_before_ms));
+                payload.insert(
+                    "quotaResetNotice".to_string(),
+                    Value::String("⚠ Individual quota reached. Resets in 1m.".to_string()),
+                );
+                return Ok(PromptQueueRunOutcome::deferred_resume(
+                    PromptQueueDeferredResume {
+                        not_before_ms,
+                        payload,
+                        reason: "agy_quota_exhausted".to_string(),
+                        resume_attempt: 1,
+                    },
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            context.emit(json!({
+                "type": "result",
+                "ok": true,
+                "clientMessageId": entry.client_message_id,
+                "output": "Resumed ok",
+                "outcome": "completed",
+                "startedAt": started_at,
+                "completedAt": started_at + 30,
+                "elapsedMs": 30,
+                "ts": started_at + 30,
+            }));
+            Ok(PromptQueueRunOutcome::success())
+        })
+    }
+
+    fn abort_lane_turn(&self, _entry: &LaneTurn) {
+        self.aborted_count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn websocket_delayed_quota_resume_exposes_metadata_promotes_without_self_abort_and_cancels_on_intervention()
+ {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let available_model_id = {
+        let conn = db.connect().expect("conn");
+        initialize_model_services(&conn).expect("init models");
+        let models = list_service_models(&conn, ads_state::CONVERSATION_SERVICE).expect("models");
+        models
+            .into_iter()
+            .next()
+            .expect("at least one conversation model")
+            .id
+    };
+    let db_check = db.clone();
+    let auth = Arc::new(AuthService::new(
+        db,
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces"));
+    let origins = HashSet::from(["https://allowed.example".to_string()]);
+    let runner = QuotaPauseRunner::new();
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        origins,
+        workspace_db,
+        workspace,
+    )
+    .with_workspace_state_dir(directory.path().join("state"))
+    .with_prompt_queue_runner(Arc::clone(&runner) as Arc<dyn PromptQueueRunner>);
+    let router = build_router(auth, config);
+    let cookie = login_cookie(&router, "https://allowed.example").await;
+    let (url, server) = spawn_router(router).await;
+
+    let protocol = "ads-v1, ads-session.quota-872, ads-chat.main";
+    let (mut ws, _) = connect_async(websocket_request_with_protocol(
+        &url,
+        Some(&cookie),
+        Some("https://allowed.example"),
+        protocol,
+    ))
+    .await
+    .expect("ws");
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("bootstrap timeout")
+            .expect("ws open")
+            .expect("frame");
+        if let Message::Text(text) = frame {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue_snapshot" {
+                break;
+            }
+        }
+    }
+
+    // 1. Trigger a quota pause and observe delayed queue entry metadata.
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-pause-1",
+            "payload": { "text": "TRIGGER_QUOTA first" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send pause prompt");
+
+    let mut paused_result = None;
+    let mut delayed_entry = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "result" && parsed["clientMessageId"] == "cm-pause-1" {
+                paused_result = Some(parsed);
+            } else if parsed["type"] == "prompt_queue"
+                && parsed["entry"]["resumeOrigin"] == "quota_reset"
+                && parsed["entry"]["status"] == "queued"
+            {
+                delayed_entry = Some(parsed["entry"].clone());
+                if paused_result.is_some() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("quota pause frames timeout");
+
+    let paused_result = paused_result.expect("paused result");
+    assert_eq!(paused_result["quotaPaused"], true);
+    let delayed_entry = delayed_entry.expect("delayed entry");
+    let resume_id_1 = delayed_entry["clientMessageId"]
+        .as_str()
+        .expect("resume id")
+        .to_string();
+    assert!(resume_id_1.starts_with("quota-resume:"));
+    assert!(delayed_entry["notBeforeMs"].as_i64().is_some());
+    assert_eq!(delayed_entry["resumeMode"], "continue_session");
+    assert_eq!(delayed_entry["resumeAttempt"], 1);
+    assert_eq!(delayed_entry["maxResumeAttempts"], 2);
+    assert_eq!(
+        delayed_entry["text"],
+        "Auto-resumed after Antigravity quota reset"
+    );
+
+    // 2. Promote the delayed entry in an idle lane -> must run immediately without self-aborting.
+    ws.send(Message::Text(
+        json!({
+            "type": "promote_prompt",
+            "client_message_id": resume_id_1,
+            "payload": { "clientMessageId": resume_id_1 }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send promote_prompt");
+
+    let mut promoted_ack = None;
+    let mut resumed_result = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "ack" && parsed["client_message_id"] == resume_id_1 {
+                promoted_ack = Some(parsed);
+            } else if parsed["type"] == "result" && parsed["clientMessageId"] == resume_id_1 {
+                resumed_result = Some(parsed);
+                if promoted_ack.is_some() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("promoted resume timeout");
+    assert_eq!(promoted_ack.expect("ack")["promoted"], true);
+    assert_eq!(resumed_result.expect("result")["output"], "Resumed ok");
+    assert_eq!(
+        runner.aborted_count.load(Ordering::SeqCst),
+        0,
+        "promoting a delayed entry in an idle lane must not self-abort"
+    );
+    {
+        let executed = runner.executed_payloads.lock().expect("executed");
+        let (_, promoted_payload) = executed
+            .iter()
+            .find(|(id, _)| id == &resume_id_1)
+            .expect("promoted payload");
+        assert_eq!(
+            promoted_payload.get("manualPromote"),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    // 3. New user prompt cancels pending delayed quota resume.
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-pause-2",
+            "payload": { "text": "TRIGGER_QUOTA second" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send pause 2");
+    let resume_id_2 = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue"
+                && parsed["entry"]["resumeOrigin"] == "quota_reset"
+                && parsed["entry"]["status"] == "queued"
+            {
+                return parsed["entry"]["clientMessageId"]
+                    .as_str()
+                    .expect("resume id 2")
+                    .to_string();
+            }
+        }
+        panic!("missing resume 2");
+    })
+    .await
+    .expect("resume 2 timeout");
+
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-user-override",
+            "payload": { "text": "manual follow-up" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send user override");
+    let mut cancelled_2 = false;
+    let mut override_done = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue_cancelled"
+                && parsed["clientMessageId"] == resume_id_2
+            {
+                cancelled_2 = true;
+            } else if parsed["type"] == "result" && parsed["clientMessageId"] == "cm-user-override"
+            {
+                override_done = true;
+            }
+            if cancelled_2 && override_done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("user override cancel timeout");
+
+    // 4. model_override cancels pending delayed quota resume.
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-pause-3",
+            "payload": { "text": "TRIGGER_QUOTA third" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send pause 3");
+    let resume_id_3 = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue"
+                && parsed["entry"]["resumeOrigin"] == "quota_reset"
+                && parsed["entry"]["status"] == "queued"
+            {
+                return parsed["entry"]["clientMessageId"]
+                    .as_str()
+                    .expect("resume id 3")
+                    .to_string();
+            }
+        }
+        panic!("missing resume 3");
+    })
+    .await
+    .expect("resume 3 timeout");
+
+    ws.send(Message::Text(
+        json!({
+            "type": "model_override",
+            "payload": { "model": available_model_id, "model_reasoning_effort": "high" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send model_override");
+    let mut cancelled_3 = false;
+    let mut model_switched = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue_cancelled"
+                && parsed["clientMessageId"] == resume_id_3
+            {
+                cancelled_3 = true;
+            } else if parsed["type"] == "result"
+                && parsed["kind"] == "model_override"
+                && parsed["ok"] == true
+            {
+                model_switched = true;
+            }
+            if cancelled_3 && model_switched {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("model_override cancel timeout");
+
+    // 5. clear_history (/reset) cancels pending delayed quota resume.
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-pause-4",
+            "payload": { "text": "TRIGGER_QUOTA fourth" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send pause 4");
+    let resume_id_4 = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue"
+                && parsed["entry"]["resumeOrigin"] == "quota_reset"
+                && parsed["entry"]["status"] == "queued"
+            {
+                return parsed["entry"]["clientMessageId"]
+                    .as_str()
+                    .expect("resume id 4")
+                    .to_string();
+            }
+        }
+        panic!("missing resume 4");
+    })
+    .await
+    .expect("resume 4 timeout");
+
+    ws.send(Message::Text(
+        json!({
+            "type": "clear_history",
+            "payload": { "scope": "lane" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send clear_history");
+    let mut saw_session_reset = false;
+    let mut clear_ok = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "session_reset" && parsed["laneGeneration"] == 2 {
+                saw_session_reset = true;
+            } else if parsed["type"] == "result"
+                && parsed["kind"] == "clear_history"
+                && parsed["ok"] == true
+            {
+                clear_ok = true;
+            }
+            if saw_session_reset && clear_ok {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("clear_history cancel timeout");
+
+    let conn = db_check.connect().expect("db conn");
+    let store = ads_state::PromptQueueStore::new(&conn).expect("store");
+    assert!(
+        store
+            .get_by_client_message_id(&resume_id_4)
+            .expect("lookup")
+            .is_none(),
+        "clear_history must delete pending delayed quota resume from prompt_queue"
+    );
 
     drop(ws);
     server.abort();

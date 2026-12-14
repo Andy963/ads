@@ -17,9 +17,10 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use url::Url;
 
+use crate::agy_transcript::parse_agy_timestamp_ms;
 use crate::bridge::AutoDenyPermissionHandler;
 use crate::driver::{AcpDriver, AcpLaunchContext, AcpLaunchSpec, AcpSessionContext};
-use crate::error::{AcpError, AcpResult, VerificationRequiredDetails};
+use crate::error::{AcpError, AcpResult, QuotaExhaustedDetails, VerificationRequiredDetails};
 use crate::protocol::{
     AuthMethod, ClientCapabilities, ConfigOption, ConfigOptionValue, ConfigOptionsState,
     FileSystemCapabilities, InitializeResponse, PlanEntry, SessionMode, SessionModeState,
@@ -52,6 +53,27 @@ pub const DEFAULT_AGY_PROBE_TTL: Duration = Duration::from_secs(300);
 pub const AGENT_PROBE_TIMEOUT_ENV: &str = "ADS_AGENT_PROBE_TIMEOUT_MS";
 pub const ACP_PROBE_TIMEOUT_ENV: &str = "ADS_ACP_PROBE_TIMEOUT_MS";
 pub const DEFAULT_ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const AGY_QUOTA_RESUME_BUFFER_MS: i64 = 30_000;
+pub const AGY_QUOTA_MAX_AUTO_RESUME_DELAY_MS: i64 = 24 * 60 * 60 * 1_000;
+pub const AGY_QUOTA_DEFAULT_MAX_AUTO_RESUMES: u32 = 2;
+pub const AGY_QUOTA_MAX_AUTO_RESUMES_ENV: &str = "ADS_AGY_QUOTA_MAX_AUTO_RESUMES";
+pub const AGY_QUOTA_RESUME_BUFFER_MS_ENV: &str = "ADS_AGY_QUOTA_RESUME_BUFFER_MS";
+pub const AGY_QUOTA_CONTINUATION_PROMPT: &str = "The previous turn paused because your Antigravity personal quota was exhausted, and the quota reset window has now elapsed. Resume the interrupted task from the current state: inspect the workspace, git status/diff, PR/review state, and any subagent/background task status before acting so you do not blindly replay already-completed side effects, then finish the remaining work.";
+
+pub fn resolve_agy_quota_max_auto_resumes() -> u32 {
+    env::var(AGY_QUOTA_MAX_AUTO_RESUMES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(AGY_QUOTA_DEFAULT_MAX_AUTO_RESUMES)
+}
+
+pub fn resolve_agy_quota_resume_buffer_ms() -> i64 {
+    env::var(AGY_QUOTA_RESUME_BUFFER_MS_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value >= 0 && *value <= 30 * 60 * 1_000)
+        .unwrap_or(AGY_QUOTA_RESUME_BUFFER_MS)
+}
 
 pub fn resolve_acp_probe_timeout() -> Duration {
     [ACP_PROBE_TIMEOUT_ENV, AGENT_PROBE_TIMEOUT_ENV]
@@ -73,6 +95,8 @@ const MAX_USAGE_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_USAGE_ERROR_DETAIL_CHARS: usize = 240;
 const MAX_VERIFICATION_LOG_READ_BYTES: u64 = 256 * 1024;
 const MAX_VERIFICATION_JSON_SCAN_BYTES: usize = 16 * 1024;
+const MAX_QUOTA_BANNER_CHARS: usize = 400;
+const MAX_PARSABLE_QUOTA_DURATION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 const MAX_VERIFICATION_BANNER_CHARS: usize = 1024;
 const DEFAULT_VERIFICATION_MESSAGE: &str = "Verify your account to continue.";
 const DEFAULT_VERIFICATION_LINK_TEXT: &str = "Verify your account";
@@ -1058,6 +1082,270 @@ fn looks_like_verification_turn_banner(response_text: &str) -> bool {
     has_banner_prefix && looks_like_agy_verification_cue(trimmed)
 }
 
+fn looks_like_agy_quota_exhausted_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("individual quota reached")
+        || (lower.contains("quota reached")
+            && (lower.contains("resets in")
+                || lower.contains("upgrade your subscription")
+                || lower.contains("increase your limits")
+                || lower.contains("resource_exhausted")))
+}
+
+/// Parses relative quota reset durations such as `Resets in 2h42m8s.`, `Resets in 45m`,
+/// `Resets in 30s`, or `Resets in 1d2h30m` into milliseconds.
+pub fn parse_agy_quota_reset_duration_ms(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let needle = "resets in";
+    let mut search_end = lower.len();
+    while let Some(idx) = lower[..search_end].rfind(needle) {
+        let after = &lower[idx + needle.len()..];
+        let trimmed_ws = after.trim_start_matches([' ', '\t']);
+        if trimmed_ws.len() < after.len()
+            && let Some(duration_ms) = parse_duration_sequence_ms(trimmed_ws)
+        {
+            return Some(duration_ms);
+        }
+        search_end = idx;
+    }
+    None
+}
+
+fn parse_duration_sequence_ms(input: &str) -> Option<i64> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let mut total_ms = 0i64;
+    let mut parsed_any = false;
+    let mut seen_units: u8 = 0;
+
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        let num_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let value = input[num_start..pos].parse::<i64>().ok()?;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        let unit_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        if unit_start == pos {
+            return None;
+        }
+        let (unit_bit, multiplier): (u8, i64) = match &input[unit_start..pos] {
+            "d" | "day" | "days" => (1 << 0, 86_400_000),
+            "h" | "hr" | "hrs" | "hour" | "hours" => (1 << 1, 3_600_000),
+            "m" | "min" | "mins" | "minute" | "minutes" => (1 << 2, 60_000),
+            "s" | "sec" | "secs" | "second" | "seconds" => (1 << 3, 1_000),
+            "ms" | "msec" | "millisecond" | "milliseconds" => (1 << 4, 1),
+            _ => return None,
+        };
+        if (seen_units & unit_bit) != 0 {
+            return None;
+        }
+        seen_units |= unit_bit;
+        let part_ms = value.checked_mul(multiplier)?;
+        total_ms = total_ms.checked_add(part_ms)?;
+        parsed_any = true;
+
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+    }
+
+    if !parsed_any || total_ms <= 0 || total_ms > MAX_PARSABLE_QUOTA_DURATION_MS {
+        return None;
+    }
+    Some(total_ms)
+}
+
+fn extract_agy_quota_banner_span(response_text: &str) -> Option<(usize, &str)> {
+    let trimmed_end = response_text.trim_end();
+    if trimmed_end.is_empty() {
+        return None;
+    }
+    let line_start = trimmed_end.rfind('\n').map_or(0, |idx| idx + 1);
+    let last_line = &trimmed_end[line_start..];
+    let last_line_trimmed_start = last_line.trim_start();
+    if last_line_trimmed_start.starts_with(['>', '-', '*', '`', '"', '\'']) {
+        return None;
+    }
+    if let Some(rel_warn) = last_line.rfind('⚠') {
+        if rel_warn > 0 {
+            let prev_char = last_line[..rel_warn].chars().next_back();
+            if matches!(prev_char, Some('`' | '"' | '\'' | '(' | '[')) {
+                return None;
+            }
+        }
+        let candidate = &last_line[rel_warn..];
+        if candidate.chars().count() <= MAX_QUOTA_BANNER_CHARS
+            && !candidate.contains('`')
+            && !candidate.contains('"')
+            && looks_like_agy_quota_exhausted_text(candidate)
+        {
+            return Some((line_start + rel_warn, candidate));
+        }
+        return None;
+    }
+
+    if !trimmed_end.contains('\n') && trimmed_end.chars().count() <= MAX_QUOTA_BANNER_CHARS {
+        let trimmed = trimmed_end.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        let has_official_cue = lower.contains("resets in")
+            || lower.contains("upgrade your subscription")
+            || lower.contains("increase your limits");
+        if lower.starts_with("individual quota reached")
+            && has_official_cue
+            && !trimmed.contains('`')
+            && !trimmed.contains('"')
+        {
+            let start = trimmed_end.len() - trimmed.len();
+            return Some((start, trimmed));
+        }
+    }
+
+    None
+}
+
+/// Removes a trailing `agy` quota exhaustion banner from `response_text` so callers can
+/// determine whether genuine assistant prose was emitted before quota ran out.
+pub fn strip_trailing_agy_quota_banner(response_text: &str) -> String {
+    if let Some((banner_start, _)) = extract_agy_quota_banner_span(response_text) {
+        response_text[..banner_start].trim().to_string()
+    } else {
+        response_text.trim().to_string()
+    }
+}
+
+/// Extracts structured quota exhaustion metadata from an in-band `agy` turn banner while
+/// ignoring quoted or prose mentions of quota strings.
+pub fn extract_agy_quota_exhausted_from_text(
+    response_text: &str,
+    now_ms: i64,
+) -> Option<QuotaExhaustedDetails> {
+    let (_, banner) = extract_agy_quota_banner_span(response_text)?;
+    let reset_after_ms = parse_agy_quota_reset_duration_ms(banner);
+    let reset_at_ms = reset_after_ms.and_then(|delta| now_ms.checked_add(delta));
+    Some(QuotaExhaustedDetails {
+        method: "session/prompt".to_string(),
+        code: Some(429),
+        message: banner.trim().to_string(),
+        reset_after_ms,
+        reset_at_ms,
+        detected_at: Some(now_ms),
+    })
+}
+
+fn extract_agy_quota_exhausted_from_log_text(
+    log_text: &str,
+    now_ms: i64,
+) -> Option<QuotaExhaustedDetails> {
+    for line in log_text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let has_429_cue = lower.contains("resource_exhausted")
+            || lower.contains("resourceexhausted")
+            || lower.contains("http 429")
+            || lower.contains("code 429");
+        if !has_429_cue || !looks_like_agy_quota_exhausted_text(trimmed) {
+            continue;
+        }
+        let reset_after_ms = parse_agy_quota_reset_duration_ms(trimmed);
+        let reset_at_ms = reset_after_ms.and_then(|delta| now_ms.checked_add(delta));
+        let clean_message = lower
+            .find("individual quota reached")
+            .or_else(|| lower.find("quota reached"))
+            .map(|start| {
+                let tail = &trimmed[start..];
+                let end = tail
+                    .find(".: RESOURCE_EXHAUSTED")
+                    .map(|idx| idx + 1)
+                    .or_else(|| tail.find(": RESOURCE_EXHAUSTED"))
+                    .unwrap_or(tail.len());
+                tail[..end].trim().to_string()
+            })
+            .filter(|msg| !msg.is_empty())
+            .unwrap_or_else(|| "Individual quota reached.".to_string());
+        return Some(QuotaExhaustedDetails {
+            method: "session/prompt".to_string(),
+            code: Some(429),
+            message: clean_message,
+            reset_after_ms,
+            reset_at_ms,
+            detected_at: Some(now_ms),
+        });
+    }
+    None
+}
+
+/// Reads bytes appended to the given `agy acp` subprocess's own `acp-server-*-<pid>.log`
+/// since `start_offset` (bounded to 256 KiB) and extracts the latest quota exhaustion entry.
+pub fn extract_agy_quota_exhausted_from_pid_log(
+    config: &AgyDriverConfig,
+    pid: Option<u32>,
+    start_offset: u64,
+) -> Option<QuotaExhaustedDetails> {
+    let pid = pid?;
+    let path = find_agy_pid_log_file_since(config, pid, None)?;
+    let mut file = File::open(&path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let effective_start = if file_len < start_offset {
+        0
+    } else {
+        start_offset
+    };
+    let seek_pos = effective_start.max(file_len.saturating_sub(MAX_VERIFICATION_LOG_READ_BYTES));
+    if seek_pos >= file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(seek_pos)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_VERIFICATION_LOG_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    extract_agy_quota_exhausted_from_log_text(&text, now_unix_millis())
+}
+
+fn extract_agy_quota_exhausted_from_rpc(
+    method: &str,
+    code: i64,
+    message: &str,
+    data: Option<&Value>,
+    now_ms: i64,
+) -> Option<AcpError> {
+    let data_text = data.map(|value| value.to_string()).unwrap_or_default();
+    let matched_source = if looks_like_agy_quota_exhausted_text(message) {
+        Some(message)
+    } else if looks_like_agy_quota_exhausted_text(&data_text) {
+        Some(data_text.as_str())
+    } else {
+        None
+    }?;
+    let reset_after_ms = parse_agy_quota_reset_duration_ms(matched_source)
+        .or_else(|| parse_agy_quota_reset_duration_ms(message))
+        .or_else(|| parse_agy_quota_reset_duration_ms(&data_text));
+    let reset_at_ms = reset_after_ms.and_then(|delta| now_ms.checked_add(delta));
+    let clean_message = if looks_like_agy_quota_exhausted_text(message) {
+        message.trim().to_string()
+    } else {
+        "Individual quota reached.".to_string()
+    };
+    Some(AcpError::quota_exhausted(QuotaExhaustedDetails {
+        method: method.to_string(),
+        code: Some(code),
+        message: clean_message,
+        reset_after_ms,
+        reset_at_ms,
+        detected_at: Some(now_ms),
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgyAuthUrlKind {
     Code,
@@ -1853,6 +2141,15 @@ impl AcpDriver for AgyDriver {
         {
             return verification;
         }
+        if let Some(quota) = extract_agy_quota_exhausted_from_rpc(
+            method,
+            code,
+            message,
+            data.as_ref(),
+            now_unix_millis(),
+        ) {
+            return quota;
+        }
         if is_agy_auth_error(code, message, data.as_ref()) {
             return AcpError::authentication_required(method, code, message, data);
         }
@@ -1865,7 +2162,7 @@ impl AcpDriver for AgyDriver {
 
     fn enrich_error(&self, error: AcpError, pid: Option<u32>, log_offset: Option<u64>) -> AcpError {
         match &error {
-            AcpError::VerificationRequired(_) => error,
+            AcpError::VerificationRequired(_) | AcpError::QuotaExhausted(_) => error,
             AcpError::Rpc(details) | AcpError::AuthenticationRequired(details) => {
                 if let Some(verification) = extract_agy_verification_from_rpc(
                     &details.method,
@@ -1888,6 +2185,24 @@ impl AcpDriver for AgyDriver {
                     return AcpError::verification_required(
                         challenge.into_error_details(&details.method, Some(details.code)),
                     );
+                }
+                if let Some(quota) = extract_agy_quota_exhausted_from_rpc(
+                    &details.method,
+                    details.code,
+                    &details.message,
+                    details.data.as_ref(),
+                    now_unix_millis(),
+                ) {
+                    return quota;
+                }
+                if let Some(mut quota) = extract_agy_quota_exhausted_from_pid_log(
+                    &self.config,
+                    pid,
+                    log_offset.unwrap_or(0),
+                ) {
+                    quota.method = details.method.clone();
+                    quota.code = Some(details.code);
+                    return AcpError::quota_exhausted(quota);
                 }
                 error
             }
@@ -1914,6 +2229,18 @@ impl AcpDriver for AgyDriver {
                             challenge.into_error_details("acp_subprocess", None),
                         );
                     }
+                    if let Some(quota) =
+                        extract_agy_quota_exhausted_from_log_text(tail, now_unix_millis())
+                    {
+                        return AcpError::quota_exhausted(quota);
+                    }
+                }
+                if let Some(quota) = extract_agy_quota_exhausted_from_pid_log(
+                    &self.config,
+                    pid,
+                    log_offset.unwrap_or(0),
+                ) {
+                    return AcpError::quota_exhausted(quota);
                 }
                 error
             }
@@ -1944,6 +2271,30 @@ impl AcpDriver for AgyDriver {
         Some(AcpError::verification_required(
             challenge.into_error_details("session/prompt", None),
         ))
+    }
+
+    fn detect_quota_exhausted(
+        &self,
+        response_text: &str,
+        pid: Option<u32>,
+        log_offset: Option<u64>,
+    ) -> Option<QuotaExhaustedDetails> {
+        let now = now_unix_millis();
+        let from_text = extract_agy_quota_exhausted_from_text(response_text, now);
+        let from_log =
+            extract_agy_quota_exhausted_from_pid_log(&self.config, pid, log_offset.unwrap_or(0));
+        match (from_text, from_log) {
+            (Some(mut text_details), Some(log_details)) => {
+                if text_details.reset_after_ms.is_none() {
+                    text_details.reset_after_ms = log_details.reset_after_ms;
+                    text_details.reset_at_ms = log_details.reset_at_ms;
+                }
+                Some(text_details)
+            }
+            (Some(text_details), None) => Some(text_details),
+            (None, Some(log_details)) => Some(log_details),
+            (None, None) => None,
+        }
     }
 
     fn map_model_id(&self, model: &str) -> String {
@@ -3817,5 +4168,301 @@ pub async fn query_agy_usage_quota(
             };
             Err(AgyUsageQuotaError::Failed(message))
         }
+    }
+}
+
+fn is_usage_bucket_exhausted(bucket: &AgyUsageQuotaBucket) -> bool {
+    bucket.remaining_percent == 0 || bucket.remaining_fraction <= 0.001
+}
+
+fn usage_group_matches_model(group: &AgyUsageQuotaGroup, model_lower: &str) -> bool {
+    let name_lower = group.name.to_ascii_lowercase();
+    let desc_lower = group
+        .description
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let combined = format!("{name_lower} {desc_lower}");
+    if model_lower.contains("claude") {
+        return combined.contains("claude");
+    }
+    if model_lower.contains("gemini") {
+        return combined.contains("gemini");
+    }
+    if model_lower.contains("gpt")
+        || model_lower.contains("openai")
+        || model_lower.contains("codex")
+    {
+        return combined.contains("gpt") || combined.contains("openai");
+    }
+    (!name_lower.is_empty() && model_lower.contains(&name_lower))
+        || (!model_lower.is_empty() && name_lower.contains(model_lower))
+}
+
+fn select_matching_usage_groups<'a>(
+    snapshot: &'a AgyUsageQuotaSnapshot,
+    requested_model: Option<&str>,
+) -> Vec<&'a AgyUsageQuotaGroup> {
+    if let Some(model_lower) = requested_model
+        .map(str::trim)
+        .map(|value| value.strip_prefix("agy:").unwrap_or(value))
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+    {
+        let matched: Vec<&AgyUsageQuotaGroup> = snapshot
+            .groups
+            .iter()
+            .filter(|group| usage_group_matches_model(group, &model_lower))
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    let exhausted: Vec<&AgyUsageQuotaGroup> = snapshot
+        .groups
+        .iter()
+        .filter(|group| group.buckets.iter().any(is_usage_bucket_exhausted))
+        .collect();
+    if !exhausted.is_empty() {
+        return exhausted;
+    }
+    snapshot.groups.iter().collect()
+}
+
+/// Resolves the best future quota reset timestamp (epoch ms) from an `agy /usage` snapshot
+/// when a quota exhaustion banner did not provide an explicit relative duration.
+pub fn resolve_agy_usage_quota_reset_at_ms(
+    snapshot: &AgyUsageQuotaSnapshot,
+    requested_model: Option<&str>,
+    now_ms: i64,
+) -> Option<i64> {
+    let groups = select_matching_usage_groups(snapshot, requested_model);
+    let mut exhausted_max: Option<i64> = None;
+    for group in &groups {
+        for bucket in &group.buckets {
+            if !is_usage_bucket_exhausted(bucket) {
+                continue;
+            }
+            if let Some(reset_ms) = bucket
+                .reset_time
+                .as_deref()
+                .and_then(parse_agy_timestamp_ms)
+                .filter(|ts| *ts > now_ms)
+            {
+                exhausted_max = Some(exhausted_max.map_or(reset_ms, |prev| prev.max(reset_ms)));
+            }
+        }
+    }
+    if exhausted_max.is_some() {
+        return exhausted_max;
+    }
+    let mut five_hour_min: Option<i64> = None;
+    let mut any_min: Option<i64> = None;
+    for group in &groups {
+        for bucket in &group.buckets {
+            if let Some(reset_ms) = bucket
+                .reset_time
+                .as_deref()
+                .and_then(parse_agy_timestamp_ms)
+                .filter(|ts| *ts > now_ms)
+            {
+                if bucket.window == "5h" {
+                    five_hour_min = Some(five_hour_min.map_or(reset_ms, |prev| prev.min(reset_ms)));
+                }
+                any_min = Some(any_min.map_or(reset_ms, |prev| prev.min(reset_ms)));
+            }
+        }
+    }
+    five_hour_min.or(any_min)
+}
+
+/// Returns `Some(reset_at_ms)` if the matching model group in `/usage` currently reports an
+/// exhausted (`0%`) quota bucket whose official `reset_time` is still in the future.
+pub fn check_agy_usage_quota_blocked_until_ms(
+    snapshot: &AgyUsageQuotaSnapshot,
+    requested_model: Option<&str>,
+    now_ms: i64,
+) -> Option<i64> {
+    let groups = select_matching_usage_groups(snapshot, requested_model);
+    let mut blocked_until: Option<i64> = None;
+    for group in &groups {
+        for bucket in &group.buckets {
+            if !is_usage_bucket_exhausted(bucket) {
+                continue;
+            }
+            if let Some(reset_ms) = bucket
+                .reset_time
+                .as_deref()
+                .and_then(parse_agy_timestamp_ms)
+                .filter(|ts| *ts > now_ms)
+            {
+                blocked_until = Some(blocked_until.map_or(reset_ms, |prev| prev.max(reset_ms)));
+            }
+        }
+    }
+    blocked_until
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn parses_relative_quota_reset_durations_and_rejects_malformed() {
+        assert_eq!(
+            parse_agy_quota_reset_duration_ms(
+                "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h42m8s."
+            ),
+            Some(((2 * 3600) + (42 * 60) + 8) * 1_000)
+        );
+        assert_eq!(
+            parse_agy_quota_reset_duration_ms("Resets in 45m"),
+            Some(45 * 60 * 1_000)
+        );
+        assert_eq!(
+            parse_agy_quota_reset_duration_ms("Resets in 30s."),
+            Some(30_000)
+        );
+        assert_eq!(
+            parse_agy_quota_reset_duration_ms("Resets in 1d2h30m"),
+            Some(((26 * 3600) + (30 * 60)) * 1_000)
+        );
+        assert_eq!(
+            parse_agy_quota_reset_duration_ms("Resets in 1 hour 15 minutes."),
+            Some((75 * 60) * 1_000)
+        );
+        assert_eq!(
+            parse_agy_quota_reset_duration_ms(
+                "Resets in 2h42m8s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached."
+            ),
+            Some(((2 * 3600) + (42 * 60) + 8) * 1_000)
+        );
+        assert_eq!(parse_agy_quota_reset_duration_ms("Resets in 0s."), None);
+        assert_eq!(parse_agy_quota_reset_duration_ms("Resets in soon."), None);
+        assert_eq!(parse_agy_quota_reset_duration_ms("Resets in 5x"), None);
+        assert_eq!(parse_agy_quota_reset_duration_ms("Resets in 2h3h"), None);
+        assert_eq!(parse_agy_quota_reset_duration_ms("Resets in 45d"), None);
+    }
+
+    #[test]
+    fn detects_real_quota_banners_and_avoids_prose_false_positives() {
+        let now = 1_700_000_000_000i64;
+        let standalone = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h42m8s.";
+        let details = extract_agy_quota_exhausted_from_text(standalone, now).expect("standalone");
+        assert_eq!(details.reset_after_ms, Some(9_728_000));
+        assert_eq!(details.reset_at_ms, Some(now + 9_728_000));
+        assert_eq!(strip_trailing_agy_quota_banner(standalone), "");
+
+        let mid_turn = "PR #417 opened and waiting for review.\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h5m.";
+        let mid_details = extract_agy_quota_exhausted_from_text(mid_turn, now).expect("mid-turn");
+        assert_eq!(mid_details.reset_after_ms, Some(3_900_000));
+        assert_eq!(
+            strip_trailing_agy_quota_banner(mid_turn),
+            "PR #417 opened and waiting for review."
+        );
+
+        let inline_concat = "Waiting for review.⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 10m.";
+        let inline_details =
+            extract_agy_quota_exhausted_from_text(inline_concat, now).expect("inline concat");
+        assert_eq!(inline_details.reset_after_ms, Some(600_000));
+        assert_eq!(
+            strip_trailing_agy_quota_banner(inline_concat),
+            "Waiting for review."
+        );
+
+        // False-positive guards: quoted, bulleted, and explanatory prose must never trigger.
+        for false_positive in [
+            "When agy hits quota it emits `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h42m8s.` as text.",
+            "Observed message: \"⚠ Individual quota reached. Resets in 2h42m8s.\"",
+            "- ⚠ Individual quota reached. Please upgrade your subscription. Resets in 2h42m8s.",
+            "> ⚠ Individual quota reached. Please upgrade your subscription. Resets in 2h42m8s.",
+            "Individual quota reached is handled by auto-resume in ads-acp.",
+        ] {
+            assert!(
+                extract_agy_quota_exhausted_from_text(false_positive, now).is_none(),
+                "unexpected false positive for: {false_positive}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_quota_exhausted_from_offset_scoped_pid_log() {
+        let now = 1_700_000_000_000i64;
+        let line = "E20261213 21:54:19.123456 709951 agent.go:42] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h42m8s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached.";
+        let details = extract_agy_quota_exhausted_from_log_text(line, now).expect("log line");
+        assert_eq!(details.reset_after_ms, Some(9_728_000));
+        assert_eq!(details.reset_at_ms, Some(now + 9_728_000));
+        assert!(details.message.contains("Individual quota reached"));
+        assert!(!details.message.contains("RESOURCE_EXHAUSTED"));
+    }
+
+    #[test]
+    fn resolves_usage_quota_fallback_and_precheck_blocking() {
+        let now = parse_agy_timestamp_ms("2026-12-14T00:00:00Z").expect("now");
+        let snapshot = AgyUsageQuotaSnapshot {
+            queried_at: now,
+            groups: vec![
+                AgyUsageQuotaGroup {
+                    name: "Gemini".to_string(),
+                    description: Some("Gemini models".to_string()),
+                    buckets: vec![
+                        AgyUsageQuotaBucket {
+                            id: "5h".to_string(),
+                            name: "Five Hour Limit Remaining".to_string(),
+                            window: "5h".to_string(),
+                            remaining_fraction: 0.0,
+                            remaining_percent: 0,
+                            reset_time: Some("2026-12-14T02:30:00Z".to_string()),
+                        },
+                        AgyUsageQuotaBucket {
+                            id: "weekly".to_string(),
+                            name: "Weekly Limit Remaining".to_string(),
+                            window: "weekly".to_string(),
+                            remaining_fraction: 0.8,
+                            remaining_percent: 80,
+                            reset_time: Some("2026-12-20T00:00:00Z".to_string()),
+                        },
+                    ],
+                },
+                AgyUsageQuotaGroup {
+                    name: "Claude".to_string(),
+                    description: Some("Claude models".to_string()),
+                    buckets: vec![AgyUsageQuotaBucket {
+                        id: "5h".to_string(),
+                        name: "Five Hour Limit Remaining".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 0.5,
+                        remaining_percent: 50,
+                        reset_time: Some("2026-12-14T04:00:00Z".to_string()),
+                    }],
+                },
+            ],
+        };
+
+        let expected_gemini_reset =
+            parse_agy_timestamp_ms("2026-12-14T02:30:00Z").expect("gemini reset");
+        assert_eq!(
+            resolve_agy_usage_quota_reset_at_ms(&snapshot, Some("gemini-3-pro"), now),
+            Some(expected_gemini_reset)
+        );
+        assert_eq!(
+            check_agy_usage_quota_blocked_until_ms(&snapshot, Some("gemini-3-pro"), now),
+            Some(expected_gemini_reset)
+        );
+        // Claude group still has 50% remaining, so pre-check must not block it.
+        assert_eq!(
+            check_agy_usage_quota_blocked_until_ms(&snapshot, Some("claude-sonnet-4"), now),
+            None
+        );
+        // When both 5h and weekly are exhausted, the later weekly reset governs.
+        let mut weekly_exhausted = snapshot.clone();
+        weekly_exhausted.groups[0].buckets[1].remaining_fraction = 0.0;
+        weekly_exhausted.groups[0].buckets[1].remaining_percent = 0;
+        let expected_weekly_reset =
+            parse_agy_timestamp_ms("2026-12-20T00:00:00Z").expect("weekly reset");
+        assert_eq!(
+            resolve_agy_usage_quota_reset_at_ms(&weekly_exhausted, Some("gemini-3-pro"), now),
+            Some(expected_weekly_reset)
+        );
     }
 }
