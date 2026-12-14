@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ads_acp::{
-    AgyChildDiscovery, AgyChildEvent, AgyTranscriptSyncResult, discover_agy_child_transcript,
-    is_agy_runtime_id, sync_agy_transcript,
+    AgyChildDiscovery, AgyChildEvent, AgyTranscriptSyncOptions, AgyTranscriptSyncResult,
+    discover_agy_child_transcript, is_agy_runtime_id, sync_agy_transcript_with_options,
 };
 use ads_contract::time::now_unix_millis;
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind};
@@ -28,6 +28,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_WATCH_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const DISCOVERY_GRACE_TIMEOUT: Duration = Duration::from_secs(90);
 const FLUSH_LAG_GRACE_TICKS: u8 = 2;
+const IDLE_CONFIRMATION_QUIET_WINDOW: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub(crate) struct AgyWatcherTarget {
@@ -136,6 +137,30 @@ impl SubagentSyncRegistry {
         max_watch_lifetime: Duration,
         poll_interval: Duration,
     ) {
+        self.ensure_watching_with_idle_window(
+            db,
+            ws,
+            state_dir,
+            target,
+            discovery_grace,
+            max_watch_lifetime,
+            poll_interval,
+            IDLE_CONFIRMATION_QUIET_WINDOW,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_watching_with_idle_window(
+        self: &Arc<Self>,
+        db: StateDb,
+        ws: Arc<WebSocketHub>,
+        state_dir: PathBuf,
+        target: AgyWatcherTarget,
+        discovery_grace: Duration,
+        max_watch_lifetime: Duration,
+        poll_interval: Duration,
+        idle_confirmation_window: Duration,
+    ) {
         let key = target.child_history_key.trim().to_string();
         if key.is_empty() {
             return;
@@ -214,6 +239,7 @@ impl SubagentSyncRegistry {
                     Some(&cancel_rx),
                     &mut sync_state,
                     false,
+                    idle_confirmation_window,
                 )
                 .await;
 
@@ -313,11 +339,41 @@ enum TimeoutSettlementOutcome {
     DbError,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TranscriptFileSignature {
+    len: u64,
+    modified_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IdleConfirmationMarker {
+    total_step_count: i64,
+    last_step_ts: Option<i64>,
+    file_sig: Option<TranscriptFileSignature>,
+}
+
 #[derive(Debug, Default)]
 struct WatcherTickState {
     last_card_fingerprint: Option<String>,
     last_running_step_key: Option<String>,
     flush_lag_ticks: u8,
+    flush_lag_step_count: Option<i64>,
+    last_observed_step_count: Option<i64>,
+    idle_confirmation_marker: Option<IdleConfirmationMarker>,
+    idle_confirmation_since: Option<Instant>,
+}
+
+fn read_transcript_file_signature(path: &Path) -> Option<TranscriptFileSignature> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    Some(TranscriptFileSignature {
+        len: meta.len(),
+        modified_ms,
+    })
 }
 
 enum SyncTickOutcome {
@@ -551,6 +607,7 @@ pub(crate) async fn backfill_subagent_from_disk(
         None,
         &mut state,
         true,
+        IDLE_CONFIRMATION_QUIET_WINDOW,
     )
     .await;
     let db_clone = db.clone();
@@ -627,6 +684,7 @@ enum ReadPhaseResult {
     Synced {
         discovery: AgyChildDiscovery,
         synced: Box<AgyTranscriptSyncResult>,
+        file_sig: Option<TranscriptFileSignature>,
     },
 }
 
@@ -664,6 +722,7 @@ async fn sync_child_once(
         cancel_rx,
         tick_state,
         is_on_demand_backfill,
+        IDLE_CONFIRMATION_QUIET_WINDOW,
     )
     .await;
 
@@ -687,6 +746,7 @@ async fn sync_child_once_locked(
     cancel_rx: Option<&watch::Receiver<bool>>,
     tick_state: &mut WatcherTickState,
     is_on_demand_backfill: bool,
+    idle_confirmation_window: Duration,
 ) -> SyncTickOutcome {
     if cancel_rx.is_some_and(|rx| *rx.borrow()) {
         return SyncTickOutcome::Done;
@@ -701,8 +761,12 @@ async fn sync_child_once_locked(
     let parent_upstream_override = parent_upstream_session_id.map(str::to_string);
     let workspace_root_owned = workspace_root.map(Path::to_path_buf);
     let last_running_key_owned = tick_state.last_running_step_key.clone();
-    let allow_short_finalize =
-        is_on_demand_backfill || tick_state.flush_lag_ticks >= FLUSH_LAG_GRACE_TICKS;
+    let prev_flush_lag_ticks = tick_state.flush_lag_ticks;
+    let prev_flush_lag_step_count = tick_state.flush_lag_step_count;
+    let prev_idle_marker = tick_state.idle_confirmation_marker.clone();
+    let prev_idle_elapsed = tick_state
+        .idle_confirmation_since
+        .is_some_and(|since| since.elapsed() >= idle_confirmation_window);
 
     // Phase 1 (offloaded to blocking pool): read DB record + discover & parse disk transcript.
     let read_phase = tokio::task::spawn_blocking(move || {
@@ -760,7 +824,38 @@ async fn sync_child_once_locked(
         } else {
             ""
         };
-        let synced = sync_agy_transcript(
+        let file_sig = read_transcript_file_signature(&discovery.transcript_path);
+        // Reserve immediate flush-lag and quiet-idle confirmation bypass for historical
+        // (non-running) records during on-demand backfill. Live `running` rows always defer to
+        // the background watcher's `FLUSH_LAG_GRACE_TICKS` and `IDLE_CONFIRMATION_QUIET_WINDOW`
+        // (re-armed by `backfill_subagent_from_disk`), preventing a user opening a drawer during
+        // a >=30s tool call from finalizing a sibling-clobbered running child.
+        let (
+            allow_short_step_count_finalize,
+            confirmed_short_step_count,
+            allow_idle_confirmation_finalize,
+            confirmed_idle_step_count,
+        ) = if is_on_demand_backfill {
+            if record.status != "running" {
+                (true, None, true, None)
+            } else {
+                (false, None, false, None)
+            }
+        } else {
+            let allow_short = prev_flush_lag_ticks >= FLUSH_LAG_GRACE_TICKS;
+            let confirmed_short = allow_short.then_some(prev_flush_lag_step_count).flatten();
+            let file_sig_unchanged = prev_idle_marker
+                .as_ref()
+                .is_some_and(|m| m.file_sig.is_some() && m.file_sig == file_sig);
+            let (allow_idle, confirmed_idle) = if prev_idle_elapsed && file_sig_unchanged {
+                (true, prev_idle_marker.as_ref().map(|m| m.total_step_count))
+            } else {
+                (false, None)
+            };
+            (allow_short, confirmed_short, allow_idle, confirmed_idle)
+        };
+
+        let synced = sync_agy_transcript_with_options(
             &discovery.transcript_path,
             Some(&discovery.acp_dir),
             Some(&discovery.upstream_conversation_id),
@@ -769,17 +864,23 @@ async fn sync_child_once_locked(
             dedupe_initial_prompt,
             record.ingested_step_count,
             last_running_key_owned.as_deref(),
-            allow_short_finalize,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize,
+                confirmed_short_step_count,
+                allow_idle_confirmation_finalize,
+                confirmed_idle_step_count,
+            },
         );
         ReadPhaseResult::Synced {
             discovery,
             synced: Box::new(synced),
+            file_sig,
         }
     })
     .await
     .unwrap_or(ReadPhaseResult::DbError);
 
-    let (discovery, synced) = match read_phase {
+    let (discovery, synced, file_sig) = match read_phase {
         ReadPhaseResult::MissingRecord => {
             let child_key =
                 ads_state::logical_history_key(auth_user_id, session_id, child_session_id);
@@ -811,13 +912,43 @@ async fn sync_child_once_locked(
             ws.release_subagent_coalescers(&child_key);
             return SyncTickOutcome::Done;
         }
-        ReadPhaseResult::Synced { discovery, synced } => (discovery, *synced),
+        ReadPhaseResult::Synced {
+            discovery,
+            synced,
+            file_sig,
+        } => (discovery, *synced, file_sig),
     };
 
+    let step_count_changed = tick_state
+        .last_observed_step_count
+        .is_some_and(|prev| prev != synced.total_step_count);
+    tick_state.last_observed_step_count = Some(synced.total_step_count);
+
     if synced.awaiting_transcript_flush {
-        tick_state.flush_lag_ticks = tick_state.flush_lag_ticks.saturating_add(1);
-    } else {
+        tick_state.flush_lag_ticks = if step_count_changed {
+            1
+        } else {
+            tick_state.flush_lag_ticks.saturating_add(1)
+        };
+        tick_state.flush_lag_step_count = Some(synced.total_step_count);
+    } else if step_count_changed || !synced.awaiting_idle_confirmation {
         tick_state.flush_lag_ticks = 0;
+        tick_state.flush_lag_step_count = None;
+    }
+
+    if synced.awaiting_idle_confirmation {
+        let current_marker = IdleConfirmationMarker {
+            total_step_count: synced.total_step_count,
+            last_step_ts: synced.last_step_ts,
+            file_sig,
+        };
+        if tick_state.idle_confirmation_marker.as_ref() != Some(&current_marker) {
+            tick_state.idle_confirmation_marker = Some(current_marker);
+            tick_state.idle_confirmation_since = Some(Instant::now());
+        }
+    } else {
+        tick_state.idle_confirmation_marker = None;
+        tick_state.idle_confirmation_since = None;
     }
     tick_state.last_running_step_key = synced.trailing_running_step_key.clone();
 
@@ -2529,5 +2660,459 @@ mod tests {
         )
         .expect("waiting bg activity");
         assert!(waiting_bg.has_running);
+    }
+
+    #[tokio::test]
+    async fn watcher_survives_stale_cross_process_summary_overwrite_and_confirms_quiet_outputless_idle()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(temp.path().join("state.db")).expect("state db");
+        let ws = Arc::new(WebSocketHub::new(WebSocketConfig::default()));
+        let state_dir = temp.path().join("state");
+        let acp_dir = temp.path().join("antigravity-cli");
+        std::fs::create_dir_all(&acp_dir).expect("mkdir acp");
+
+        let parent_conv = "parent-conv-873";
+        let clobbered_conv = "child-conv-873-clobbered";
+        let same_step_conv = "child-conv-873-same-step";
+        let aborted_conv = "child-conv-873-aborted";
+
+        let summary_conn = rusqlite::Connection::open(acp_dir.join("conversation_summaries.db"))
+            .expect("open summary db");
+        summary_conn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id text PRIMARY KEY,
+                    title text NOT NULL DEFAULT '',
+                    status text NOT NULL DEFAULT '',
+                    agent_name text NOT NULL DEFAULT '',
+                    parent_conversation_id text NOT NULL DEFAULT '',
+                    not_fully_idle integer NOT NULL DEFAULT 0,
+                    killed integer NOT NULL DEFAULT 0,
+                    step_count integer NOT NULL DEFAULT 0,
+                    last_modified_time text NOT NULL DEFAULT '',
+                    workspace_uris text NOT NULL DEFAULT ''
+                );",
+            )
+            .expect("schema");
+        summary_conn
+            .execute(
+                "INSERT INTO conversation_summaries (
+                    conversation_id, status, agent_name, parent_conversation_id,
+                    not_fully_idle, killed, step_count, last_modified_time
+                 ) VALUES
+                   (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?4, 0, 0, 2, '2026-12-13 19:18:20.000+00:00'),
+                   (?2, 'CASCADE_RUN_STATUS_IDLE', 'research', ?4, 0, 0, 3, '2026-12-13 19:22:06.000+00:00'),
+                   (?3, 'CASCADE_RUN_STATUS_IDLE', 'research', ?4, 0, 0, 4, '2026-12-13 19:22:06.000+00:00')",
+                rusqlite::params![clobbered_conv, same_step_conv, aborted_conv, parent_conv],
+            )
+            .expect("insert summary rows");
+
+        let make_transcript = |conv_id: &str| -> PathBuf {
+            let logs = acp_dir
+                .join("brain")
+                .join(conv_id)
+                .join(".system_generated")
+                .join("logs");
+            std::fs::create_dir_all(&logs).expect("mkdir logs");
+            logs.join("transcript.jsonl")
+        };
+        let write_lines = |path: &Path, lines: &[Value]| {
+            std::fs::write(
+                path,
+                lines
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .expect("write transcript");
+        };
+
+        let clobbered_path = make_transcript(clobbered_conv);
+        let mut clobbered_steps = vec![
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:18:16Z",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-13T19:18:16Z sender={parent_conv} priority=HIGH content=Audit clobbered\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:18:17Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"git status\"" } }]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:18:20Z",
+                "content": "Command exited with code 0."
+            }),
+            json!({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:22:01Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"npm test\"" } }]
+            }),
+            json!({
+                "step_index": 4,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:22:05Z",
+                "content": "Command exited with code 0."
+            }),
+        ];
+        write_lines(&clobbered_path, &clobbered_steps);
+
+        let same_step_path = make_transcript(same_step_conv);
+        let mut same_step_lines = vec![
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:22:00Z",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-13T19:22:00Z sender={parent_conv} priority=HIGH content=Audit same step\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:22:02Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"git diff\"" } }]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:22:05Z",
+                "content": "Command exited with code 0."
+            }),
+        ];
+        write_lines(&same_step_path, &same_step_lines);
+
+        let aborted_path = make_transcript(aborted_conv);
+        write_lines(&aborted_path, &same_step_lines);
+
+        let user_id = "user-873";
+        let session_id = "proj-873";
+        let parent_key = ads_state::logical_history_key(user_id, session_id, "acopilot");
+        let started_at = now_unix_millis().saturating_sub(10_000);
+
+        let seed_child = |child_id: &str,
+                          subagent_id: &str,
+                          cmid: &str,
+                          conv_id: &str,
+                          path: &Path|
+         -> SubagentSessionRecord {
+            let child_key = ads_state::logical_history_key(user_id, session_id, child_id);
+            let conn = db.connect().expect("conn");
+            upsert_subagent_session_checked(
+                &conn,
+                &UpsertSubagentSession {
+                    child_session_id: child_id,
+                    subagent_id,
+                    auth_user_id: user_id,
+                    session_id,
+                    parent_namespace: "web-acopilot",
+                    parent_chat_session_id: "main",
+                    parent_logical_history_key: &parent_key,
+                    parent_lane_generation: 1,
+                    parent_client_message_id: cmid,
+                    child_history_key: &child_key,
+                    role: "research",
+                    title: "PR Clean-Room Reviewer",
+                    prompt: "Audit PR",
+                    runtime_id: Some("agy"),
+                    model_id: Some("gemini-4-neon-high"),
+                    reasoning_effort: None,
+                    read_only: true,
+                    transcript_mode: SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                    status: "running",
+                    summary: None,
+                    output: None,
+                    started_at,
+                    completed_at: None,
+                    elapsed_ms: None,
+                    upstream_session_id: Some(conv_id),
+                    parent_upstream_session_id: Some(parent_conv),
+                    transcript_path: Some(&path.to_string_lossy()),
+                    background_async: true,
+                    ingested_step_count: 0,
+                    revision: 1,
+                    updated_at: started_at,
+                },
+            )
+            .expect("seed child")
+            .0
+        };
+
+        let clobbered_id = "subagent-873-clobbered";
+        let clobbered_key = ads_state::logical_history_key(user_id, session_id, clobbered_id);
+        let clobbered_rec = seed_child(
+            clobbered_id,
+            "call_873_clobbered",
+            "cm-873-clobbered",
+            clobbered_conv,
+            &clobbered_path,
+        );
+
+        let same_step_id = "subagent-873-same-step";
+        let same_step_key = ads_state::logical_history_key(user_id, session_id, same_step_id);
+        let same_step_rec = seed_child(
+            same_step_id,
+            "call_873_same_step",
+            "cm-873-same-step",
+            same_step_conv,
+            &same_step_path,
+        );
+
+        let aborted_id = "subagent-873-aborted";
+        let aborted_key = ads_state::logical_history_key(user_id, session_id, aborted_id);
+        seed_child(
+            aborted_id,
+            "call_873_aborted",
+            "cm-873-aborted",
+            aborted_conv,
+            &aborted_path,
+        );
+
+        // 1. On-demand backfill while running must NOT finalize either clobbered or same-step
+        //    clobbered children, even when `transcript.jsonl`'s mtime is older than
+        //    `IDLE_CONFIRMATION_QUIET_WINDOW` (for example, during a >=30s tool call).
+        let old_mtime = std::time::SystemTime::now()
+            .checked_sub(IDLE_CONFIRMATION_QUIET_WINDOW + Duration::from_secs(90))
+            .expect("old mtime");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&same_step_path)
+            .expect("open same_step_path")
+            .set_modified(old_mtime)
+            .expect("set old mtime");
+
+        let bf_clobbered = backfill_subagent_from_disk(
+            &db,
+            &ws,
+            &state_dir,
+            None,
+            std::slice::from_ref(&acp_dir),
+            &clobbered_rec,
+        )
+        .await
+        .expect("backfill clobbered");
+        assert_eq!(bf_clobbered.status, "running");
+        assert_eq!(bf_clobbered.ingested_step_count, 5);
+        ws.subagent_sync()
+            .cancel_for_keys(std::slice::from_ref(&clobbered_key));
+
+        let bf_same = backfill_subagent_from_disk(
+            &db,
+            &ws,
+            &state_dir,
+            None,
+            std::slice::from_ref(&acp_dir),
+            &same_step_rec,
+        )
+        .await
+        .expect("backfill same step");
+        assert_eq!(
+            bf_same.status, "running",
+            "on-demand backfill on a running child must not bypass quiet confirmation even when mtime > 30s"
+        );
+        ws.subagent_sync()
+            .cancel_for_keys(std::slice::from_ref(&same_step_key));
+
+        // 2. Live watcher on clobbered child stays `running` across quiet duration, ingests new
+        //    steps, and completes once the child genuinely finishes.
+        ws.set_subagent_active(&clobbered_key, true);
+        ws.subagent_sync().ensure_watching_with_idle_window(
+            db.clone(),
+            Arc::clone(&ws),
+            state_dir.clone(),
+            AgyWatcherTarget {
+                auth_user_id: user_id.to_string(),
+                session_id: session_id.to_string(),
+                child_session_id: clobbered_id.to_string(),
+                child_history_key: clobbered_key.clone(),
+                parent_upstream_session_id: Some(parent_conv.to_string()),
+                workspace_root: None,
+                explicit_data_dirs: vec![acp_dir.clone()],
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            Duration::from_millis(120),
+        );
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        {
+            let conn = db.connect().expect("conn");
+            let row = get_subagent_session(&conn, user_id, session_id, clobbered_id)
+                .expect("get clobbered")
+                .expect("row");
+            assert_eq!(
+                row.status, "running",
+                "clobbered stale-summary child must stay running even past idle confirmation window"
+            );
+            let bg = ads_state::background_subagent_activity_for_parent_turn(
+                &conn,
+                user_id,
+                session_id,
+                &parent_key,
+                "cm-873-clobbered",
+            )
+            .expect("bg");
+            assert!(bg.has_running);
+        }
+
+        // Child appends final reply and refreshes summary DB -> completes promptly.
+        clobbered_steps.push(json!({
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-13T19:23:00Z",
+            "model": "gemini-4-neon-high",
+            "content": "Verdict: PASS"
+        }));
+        write_lines(&clobbered_path, &clobbered_steps);
+        summary_conn
+            .execute(
+                "UPDATE conversation_summaries SET step_count = 6, last_modified_time = '2026-12-13 19:23:01.000+00:00' WHERE conversation_id = ?1",
+                rusqlite::params![clobbered_conv],
+            )
+            .expect("refresh clobbered summary");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let conn = db.connect().expect("conn");
+            let row = get_subagent_session(&conn, user_id, session_id, clobbered_id)
+                .expect("get clobbered done")
+                .expect("row");
+            if row.status == "completed" && !ws.subagent_sync().has_watcher(&clobbered_key) {
+                assert_eq!(row.output.as_deref(), Some("Verdict: PASS"));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "clobbered child did not complete after finishing: status={}",
+                row.status
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // 3. Same-step clobber holds during quiet window and resets when transcript grows.
+        ws.set_subagent_active(&same_step_key, true);
+        ws.subagent_sync().ensure_watching_with_idle_window(
+            db.clone(),
+            Arc::clone(&ws),
+            state_dir.clone(),
+            AgyWatcherTarget {
+                auth_user_id: user_id.to_string(),
+                session_id: session_id.to_string(),
+                child_session_id: same_step_id.to_string(),
+                child_history_key: same_step_key.clone(),
+                parent_upstream_session_id: Some(parent_conv.to_string()),
+                workspace_root: None,
+                explicit_data_dirs: vec![acp_dir.clone()],
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            Duration::from_millis(600),
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        {
+            let conn = db.connect().expect("conn");
+            let row = get_subagent_session(&conn, user_id, session_id, same_step_id)
+                .expect("get same step")
+                .expect("row");
+            assert_eq!(row.status, "running");
+        }
+        // Append step 3 before quiet window expires -> now summary step_count (3) < total (4),
+        // so child ingests step 3 and stays `running` indefinitely even well past idle window.
+        same_step_lines.push(json!({
+            "step_index": 3,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-13T19:22:10Z",
+            "model": "gemini-4-neon-high",
+            "tool_calls": [{ "name": "read_file", "args": { "Path": "\"src/app.ts\"" } }]
+        }));
+        write_lines(&same_step_path, &same_step_lines);
+        let growth_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let conn = db.connect().expect("conn");
+            let row = get_subagent_session(&conn, user_id, session_id, same_step_id)
+                .expect("get same step after growth")
+                .expect("row");
+            assert_eq!(row.status, "running");
+            if row.ingested_step_count == 4 {
+                break;
+            }
+            assert!(
+                Instant::now() < growth_deadline,
+                "watcher did not ingest appended step 3: ingested_step_count={}",
+                row.ingested_step_count
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        {
+            let conn = db.connect().expect("conn");
+            let row = get_subagent_session(&conn, user_id, session_id, same_step_id)
+                .expect("get same step past idle window")
+                .expect("row");
+            assert_eq!(row.status, "running");
+            assert_eq!(row.ingested_step_count, 4);
+        }
+        ws.subagent_sync()
+            .cancel_for_keys(std::slice::from_ref(&same_step_key));
+
+        // 4. Genuinely aborted output-less child (`db_steps = 4 > file_lines = 3`, fresh lmt,
+        //    zero further writes): flush-lag grace + quiet-stability window must NOT ping-pong
+        //    and must settle cleanly to `completed`.
+        ws.set_subagent_active(&aborted_key, true);
+        ws.subagent_sync().ensure_watching_with_idle_window(
+            db.clone(),
+            Arc::clone(&ws),
+            state_dir.clone(),
+            AgyWatcherTarget {
+                auth_user_id: user_id.to_string(),
+                session_id: session_id.to_string(),
+                child_session_id: aborted_id.to_string(),
+                child_history_key: aborted_key.clone(),
+                parent_upstream_session_id: Some(parent_conv.to_string()),
+                workspace_root: None,
+                explicit_data_dirs: vec![acp_dir.clone()],
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            Duration::from_millis(120),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let conn = db.connect().expect("conn");
+            let row = get_subagent_session(&conn, user_id, session_id, aborted_id)
+                .expect("get aborted")
+                .expect("row");
+            if row.status == "completed" && !ws.subagent_sync().has_watcher(&aborted_key) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "quiet output-less aborted child did not settle: status={} has_watcher={}",
+                row.status,
+                ws.subagent_sync().has_watcher(&aborted_key)
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!ws.is_subagent_active(&aborted_key));
     }
 }

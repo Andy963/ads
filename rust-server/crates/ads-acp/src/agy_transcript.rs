@@ -21,6 +21,22 @@ const MAX_AGY_CARD_STEPS: usize = 64;
 const DISCOVERY_TIMESTAMP_WINDOW_MS: i64 = 120_000;
 const MIN_PREFIX_MATCH_CHARS: usize = 24;
 const MIN_EXACT_MATCH_CHARS: usize = 8;
+const SUMMARY_STALE_TIMESTAMP_TOLERANCE_MS: i64 = 2_000;
+
+/// Options controlling terminal-idle grace behavior during [`sync_agy_transcript_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgyTranscriptSyncOptions {
+    pub allow_short_step_count_finalize: bool,
+    /// When set alongside `allow_short_step_count_finalize`, only honor flush-lag grace
+    /// expiry if `total_step_count` still matches this observed count so a newly appended
+    /// step invalidates stale grace counts on the same tick.
+    pub confirmed_short_step_count: Option<i64>,
+    pub allow_idle_confirmation_finalize: bool,
+    /// When set alongside `allow_idle_confirmation_finalize`, only honor quiet-idle
+    /// confirmation if `total_step_count` still matches this observed count so a newly
+    /// appended step at the expiry boundary immediately invalidates confirmation.
+    pub confirmed_idle_step_count: Option<i64>,
+}
 
 /// Returns `true` when `runtime_id` identifies an Antigravity ACP runtime, including
 /// both the host default `"agy"` and isolated accounts `"agy:<account_id>"`.
@@ -97,6 +113,7 @@ pub struct AgyTranscriptSyncResult {
     pub card_step_count: usize,
     pub terminal_status: Option<&'static str>,
     pub awaiting_transcript_flush: bool,
+    pub awaiting_idle_confirmation: bool,
     pub trailing_running_step_key: Option<String>,
     pub summary_row: Option<AgyConversationSummary>,
 }
@@ -1166,6 +1183,36 @@ pub fn sync_agy_transcript(
     last_running_step_key: Option<&str>,
     allow_short_step_count_finalize: bool,
 ) -> AgyTranscriptSyncResult {
+    sync_agy_transcript_with_options(
+        transcript_path,
+        acp_dir,
+        upstream_conversation_id,
+        subagent_id,
+        child_session_id,
+        initial_prompt,
+        already_ingested_steps,
+        last_running_step_key,
+        AgyTranscriptSyncOptions {
+            allow_short_step_count_finalize,
+            ..AgyTranscriptSyncOptions::default()
+        },
+    )
+}
+
+/// Variant of [`sync_agy_transcript`] accepting [`AgyTranscriptSyncOptions`] for
+/// flush-lag and stale/non-terminal idle confirmation control.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_agy_transcript_with_options(
+    transcript_path: &Path,
+    acp_dir: Option<&Path>,
+    upstream_conversation_id: Option<&str>,
+    subagent_id: &str,
+    child_session_id: &str,
+    initial_prompt: &str,
+    already_ingested_steps: i64,
+    last_running_step_key: Option<&str>,
+    options: AgyTranscriptSyncOptions,
+) -> AgyTranscriptSyncResult {
     let mut result = AgyTranscriptSyncResult {
         new_ingested_step_count: already_ingested_steps.max(0),
         ..AgyTranscriptSyncResult::default()
@@ -1189,9 +1236,33 @@ pub fn sync_agy_transcript(
         return result;
     }
 
+    let latest_transcript_step_ts = steps
+        .iter()
+        .rev()
+        .find_map(|step| step.created_at.as_deref().and_then(parse_agy_timestamp_ms));
+    let summary_step_count_behind = summary_row.as_ref().is_some_and(|row| {
+        let upper = row.status.trim().to_ascii_uppercase();
+        upper == "CASCADE_RUN_STATUS_IDLE"
+            && !row.killed
+            && row.step_count > 0
+            && row.step_count < result.total_step_count
+    });
+    let summary_timestamp_behind = summary_row.as_ref().is_some_and(|row| {
+        let upper = row.status.trim().to_ascii_uppercase();
+        upper == "CASCADE_RUN_STATUS_IDLE"
+            && !row.killed
+            && row
+                .last_modified_ms
+                .zip(latest_transcript_step_ts)
+                .is_some_and(|(summary_ts, step_ts)| {
+                    summary_ts.saturating_add(SUMMARY_STALE_TIMESTAMP_TOLERANCE_MS) < step_ts
+                })
+    });
+    let summary_is_stale = summary_step_count_behind || summary_timestamp_behind;
+
     let summary_is_terminal_idle = summary_row.as_ref().is_some_and(|row| {
-        let upper = row.status.to_ascii_uppercase();
-        (upper == "CASCADE_RUN_STATUS_IDLE" && !row.not_fully_idle)
+        let upper = row.status.trim().to_ascii_uppercase();
+        (upper == "CASCADE_RUN_STATUS_IDLE" && !row.not_fully_idle && !summary_is_stale)
             || upper.contains("ERROR")
             || upper.contains("FAILED")
             || upper.contains("CANCEL")
@@ -1273,6 +1344,7 @@ pub fn sync_agy_transcript(
     let mut delivered_to_parent_in_latest_round = false;
     let mut planner_turn_disqualified = false;
     let mut last_step_is_system_message = false;
+    let mut last_step_is_terminal_planner_reply = false;
     let mut persisted_until = already_ingested_steps.max(0);
     let mut deferred_for_full_hydration = false;
     let total_len = steps.len();
@@ -1315,6 +1387,7 @@ pub fn sync_agy_transcript(
 
         let step_type = step.step_type.as_deref().unwrap_or("").trim();
         last_step_is_system_message = step_type == "SYSTEM_MESSAGE";
+        last_step_is_terminal_planner_reply = false;
 
         match step_type {
             "USER_INPUT" => {
@@ -1614,6 +1687,20 @@ pub fn sync_agy_transcript(
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                 {
+                    let content_unhydrated = step.truncated_fields.iter().any(|f| f == "content")
+                        && full_map
+                            .get(&step_idx_label)
+                            .and_then(|full| full.content.as_deref())
+                            .map(str::trim)
+                            .is_none_or(|c| c.is_empty() || c == "truncated...");
+                    if step_status_upper == "DONE"
+                        && step.tool_calls.is_empty()
+                        && !planner_tool_calls_unhydrated
+                        && !content_unhydrated
+                        && !is_trailing_running
+                    {
+                        last_step_is_terminal_planner_reply = true;
+                    }
                     let bounded = truncate_agy_chars(content, MAX_AGY_ASSISTANT_TEXT_CHARS);
                     let duplicates_send_message = latest_send_message_report
                         .as_deref()
@@ -1828,20 +1915,39 @@ pub fn sync_agy_transcript(
     if !deferred_for_full_hydration && let Some(row) = summary_row.as_ref() {
         let upper = row.status.trim().to_ascii_uppercase();
         let transcript_lagging_summary = row.step_count > result.total_step_count;
+        let short_step_count_honored = options.allow_short_step_count_finalize
+            && options
+                .confirmed_short_step_count
+                .is_none_or(|expected| expected == result.total_step_count);
+        let idle_confirmation_honored = options.allow_idle_confirmation_finalize
+            && options
+                .confirmed_idle_step_count
+                .is_none_or(|expected| expected == result.total_step_count);
+        let transcript_has_delivered_parent_report = delivered_to_parent_in_latest_round
+            && pending_tools.is_empty()
+            && !last_step_is_system_message
+            && result.final_output.is_some()
+            && result.new_ingested_step_count >= result.total_step_count;
+        let transcript_has_terminal_completion = pending_tools.is_empty()
+            && !last_step_is_system_message
+            && result.final_output.is_some()
+            && result.new_ingested_step_count >= result.total_step_count
+            && (delivered_to_parent_in_latest_round || last_step_is_terminal_planner_reply);
         // When an AGY child subagent has already delivered its latest-round `send_message`
         // report to the parent and its planner is `CASCADE_RUN_STATUS_IDLE`, an orphaned
         // background task (keeping `not_fully_idle = true`) must not leave `subagent_sessions`
         // stuck in `running` and starve the parent's `PostOutputSilence` watchdog.
         let idle_with_delivered_parent_report = upper == "CASCADE_RUN_STATUS_IDLE"
             && row.not_fully_idle
-            && delivered_to_parent_in_latest_round
-            && pending_tools.is_empty()
-            && !last_step_is_system_message
-            && result.final_output.is_some()
-            && result.new_ingested_step_count >= result.total_step_count;
-        let effective_terminal_idle = summary_is_terminal_idle || idle_with_delivered_parent_report;
-        if effective_terminal_idle && transcript_lagging_summary && !allow_short_step_count_finalize
-        {
+            && !summary_step_count_behind
+            && transcript_has_delivered_parent_report;
+        // Gate flush-lag grace across every terminal-idle path that can finalize, including
+        // `!row.not_fully_idle` rows whose `last_modified_ms` lags behind the latest step, so
+        // unflushed trailing steps are never dropped on the first tick.
+        let summary_can_flush_lag = summary_is_terminal_idle
+            || idle_with_delivered_parent_report
+            || (upper == "CASCADE_RUN_STATUS_IDLE" && !row.not_fully_idle);
+        if summary_can_flush_lag && transcript_lagging_summary && !short_step_count_honored {
             result.awaiting_transcript_flush = true;
         } else {
             let all_known_steps_ingested =
@@ -1856,12 +1962,48 @@ pub fn sync_agy_transcript(
                 } else {
                     result.terminal_status = Some("cancelled");
                 }
-            } else if upper == "CASCADE_RUN_STATUS_IDLE"
-                && (!row.not_fully_idle || idle_with_delivered_parent_report)
-                && (row.step_count > 0 || result.final_output.is_some())
-                && all_known_steps_ingested
-            {
-                result.terminal_status = Some("completed");
+            } else if upper == "CASCADE_RUN_STATUS_IDLE" && all_known_steps_ingested {
+                if summary_step_count_behind {
+                    // `conversation_summaries.db` is strictly behind `transcript.jsonl`
+                    // (for example, overwritten by a concurrent sibling `agy acp` process's
+                    // startup reconciliation). Never finalize an unfinished transcript from a
+                    // stale row; only allow quiet-confirmed completion when the transcript itself
+                    // already has a confirmed terminal completion.
+                    if (!row.not_fully_idle && transcript_has_terminal_completion)
+                        || (row.not_fully_idle && transcript_has_delivered_parent_report)
+                    {
+                        if idle_confirmation_honored {
+                            result.terminal_status = Some("completed");
+                        } else {
+                            result.awaiting_idle_confirmation = true;
+                        }
+                    }
+                } else if row.not_fully_idle {
+                    if idle_with_delivered_parent_report {
+                        result.terminal_status = Some("completed");
+                    }
+                } else if row.step_count > 0 || result.final_output.is_some() {
+                    if transcript_has_terminal_completion {
+                        if summary_timestamp_behind {
+                            if idle_confirmation_honored {
+                                result.terminal_status = Some("completed");
+                            } else {
+                                result.awaiting_idle_confirmation = true;
+                            }
+                        } else {
+                            result.terminal_status = Some("completed");
+                        }
+                    } else if !summary_timestamp_behind {
+                        // Same-step `IDLE` with no terminal output (either a same-step sibling
+                        // overwrite race or a genuinely aborted output-less child): hold for
+                        // quiet-stability confirmation before finalizing.
+                        if idle_confirmation_honored {
+                            result.terminal_status = Some("completed");
+                        } else {
+                            result.awaiting_idle_confirmation = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -4202,5 +4344,441 @@ mod tests {
             false,
         );
         assert_eq!(res_empty_full.terminal_status, None);
+    }
+
+    #[test]
+    fn guards_against_stale_cross_process_summary_overwrites_and_unconfirmed_outputless_idle() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let acp_dir = temp.path().to_path_buf();
+        let parent_id = "parent-873";
+        let conn = create_summary_db(&acp_dir);
+
+        let write_lines = |path: &Path, entries: &[Value]| {
+            fs::write(
+                path,
+                entries
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .expect("write jsonl");
+        };
+
+        // 1. Stale summary (`step_count = 2 < total_step_count = 5`, `IDLE`, `not_fully_idle = 0`)
+        //    even when an earlier tool-calling PLANNER_RESPONSE emitted intermediate prose:
+        //    must NEVER complete and must NOT bypass `is_trailing_running` or hydration guards.
+        let child_stale = "child-873-stale-steps";
+        let stale_logs = acp_dir
+            .join("brain")
+            .join(child_stale)
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&stale_logs).expect("mkdir stale");
+        conn.execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time
+             ) VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?2, 0, 0, 2, '2026-12-13 19:18:20.000+00:00')",
+            params![child_stale, parent_id],
+        )
+        .expect("insert stale summary");
+
+        let stale_steps = vec![
+            json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:18:16Z",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-13T19:18:16Z sender={parent_id} priority=MESSAGE_PRIORITY_HIGH content=Audit PR #417\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:18:17Z",
+                "model": "gemini-4-neon-high",
+                "content": "Checking locale parity first.",
+                "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"git status\"" } }]
+            }),
+            json!({
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:18:20Z",
+                "content": "Command exited with code 0."
+            }),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:21:47Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"npm test\"" } }]
+            }),
+            json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:22:05Z",
+                "content": "Command exited with code 0."
+            }),
+        ];
+        let stale_path = stale_logs.join("transcript.jsonl");
+        write_lines(&stale_path, &stale_steps);
+
+        let stale_res = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            0,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: true,
+                confirmed_short_step_count: Some(5),
+                allow_idle_confirmation_finalize: true,
+                confirmed_idle_step_count: Some(5),
+            },
+        );
+        assert!(stale_res.summary_row.is_some());
+        assert_eq!(stale_res.terminal_status, None);
+        assert!(!stale_res.awaiting_idle_confirmation);
+        assert_eq!(stale_res.new_ingested_step_count, 5);
+
+        // Trailing RUNNING step and unhydrated truncated step must NOT be bypassed by stale IDLE.
+        let mut with_running = stale_steps.clone();
+        with_running.push(json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "RUNNING",
+            "created_at": "2026-12-13T19:22:06Z",
+            "model": "gemini-4-neon-high",
+            "tool_calls": [{ "name": "read_file", "args": { "Path": "\"src/router/index.ts\"" } }]
+        }));
+        write_lines(&stale_path, &with_running);
+        let running_res = sync_agy_transcript(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            5,
+            None,
+            false,
+        );
+        assert_eq!(running_res.terminal_status, None);
+        assert_eq!(
+            running_res.new_ingested_step_count, 5,
+            "stale IDLE summary must not bypass is_trailing_running"
+        );
+
+        let mut with_unhydrated = stale_steps.clone();
+        with_unhydrated.push(json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-13T19:22:10Z",
+            "model": "gemini-4-neon-high",
+            "thinking": "truncated...",
+            "truncated_fields": ["thinking"]
+        }));
+        write_lines(&stale_path, &with_unhydrated);
+        let unhyd_res = sync_agy_transcript(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            5,
+            None,
+            false,
+        );
+        assert_eq!(unhyd_res.terminal_status, None);
+        assert_eq!(
+            unhyd_res.new_ingested_step_count, 5,
+            "stale IDLE summary must not bypass deferred_for_full_hydration"
+        );
+
+        // 2. Stale `last_modified_time` behind `last_step_ts` at matching step_count (unfinished).
+        conn.execute(
+            "UPDATE conversation_summaries SET step_count = 5 WHERE conversation_id = ?1",
+            params![child_stale],
+        )
+        .expect("update step_count 5");
+        write_lines(&stale_path, &stale_steps);
+        let ts_stale_res = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            0,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: false,
+                confirmed_short_step_count: None,
+                allow_idle_confirmation_finalize: true,
+                confirmed_idle_step_count: Some(5),
+            },
+        );
+        assert_eq!(ts_stale_res.terminal_status, None);
+        assert!(!ts_stale_res.awaiting_idle_confirmation);
+
+        // 3. Same-step clobber (`step_count == total_step_count`, fresh `last_modified_time`,
+        //    trailing non-terminal GENERIC): holds for quiet confirmation, rejects mismatched
+        //    step count, and finalizes once quiet window is confirmed.
+        conn.execute(
+            "UPDATE conversation_summaries SET last_modified_time = '2026-12-13 19:22:06.000+00:00' WHERE conversation_id = ?1",
+            params![child_stale],
+        )
+        .expect("refresh lmt");
+        let hold_res = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            0,
+            None,
+            AgyTranscriptSyncOptions::default(),
+        );
+        assert_eq!(hold_res.terminal_status, None);
+        assert!(hold_res.awaiting_idle_confirmation);
+
+        let mismatch_res = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            5,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: false,
+                confirmed_short_step_count: None,
+                allow_idle_confirmation_finalize: true,
+                confirmed_idle_step_count: Some(4),
+            },
+        );
+        assert_eq!(mismatch_res.terminal_status, None);
+        assert!(mismatch_res.awaiting_idle_confirmation);
+
+        let confirmed_res = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            5,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: false,
+                confirmed_short_step_count: None,
+                allow_idle_confirmation_finalize: true,
+                confirmed_idle_step_count: Some(5),
+            },
+        );
+        assert_eq!(confirmed_res.terminal_status, Some("completed"));
+        assert!(!confirmed_res.awaiting_idle_confirmation);
+
+        // 4. Child genuinely delivered confirmed `send_message` report while summary DB stays
+        //    behind (`step_count = 2 < total_step_count = 7`): requests quiet confirmation first,
+        //    then completes with full report once confirmed (does not strand `running`).
+        let report = "### Independent Code Review\n\n- **Verdict**: `PASS`";
+        let mut delivered_steps = stale_steps.clone();
+        delivered_steps.push(json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-13T19:23:00Z",
+            "model": "gemini-4-neon-high",
+            "tool_calls": [{
+                "name": "send_message",
+                "args": {
+                    "Message": serde_json::to_string(report).expect("encode"),
+                    "Recipient": format!("\"{parent_id}\"")
+                }
+            }]
+        }));
+        delivered_steps.push(json!({
+            "step_index": 6,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "created_at": "2026-12-13T19:23:01Z",
+            "content": format!("Message sent to \"{parent_id}\".")
+        }));
+        write_lines(&stale_path, &delivered_steps);
+        conn.execute(
+            "UPDATE conversation_summaries SET step_count = 2, last_modified_time = '2026-12-13 19:18:20.000+00:00' WHERE conversation_id = ?1",
+            params![child_stale],
+        )
+        .expect("keep summary stale");
+
+        let delivered_hold = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            0,
+            None,
+            AgyTranscriptSyncOptions::default(),
+        );
+        assert_eq!(delivered_hold.terminal_status, None);
+        assert!(delivered_hold.awaiting_idle_confirmation);
+
+        let delivered_done = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            7,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: false,
+                confirmed_short_step_count: None,
+                allow_idle_confirmation_finalize: true,
+                confirmed_idle_step_count: Some(7),
+            },
+        );
+        assert_eq!(delivered_done.terminal_status, Some("completed"));
+        assert_eq!(delivered_done.final_output.as_deref(), Some(report));
+
+        // 5. Flush-lag with stale `last_modified_time` and already-present terminal completion
+        //    (`row.step_count = 8 > total_step_count = 7`, `!not_fully_idle`, `lmt < last_step_ts`):
+        //    must still honor `awaiting_transcript_flush` on tick 1, reject mismatched
+        //    `confirmed_short_step_count`, then require quiet confirmation before completing.
+        conn.execute(
+            "UPDATE conversation_summaries SET step_count = 8, last_modified_time = '2026-12-13 19:18:20.000+00:00' WHERE conversation_id = ?1",
+            params![child_stale],
+        )
+        .expect("set lagging step_count with stale lmt");
+        let lag_stale_tick1 = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            7,
+            None,
+            AgyTranscriptSyncOptions::default(),
+        );
+        assert_eq!(lag_stale_tick1.terminal_status, None);
+        assert!(
+            lag_stale_tick1.awaiting_transcript_flush,
+            "stale lmt must not bypass awaiting_transcript_flush when row.step_count > total_step_count"
+        );
+
+        let lag_stale_mismatch = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            7,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: true,
+                confirmed_short_step_count: Some(6),
+                allow_idle_confirmation_finalize: true,
+                confirmed_idle_step_count: Some(7),
+            },
+        );
+        assert_eq!(lag_stale_mismatch.terminal_status, None);
+        assert!(lag_stale_mismatch.awaiting_transcript_flush);
+
+        let lag_stale_need_idle_confirm = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            7,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: true,
+                confirmed_short_step_count: Some(7),
+                allow_idle_confirmation_finalize: false,
+                confirmed_idle_step_count: None,
+            },
+        );
+        assert_eq!(lag_stale_need_idle_confirm.terminal_status, None);
+        assert!(!lag_stale_need_idle_confirm.awaiting_transcript_flush);
+        assert!(lag_stale_need_idle_confirm.awaiting_idle_confirmation);
+
+        let lag_stale_confirmed = sync_agy_transcript_with_options(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            7,
+            None,
+            AgyTranscriptSyncOptions {
+                allow_short_step_count_finalize: true,
+                confirmed_short_step_count: Some(7),
+                allow_idle_confirmation_finalize: true,
+                confirmed_idle_step_count: Some(7),
+            },
+        );
+        assert_eq!(lag_stale_confirmed.terminal_status, Some("completed"));
+        assert_eq!(lag_stale_confirmed.final_output.as_deref(), Some(report));
+
+        // 6. Normal completed child (`step_count == total_step_count`, fresh lmt, terminal
+        //    no-tool PLANNER_RESPONSE): completes immediately with zero quiet delay.
+        delivered_steps.push(json!({
+            "step_index": 7,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-13T19:23:02Z",
+            "model": "gemini-4-neon-high",
+            "content": "Review report delivered."
+        }));
+        write_lines(&stale_path, &delivered_steps);
+        conn.execute(
+            "UPDATE conversation_summaries SET step_count = 8, last_modified_time = '2026-12-13 19:23:03.000+00:00' WHERE conversation_id = ?1",
+            params![child_stale],
+        )
+        .expect("refresh summary");
+        let immediate = sync_agy_transcript(
+            &stale_path,
+            Some(&acp_dir),
+            Some(child_stale),
+            "call_873_stale",
+            "subagent-873-stale",
+            "Audit PR #417",
+            0,
+            None,
+            false,
+        );
+        assert_eq!(immediate.terminal_status, Some("completed"));
+        assert!(!immediate.awaiting_idle_confirmation);
+        assert_eq!(immediate.final_output.as_deref(), Some(report));
     }
 }

@@ -2508,3 +2508,205 @@ async fn post_output_silence_unblocks_after_not_fully_idle_agy_child_delivers_pa
     );
     runner.shutdown().await;
 }
+
+#[tokio::test]
+async fn stale_cross_process_summary_overwrite_keeps_bg_subagent_running_and_defers_post_output_watchdog()
+ {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db = StateDb::open(temp.path().join("state.db")).expect("state db");
+    let acp_dir = temp.path().join("antigravity-cli");
+    let parent_conv = "parent-conv-873-e2e";
+    let child_conv = "child-conv-873-e2e";
+    let child_logs = acp_dir
+        .join("brain")
+        .join(child_conv)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&child_logs).expect("mkdir child logs");
+
+    let summary_conn = rusqlite::Connection::open(acp_dir.join("conversation_summaries.db"))
+        .expect("open summary db");
+    summary_conn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT '',
+                status text NOT NULL DEFAULT '',
+                agent_name text NOT NULL DEFAULT '',
+                parent_conversation_id text NOT NULL DEFAULT '',
+                not_fully_idle integer NOT NULL DEFAULT 0,
+                killed integer NOT NULL DEFAULT 0,
+                step_count integer NOT NULL DEFAULT 0,
+                last_modified_time text NOT NULL DEFAULT '',
+                workspace_uris text NOT NULL DEFAULT ''
+            );",
+        )
+        .expect("summary schema");
+    // Simulate a sibling `agy acp` process overwriting `conversation_summaries.db` with a stale
+    // `CASCADE_RUN_STATUS_IDLE` (`step_count = 2`, old `last_modified_time`) while `transcript.jsonl`
+    // has already progressed to 4 steps and is still mid-run.
+    summary_conn
+        .execute(
+            "INSERT INTO conversation_summaries (
+                conversation_id, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time
+             ) VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?2, 0, 0, 2, '2026-12-13 19:18:20.000+00:00')",
+            rusqlite::params![child_conv, parent_conv],
+        )
+        .expect("insert stale summary");
+
+    let transcript_path = child_logs.join("transcript.jsonl");
+    std::fs::write(
+        &transcript_path,
+        [
+            json!({
+                "step_index": 0,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:18:16Z",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-13T19:18:16Z sender={parent_conv} priority=HIGH content=Audit PR\n</SYSTEM_MESSAGE>")
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:18:17Z",
+                "model": "gemini-4-neon-high",
+                "tool_calls": [{ "name": "run_command", "args": { "CommandLine": "\"git status\"" } }]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:18:20Z",
+                "content": "Command exited with code 0."
+            }),
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-13T19:22:05Z",
+                "content": "Command exited with code 0."
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .expect("write transcript");
+
+    let lane_key = "user-1::proj-1::acopilot";
+    let cmid = "cm-e2e-873";
+    let child_id = "subagent-e2e-873";
+    let child_key = ads_state::logical_history_key("user-1", "proj-1", child_id);
+    let start_ts = ads_contract::time::now_unix_millis();
+    {
+        let conn = db.connect().expect("conn");
+        ads_state::upsert_subagent_session_checked(
+            &conn,
+            &ads_state::UpsertSubagentSession {
+                child_session_id: child_id,
+                subagent_id: "sub-bg-873",
+                auth_user_id: "user-1",
+                session_id: "proj-1",
+                parent_namespace: "web-acopilot",
+                parent_chat_session_id: "main",
+                parent_logical_history_key: lane_key,
+                parent_lane_generation: 1,
+                parent_client_message_id: cmid,
+                child_history_key: &child_key,
+                role: "research",
+                title: "PR Clean-Room Reviewer",
+                prompt: "Audit PR",
+                runtime_id: Some("agy"),
+                model_id: Some("gemini-4-neon-high"),
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_ACP_BRIDGED,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: start_ts,
+                completed_at: None,
+                elapsed_ms: None,
+                upstream_session_id: Some(child_conv),
+                parent_upstream_session_id: Some(parent_conv),
+                transcript_path: Some(&transcript_path.to_string_lossy()),
+                background_async: true,
+                ingested_step_count: 0,
+                revision: 1,
+                updated_at: start_ts,
+            },
+        )
+        .expect("seed running child");
+    }
+
+    let synced = ads_acp::sync_agy_transcript_with_options(
+        &transcript_path,
+        Some(&acp_dir),
+        Some(child_conv),
+        "sub-bg-873",
+        child_id,
+        "Audit PR",
+        0,
+        None,
+        ads_acp::AgyTranscriptSyncOptions {
+            allow_short_step_count_finalize: true,
+            confirmed_short_step_count: Some(4),
+            allow_idle_confirmation_finalize: true,
+            confirmed_idle_step_count: Some(4),
+        },
+    );
+    assert!(
+        synced.summary_row.is_some(),
+        "test fixture must load stale conversation_summaries row"
+    );
+    assert_eq!(
+        synced.terminal_status, None,
+        "stale summary overwrite must keep active child running"
+    );
+
+    // Because `subagent_sessions.status` remains `running`, `spawn_turn_watchdog` must defer
+    // `PostOutputSilence` well past `post_output_idle_timeout`.
+    let liveness = ads_acp::AcpTurnLiveness::new();
+    liveness.observe_update(&ads_acp::SessionUpdate::AgentMessageChunk {
+        content: ads_acp::ContentBlock::text("Waiting for clean-room reviewer subagent."),
+    });
+    assert!(
+        liveness.trailing_output_since_ms() > 0,
+        "agent message chunk must arm PostOutputSilence baseline"
+    );
+    let db_check = db.clone();
+    liveness.set_active_background_subagent_check(Arc::new(move || {
+        let conn = db_check.connect().ok()?;
+        let activity = ads_state::background_subagent_activity_for_parent_turn(
+            &conn, "user-1", "proj-1", lane_key, cmid,
+        )
+        .ok()?;
+        Some(ads_acp::BackgroundSubagentState {
+            has_running: activity.has_running,
+            latest_activity_ms: activity.latest_activity_ms,
+        })
+    }));
+    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let handle = ads_acp::spawn_turn_watchdog(
+        Some(Duration::from_secs(5)),
+        Some(Duration::from_millis(120)),
+        Arc::clone(&liveness),
+        Arc::clone(&timed_out),
+        cancel_tx,
+        stop_rx,
+    )
+    .expect("watchdog");
+
+    tokio::time::sleep(Duration::from_millis(360)).await;
+    assert!(
+        !timed_out.load(std::sync::atomic::Ordering::Acquire) && !*cancel_rx.borrow(),
+        "PostOutputSilence must stay deferred while clobbered background child remains running"
+    );
+    let _ = stop_tx.send(true);
+    let _ = handle.await;
+}
