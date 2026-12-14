@@ -62,6 +62,22 @@ function isHistoryInjectionWarning(value: string | null | undefined): boolean {
   return text === HISTORY_INJECTION_NOTICE || text.includes(HISTORY_INJECTION_RESET_MARKER);
 }
 
+function formatQuotaLocalTime(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${month}-${day} ${hh}:${mm}`;
+}
+
 // The Actions lane runs every Reviewer job on a fresh message list, so these
 // interactive-chat restoration notices describe state that lane never uses.
 const CONTEXT_RESTORE_STATUS_MESSAGES = new Set([
@@ -2042,10 +2058,20 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     if (type === "prompt_queue_cancelled") {
       const clientMessageId = String(msg.clientMessageId ?? msg.client_message_id ?? "").trim();
       if (!clientMessageId) return;
+      const wasQuotaResume = rt.queuedPrompts.value.some(
+        (prompt) => prompt.clientMessageId === clientMessageId && prompt.resumeOrigin === "quota_reset",
+      );
       markPromptCancelled(rt, clientMessageId);
       clearPendingPrompt(rt, clientMessageId);
       if (rt.pendingAckClientMessageId === clientMessageId) {
         rt.pendingAckClientMessageId = null;
+      }
+      if (
+        wasQuotaResume &&
+        rt.laneStatus.value?.kind === "info" &&
+        rt.laneStatus.value.message.includes("自动恢复")
+      ) {
+        rt.laneStatus.value = null;
       }
       return;
     }
@@ -2114,6 +2140,14 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           activeIds.add(clientMessageId);
           continue;
         }
+        if (
+          matchesCurrentGeneration &&
+          status === "running" &&
+          rt.laneStatus.value?.kind === "info" &&
+          rt.laneStatus.value.message.includes("自动恢复")
+        ) {
+          rt.laneStatus.value = null;
+        }
         if (status === "running" || status === "completed" || Number(record.attempts) > 0) {
           markPromptConsumed(rt, clientMessageId);
         }
@@ -2148,6 +2182,36 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           rt.queuedPrompts.value = rt.queuedPrompts.value.filter((prompt) => prompt.clientMessageId !== clientMessageId);
           continue;
         }
+        const notBeforeMs = finiteTimestamp(record.notBeforeMs ?? record.not_before_ms);
+        const resumeOrigin = String(record.resumeOrigin ?? "").trim() || undefined;
+        const resumeMode = String(record.resumeMode ?? "").trim() || undefined;
+        const resumeAttemptRaw = Number(record.resumeAttempt);
+        const resumeAttempt =
+          Number.isFinite(resumeAttemptRaw) && resumeAttemptRaw > 0
+            ? Math.floor(resumeAttemptRaw)
+            : undefined;
+        const maxResumeAttemptsRaw = Number(record.maxResumeAttempts);
+        const maxResumeAttempts =
+          Number.isFinite(maxResumeAttemptsRaw) && maxResumeAttemptsRaw > 0
+            ? Math.floor(maxResumeAttemptsRaw)
+            : undefined;
+        const quotaResetNotice = String(record.quotaResetNotice ?? "").trim() || undefined;
+
+        if (
+          status === "queued" &&
+          resumeOrigin === "quota_reset" &&
+          notBeforeMs !== undefined &&
+          rt.laneStatus.value?.kind === "info" &&
+          rt.laneStatus.value.message.includes("自动恢复")
+        ) {
+          const formattedTime = formatQuotaLocalTime(notBeforeMs);
+          if (formattedTime) {
+            rt.laneStatus.value = {
+              kind: "info",
+              message: `额度已耗尽，将于 ${formattedTime} 自动恢复`,
+            };
+          }
+        }
         if (existing) {
           rt.queuedPrompts.value = rt.queuedPrompts.value.map((prompt) => prompt.clientMessageId === clientMessageId
             ? {
@@ -2160,6 +2224,12 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
                 restoredFromStorage: false,
                 replayIncomplete: false,
                 queueLaneGeneration: Number(record.laneGeneration) || prompt.queueLaneGeneration,
+                notBeforeMs,
+                resumeOrigin: resumeOrigin ?? prompt.resumeOrigin,
+                resumeMode: resumeMode ?? prompt.resumeMode,
+                resumeAttempt: resumeAttempt ?? prompt.resumeAttempt,
+                maxResumeAttempts: maxResumeAttempts ?? prompt.maxResumeAttempts,
+                quotaResetNotice: quotaResetNotice ?? prompt.quotaResetNotice,
               }
             : prompt);
           continue;
@@ -2168,6 +2238,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           const text = firstWireText(
             rt.messages.value.find((message) => message.id === clientMessageId)?.content,
             record.text,
+            resumeOrigin === "quota_reset" ? "Auto-resumed after Antigravity quota reset" : "",
           ).trim();
           if (!text) continue;
           rt.queuedPrompts.value = [...rt.queuedPrompts.value, {
@@ -2182,6 +2253,12 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
             queueError: String(record.lastError ?? "") || undefined,
             serverQueueTracked: true,
             queueLaneGeneration: Number(record.laneGeneration) || undefined,
+            notBeforeMs,
+            resumeOrigin,
+            resumeMode,
+            resumeAttempt,
+            maxResumeAttempts,
+            quotaResetNotice,
           }];
         }
       }
@@ -3275,6 +3352,14 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
               msg.effectiveModelReasoningEffort ?? msg.model_reasoning_effort,
           };
           applyEffectiveState(effectivePayload);
+          const isPassiveSync = String((msg as { source?: unknown }).source ?? "").trim().toLowerCase() === "sync";
+          if (
+            isPassiveSync &&
+            rt.laneStatus.value?.kind === "info" &&
+            rt.laneStatus.value.message.includes("自动恢复")
+          ) {
+            return;
+          }
           const modelLabel = normalizeWireText(msg.model_display_name).trim();
           const effort = normalizeReasoningEffort(effectivePayload.effectiveModelReasoningEffort);
           rt.laneStatus.value = {
@@ -3421,6 +3506,16 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         String(msg.clientMessageId ?? "").trim(), msg.assistantItems, output, resultTs);
       if (reconciled) rt.messages.value = reconciled;
       else finalizeAssistant(output, rt, resultTs);
+      if (msg.quotaPaused === true) {
+        const resumeAtMs = finiteTimestamp(msg.resumeAtMs ?? msg.quotaResetAtMs);
+        const formattedTime = resumeAtMs !== undefined ? formatQuotaLocalTime(resumeAtMs) : "";
+        rt.laneStatus.value = {
+          kind: "info",
+          message: formattedTime
+            ? `额度已耗尽，将于 ${formattedTime} 自动恢复`
+            : "额度已耗尽，已安排在重置后自动恢复",
+        };
+      }
       void flushQueuedPrompts(rt);
       return;
     }

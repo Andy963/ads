@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::bridge::{AcpEventBridge, AcpStreamEvent, PendingPermissionRequest, PermissionHandler};
 use crate::driver::{AcpDriver, AcpLaunchContext, AcpSessionContext};
-use crate::error::{AcpError, AcpResult};
+use crate::error::{AcpError, AcpResult, QuotaExhaustedDetails};
 use crate::protocol::{
     ACP_PROTOCOL_VERSION, AgentCapabilities, AvailableCommand, ClientCapabilities, ConfigOption,
     ConfigOptionsState, ContentBlock, ImplementationInfo, InitializeRequest, InitializeResponse,
@@ -970,6 +970,7 @@ pub struct AcpTurnResult {
     pub alignment: ConfigAlignmentReport,
     pub config_options: Vec<ConfigOption>,
     pub available_commands: Vec<AvailableCommand>,
+    pub quota_exhausted: Option<QuotaExhaustedDetails>,
 }
 
 #[derive(Debug, Clone)]
@@ -1894,9 +1895,15 @@ impl AcpSession {
             Ok(value) => value,
             Err(error) => {
                 let (status, reason) = if matches!(error, AcpError::Cancelled) {
-                    ("cancelled", "Subagent cancelled because parent turn was cancelled.".to_string())
+                    (
+                        "cancelled",
+                        "Subagent cancelled because parent turn was cancelled.".to_string(),
+                    )
                 } else {
-                    ("failed", format!("Parent ACP turn ended before subagent completed: {error}"))
+                    (
+                        "failed",
+                        format!("Parent ACP turn ended before subagent completed: {error}"),
+                    )
                 };
                 if let Ok(mut guard) = bridge.lock() {
                     guard.seal_active_assistant_phase(now_unix_millis());
@@ -1927,10 +1934,8 @@ impl AcpSession {
 
         let (response_text, thought_text, usage, events) = {
             let mut guard = bridge.lock().expect("turn bridge lock");
-            let is_cancelled = matches!(
-                response.stop_reason,
-                crate::protocol::StopReason::Cancelled
-            );
+            let is_cancelled =
+                matches!(response.stop_reason, crate::protocol::StopReason::Cancelled);
             let (fallback_status, fallback_reason) = if is_cancelled {
                 guard.seal_active_assistant_phase(now_unix_millis());
                 ("cancelled", "Subagent cancelled.")
@@ -1956,6 +1961,14 @@ impl AcpSession {
             return Err(turn_error);
         }
 
+        let quota_exhausted =
+            if !matches!(response.stop_reason, crate::protocol::StopReason::Cancelled) {
+                self.driver
+                    .detect_quota_exhausted(&response_text, self.transport.pid(), log_offset)
+            } else {
+                None
+            };
+
         Ok(AcpTurnResult {
             session_id,
             stop_reason: response.stop_reason,
@@ -1967,6 +1980,7 @@ impl AcpSession {
             alignment,
             config_options,
             available_commands,
+            quota_exhausted,
         })
     }
 
@@ -2644,9 +2658,7 @@ mod tests {
     #[test]
     fn handle_session_update_strips_spoofed_ads_extras_for_non_agy_drivers() {
         use crate::driver::GenericAcpDriver;
-        use crate::protocol::{
-            TOOL_EXTRA_DETAIL, TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD,
-        };
+        use crate::protocol::{TOOL_EXTRA_DETAIL, TOOL_EXTRA_SUPPRESS_PRIMARY_COMMAND_CARD};
 
         let driver = GenericAcpDriver::new("mock-generic", "/bin/true");
         let liveness = AcpTurnLiveness::new();

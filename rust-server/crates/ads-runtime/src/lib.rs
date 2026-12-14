@@ -14,12 +14,16 @@ use ads_state::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 pub mod scheduler;
 
 const DEFAULT_OWNERSHIP_LEASE_MS: i64 = 60_000;
 const DEFAULT_RENEWAL_INTERVAL: Duration = Duration::from_secs(20);
+const MAX_DELAYED_WAKEUP_SLEEP_MS: u64 = 60_000;
+const DELAYED_WAKEUP_ERROR_RETRY_MS: u64 = 1_000;
 
 pub type PromptQueueFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -42,10 +46,19 @@ impl PromptRunContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptQueueDeferredResume {
+    pub not_before_ms: i64,
+    pub payload: Map<String, Value>,
+    pub reason: String,
+    pub resume_attempt: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PromptQueueRunOutcome {
     pub ok: bool,
     pub error: Option<String>,
+    pub deferred_resume: Option<PromptQueueDeferredResume>,
 }
 
 impl PromptQueueRunOutcome {
@@ -53,6 +66,7 @@ impl PromptQueueRunOutcome {
         Self {
             ok: true,
             error: None,
+            deferred_resume: None,
         }
     }
 
@@ -60,6 +74,15 @@ impl PromptQueueRunOutcome {
         Self {
             ok: false,
             error: Some(error.into()),
+            deferred_resume: None,
+        }
+    }
+
+    pub fn deferred_resume(deferred: PromptQueueDeferredResume) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            deferred_resume: Some(deferred),
         }
     }
 }
@@ -233,6 +256,8 @@ pub struct PromptQueueService {
     stopped: AtomicBool,
     ownership_lost: AtomicBool,
     ownership_timer: Mutex<Option<JoinHandle<()>>>,
+    delayed_wakeup_notify: Arc<Notify>,
+    delayed_wakeup_task: Mutex<Option<JoinHandle<()>>>,
     lane_tasks: Mutex<HashMap<String, Option<JoinHandle<()>>>>,
     active_entries: Mutex<HashMap<i64, PromptQueueEntry>>,
 }
@@ -262,6 +287,8 @@ impl PromptQueueService {
             stopped: AtomicBool::new(false),
             ownership_lost: AtomicBool::new(false),
             ownership_timer: Mutex::new(None),
+            delayed_wakeup_notify: Arc::new(Notify::new()),
+            delayed_wakeup_task: Mutex::new(None),
             lane_tasks: Mutex::new(HashMap::new()),
             active_entries: Mutex::new(HashMap::new()),
         })
@@ -285,12 +312,13 @@ impl PromptQueueService {
         }
 
         let mut scheduled = HashSet::new();
-        for entry in self.with_store(|store| store.list_recoverable())? {
+        for entry in self.with_store(|store| store.list_recoverable(now_ms()))? {
             let lane_key = entry_lane_key(&entry);
             if scheduled.insert(lane_key.clone()) {
                 self.schedule_lane(lane_key);
             }
         }
+        self.start_delayed_wakeup_loop();
         Ok(())
     }
 
@@ -301,6 +329,9 @@ impl PromptQueueService {
         self.stopped.store(true, Ordering::SeqCst);
         if let Some(timer) = lock(&self.ownership_timer).take() {
             timer.abort();
+        }
+        if let Some(wakeup) = lock(&self.delayed_wakeup_task).take() {
+            wakeup.abort();
         }
         let tasks = {
             let mut tasks = lock(&self.lane_tasks);
@@ -325,6 +356,9 @@ impl PromptQueueService {
         }
         let result = self.with_store(|store| store.enqueue(input, now_ms()))?;
         (self.emit_snapshot)(result.entry.clone());
+        if result.entry.not_before_ms.is_some() {
+            self.delayed_wakeup_notify.notify_one();
+        }
         self.ensure_lane_scheduled(&lane_from_entry(&result.entry));
         Ok(result)
     }
@@ -335,7 +369,7 @@ impl PromptQueueService {
         }
         let lane_key = lane_key_of(lane);
         if self
-            .with_store(|store| store.list_recoverable())
+            .with_store(|store| store.list_recoverable(now_ms()))
             .is_ok_and(|entries| {
                 entries
                     .iter()
@@ -347,10 +381,22 @@ impl PromptQueueService {
     }
 
     pub fn abort_lane(&self, lane: &PromptQueueLane) -> usize {
+        self.abort_lane_except(lane, "")
+    }
+
+    pub fn abort_lane_except(
+        &self,
+        lane: &PromptQueueLane,
+        exclude_client_message_id: &str,
+    ) -> usize {
         let lane_key = lane_key_of(lane);
+        let exclude = exclude_client_message_id.trim();
         let active = lock(&self.active_entries)
             .values()
-            .filter(|entry| entry_lane_key(entry) == lane_key)
+            .filter(|entry| {
+                entry_lane_key(entry) == lane_key
+                    && (exclude.is_empty() || entry.client_message_id != exclude)
+            })
             .cloned()
             .collect::<Vec<_>>();
         for entry in &active {
@@ -374,7 +420,51 @@ impl PromptQueueService {
         if !self.is_owner() {
             return Err(PromptQueueServiceError::NotOwner);
         }
-        Ok(self.with_store(|store| store.cancel(input, now_ms()))?)
+        let result = self.with_store(|store| store.cancel(input, now_ms()))?;
+        if result.cancelled {
+            self.delayed_wakeup_notify.notify_one();
+        }
+        Ok(result)
+    }
+
+    pub fn cancel_pending_quota_resumes(
+        &self,
+        lane: &PromptQueueLane,
+        user_id: i64,
+    ) -> PromptQueueServiceResult<Vec<String>> {
+        if !self.is_owner() {
+            return Err(PromptQueueServiceError::NotOwner);
+        }
+        let cancelled = self.with_store(|store| {
+            store.cancel_pending_quota_resumes_for_lane(lane, user_id, now_ms())
+        })?;
+        if !cancelled.is_empty() {
+            self.delayed_wakeup_notify.notify_one();
+        }
+        Ok(cancelled)
+    }
+
+    pub fn cancel_pending_quota_resumes_for_chat_sessions(
+        &self,
+        auth_user_id: &str,
+        session_id: &str,
+        chat_session_ids: &[String],
+    ) -> PromptQueueServiceResult<Vec<String>> {
+        if !self.is_owner() {
+            return Err(PromptQueueServiceError::NotOwner);
+        }
+        let cancelled = self.with_store(|store| {
+            store.cancel_pending_quota_resumes_for_chat_sessions(
+                auth_user_id,
+                session_id,
+                chat_session_ids,
+                now_ms(),
+            )
+        })?;
+        if !cancelled.is_empty() {
+            self.delayed_wakeup_notify.notify_one();
+        }
+        Ok(cancelled)
     }
 
     pub fn promote(
@@ -390,6 +480,7 @@ impl PromptQueueService {
             if let Some(entry) = result.entry.clone() {
                 (self.emit_snapshot)(entry);
             }
+            self.delayed_wakeup_notify.notify_one();
             self.ensure_lane_scheduled(&lane);
         }
         Ok(result)
@@ -440,13 +531,13 @@ impl PromptQueueService {
         if !self.is_owner() {
             return;
         }
-        let should_reschedule =
-            self.with_store(|store| store.list_recoverable())
-                .is_ok_and(|entries| {
-                    entries
-                        .iter()
-                        .any(|entry| entry_lane_key(entry) == lane_key)
-                });
+        let should_reschedule = self
+            .with_store(|store| store.list_recoverable(now_ms()))
+            .is_ok_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry_lane_key(entry) == lane_key)
+            });
         if should_reschedule {
             self.schedule_lane(lane_key);
         }
@@ -521,6 +612,47 @@ impl PromptQueueService {
         *lock(&self.ownership_timer) = Some(handle);
     }
 
+    fn start_delayed_wakeup_loop(self: &Arc<Self>) {
+        let service = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            loop {
+                if service.stopped.load(Ordering::SeqCst)
+                    || service.ownership_lost.load(Ordering::SeqCst)
+                {
+                    return;
+                }
+                let now = now_ms();
+                if service.is_owner() {
+                    service.reschedule_recoverable_lanes_at(now);
+                }
+                match service.with_store(|store| store.next_delayed_wakeup_ms(now)) {
+                    Ok(Some(target_ms)) => {
+                        let wait_ms = (target_ms - now).max(1) as u64;
+                        let sleep_duration =
+                            Duration::from_millis(wait_ms.min(MAX_DELAYED_WAKEUP_SLEEP_MS));
+                        tokio::select! {
+                            _ = tokio::time::sleep(sleep_duration) => {}
+                            _ = service.delayed_wakeup_notify.notified() => {}
+                        }
+                    }
+                    Ok(None) => {
+                        service.delayed_wakeup_notify.notified().await;
+                    }
+                    Err(error) => {
+                        service.report_error(format!(
+                            "Prompt queue delayed wakeup query failed: {error}"
+                        ));
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(DELAYED_WAKEUP_ERROR_RETRY_MS)) => {}
+                            _ = service.delayed_wakeup_notify.notified() => {}
+                        }
+                    }
+                }
+            }
+        });
+        *lock(&self.delayed_wakeup_task) = Some(handle);
+    }
+
     fn schedule_lane(self: &Arc<Self>, lane_key: String) {
         if !self.is_owner() {
             return;
@@ -551,20 +683,24 @@ impl PromptQueueService {
         if !self.is_owner() {
             return;
         }
-        let should_reschedule =
-            self.with_store(|store| store.list_recoverable())
-                .is_ok_and(|entries| {
-                    entries
-                        .iter()
-                        .any(|entry| entry_lane_key(entry) == lane_key)
-                });
+        let should_reschedule = self
+            .with_store(|store| store.list_recoverable(now_ms()))
+            .is_ok_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry_lane_key(entry) == lane_key)
+            });
         if should_reschedule {
             self.schedule_lane(lane_key.to_string());
         }
     }
 
     fn reschedule_recoverable_lanes(self: &Arc<Self>) {
-        let Ok(entries) = self.with_store(|store| store.list_recoverable()) else {
+        self.reschedule_recoverable_lanes_at(now_ms());
+    }
+
+    fn reschedule_recoverable_lanes_at(self: &Arc<Self>, now: i64) {
+        let Ok(entries) = self.with_store(|store| store.list_recoverable(now)) else {
             return;
         };
         let mut lanes = HashSet::new();
@@ -579,7 +715,7 @@ impl PromptQueueService {
     async fn drain_lane(&self, lane_key: &str) -> PromptQueueServiceResult<()> {
         while self.is_owner() {
             let next = self
-                .with_store(|store| store.list_recoverable())?
+                .with_store(|store| store.list_recoverable(now_ms()))?
                 .into_iter()
                 .find(|entry| entry_lane_key(entry) == lane_key);
             let Some(next) = next else {
@@ -612,6 +748,16 @@ impl PromptQueueService {
             let running = self
                 .with_store(|store| store.get_by_client_message_id(&next.client_message_id))?
                 .unwrap_or_else(|| next.clone());
+            // Starting any non-quota turn supersedes stale pending quota auto-resumes on the lane.
+            if running.payload.get("resumeOrigin").and_then(Value::as_str) != Some("quota_reset") {
+                let _ = self.with_store(|store| {
+                    store.cancel_pending_quota_resumes_for_lane(
+                        &lane_from_entry(&running),
+                        running.user_id,
+                        now_ms(),
+                    )
+                });
+            }
             lock(&self.active_entries).insert(running.id, running.clone());
             (self.emit_snapshot)(running.clone());
 
@@ -633,30 +779,90 @@ impl PromptQueueService {
                 lock(&self.active_entries).remove(&running.id);
                 return Ok(());
             }
-            let terminal_changed = match outcome {
-                Ok(outcome) if outcome.ok => self.with_store(|store| {
-                    store.mark_completed(running.id, &self.worker_id, now_ms())
-                }),
-                Ok(outcome) => self.with_store(|store| {
-                    store.mark_failed(
-                        running.id,
-                        outcome
-                            .error
-                            .unwrap_or_else(|| "Prompt execution failed".to_string()),
-                        &self.worker_id,
-                        now_ms(),
-                    )
-                }),
+            let (terminal_changed, inserted_deferred) = match outcome {
+                Ok(outcome) if outcome.ok => {
+                    let should_defer = outcome.deferred_resume.is_some()
+                        && self.is_owner()
+                        && (self.resolve_current_generation)(&running) == running.lane_generation;
+                    if should_defer && let Some(deferred) = outcome.deferred_resume {
+                        let now = now_ms();
+                        let input = EnqueuePromptInput {
+                            client_message_id: format!("quota-resume:{}", Uuid::new_v4()),
+                            lane: lane_from_entry(&running),
+                            user_id: running.user_id,
+                            workspace_root: running.workspace_root.clone(),
+                            payload: deferred.payload,
+                            retry_failed: false,
+                            retry_original: false,
+                            created_at: Some(now),
+                            not_before_ms: Some(deferred.not_before_ms),
+                        };
+                        match self.with_store(|store| {
+                            store.complete_and_enqueue_deferred(
+                                running.id,
+                                &self.worker_id,
+                                input,
+                                now,
+                            )
+                        }) {
+                            Ok((completed, entry)) => (Ok(completed), entry),
+                            Err(error) => {
+                                self.report_error(format!(
+                                    "Failed to atomically complete and enqueue deferred resume (attempt {}, reason: {}): {error}",
+                                    deferred.resume_attempt, deferred.reason
+                                ));
+                                (
+                                    self.with_store(|store| {
+                                        store.mark_completed(running.id, &self.worker_id, now_ms())
+                                    }),
+                                    None,
+                                )
+                            }
+                        }
+                    } else {
+                        (
+                            self.with_store(|store| {
+                                store.mark_completed(running.id, &self.worker_id, now_ms())
+                            }),
+                            None,
+                        )
+                    }
+                }
+                Ok(outcome) => (
+                    self.with_store(|store| {
+                        store.mark_failed(
+                            running.id,
+                            outcome
+                                .error
+                                .unwrap_or_else(|| "Prompt execution failed".to_string()),
+                            &self.worker_id,
+                            now_ms(),
+                        )
+                    }),
+                    None,
+                ),
                 Err(error) => {
                     self.report_error(error.to_string());
-                    self.with_store(|store| {
-                        store.mark_failed(running.id, error.to_string(), &self.worker_id, now_ms())
-                    })
+                    (
+                        self.with_store(|store| {
+                            store.mark_failed(
+                                running.id,
+                                error.to_string(),
+                                &self.worker_id,
+                                now_ms(),
+                            )
+                        }),
+                        None,
+                    )
                 }
             };
             lock(&self.active_entries).remove(&running.id);
             if terminal_changed? {
                 self.emit_latest(&running);
+                if let Some(entry) = inserted_deferred {
+                    (self.emit_snapshot)(entry);
+                    self.delayed_wakeup_notify.notify_one();
+                }
             }
         }
         Ok(())
@@ -729,6 +935,9 @@ impl PromptQueueService {
         }
         if let Some(timer) = lock(&self.ownership_timer).take() {
             timer.abort();
+        }
+        if let Some(wakeup) = lock(&self.delayed_wakeup_task).take() {
+            wakeup.abort();
         }
         let active = lock(&self.active_entries)
             .values()

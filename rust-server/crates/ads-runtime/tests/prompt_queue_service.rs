@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ads_runtime::{
-    LaneTurn, PromptQueueFuture, PromptQueueRunOutcome, PromptQueueRunner, PromptQueueService,
-    PromptQueueServiceOptions, PromptRunContext,
+    LaneTurn, PromptQueueDeferredResume, PromptQueueFuture, PromptQueueRunOutcome,
+    PromptQueueRunner, PromptQueueService, PromptQueueServiceOptions, PromptRunContext,
 };
 use ads_state::{
     EnqueuePromptInput, PromotePromptInput, PromptQueueEntry, PromptQueueLane,
@@ -159,6 +159,7 @@ fn prompt_input(id: &str, generation: i64, text: &str, now: i64) -> EnqueuePromp
         retry_failed: false,
         retry_original: false,
         created_at: Some(now),
+        not_before_ms: None,
     }
 }
 
@@ -598,5 +599,223 @@ async fn promote_and_abort_runs_promoted_prompt_ahead_of_earlier_queued_entries(
     )
     .await;
     assert_eq!(runner.calls(), vec!["cm-1", "cm-3", "cm-2"]);
+    service.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delayed_deferred_resume_executes_when_due_and_survives_restart() {
+    let directory = tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    let runner_1 = FakeRunner::new(Duration::ZERO);
+    let generation = Arc::new(AtomicI64::new(1));
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let service_1 = service(
+        &db,
+        Arc::clone(&runner_1),
+        Arc::clone(&generation),
+        Arc::clone(&snapshots),
+        None,
+    );
+
+    service_1.start().await.expect("start service 1");
+    let due_at_ms = now_ms() + 60_000;
+    runner_1.push_outcome(PromptQueueRunOutcome::deferred_resume(
+        PromptQueueDeferredResume {
+            not_before_ms: due_at_ms,
+            payload: payload(json!({
+                "text": "continue after quota reset",
+                "resumeOrigin": "quota_reset",
+                "resumeAttempt": 1
+            })),
+            reason: "agy_quota_exhausted".to_string(),
+            resume_attempt: 1,
+        },
+    ));
+    service_1
+        .enqueue(prompt_input("cm-source", 1, "original prompt", now_ms()))
+        .expect("enqueue source");
+
+    wait_until(
+        || entry_status(&db, "cm-source") == Some(PromptQueueStatus::Completed),
+        "source entry completed after scheduling deferred resume",
+    )
+    .await;
+
+    let pending_resumes = service_1.get_snapshot(&lane(1)).expect("snapshot");
+    assert_eq!(pending_resumes.len(), 1);
+    let resume_id = pending_resumes[0].client_message_id.clone();
+    assert!(resume_id.starts_with("quota-resume:"));
+    assert_eq!(pending_resumes[0].status, PromptQueueStatus::Queued);
+    assert_eq!(pending_resumes[0].not_before_ms, Some(due_at_ms));
+    assert_eq!(runner_1.calls(), vec!["cm-source"]);
+
+    // Simulate server restart and wall clock advancing close to the scheduled reset window.
+    service_1.stop().await;
+    let restart_due_ms = now_ms() + 150;
+    {
+        let connection = db.connect().expect("connection");
+        connection
+            .execute(
+                "UPDATE prompt_queue SET not_before_ms = ?1 WHERE client_message_id = ?2",
+                rusqlite::params![restart_due_ms, &resume_id],
+            )
+            .expect("advance scheduled time");
+    }
+
+    let runner_2 = FakeRunner::new(Duration::ZERO);
+    let service_2 = service(
+        &db,
+        Arc::clone(&runner_2),
+        Arc::clone(&generation),
+        Arc::clone(&snapshots),
+        None,
+    );
+    service_2.start().await.expect("start service 2");
+
+    wait_until(
+        || entry_status(&db, &resume_id) == Some(PromptQueueStatus::Completed),
+        "delayed resume executed after restart when due",
+    )
+    .await;
+    assert_eq!(runner_2.calls(), vec![resume_id]);
+    assert!(now_ms() >= restart_due_ms - 5);
+    service_2.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn promote_runs_delayed_quota_resume_immediately_and_abort_lane_except_skips_it() {
+    let directory = tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    let (runner, gate) = FakeRunner::gated();
+    let generation = Arc::new(AtomicI64::new(1));
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let service = service(&db, Arc::clone(&runner), generation, snapshots, None);
+    service.start().await.expect("start");
+
+    let start = now_ms();
+    let mut delayed = prompt_input("quota-resume:manual-1", 1, "resume now", start);
+    delayed.payload = payload(json!({
+        "text": "resume now",
+        "resumeOrigin": "quota_reset",
+        "resumeAttempt": 1
+    }));
+    delayed.not_before_ms = Some(start + 60_000);
+    service.enqueue(delayed).expect("enqueue delayed");
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        runner.calls().is_empty(),
+        "delayed entry must not run before not_before_ms"
+    );
+
+    let promoted = service
+        .promote(PromotePromptInput {
+            client_message_id: "quota-resume:manual-1".to_string(),
+            lane: lane(1),
+            user_id: 42,
+        })
+        .expect("promote");
+    assert!(promoted.promoted);
+    let promoted_entry = promoted.entry.expect("promoted entry");
+    assert_eq!(promoted_entry.not_before_ms, None);
+    assert_eq!(
+        promoted_entry.payload.get("manualPromote"),
+        Some(&Value::Bool(true))
+    );
+
+    wait_until(
+        || runner.calls() == vec!["quota-resume:manual-1"],
+        "promoted delayed entry started immediately",
+    )
+    .await;
+    assert_eq!(
+        service.abort_lane_except(&lane(1), "quota-resume:manual-1"),
+        0,
+        "abort_lane_except must not abort the promoted entry itself"
+    );
+    assert!(runner.aborted().is_empty());
+
+    gate.notify_waiters();
+    wait_until(
+        || entry_status(&db, "quota-resume:manual-1") == Some(PromptQueueStatus::Completed),
+        "promoted entry completed",
+    )
+    .await;
+    service.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lane_generation_change_suppresses_deferred_resume_and_cancel_clears_pending() {
+    let directory = tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    let (runner, gate) = FakeRunner::gated();
+    let generation = Arc::new(AtomicI64::new(1));
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let service = service(
+        &db,
+        Arc::clone(&runner),
+        Arc::clone(&generation),
+        snapshots,
+        None,
+    );
+    runner.push_outcome(PromptQueueRunOutcome::deferred_resume(
+        PromptQueueDeferredResume {
+            not_before_ms: now_ms() + 60_000,
+            payload: payload(json!({
+                "text": "stale resume",
+                "resumeOrigin": "quota_reset",
+                "resumeAttempt": 1
+            })),
+            reason: "agy_quota_exhausted".to_string(),
+            resume_attempt: 1,
+        },
+    ));
+    service.start().await.expect("start");
+    service
+        .enqueue(prompt_input("cm-gen-1", 1, "turn 1", now_ms()))
+        .expect("enqueue gen 1");
+    wait_until(|| runner.calls() == vec!["cm-gen-1"], "gen 1 started").await;
+
+    // User resets/switches agent while turn 1 is running -> generation bumps to 2.
+    generation.store(2, Ordering::SeqCst);
+    gate.notify_waiters();
+    wait_until(
+        || entry_status(&db, "cm-gen-1") == Some(PromptQueueStatus::Completed),
+        "gen 1 settled",
+    )
+    .await;
+    assert!(
+        service.get_snapshot(&lane(2)).expect("snapshot").is_empty(),
+        "stale deferred resume must not be enqueued after lane generation changed"
+    );
+
+    // Explicitly cancelling pending quota resumes clears delayed quota items without removing ordinary prompts.
+    let now = now_ms();
+    let mut pending_quota = prompt_input("quota-resume:pending-1", 2, "resume", now);
+    pending_quota.payload = payload(json!({
+        "text": "resume",
+        "resumeOrigin": "quota_reset",
+        "resumeAttempt": 1
+    }));
+    pending_quota.not_before_ms = Some(now + 60_000);
+    service
+        .enqueue(pending_quota)
+        .expect("enqueue pending quota");
+
+    let mut ordinary_delayed = prompt_input("cm-user-delayed", 2, "keep me", now + 1);
+    ordinary_delayed.not_before_ms = Some(now + 60_000);
+    service
+        .enqueue(ordinary_delayed)
+        .expect("enqueue ordinary delayed");
+
+    let cancelled = service
+        .cancel_pending_quota_resumes(&lane(2), 42)
+        .expect("cancel pending quota resumes");
+    assert_eq!(cancelled, vec!["quota-resume:pending-1".to_string()]);
+    assert!(entry_status(&db, "quota-resume:pending-1").is_none());
+    assert_eq!(
+        entry_status(&db, "cm-user-delayed"),
+        Some(PromptQueueStatus::Queued)
+    );
     service.stop().await;
 }

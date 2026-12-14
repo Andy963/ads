@@ -4,6 +4,7 @@ import { computed, ref, watch } from "vue";
 import type { ModelConfig } from "../api/types";
 import { normalizeReasoningEffort } from "../lib/chatPreferences";
 import { resolveModelBrand } from "../lib/modelBrand";
+import { runPassiveModelSync } from "../lib/modelSyncContext";
 import { supportsAgentModel } from "../lib/model_agent";
 import SettingsSheet from "./SettingsSheet.vue";
 import ReasoningEffortSlider from "./ReasoningEffortSlider.vue";
@@ -184,7 +185,9 @@ watch(
     if (!desired) return;
     const current = normalizeModelId(props.modelId);
     if (options.some((model) => modelKey(model) === current)) return;
-    if (desired !== current) emit("setModel", desired);
+    if (desired !== current) {
+      runPassiveModelSync(() => emit("setModel", desired));
+    }
   },
   { immediate: true },
 );
@@ -227,7 +230,7 @@ watch(
     if (props.inputLocked || reasoningEffortOptions.value.length === 0) return;
     const current = String(props.modelReasoningEffort ?? "").trim().toLowerCase();
     if (!current || current === reasoningEffortValue.value) return;
-    emit("setReasoningEffort", reasoningEffortValue.value);
+    runPassiveModelSync(() => emit("setReasoningEffort", reasoningEffortValue.value));
   },
   { immediate: true },
 );

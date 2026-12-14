@@ -55,6 +55,18 @@ export type QueuedPrompt = {
   queueLaneGeneration?: number;
   /** When true, promote to front of lane and interrupt the currently active turn. */
   interruptCurrent?: boolean;
+  /** Earliest Unix epoch ms when a delayed queued prompt becomes eligible to run. */
+  notBeforeMs?: number;
+  /** Provenance marker for server-scheduled recovery entries (for example `quota_reset`). */
+  resumeOrigin?: string;
+  /** Recovery strategy (`retry_original` or `continue_session`). */
+  resumeMode?: string;
+  /** Current auto-resume attempt number in the chain. */
+  resumeAttempt?: number;
+  /** Configured maximum auto-resume attempts in the chain. */
+  maxResumeAttempts?: number;
+  /** Raw upstream quota reset notice associated with the scheduled recovery. */
+  quotaResetNotice?: string;
 };
 
 export type ChatExecutionContext = {

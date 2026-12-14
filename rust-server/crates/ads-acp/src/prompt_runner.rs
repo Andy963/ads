@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -11,8 +13,8 @@ use ads_runtime::scheduler::{
     ScheduleExecuteFuture, ScheduleExecutor, SchedulerExecutionInput, normalize_workspace_root,
 };
 use ads_runtime::{
-    LaneTurn, LaneTurnKey, LaneTurnKind, PromptEventEmitter, PromptQueueFuture,
-    PromptQueueRunOutcome, PromptQueueRunner, PromptRunContext,
+    LaneTurn, LaneTurnKey, LaneTurnKind, PromptEventEmitter, PromptQueueDeferredResume,
+    PromptQueueFuture, PromptQueueRunOutcome, PromptQueueRunner, PromptRunContext,
 };
 use ads_state::{
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
@@ -28,7 +30,13 @@ use tokio::sync::watch;
 
 use crate::bridge::{AcpStreamEvent, AutoApprovePermissionHandler};
 use crate::driver::AcpDriver;
-use crate::error::VerificationRequiredDetails;
+use crate::drivers::{
+    AGY_QUOTA_CONTINUATION_PROMPT, AGY_QUOTA_MAX_AUTO_RESUME_DELAY_MS, AgyUsageQuotaError,
+    AgyUsageQuotaSnapshot, check_agy_usage_quota_blocked_until_ms,
+    resolve_agy_quota_max_auto_resumes, resolve_agy_quota_resume_buffer_ms,
+    resolve_agy_usage_quota_reset_at_ms, strip_trailing_agy_quota_banner,
+};
+use crate::error::{QuotaExhaustedDetails, VerificationRequiredDetails};
 use crate::protocol::{ConfigOptionsState, ContentBlock, SessionMode, StopReason};
 use crate::session::{
     AcpPromptRequest, AcpTurnLiveness, BackgroundSubagentState, DesiredConfigAlignment,
@@ -53,6 +61,9 @@ pub type TurnGenerationReader = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type VerificationRequiredCallback =
     Arc<dyn Fn(VerificationRequiredDetails, Option<u64>) + Send + Sync>;
 pub type TurnSucceededCallback = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+pub type QuotaUsageCheckerFuture =
+    Pin<Box<dyn Future<Output = Result<AgyUsageQuotaSnapshot, AgyUsageQuotaError>> + Send>>;
+pub type QuotaUsageChecker = Arc<dyn Fn(PathBuf) -> QuotaUsageCheckerFuture + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AcpPromptRunnerConfig {
@@ -71,6 +82,10 @@ pub struct AcpPromptRunnerConfig {
     pub turn_generation_reader: Option<TurnGenerationReader>,
     pub on_verification_required: Option<VerificationRequiredCallback>,
     pub on_turn_succeeded: Option<TurnSucceededCallback>,
+    pub quota_usage_checker: Option<QuotaUsageChecker>,
+    pub quota_resume_buffer_ms: i64,
+    pub max_quota_auto_resumes: u32,
+    pub max_quota_auto_resume_delay_ms: i64,
 }
 
 impl AcpPromptRunnerConfig {
@@ -92,6 +107,10 @@ impl AcpPromptRunnerConfig {
             turn_generation_reader: None,
             on_verification_required: None,
             on_turn_succeeded: None,
+            quota_usage_checker: None,
+            quota_resume_buffer_ms: resolve_agy_quota_resume_buffer_ms(),
+            max_quota_auto_resumes: resolve_agy_quota_max_auto_resumes(),
+            max_quota_auto_resume_delay_ms: AGY_QUOTA_MAX_AUTO_RESUME_DELAY_MS,
         }
     }
 
@@ -148,10 +167,7 @@ impl AcpPromptRunnerConfig {
         self
     }
 
-    pub fn with_on_verification_required(
-        mut self,
-        callback: VerificationRequiredCallback,
-    ) -> Self {
+    pub fn with_on_verification_required(mut self, callback: VerificationRequiredCallback) -> Self {
         self.on_verification_required = Some(callback);
         self
     }
@@ -160,6 +176,42 @@ impl AcpPromptRunnerConfig {
         self.on_turn_succeeded = Some(callback);
         self
     }
+
+    pub fn with_quota_usage_checker(mut self, checker: QuotaUsageChecker) -> Self {
+        self.quota_usage_checker = Some(checker);
+        self
+    }
+
+    pub fn with_quota_resume_buffer_ms(mut self, buffer_ms: i64) -> Self {
+        self.quota_resume_buffer_ms = buffer_ms.max(0);
+        self
+    }
+
+    pub fn with_max_quota_auto_resumes(mut self, max_resumes: u32) -> Self {
+        self.max_quota_auto_resumes = max_resumes;
+        self
+    }
+
+    pub fn with_max_quota_auto_resume_delay_ms(mut self, max_delay_ms: i64) -> Self {
+        self.max_quota_auto_resume_delay_ms = max_delay_ms.max(0);
+        self
+    }
+}
+
+enum QuotaResumeDecision {
+    Schedule {
+        deferred: PromptQueueDeferredResume,
+        reset_at_ms: i64,
+        scheduled_for_ms: i64,
+        resume_mode: &'static str,
+        next_attempt: u32,
+        max_attempts: u32,
+    },
+    CannotSchedule {
+        reason: &'static str,
+        message: String,
+        reset_at_ms: Option<i64>,
+    },
 }
 
 struct ActiveTurnRegistration<'a> {
@@ -323,7 +375,7 @@ impl AcpPromptRunner {
         auth_required: bool,
         retryable: bool,
     ) -> StateResult<PromptQueueRunOutcome> {
-        self.fail_after_user_persisted_with_verification(
+        self.fail_after_user_persisted_with_details(
             entry,
             context,
             turn_started_at,
@@ -331,6 +383,8 @@ impl AcpPromptRunner {
             code,
             auth_required,
             retryable,
+            None,
+            None,
             None,
         )
     }
@@ -346,6 +400,61 @@ impl AcpPromptRunner {
         auth_required: bool,
         retryable: bool,
         verification: Option<&VerificationRequiredDetails>,
+    ) -> StateResult<PromptQueueRunOutcome> {
+        self.fail_after_user_persisted_with_details(
+            entry,
+            context,
+            turn_started_at,
+            message,
+            code,
+            auth_required,
+            retryable,
+            verification,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fail_after_user_persisted_with_quota(
+        &self,
+        entry: &LaneTurn,
+        context: &PromptRunContext,
+        turn_started_at: i64,
+        message: String,
+        code: &str,
+        auth_required: bool,
+        retryable: bool,
+        reset_at_ms: Option<i64>,
+        quota_reason: Option<&str>,
+    ) -> StateResult<PromptQueueRunOutcome> {
+        self.fail_after_user_persisted_with_details(
+            entry,
+            context,
+            turn_started_at,
+            message,
+            code,
+            auth_required,
+            retryable,
+            None,
+            reset_at_ms,
+            quota_reason,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fail_after_user_persisted_with_details(
+        &self,
+        entry: &LaneTurn,
+        context: &PromptRunContext,
+        turn_started_at: i64,
+        message: String,
+        code: &str,
+        auth_required: bool,
+        retryable: bool,
+        verification: Option<&VerificationRequiredDetails>,
+        reset_at_ms: Option<i64>,
+        quota_reason: Option<&str>,
     ) -> StateResult<PromptQueueRunOutcome> {
         let completed_at = now_unix_millis().max(turn_started_at);
         let is_stopped = code == "turn_cancelled";
@@ -378,8 +487,176 @@ impl AcpPromptRunner {
             turn_started_at,
             completed_at,
             verification,
+            reset_at_ms,
+            quota_reason,
         );
         Ok(PromptQueueRunOutcome::failure(message))
+    }
+
+    async fn resolve_quota_resume_plan(
+        &self,
+        entry: &LaneTurn,
+        details: &QuotaExhaustedDetails,
+        requested_model: Option<&str>,
+        is_mid_turn: bool,
+    ) -> QuotaResumeDecision {
+        let now = now_unix_millis();
+        let mut reset_at_ms = details.reset_at_ms.filter(|ts| *ts > now);
+        if reset_at_ms.is_none()
+            && let Some(checker) = self.config.quota_usage_checker.as_ref()
+            && let Ok(snapshot) = checker(PathBuf::from(&entry.workspace_root)).await
+        {
+            reset_at_ms = resolve_agy_usage_quota_reset_at_ms(&snapshot, requested_model, now);
+        }
+
+        if entry.kind == LaneTurnKind::Scheduler {
+            return QuotaResumeDecision::CannotSchedule {
+                reason: "scheduler_lane_unsupported",
+                message: details.message.clone(),
+                reset_at_ms,
+            };
+        }
+
+        let current_attempt = entry
+            .payload
+            .get("resumeAttempt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        let max_attempts = self.config.max_quota_auto_resumes;
+        if max_attempts == 0 || current_attempt >= max_attempts {
+            return QuotaResumeDecision::CannotSchedule {
+                reason: "max_auto_resumes_reached",
+                message: format!(
+                    "{} Auto-resume limit reached ({current_attempt}/{max_attempts}).",
+                    details.message.trim()
+                ),
+                reset_at_ms,
+            };
+        }
+
+        let Some(reset_at_ms) = reset_at_ms else {
+            return QuotaResumeDecision::CannotSchedule {
+                reason: "missing_reset_time",
+                message: format!(
+                    "{} Could not determine official reset time for automatic resume.",
+                    details.message.trim()
+                ),
+                reset_at_ms: None,
+            };
+        };
+
+        let buffer_ms = self.config.quota_resume_buffer_ms.max(0);
+        let scheduled_for_ms = reset_at_ms.saturating_add(buffer_ms);
+        let delay_ms = scheduled_for_ms.saturating_sub(now);
+        if delay_ms > self.config.max_quota_auto_resume_delay_ms {
+            return QuotaResumeDecision::CannotSchedule {
+                reason: "reset_window_exceeds_limit",
+                message: format!(
+                    "{} Reset window exceeds automatic resume limit.",
+                    details.message.trim()
+                ),
+                reset_at_ms: Some(reset_at_ms),
+            };
+        }
+
+        let next_attempt = current_attempt.saturating_add(1);
+        let resume_mode = if is_mid_turn {
+            "continue_session"
+        } else {
+            "retry_original"
+        };
+        let source_client_message_id = entry
+            .payload
+            .get("sourceClientMessageId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&entry.client_message_id)
+            .to_string();
+
+        let mut next_payload = if is_mid_turn {
+            let mut map = Map::new();
+            map.insert(
+                "text".to_string(),
+                Value::String(AGY_QUOTA_CONTINUATION_PROMPT.to_string()),
+            );
+            map.insert("images".to_string(), Value::Array(Vec::new()));
+            map.insert(
+                "historyDisplayText".to_string(),
+                Value::String("Auto-resumed after Antigravity quota reset".to_string()),
+            );
+            for key in [
+                "agentId",
+                "model",
+                "modelReasoningEffort",
+                "model_reasoning_effort",
+                "reasoningEffort",
+                "thoughtLevel",
+                "origin",
+            ] {
+                if let Some(value) = entry.payload.get(key) {
+                    map.insert(key.to_string(), value.clone());
+                }
+            }
+            map
+        } else {
+            let mut map = entry.payload.clone();
+            map.remove("manualPromote");
+            map.remove("precheckReschedules");
+            map.remove("replay_incomplete");
+            map.insert(
+                "historyDisplayText".to_string(),
+                Value::String("Auto-retried after Antigravity quota reset".to_string()),
+            );
+            map
+        };
+
+        next_payload.insert(
+            "resumeOrigin".to_string(),
+            Value::String("quota_reset".to_string()),
+        );
+        if let Some(model) = requested_model
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+        {
+            let existing_model_missing = next_payload
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(|value| value.is_empty() || value.eq_ignore_ascii_case("auto"));
+            if existing_model_missing {
+                next_payload.insert("model".to_string(), Value::String(model.to_string()));
+            }
+        }
+        next_payload.insert(
+            "resumeMode".to_string(),
+            Value::String(resume_mode.to_string()),
+        );
+        next_payload.insert("resumeAttempt".to_string(), json!(next_attempt));
+        next_payload.insert("maxResumeAttempts".to_string(), json!(max_attempts));
+        next_payload.insert("scheduledForMs".to_string(), json!(scheduled_for_ms));
+        next_payload.insert(
+            "sourceClientMessageId".to_string(),
+            Value::String(source_client_message_id),
+        );
+        next_payload.insert(
+            "quotaResetNotice".to_string(),
+            Value::String(details.message.clone()),
+        );
+
+        QuotaResumeDecision::Schedule {
+            deferred: PromptQueueDeferredResume {
+                not_before_ms: scheduled_for_ms,
+                payload: next_payload,
+                reason: "agy_quota_exhausted".to_string(),
+                resume_attempt: next_attempt,
+            },
+            reset_at_ms,
+            scheduled_for_ms,
+            resume_mode,
+            next_attempt,
+            max_attempts,
+        }
     }
 
     async fn run_inner(
@@ -412,6 +689,8 @@ impl AcpPromptRunner {
                         turn_started_at,
                         now_unix_millis(),
                         None,
+                        None,
+                        None,
                     );
                     return Ok(PromptQueueRunOutcome::failure(message));
                 }
@@ -434,6 +713,8 @@ impl AcpPromptRunner {
                 turn_started_at,
                 now_unix_millis(),
                 None,
+                None,
+                None,
             );
             return Ok(PromptQueueRunOutcome::failure(message));
         }
@@ -442,6 +723,7 @@ impl AcpPromptRunner {
         let history_text = entry
             .history_display_text
             .as_deref()
+            .or_else(|| payload.get("historyDisplayText").and_then(Value::as_str))
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
@@ -461,6 +743,60 @@ impl AcpPromptRunner {
                     .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
                     .map(str::to_string)
             });
+
+        // Pre-run `/usage` safety check for automatic quota resumes (bypassed on manual Retry now).
+        // If quota still reports 0% with a future official reset time, reschedule once without
+        // consuming another `resumeAttempt` or persisting a duplicate user turn.
+        let is_quota_resume =
+            payload.get("resumeOrigin").and_then(Value::as_str) == Some("quota_reset");
+        let is_manual_promote = payload.get("manualPromote") == Some(&Value::Bool(true));
+        let precheck_reschedules = payload
+            .get("precheckReschedules")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        if entry.kind != LaneTurnKind::Scheduler
+            && is_quota_resume
+            && !is_manual_promote
+            && precheck_reschedules < 1
+            && let Some(checker) = self.config.quota_usage_checker.as_ref()
+            && let Ok(snapshot) = checker(PathBuf::from(&entry.workspace_root)).await
+        {
+            let now = now_unix_millis();
+            if let Some(reset_at_ms) =
+                check_agy_usage_quota_blocked_until_ms(&snapshot, requested_model.as_deref(), now)
+            {
+                let scheduled_for_ms =
+                    reset_at_ms.saturating_add(self.config.quota_resume_buffer_ms.max(0));
+                let delay_ms = scheduled_for_ms.saturating_sub(now);
+                if delay_ms > 0 && delay_ms <= self.config.max_quota_auto_resume_delay_ms {
+                    let resume_attempt = payload
+                        .get("resumeAttempt")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1) as u32;
+                    let mut rescheduled = payload.clone();
+                    rescheduled.insert(
+                        "precheckReschedules".to_string(),
+                        json!(precheck_reschedules.saturating_add(1)),
+                    );
+                    rescheduled.insert("scheduledForMs".to_string(), json!(scheduled_for_ms));
+                    rescheduled.insert(
+                        "quotaResetNotice".to_string(),
+                        Value::String(
+                            "Antigravity quota has not reset yet; auto-resume rescheduled."
+                                .to_string(),
+                        ),
+                    );
+                    return Ok(PromptQueueRunOutcome::deferred_resume(
+                        PromptQueueDeferredResume {
+                            not_before_ms: scheduled_for_ms,
+                            payload: rescheduled,
+                            reason: "agy_quota_precheck_pending".to_string(),
+                            resume_attempt,
+                        },
+                    ));
+                }
+            }
+        }
         let requested_thought = payload
             .get("modelReasoningEffort")
             .or_else(|| payload.get("model_reasoning_effort"))
@@ -523,6 +859,8 @@ impl AcpPromptRunner {
                             "failed",
                             turn_started_at,
                             now_unix_millis(),
+                            None,
+                            None,
                             None,
                         );
                         return Ok(PromptQueueRunOutcome::failure(message));
@@ -608,6 +946,7 @@ impl AcpPromptRunner {
             .execute_supervised_turn(
                 supervisor,
                 &storage_key,
+                turn_epoch,
                 &entry,
                 &context,
                 turn_started_at,
@@ -701,6 +1040,211 @@ impl AcpPromptRunner {
             &output,
             &accumulated_extra_results,
         );
+        let context_mode = match supervised.attach_mode {
+            SessionAttachMode::ReusedLive | SessionAttachMode::Resumed => "resumed",
+            SessionAttachMode::Loaded => "loaded",
+            SessionAttachMode::CreatedNew | SessionAttachMode::CreatedAfterResumeFallback => {
+                "fresh"
+            }
+        };
+
+        // Evaluate quota exhaustion, shut down the idle subprocess, and resolve any async
+        // `/usage` fallback BEFORE recording `turn_outcome = "completed"` in `HistoryStore`
+        // so crashes during resolution cannot trick startup reconciliation into dropping recovery
+        // and unschedulable quota failures never record a false `completed` outcome.
+        if let Some(quota_details) = supervised.turn.quota_exhausted.as_ref() {
+            // Release the idle ACP subprocess while preserving persisted `acp_session_id`
+            // in `kv_state` so the delayed resume reattaches to the same conversation.
+            supervisor.shutdown_session(&storage_key).await;
+
+            let had_tool_or_subagent = supervised.turn.events.iter().any(|event| match event {
+                AcpStreamEvent::ToolCall { .. } => true,
+                AcpStreamEvent::RawUpdate { payload, .. } => payload
+                    .get("sessionUpdate")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.starts_with("subagent_")),
+                _ => false,
+            });
+            let had_prior_output =
+                !strip_trailing_agy_quota_banner(&supervised.turn.response_text).is_empty();
+            let already_continuing =
+                entry.payload.get("resumeMode").and_then(Value::as_str) == Some("continue_session");
+            let is_mid_turn = had_tool_or_subagent || had_prior_output || already_continuing;
+            let model_hint = (!effective_model.is_empty()).then_some(effective_model.as_str());
+
+            match self
+                .resolve_quota_resume_plan(&entry, quota_details, model_hint, is_mid_turn)
+                .await
+            {
+                QuotaResumeDecision::Schedule {
+                    deferred,
+                    reset_at_ms,
+                    scheduled_for_ms,
+                    resume_mode,
+                    next_attempt,
+                    max_attempts,
+                } => {
+                    let completed_at = now_unix_millis().max(turn_started_at);
+                    let elapsed_ms = completed_at.saturating_sub(turn_started_at);
+                    if !skip_history_persist {
+                        let connection = self.db.connect()?;
+                        history.update_prompt_execution_metadata(
+                            &connection,
+                            &entry.history_key,
+                            &entry.client_message_id,
+                            &PromptExecutionMetadata {
+                                effective_agent_id: Some(self.config.agent_id.clone()),
+                                effective_model: (!effective_model.is_empty())
+                                    .then(|| effective_model.clone()),
+                                effective_model_reasoning_effort: effective_thought.clone(),
+                                turn_started_at: Some(turn_started_at),
+                                turn_completed_at: Some(completed_at),
+                                turn_outcome: Some("completed".to_string()),
+                                ..PromptExecutionMetadata::default()
+                            },
+                        )?;
+                        let non_empty_phases: Vec<&(String, String)> = assistant_phases
+                            .iter()
+                            .filter(|(_, text)| !text.trim().is_empty())
+                            .collect();
+                        if !non_empty_phases.is_empty() {
+                            let last_idx = non_empty_phases.len() - 1;
+                            for (idx, (item_id, item_text)) in non_empty_phases.iter().enumerate() {
+                                history.upsert_assistant_phase(
+                                    &connection,
+                                    &entry.history_key,
+                                    &entry.client_message_id,
+                                    item_id,
+                                    item_text,
+                                    completed_at,
+                                    idx == last_idx,
+                                )?;
+                            }
+                        } else if !output.is_empty() {
+                            history.add(
+                                &connection,
+                                &entry.history_key,
+                                HistoryEntry {
+                                    role: "ai".to_string(),
+                                    text: output.clone(),
+                                    ts: completed_at,
+                                    kind: None,
+                                },
+                            )?;
+                        }
+                    }
+                    let last_phase_idx = assistant_phases.len().saturating_sub(1);
+                    for (idx, (item_id, item_text)) in assistant_phases.iter().enumerate() {
+                        if emitted_mid_turn
+                            .get(item_id)
+                            .is_some_and(|emitted| emitted == item_text)
+                        {
+                            continue;
+                        }
+                        context.emit(json!({
+                            "type": "assistant_item",
+                            "clientMessageId": entry.client_message_id,
+                            "assistantItemId": item_id,
+                            "assistantItemText": item_text,
+                            "terminal": idx == last_phase_idx,
+                            "ts": completed_at,
+                        }));
+                    }
+                    context.emit(json!({
+                        "type": "phase_complete",
+                        "phase": "assistant",
+                        "ts": completed_at,
+                    }));
+                    let assistant_items: Vec<Value> = assistant_phases
+                        .into_iter()
+                        .map(|(id, text)| json!({ "id": id, "text": text }))
+                        .collect();
+                    context.emit(json!({
+                        "type": "result",
+                        "ok": true,
+                        "clientMessageId": entry.client_message_id,
+                        "output": output,
+                        "assistantItems": assistant_items,
+                        "threadId": supervised.turn.session_id,
+                        "effectiveModel": effective_model,
+                        "effectiveModelReasoningEffort": effective_thought,
+                        "activeAgentId": self.config.agent_id,
+                        "contextMode": context_mode,
+                        "stopReason": supervised.turn.stop_reason.as_wire_str(),
+                        "outcome": "completed",
+                        "quotaPaused": true,
+                        "quotaResetAtMs": reset_at_ms,
+                        "resumeAtMs": scheduled_for_ms,
+                        "resumeMode": resume_mode,
+                        "resumeAttempt": next_attempt,
+                        "maxResumeAttempts": max_attempts,
+                        "quotaResetNotice": quota_details.message,
+                        "startedAt": turn_started_at,
+                        "completedAt": completed_at,
+                        "elapsedMs": elapsed_ms,
+                        "ts": completed_at,
+                    }));
+                    return Ok(PromptQueueRunOutcome::deferred_resume(deferred));
+                }
+                QuotaResumeDecision::CannotSchedule {
+                    reason,
+                    message,
+                    reset_at_ms,
+                } => {
+                    let seal_ts = now_unix_millis().max(turn_started_at);
+                    if had_prior_output {
+                        for (item_id, item_text) in &assistant_phases {
+                            let cleaned = strip_trailing_agy_quota_banner(item_text);
+                            if cleaned.is_empty() {
+                                continue;
+                            }
+                            if !skip_history_persist {
+                                let _ = upsert_assistant_phase_with_retry(
+                                    &self.db,
+                                    &history,
+                                    &entry.history_key,
+                                    &entry.client_message_id,
+                                    item_id,
+                                    &cleaned,
+                                    seal_ts,
+                                    false,
+                                );
+                            }
+                            if !emitted_mid_turn
+                                .get(item_id)
+                                .is_some_and(|emitted| emitted == &cleaned)
+                            {
+                                context.emit(json!({
+                                    "type": "assistant_item",
+                                    "clientMessageId": entry.client_message_id,
+                                    "assistantItemId": item_id,
+                                    "assistantItemText": cleaned,
+                                    "terminal": false,
+                                    "ts": seal_ts,
+                                }));
+                            }
+                        }
+                        context.emit(json!({
+                            "type": "phase_complete",
+                            "phase": "assistant",
+                            "ts": seal_ts,
+                        }));
+                    }
+                    return self.fail_after_user_persisted_with_quota(
+                        &entry,
+                        &context,
+                        turn_started_at,
+                        message,
+                        "agy_quota_exhausted",
+                        false,
+                        true,
+                        reset_at_ms,
+                        Some(reason),
+                    );
+                }
+            }
+        }
+
         if !skip_history_persist {
             let connection = self.db.connect()?;
             history.update_prompt_execution_metadata(
@@ -775,13 +1319,7 @@ impl AcpPromptRunner {
             .into_iter()
             .map(|(id, text)| json!({ "id": id, "text": text }))
             .collect();
-        let context_mode = match supervised.attach_mode {
-            SessionAttachMode::ReusedLive | SessionAttachMode::Resumed => "resumed",
-            SessionAttachMode::Loaded => "loaded",
-            SessionAttachMode::CreatedNew | SessionAttachMode::CreatedAfterResumeFallback => {
-                "fresh"
-            }
-        };
+
         context.emit(json!({
             "type": "result",
             "ok": true,
@@ -808,6 +1346,7 @@ impl AcpPromptRunner {
         &self,
         supervisor: &AcpSessionSupervisor,
         storage_key: &str,
+        turn_epoch: u64,
         entry: &LaneTurn,
         context: &PromptRunContext,
         turn_started_at: i64,
@@ -1039,6 +1578,110 @@ impl AcpPromptRunner {
                             Some(&verification),
                         )?));
                     }
+                    if !is_timed_out
+                        && !is_cancelled
+                        && let Some(quota_details) = error.quota_exhausted_details().cloned()
+                    {
+                        if let Some(known_session_id) = supervisor
+                            .known_session_id(storage_key)
+                            .filter(|value| !value.trim().is_empty())
+                        {
+                            let _persist = self
+                                .session_persist_lock
+                                .lock()
+                                .expect("acp session persist lock");
+                            if supervisor.epoch() == turn_epoch {
+                                save_acp_session_id(&self.db, storage_key, &known_session_id)?;
+                            }
+                        }
+                        supervisor.shutdown_session(storage_key).await;
+                        let is_mid_turn = unsafe_to_retry.load(Ordering::Acquire)
+                            || entry.payload.get("resumeMode").and_then(Value::as_str)
+                                == Some("continue_session");
+                        match self
+                            .resolve_quota_resume_plan(
+                                entry,
+                                &quota_details,
+                                requested_model,
+                                is_mid_turn,
+                            )
+                            .await
+                        {
+                            QuotaResumeDecision::Schedule {
+                                deferred,
+                                reset_at_ms,
+                                scheduled_for_ms,
+                                resume_mode,
+                                next_attempt,
+                                max_attempts,
+                            } => {
+                                let completed_at = now_unix_millis().max(turn_started_at);
+                                let elapsed_ms = completed_at.saturating_sub(turn_started_at);
+                                if entry.payload.get("skipHistoryPersist")
+                                    != Some(&Value::Bool(true))
+                                {
+                                    let connection = self.db.connect()?;
+                                    self.history(&entry.lane_namespace)
+                                        .update_prompt_execution_metadata(
+                                            &connection,
+                                            &entry.history_key,
+                                            &entry.client_message_id,
+                                            &PromptExecutionMetadata {
+                                                effective_agent_id: Some(
+                                                    self.config.agent_id.clone(),
+                                                ),
+                                                effective_model: requested_model
+                                                    .map(str::to_string),
+                                                effective_model_reasoning_effort: requested_thought
+                                                    .map(str::to_string),
+                                                turn_started_at: Some(turn_started_at),
+                                                turn_completed_at: Some(completed_at),
+                                                turn_outcome: Some("completed".to_string()),
+                                                ..PromptExecutionMetadata::default()
+                                            },
+                                        )?;
+                                }
+                                context.emit(json!({
+                                    "type": "result",
+                                    "ok": true,
+                                    "clientMessageId": entry.client_message_id,
+                                    "output": "",
+                                    "assistantItems": [],
+                                    "activeAgentId": self.config.agent_id,
+                                    "outcome": "completed",
+                                    "quotaPaused": true,
+                                    "quotaResetAtMs": reset_at_ms,
+                                    "resumeAtMs": scheduled_for_ms,
+                                    "resumeMode": resume_mode,
+                                    "resumeAttempt": next_attempt,
+                                    "maxResumeAttempts": max_attempts,
+                                    "quotaResetNotice": quota_details.message,
+                                    "startedAt": turn_started_at,
+                                    "completedAt": completed_at,
+                                    "elapsedMs": elapsed_ms,
+                                    "ts": completed_at,
+                                }));
+                                return Ok(Err(PromptQueueRunOutcome::deferred_resume(deferred)));
+                            }
+                            QuotaResumeDecision::CannotSchedule {
+                                reason,
+                                message,
+                                reset_at_ms,
+                            } => {
+                                return Ok(Err(self.fail_after_user_persisted_with_quota(
+                                    entry,
+                                    context,
+                                    turn_started_at,
+                                    message,
+                                    "agy_quota_exhausted",
+                                    false,
+                                    true,
+                                    reset_at_ms,
+                                    Some(reason),
+                                )?));
+                            }
+                        }
+                    }
                     let message = if is_timed_out {
                         timeout_message(timeout_kind)
                     } else if is_cancelled {
@@ -1150,7 +1793,9 @@ impl AcpPromptRunner {
             )?));
         }
 
-        if let Some(callback) = self.config.on_turn_succeeded.as_ref() {
+        if supervised.turn.quota_exhausted.is_none()
+            && let Some(callback) = self.config.on_turn_succeeded.as_ref()
+        {
             callback(turn_generation);
         }
 
@@ -1533,6 +2178,8 @@ fn emit_error_event(
     started_at: i64,
     completed_at: i64,
     verification: Option<&VerificationRequiredDetails>,
+    reset_at_ms: Option<i64>,
+    quota_reason: Option<&str>,
 ) {
     let completed_at = completed_at.max(started_at);
     let elapsed_ms = completed_at.saturating_sub(started_at);
@@ -1557,6 +2204,15 @@ fn emit_error_event(
                 Value::String(learn_more_url.to_string()),
             );
         }
+    }
+    if let Some(reset_at_ms) = reset_at_ms {
+        error_info.insert("resetAtMs".to_string(), json!(reset_at_ms));
+    }
+    if let Some(quota_reason) = quota_reason {
+        error_info.insert(
+            "quotaReason".to_string(),
+            Value::String(quota_reason.to_string()),
+        );
     }
     context.emit(json!({
         "type": "error",
@@ -1595,11 +2251,7 @@ pub fn build_acp_session_storage_key(
     )
 }
 
-fn session_storage_key(
-    entry: &LaneTurn,
-    driver_id: &str,
-    account_id: Option<&str>,
-) -> String {
+fn session_storage_key(entry: &LaneTurn, driver_id: &str, account_id: Option<&str>) -> String {
     build_acp_session_storage_key(
         &entry.history_key,
         &entry.workspace_root,

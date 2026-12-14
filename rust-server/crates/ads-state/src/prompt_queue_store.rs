@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS prompt_queue (
   payload_hash TEXT NOT NULL,
   status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'completed', 'failed')),
   priority INTEGER NOT NULL DEFAULT 0,
+  not_before_ms INTEGER,
   attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
   last_error TEXT,
   created_at INTEGER NOT NULL,
@@ -145,6 +146,8 @@ pub struct PromptQueueEntry {
     pub updated_at: i64,
     pub started_at: Option<i64>,
     pub completed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +202,7 @@ pub struct EnqueuePromptInput {
     pub retry_failed: bool,
     pub retry_original: bool,
     pub created_at: Option<i64>,
+    pub not_before_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +252,17 @@ pub fn ensure_prompt_queue_tables(connection: &Connection) -> StateResult<()> {
             [],
         )?;
     }
+    if !columns.iter().any(|column| column == "not_before_ms") {
+        connection.execute(
+            "ALTER TABLE prompt_queue ADD COLUMN not_before_ms INTEGER",
+            [],
+        )?;
+    }
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_prompt_queue_due
+           ON prompt_queue(status, not_before_ms, priority DESC, id ASC)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -364,6 +379,7 @@ struct PromptQueueRow {
     updated_at: i64,
     started_at: Option<i64>,
     completed_at: Option<i64>,
+    not_before_ms: Option<i64>,
 }
 
 impl PromptQueueRow {
@@ -390,6 +406,7 @@ impl PromptQueueRow {
             updated_at: row.get("updated_at")?,
             started_at: row.get("started_at")?,
             completed_at: row.get("completed_at")?,
+            not_before_ms: row.get("not_before_ms")?,
         })
     }
 
@@ -416,6 +433,7 @@ impl PromptQueueRow {
             updated_at: self.updated_at,
             started_at: self.started_at,
             completed_at: self.completed_at,
+            not_before_ms: self.not_before_ms,
         })
     }
 }
@@ -456,6 +474,7 @@ impl<'a> PromptQueueStore<'a> {
             ));
         }
 
+        let not_before_ms = input.not_before_ms.filter(|value| *value > 0);
         let refreshed_model = retry_control_text(input.payload.get("model"));
         let refreshed_effort = retry_control_text(input.payload.get("modelReasoningEffort"))
             .or_else(|| retry_control_text(input.payload.get("model_reasoning_effort")));
@@ -510,9 +529,10 @@ impl<'a> PromptQueueStore<'a> {
                     "UPDATE prompt_queue
                      SET status = 'queued', payload_json = ?1, payload_hash = ?2, attempts = 0,
                          last_error = NULL, created_at = ?3, updated_at = ?3, started_at = NULL,
-                         completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL
-                     WHERE id = ?4 AND status = 'failed'",
-                    params![payload_json, payload_hash, now, existing.id],
+                         completed_at = NULL, lease_owner = NULL, lease_expires_at = NULL,
+                         not_before_ms = ?4
+                     WHERE id = ?5 AND status = 'failed'",
+                    params![payload_json, payload_hash, now, not_before_ms, existing.id],
                 )?;
                 if changed == 1 {
                     let entry = self
@@ -547,8 +567,9 @@ impl<'a> PromptQueueStore<'a> {
             "INSERT INTO prompt_queue (
                client_message_id, auth_user_id, user_id, session_id, chat_session_id,
                history_key, logical_history_key, lane_namespace, lane_generation,
-               workspace_root, payload_json, payload_hash, status, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued', ?13, ?13)",
+               workspace_root, payload_json, payload_hash, status, not_before_ms,
+               created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued', ?13, ?14, ?14)",
             params![
                 client_message_id,
                 lane.auth_user_id,
@@ -562,6 +583,7 @@ impl<'a> PromptQueueStore<'a> {
                 input.workspace_root,
                 payload_json,
                 payload_hash,
+                not_before_ms,
                 created_at,
             ],
         )?;
@@ -671,12 +693,27 @@ impl<'a> PromptQueueStore<'a> {
         rows.into_iter().map(PromptQueueRow::into_entry).collect()
     }
 
-    pub fn list_recoverable(&self) -> StateResult<Vec<PromptQueueEntry>> {
+    pub fn list_recoverable(&self, now: i64) -> StateResult<Vec<PromptQueueEntry>> {
         self.query_entries(
             "SELECT *, 0 AS position FROM prompt_queue
-             WHERE status = 'queued' ORDER BY priority DESC, id ASC",
-            [],
+             WHERE status = 'queued'
+               AND (not_before_ms IS NULL OR not_before_ms <= ?1)
+             ORDER BY priority DESC, id ASC",
+            params![now],
         )
+    }
+
+    pub fn next_delayed_wakeup_ms(&self, now: i64) -> StateResult<Option<i64>> {
+        self.connection
+            .query_row(
+                "SELECT MIN(not_before_ms) FROM prompt_queue
+                 WHERE status = 'queued'
+                   AND not_before_ms IS NOT NULL
+                   AND not_before_ms > ?1",
+                params![now],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(Into::into)
     }
 
     pub fn list_interrupted(
@@ -707,6 +744,7 @@ impl<'a> PromptQueueStore<'a> {
              SET status = 'running', attempts = attempts + 1, started_at = ?1, updated_at = ?1,
                  lease_owner = ?2, lease_expires_at = ?3, last_error = NULL
              WHERE id = ?4 AND status = 'queued'
+               AND (not_before_ms IS NULL OR not_before_ms <= ?1)
                AND EXISTS (
                  SELECT 1 FROM prompt_queue_ownership
                  WHERE id = 1 AND owner_id = ?2 AND lease_expires_at > ?1
@@ -730,6 +768,102 @@ impl<'a> PromptQueueStore<'a> {
             params![now, id, owner],
         )?;
         Ok(changed == 1)
+    }
+
+    pub fn complete_and_enqueue_deferred(
+        &self,
+        id: i64,
+        lease_owner: &str,
+        deferred: EnqueuePromptInput,
+        now: i64,
+    ) -> StateResult<(bool, Option<PromptQueueEntry>)> {
+        let owner = required_text(lease_owner, "leaseOwner")?;
+        let client_message_id = required_text(&deferred.client_message_id, "clientMessageId")?;
+        let lane = normalize_lane(&deferred.lane)?;
+        let not_before_ms = deferred.not_before_ms.filter(|value| *value > 0);
+        let payload_hash = hash_prompt_queue_payload(&deferred.payload);
+        let payload_json = serde_json::to_string(&deferred.payload)?;
+        let created_at = deferred.created_at.unwrap_or(now);
+
+        let transaction = write_transaction(self.connection)?;
+        let changed = transaction.execute(
+            "UPDATE prompt_queue
+             SET status = 'completed', payload_json = '{}', updated_at = ?1, completed_at = ?1,
+                 lease_owner = NULL, lease_expires_at = NULL
+             WHERE id = ?2 AND status = 'running' AND lease_owner = ?3
+               AND EXISTS (
+                 SELECT 1 FROM prompt_queue_ownership
+                 WHERE id = 1 AND owner_id = ?3 AND lease_expires_at > ?1
+               )",
+            params![now, id, owner],
+        )?;
+        if changed != 1 {
+            transaction.commit()?;
+            return Ok((false, None));
+        }
+        // If the user already queued a follow-up prompt on this lane while the paused turn
+        // was still running, suppress automatic deferral so the user's newer instruction wins.
+        let has_other_queued: i64 = transaction.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM prompt_queue
+               WHERE auth_user_id = ?1
+                 AND session_id = ?2
+                 AND chat_session_id = ?3
+                 AND logical_history_key = ?4
+                 AND lane_generation = ?5
+                 AND status = 'queued'
+                 AND id != ?6
+             )",
+            params![
+                lane.auth_user_id,
+                lane.session_id,
+                lane.chat_session_id,
+                lane.logical_history_key,
+                lane.lane_generation,
+                id,
+            ],
+            |row| row.get(0),
+        )?;
+        if has_other_queued != 0 {
+            transaction.commit()?;
+            return Ok((true, None));
+        }
+        transaction.execute(
+            "INSERT INTO prompt_queue (
+               client_message_id, auth_user_id, user_id, session_id, chat_session_id,
+               history_key, logical_history_key, lane_namespace, lane_generation,
+               workspace_root, payload_json, payload_hash, status, not_before_ms,
+               created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'queued', ?13, ?14, ?14)",
+            params![
+                client_message_id,
+                lane.auth_user_id,
+                deferred.user_id,
+                lane.session_id,
+                lane.chat_session_id,
+                lane.history_key,
+                lane.logical_history_key,
+                lane.lane_namespace,
+                lane.lane_generation,
+                deferred.workspace_root,
+                payload_json,
+                payload_hash,
+                not_before_ms,
+                created_at,
+            ],
+        )?;
+        let inserted = transaction
+            .query_row(
+                "SELECT *, 0 AS position FROM prompt_queue
+                 WHERE client_message_id = ?1 LIMIT 1",
+                params![client_message_id],
+                PromptQueueRow::from_row,
+            )
+            .optional()?
+            .map(PromptQueueRow::into_entry)
+            .transpose()?;
+        transaction.commit()?;
+        Ok((true, inserted))
     }
 
     pub fn mark_failed(
@@ -817,12 +951,28 @@ impl<'a> PromptQueueStore<'a> {
             |row| row.get(0),
         )?;
         let next_priority = max_priority.saturating_add(1);
-        transaction.execute(
-            "UPDATE prompt_queue
-             SET priority = ?1, updated_at = ?2
-             WHERE id = ?3 AND status = 'queued'",
-            params![next_priority, now, entry.id],
-        )?;
+        let is_quota_reset =
+            entry.payload.get("resumeOrigin").and_then(Value::as_str) == Some("quota_reset");
+        if is_quota_reset {
+            let mut updated_payload = entry.payload.clone();
+            updated_payload.insert("manualPromote".to_string(), Value::Bool(true));
+            let payload_json = serde_json::to_string(&updated_payload)?;
+            let payload_hash = hash_prompt_queue_payload(&updated_payload);
+            transaction.execute(
+                "UPDATE prompt_queue
+                 SET priority = ?1, not_before_ms = NULL, payload_json = ?2, payload_hash = ?3,
+                     updated_at = ?4
+                 WHERE id = ?5 AND status = 'queued'",
+                params![next_priority, payload_json, payload_hash, now, entry.id],
+            )?;
+        } else {
+            transaction.execute(
+                "UPDATE prompt_queue
+                 SET priority = ?1, not_before_ms = NULL, updated_at = ?2
+                 WHERE id = ?3 AND status = 'queued'",
+                params![next_priority, now, entry.id],
+            )?;
+        }
         let updated = transaction
             .query_row(
                 "SELECT *, 1 AS position FROM prompt_queue WHERE id = ?1 LIMIT 1",
@@ -909,6 +1059,148 @@ impl<'a> PromptQueueStore<'a> {
             reason: PromptQueueCancelReason::Cancelled,
             entry: existing,
         })
+    }
+
+    pub fn cancel_pending_quota_resumes_for_lane(
+        &self,
+        lane: &PromptQueueLane,
+        user_id: i64,
+        now: i64,
+    ) -> StateResult<Vec<String>> {
+        let lane = normalize_lane(lane)?;
+        let transaction = write_transaction(self.connection)?;
+        let queued_entries = {
+            let mut statement = transaction.prepare(
+                "SELECT *, 0 AS position FROM prompt_queue
+                 WHERE auth_user_id = ?1
+                   AND session_id = ?2
+                   AND chat_session_id = ?3
+                   AND logical_history_key = ?4
+                   AND lane_namespace = ?5
+                   AND (user_id = ?6 OR lane_generation != ?7)
+                   AND status = 'queued'
+                 ORDER BY id ASC",
+            )?;
+            let rows = statement
+                .query_map(
+                    params![
+                        lane.auth_user_id,
+                        lane.session_id,
+                        lane.chat_session_id,
+                        lane.logical_history_key,
+                        lane.lane_namespace,
+                        user_id,
+                        lane.lane_generation,
+                    ],
+                    PromptQueueRow::from_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(PromptQueueRow::into_entry)
+                .collect::<StateResult<Vec<_>>>()?
+        };
+        let mut cancelled_ids = Vec::new();
+        for entry in queued_entries {
+            if entry.payload.get("resumeOrigin").and_then(Value::as_str) != Some("quota_reset") {
+                continue;
+            }
+            transaction.execute(
+                "INSERT OR IGNORE INTO prompt_queue_cancellations (
+                   client_message_id, auth_user_id, user_id, session_id, chat_session_id,
+                   logical_history_key, lane_namespace, lane_generation, cancelled_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.client_message_id,
+                    entry.auth_user_id,
+                    entry.user_id,
+                    entry.session_id,
+                    entry.chat_session_id,
+                    entry.logical_history_key,
+                    entry.lane_namespace,
+                    entry.lane_generation,
+                    now,
+                ],
+            )?;
+            let deleted = transaction.execute(
+                "DELETE FROM prompt_queue WHERE id = ?1 AND status = 'queued'",
+                params![entry.id],
+            )?;
+            if deleted == 1 {
+                cancelled_ids.push(entry.client_message_id);
+            }
+        }
+        transaction.commit()?;
+        Ok(cancelled_ids)
+    }
+
+    pub fn cancel_pending_quota_resumes_for_chat_sessions(
+        &self,
+        auth_user_id: &str,
+        session_id: &str,
+        chat_session_ids: &[String],
+        now: i64,
+    ) -> StateResult<Vec<String>> {
+        let auth_user_id = required_text(auth_user_id, "authUserId")?;
+        let session_id = required_text(session_id, "sessionId")?;
+        let target_chat_sessions: HashSet<&str> = chat_session_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if target_chat_sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transaction = write_transaction(self.connection)?;
+        let queued_entries = {
+            let mut statement = transaction.prepare(
+                "SELECT *, 0 AS position FROM prompt_queue
+                 WHERE auth_user_id = ?1
+                   AND session_id = ?2
+                   AND status = 'queued'
+                 ORDER BY id ASC",
+            )?;
+            let rows = statement
+                .query_map(params![auth_user_id, session_id], PromptQueueRow::from_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(PromptQueueRow::into_entry)
+                .collect::<StateResult<Vec<_>>>()?
+        };
+        let mut cancelled_ids = Vec::new();
+        for entry in queued_entries {
+            if !target_chat_sessions.contains(entry.chat_session_id.as_str()) {
+                continue;
+            }
+            if entry.payload.get("resumeOrigin").and_then(Value::as_str) != Some("quota_reset") {
+                continue;
+            }
+            transaction.execute(
+                "INSERT OR IGNORE INTO prompt_queue_cancellations (
+                   client_message_id, auth_user_id, user_id, session_id, chat_session_id,
+                   logical_history_key, lane_namespace, lane_generation, cancelled_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.client_message_id,
+                    entry.auth_user_id,
+                    entry.user_id,
+                    entry.session_id,
+                    entry.chat_session_id,
+                    entry.logical_history_key,
+                    entry.lane_namespace,
+                    entry.lane_generation,
+                    now,
+                ],
+            )?;
+            let deleted = transaction.execute(
+                "DELETE FROM prompt_queue WHERE id = ?1 AND status = 'queued'",
+                params![entry.id],
+            )?;
+            if deleted == 1 {
+                cancelled_ids.push(entry.client_message_id);
+            }
+        }
+        transaction.commit()?;
+        Ok(cancelled_ids)
     }
 
     pub fn reconcile(

@@ -1090,6 +1090,13 @@ export function createChatActions(ctx: AppContext) {
     if (!removed) return;
     const clientMessageId = String(removed.clientMessageId ?? "").trim();
     state.queuedPrompts.value = state.queuedPrompts.value.filter((q) => q.id !== target);
+    if (
+      removed.resumeOrigin === "quota_reset" &&
+      state.laneStatus.value?.kind === "info" &&
+      state.laneStatus.value.message.includes("自动恢复")
+    ) {
+      state.laneStatus.value = null;
+    }
     if (clientMessageId) dismissPromptByClientMessageId(state, clientMessageId);
   };
 
@@ -1155,10 +1162,24 @@ export function createChatActions(ctx: AppContext) {
     const needsSend =
       !prompt.serverQueueTracked &&
       (prompt.deliveryStatus === "offline" || prompt.deliveryStatus === undefined);
-    const updated = needsSend ? { ...prompt, interruptCurrent: true } : prompt;
+    const canSendPromote = !needsSend && state.connected.value && Boolean(state.ws);
+    if (!needsSend && !canSendPromote) {
+      return;
+    }
+    const updated = needsSend
+      ? { ...prompt, interruptCurrent: true }
+      : { ...prompt, notBeforeMs: undefined };
     state.queuedPrompts.value = [updated, ...rest];
+    if (
+      canSendPromote &&
+      prompt.resumeOrigin === "quota_reset" &&
+      state.laneStatus.value?.kind === "info" &&
+      state.laneStatus.value.message.includes("自动恢复")
+    ) {
+      state.laneStatus.value = null;
+    }
 
-    if (!needsSend && state.connected.value && state.ws) {
+    if (canSendPromote && state.ws) {
       state.ws.promotePrompt(clientMessageId);
     } else {
       void flushQueuedPrompts(state);

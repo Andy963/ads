@@ -9,6 +9,7 @@
   writeReasoningEffortPreference,
  } from "../lib/preferencesStore";
  import { supportsAgentModel } from "../lib/model_agent";
+ import { isPassiveModelSync } from "../lib/modelSyncContext";
  import { crumb } from "../lib/diagBreadcrumbs";
 
  import type { ModelConfig } from "../api/types";
@@ -223,21 +224,36 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      writeModelPreference(sessionId, rt.chatSessionId, rt.activeAgentId.value, { modelId });
    };
 
-  const sendModelOverride = (rt: ProjectRuntime): void => {
+  const sendModelOverride = (rt: ProjectRuntime, options: { passive?: boolean } = {}): void => {
     const model = normalizeModelId(rt.modelId.value);
     if (model === "auto") return;
 
     const socket = rt.ws as RuntimeWebSocket | null;
     if (!socket?.send) return;
 
+    const passive = options.passive ?? isPassiveModelSync();
     const effort = normalizeReasoningEffort(rt.modelReasoningEffort.value);
+    const payload: Record<string, unknown> = {
+      model,
+      model_reasoning_effort: effort,
+    };
+    if (passive) {
+      payload.source = "sync";
+    }
     const accepted = socket.send(
       "model_override",
-      { model, model_reasoning_effort: effort },
+      payload,
       { clientMessageId: randomUuid() },
     );
     if (accepted === false) {
       rt.laneStatus.value = { kind: "error", message: "Model switch failed: the current chat connection is unavailable." };
+      return;
+    }
+    if (
+      passive &&
+      rt.laneStatus.value?.kind === "info" &&
+      rt.laneStatus.value.message.includes("自动恢复")
+    ) {
       return;
     }
     const config = models.value.find(item => item.id === model);

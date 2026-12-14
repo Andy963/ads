@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
-use crate::error::{AcpError, AcpResult};
+use crate::error::{AcpError, AcpResult, QuotaExhaustedDetails};
 use crate::protocol::{
     ClientCapabilities, ConfigOptionsState, InitializeResponse, SessionMode, SessionModeState,
     SessionUpdate,
@@ -164,6 +164,18 @@ pub trait AcpDriver: Send + Sync {
         _pid: Option<u32>,
         _log_offset: Option<u64>,
     ) -> Option<AcpError> {
+        None
+    }
+
+    /// Inspects a non-cancelled completed turn for driver-specific quota exhaustion banners
+    /// or per-process log entries written after `log_offset`, returning structured reset
+    /// metadata while allowing the caller to preserve streamed output and the ACP session ID.
+    fn detect_quota_exhausted(
+        &self,
+        _response_text: &str,
+        _pid: Option<u32>,
+        _log_offset: Option<u64>,
+    ) -> Option<QuotaExhaustedDetails> {
         None
     }
 }
