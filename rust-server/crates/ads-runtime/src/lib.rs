@@ -444,16 +444,22 @@ impl PromptQueueService {
         Ok(cancelled)
     }
 
-    pub fn cancel_pending_quota_resumes_for_session(
+    pub fn cancel_pending_quota_resumes_for_chat_sessions(
         &self,
         auth_user_id: &str,
         session_id: &str,
+        chat_session_ids: &[String],
     ) -> PromptQueueServiceResult<Vec<String>> {
         if !self.is_owner() {
             return Err(PromptQueueServiceError::NotOwner);
         }
         let cancelled = self.with_store(|store| {
-            store.cancel_pending_quota_resumes_for_session(auth_user_id, session_id, now_ms())
+            store.cancel_pending_quota_resumes_for_chat_sessions(
+                auth_user_id,
+                session_id,
+                chat_session_ids,
+                now_ms(),
+            )
         })?;
         if !cancelled.is_empty() {
             self.delayed_wakeup_notify.notify_one();

@@ -188,6 +188,20 @@ describe("Antigravity quota auto-resume UI and WebSocket state", () => {
     expect(rt.laneStatus.value).toBeNull();
     expect(rt.queuedPrompts.value).toHaveLength(0);
 
+    // Any other prompt transitioning to running on the same generation also clears stale auto-resume status.
+    rt.laneStatus.value = { kind: "info", message: "额度已耗尽，将于 12:30 自动恢复" };
+    handleWs({
+      type: "prompt_queue",
+      entry: {
+        clientMessageId: "user-followup-1",
+        status: "running",
+        position: 1,
+        laneGeneration: 1,
+        attempts: 1,
+      },
+    });
+    expect(rt.laneStatus.value).toBeNull();
+
     // Clicking Retry now sends promotePrompt over WS when connected.
     rt.queuedPrompts.value = [
       {

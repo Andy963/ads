@@ -1133,14 +1133,23 @@ impl<'a> PromptQueueStore<'a> {
         Ok(cancelled_ids)
     }
 
-    pub fn cancel_pending_quota_resumes_for_session(
+    pub fn cancel_pending_quota_resumes_for_chat_sessions(
         &self,
         auth_user_id: &str,
         session_id: &str,
+        chat_session_ids: &[String],
         now: i64,
     ) -> StateResult<Vec<String>> {
         let auth_user_id = required_text(auth_user_id, "authUserId")?;
         let session_id = required_text(session_id, "sessionId")?;
+        let target_chat_sessions: HashSet<&str> = chat_session_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if target_chat_sessions.is_empty() {
+            return Ok(Vec::new());
+        }
         let transaction = write_transaction(self.connection)?;
         let queued_entries = {
             let mut statement = transaction.prepare(
@@ -1159,6 +1168,9 @@ impl<'a> PromptQueueStore<'a> {
         };
         let mut cancelled_ids = Vec::new();
         for entry in queued_entries {
+            if !target_chat_sessions.contains(entry.chat_session_id.as_str()) {
+                continue;
+            }
             if entry.payload.get("resumeOrigin").and_then(Value::as_str) != Some("quota_reset") {
                 continue;
             }

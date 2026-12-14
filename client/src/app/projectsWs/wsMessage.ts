@@ -2140,19 +2140,13 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           activeIds.add(clientMessageId);
           continue;
         }
-        if (matchesCurrentGeneration && status === "running") {
-          const isQuotaResumeRunning =
-            String(record.resumeOrigin ?? "").trim() === "quota_reset" ||
-            rt.queuedPrompts.value.some(
-              (prompt) => prompt.clientMessageId === clientMessageId && prompt.resumeOrigin === "quota_reset",
-            );
-          if (
-            isQuotaResumeRunning &&
-            rt.laneStatus.value?.kind === "info" &&
-            rt.laneStatus.value.message.includes("自动恢复")
-          ) {
-            rt.laneStatus.value = null;
-          }
+        if (
+          matchesCurrentGeneration &&
+          status === "running" &&
+          rt.laneStatus.value?.kind === "info" &&
+          rt.laneStatus.value.message.includes("自动恢复")
+        ) {
+          rt.laneStatus.value = null;
         }
         if (status === "running" || status === "completed" || Number(record.attempts) > 0) {
           markPromptConsumed(rt, clientMessageId);

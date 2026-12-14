@@ -4823,6 +4823,15 @@ async fn handle_model_override(
         None => "high".to_string(),
     };
 
+    if connection.state.runtime_registry.is_some() {
+        connection.active_agent_id = resolve_lane_active_agent_async(
+            connection.state,
+            &connection.lane.namespace,
+            &connection.lane.logical_history_key,
+        )
+        .await;
+    }
+
     let agent_id = if let Some(registry) = connection.state.runtime_registry.as_ref() {
         if registry.is_agent_ready(&connection.active_agent_id).is_ok() {
             registry
@@ -5862,7 +5871,9 @@ async fn switch_chat_and_reply(
         }
     };
 
-    supersede_prompt_queue_lane(connection);
+    if next_lane.chat_session_id != connection.lane.chat_session_id {
+        supersede_prompt_queue_lane(connection);
+    }
     connection.lane = next_lane;
     // Update the live lane binding before reading bootstrap state so broadcasts on the
     // destination session cannot slip between SyncEventStore snapshotting and subscription.
@@ -5950,7 +5961,9 @@ async fn apply_session_switch(
         "{}::{}::{}",
         connection.lane.auth_user_id, connection.lane.session_id, chat_session_id
     );
-    supersede_prompt_queue_lane(connection);
+    if chat_session_id != connection.lane.chat_session_id {
+        supersede_prompt_queue_lane(connection);
+    }
     connection.lane = LaneBinding::new(
         connection.lane.auth_user_id.clone(),
         connection.lane.session_id.clone(),
@@ -6143,9 +6156,10 @@ async fn reset_shared_and_reply(
         .ws
         .shared_chat_session_ids(&connection.lane.auth_user_id, &connection.lane.session_id);
     if let Some(service) = state.prompt_queue.as_ref() {
-        let _ = service.cancel_pending_quota_resumes_for_session(
+        let _ = service.cancel_pending_quota_resumes_for_chat_sessions(
             &connection.lane.auth_user_id,
             &connection.lane.session_id,
+            &chat_session_ids,
         );
     }
     let db = state.auth.db().clone();

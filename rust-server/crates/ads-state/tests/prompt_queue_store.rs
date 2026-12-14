@@ -880,3 +880,108 @@ fn delayed_entries_gate_recoverability_mark_running_promote_and_quota_cancel() {
             .is_some()
     );
 }
+
+#[test]
+fn cancel_pending_quota_resumes_for_chat_sessions_preserves_acopilot_and_non_quota_rows() {
+    let (_directory, _db, connection) = open_store();
+    let store = PromptQueueStore::new(&connection).expect("store");
+
+    let lane_for = |chat_session_id: &str, lane_namespace: &str| PromptQueueLane {
+        auth_user_id: "user-1".to_string(),
+        session_id: "session-1".to_string(),
+        chat_session_id: chat_session_id.to_string(),
+        history_key: format!("user-1::session-1::{chat_session_id}"),
+        logical_history_key: format!("user-1::session-1::{chat_session_id}"),
+        lane_namespace: lane_namespace.to_string(),
+        lane_generation: 1,
+    };
+
+    let enqueue_row = |id: &str,
+                       chat_session_id: &str,
+                       lane_namespace: &str,
+                       user_id: i64,
+                       is_quota: bool,
+                       created_at: i64| {
+        let input = EnqueuePromptInput {
+            client_message_id: id.to_string(),
+            lane: lane_for(chat_session_id, lane_namespace),
+            user_id,
+            workspace_root: "/work/ads".to_string(),
+            payload: if is_quota {
+                payload(json!({
+                    "text": format!("resume {id}"),
+                    "resumeOrigin": "quota_reset",
+                    "resumeAttempt": 1
+                }))
+            } else {
+                payload(json!({ "text": format!("prompt {id}"), "images": [] }))
+            },
+            retry_failed: false,
+            retry_original: false,
+            created_at: Some(created_at),
+            not_before_ms: if is_quota { Some(10_000) } else { None },
+        };
+        store.enqueue(input, created_at).expect("enqueue row")
+    };
+
+    enqueue_row("quota-main", "main", "web-actions", 101, true, 100);
+    enqueue_row("normal-main", "main", "web-actions", 101, false, 101);
+    enqueue_row("quota-chat-2", "chat-2", "web-actions", 102, true, 102);
+    enqueue_row("quota-acopilot", "acopilot", "web-acopilot", 201, true, 103);
+    enqueue_row(
+        "quota-subagent",
+        "subagent:child-1",
+        "web-actions",
+        301,
+        true,
+        104,
+    );
+
+    let empty = store
+        .cancel_pending_quota_resumes_for_chat_sessions("user-1", "session-1", &[], 500)
+        .expect("empty target list");
+    assert!(empty.is_empty());
+
+    let shared_targets = vec!["main".to_string(), "chat-2".to_string()];
+    let cancelled = store
+        .cancel_pending_quota_resumes_for_chat_sessions("user-1", "session-1", &shared_targets, 600)
+        .expect("cancel shared chat sessions");
+    assert_eq!(
+        cancelled,
+        vec!["quota-main".to_string(), "quota-chat-2".to_string()]
+    );
+
+    assert!(
+        store
+            .get_by_client_message_id("quota-main")
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        store
+            .get_by_client_message_id("quota-chat-2")
+            .expect("lookup")
+            .is_none()
+    );
+    assert!(
+        store
+            .get_by_client_message_id("normal-main")
+            .expect("lookup")
+            .is_some(),
+        "ordinary user prompt on shared lane must not be cancelled"
+    );
+    assert!(
+        store
+            .get_by_client_message_id("quota-acopilot")
+            .expect("lookup")
+            .is_some(),
+        "independent acopilot quota auto-resume must survive shared main-chat reset"
+    );
+    assert!(
+        store
+            .get_by_client_message_id("quota-subagent")
+            .expect("lookup")
+            .is_some(),
+        "subagent lane outside target chat_session_ids must not be cancelled"
+    );
+}

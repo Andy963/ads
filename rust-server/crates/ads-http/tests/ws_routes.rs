@@ -1242,6 +1242,127 @@ async fn websocket_delayed_quota_resume_exposes_metadata_promotes_without_self_a
         "clear_history must delete pending delayed quota resume from prompt_queue"
     );
 
+    // 6. clear_history with scope="shared" cancels main's pending quota resume while
+    // preserving an independent acopilot lane quota resume under the same (auth_user_id, session_id).
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-pause-5",
+            "payload": { "text": "TRIGGER_QUOTA fifth" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send pause 5");
+    let resume_id_5 = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "prompt_queue"
+                && parsed["entry"]["resumeOrigin"] == "quota_reset"
+                && parsed["entry"]["status"] == "queued"
+            {
+                return parsed["entry"]["clientMessageId"]
+                    .as_str()
+                    .expect("resume id 5")
+                    .to_string();
+            }
+        }
+        panic!("missing resume 5");
+    })
+    .await
+    .expect("resume 5 timeout");
+
+    let main_entry = store
+        .get_by_client_message_id(&resume_id_5)
+        .expect("lookup main entry")
+        .expect("main entry exists");
+    let acopilot_resume_id = "quota-resume:acopilot-isolated";
+    let acopilot_logical_key = format!(
+        "{}::{}::acopilot",
+        main_entry.auth_user_id, main_entry.session_id
+    );
+    let mut acopilot_payload = serde_json::Map::new();
+    acopilot_payload.insert(
+        "text".to_string(),
+        Value::String("Continue acopilot task".to_string()),
+    );
+    acopilot_payload.insert(
+        "resumeOrigin".to_string(),
+        Value::String("quota_reset".to_string()),
+    );
+    acopilot_payload.insert("resumeAttempt".to_string(), Value::from(1));
+    store
+        .enqueue(
+            ads_state::EnqueuePromptInput {
+                client_message_id: acopilot_resume_id.to_string(),
+                lane: ads_state::PromptQueueLane {
+                    auth_user_id: main_entry.auth_user_id.clone(),
+                    session_id: main_entry.session_id.clone(),
+                    chat_session_id: "acopilot".to_string(),
+                    history_key: acopilot_logical_key.clone(),
+                    logical_history_key: acopilot_logical_key,
+                    lane_namespace: "web-acopilot".to_string(),
+                    lane_generation: 1,
+                },
+                user_id: main_entry.user_id.saturating_add(1),
+                workspace_root: main_entry.workspace_root.clone(),
+                payload: acopilot_payload,
+                retry_failed: false,
+                retry_original: false,
+                created_at: Some(main_entry.created_at),
+                not_before_ms: main_entry.not_before_ms,
+            },
+            main_entry.created_at,
+        )
+        .expect("enqueue isolated acopilot quota resume");
+
+    ws.send(Message::Text(
+        json!({
+            "type": "clear_history",
+            "payload": { "scope": "shared" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send shared clear_history");
+    let mut saw_shared_reset = false;
+    let mut shared_clear_ok = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "session_reset" && parsed["laneGeneration"] == 3 {
+                saw_shared_reset = true;
+            } else if parsed["type"] == "result"
+                && parsed["kind"] == "clear_history"
+                && parsed["ok"] == true
+            {
+                shared_clear_ok = true;
+            }
+            if saw_shared_reset && shared_clear_ok {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("shared clear_history timeout");
+
+    assert!(
+        store
+            .get_by_client_message_id(&resume_id_5)
+            .expect("lookup main 5")
+            .is_none(),
+        "shared clear_history must cancel main lane pending quota resume"
+    );
+    assert!(
+        store
+            .get_by_client_message_id(acopilot_resume_id)
+            .expect("lookup acopilot")
+            .is_some(),
+        "shared main-chat clear_history must preserve independent acopilot pending quota resume"
+    );
+
     drop(ws);
     server.abort();
 }
