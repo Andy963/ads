@@ -179,6 +179,7 @@ let listController: AbortController | null = null;
 let loadMoreController: AbortController | null = null;
 let detailController: AbortController | null = null;
 let requestGeneration = 0;
+let detailGeneration = 0;
 let savedListScrollTop = 0;
 let observer: IntersectionObserver | null = null;
 
@@ -433,7 +434,21 @@ const selectedRepository = computed(() => {
   return issueDetail.value?.repository ?? issueItems.value.find((item) => item.number === selected.number)?.repository ?? "";
 });
 
+function isListPaneHidden(): boolean {
+  const element = listPaneRef.value;
+  if (!element || typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+    return false;
+  }
+  return window.getComputedStyle(element).display === "none";
+}
+
+function onListPaneScroll(): void {
+  if (!listPaneRef.value || isListPaneHidden()) return;
+  savedListScrollTop = listPaneRef.value.scrollTop;
+}
+
 function closeDetail(restoreScroll = true): void {
+  detailGeneration += 1;
   detailController?.abort();
   detailController = null;
   const hadSelection = selectedItem.value !== null;
@@ -456,33 +471,40 @@ async function openDetailByKind(kind: GitHubItemKind, number: number): Promise<v
   if (selectedItem.value === null) {
     savedListScrollTop = listPaneRef.value?.scrollTop ?? 0;
   }
+  const generation = ++detailGeneration;
+  detailController?.abort();
+  const controller = new AbortController();
+  detailController = controller;
+
   selectedItem.value = { kind, number };
   issueDetail.value = null;
   prDetail.value = null;
   detailError.value = "";
-  detailController?.abort();
-  detailController = new AbortController();
   detailLoading.value = true;
+
+  const isStaleRequest = (): boolean =>
+    generation !== detailGeneration
+    || detailController !== controller
+    || selectedItem.value?.kind !== kind
+    || selectedItem.value?.number !== number;
 
   try {
     if (kind === "pr") {
-      const response = await fetchPullRequestDetail(props.projectId, number, detailController.signal);
-      if (selectedItem.value?.kind !== "pr" || selectedItem.value.number !== number) return;
+      const response = await fetchPullRequestDetail(props.projectId, number, controller.signal);
+      if (isStaleRequest()) return;
       prDetail.value = response.item ?? null;
       detailError.value = response.error ?? "";
     } else {
-      const response = await fetchIssueDetail(props.projectId, number, detailController.signal);
-      if (selectedItem.value?.kind !== "issue" || selectedItem.value.number !== number) return;
+      const response = await fetchIssueDetail(props.projectId, number, controller.signal);
+      if (isStaleRequest()) return;
       issueDetail.value = response.item ?? null;
       detailError.value = response.error ?? "";
     }
   } catch (cause) {
-    if (isAbortError(cause)) return;
-    if (selectedItem.value?.kind === kind && selectedItem.value.number === number) {
-      detailError.value = cause instanceof Error ? cause.message : String(cause);
-    }
+    if (isStaleRequest() || isAbortError(cause)) return;
+    detailError.value = cause instanceof Error ? cause.message : String(cause);
   } finally {
-    if (selectedItem.value?.kind === kind && selectedItem.value.number === number) {
+    if (!isStaleRequest()) {
       detailLoading.value = false;
     }
   }
@@ -713,7 +735,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="prContent">
-      <div ref="listPaneRef" class="prListPane" :aria-busy="loading">
+      <div ref="listPaneRef" class="prListPane" :aria-busy="loading" @scroll="onListPaneScroll">
         <div v-if="loading && !feedItems.length" class="prState" role="status">Loading issues and pull requests…</div>
         <div v-else-if="!feedItems.length" class="prState">
           <strong>No issues or pull requests found</strong>

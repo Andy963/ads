@@ -439,14 +439,19 @@ describe("PullRequestsWorkspace (Unified GitHub Feed)", () => {
     expect(wrapper.find('[data-testid="issue-detail"]').exists()).toBe(false);
     expect(listPane.scrollTop).toBe(180);
 
-    // Desktop close button also closes an open detail pane.
+    // Desktop close button also closes an open detail pane without resetting visible list scroll.
+    listPane.scrollTop = 0;
+    await wrapper.get(".prListPane").trigger("scroll");
     await wrapper.get('[data-testid="pull-request-row-42"]').trigger("click");
     await flushPromises();
     expect(workspace.attributes("data-detail-open")).toBe("true");
+    listPane.scrollTop = 240;
+    await wrapper.get(".prListPane").trigger("scroll");
     await wrapper.get('[data-testid="github-detail-close"]').trigger("click");
     await flushPromises();
     expect(workspace.attributes("data-detail-open")).toBe("false");
     expect(wrapper.find('[data-testid="pull-request-detail"]').exists()).toBe(false);
+    expect(listPane.scrollTop).toBe(240);
   });
 
   it("aborts in-flight detail fetches on back navigation and ignores stale completion", async () => {
@@ -484,5 +489,60 @@ describe("PullRequestsWorkspace (Unified GitHub Feed)", () => {
     await flushPromises();
     expect(workspace.attributes("data-detail-open")).toBe("false");
     expect(wrapper.find('[data-testid="issue-detail"]').exists()).toBe(false);
+  });
+
+  it("keeps detail loading active when an aborted fetch settles after reopening the same item", async () => {
+    issueListImpl = async () => ({ items: [issueSummary(101, { title: "Race issue" })], nextCursor: null, partial: false, fetchedAt: 1 });
+    const pendingRequests: Array<{
+      signal: AbortSignal | undefined;
+      resolve: (value: unknown) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    issueDetailImpl = (_projectId, _number, signal) =>
+      new Promise((resolve, reject) => {
+        pendingRequests.push({ signal, resolve, reject });
+      });
+
+    const wrapper = await mountWorkspace();
+
+    // First click starts request 1.
+    await wrapper.get('[data-testid="issue-row-101"]').trigger("click");
+    await flushPromises();
+    expect(pendingRequests).toHaveLength(1);
+    expect(wrapper.get('[data-testid="issue-detail"]').text()).toContain("Loading issue detail…");
+
+    // Back + immediate re-open of the same issue aborts request 1 and starts request 2.
+    await wrapper.get('[data-testid="github-detail-back"]').trigger("click");
+    await wrapper.get('[data-testid="issue-row-101"]').trigger("click");
+    await flushPromises();
+    expect(pendingRequests).toHaveLength(2);
+    expect(pendingRequests[0]?.signal?.aborted).toBe(true);
+    expect(pendingRequests[1]?.signal?.aborted).toBe(false);
+
+    // Request 1 rejects with AbortError after request 2 is already active: loading must stay true.
+    pendingRequests[0]?.reject(new DOMException("Aborted", "AbortError"));
+    await flushPromises();
+    expect(wrapper.get('[data-testid="issue-detail"]').text()).toContain("Loading issue detail…");
+
+    // Double-clicking the same row starts request 3 and aborts request 2; non-aborting stale resolution of request 2 must be ignored.
+    await wrapper.get('[data-testid="issue-row-101"]').trigger("click");
+    await flushPromises();
+    expect(pendingRequests).toHaveLength(3);
+    expect(pendingRequests[1]?.signal?.aborted).toBe(true);
+
+    pendingRequests[1]?.resolve({
+      item: { ...issueSummary(101, { title: "Race issue" }), body: "Stale response", comments: [] },
+      fetchedAt: 2,
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="issue-detail"]').text()).toContain("Loading issue detail…");
+    expect(wrapper.get('[data-testid="issue-detail"]').text()).not.toContain("Stale response");
+
+    pendingRequests[2]?.resolve({
+      item: { ...issueSummary(101, { title: "Race issue" }), body: "Fresh response", comments: [] },
+      fetchedAt: 3,
+    });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="issue-detail"]').text()).toContain("Fresh response");
   });
 });
