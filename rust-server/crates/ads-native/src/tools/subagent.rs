@@ -172,8 +172,7 @@ impl<'a> SubagentProgressEmitter<'a> {
         let history_kind = build_client_message_history_kind(
             &self.child_client_message_id,
             Some(&PromptExecutionMetadata {
-                agent_id: (!self.ctx.agent_id.trim().is_empty())
-                    .then(|| self.ctx.agent_id.clone()),
+                agent_id: (!self.ctx.agent_id.trim().is_empty()).then(|| self.ctx.agent_id.clone()),
                 model: (!self.ctx.model.model.trim().is_empty())
                     .then(|| self.ctx.model.model.clone()),
                 model_reasoning_effort: self.ctx.request_options.reasoning_effort.clone(),
@@ -1113,10 +1112,7 @@ fn derive_title_from_prompt(prompt: &str) -> String {
 }
 
 fn first_line_summary(text: &str) -> Option<String> {
-    let first = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
     Some(truncate_chars(first, MAX_SUBAGENT_SUMMARY_CHARS))
 }
 

@@ -1474,7 +1474,11 @@ mod tests {
             .execute(&call("invoke_subagent", json!({"prompt": "inspect"})))
             .await
             .expect_err("subagent unavailable");
-        assert!(unavailable.to_string().contains("invoke_subagent is unavailable"));
+        assert!(
+            unavailable
+                .to_string()
+                .contains("invoke_subagent is unavailable")
+        );
 
         let readonly = NativeToolExecutor::new(
             directory.path().to_path_buf(),

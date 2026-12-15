@@ -279,8 +279,7 @@ impl CodexDriver {
     }
 }
 
-const CODEX_KNOWN_THOUGHT_LEVELS: [&str; 6] =
-    ["minimal", "low", "medium", "high", "xhigh", "max"];
+const CODEX_KNOWN_THOUGHT_LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 fn match_codex_model_candidate(
     candidate: &str,
@@ -292,7 +291,10 @@ fn match_codex_model_candidate(
         return None;
     }
 
-    let stripped_candidates = [candidate, candidate.strip_prefix("openai/").unwrap_or(candidate)];
+    let stripped_candidates = [
+        candidate,
+        candidate.strip_prefix("openai/").unwrap_or(candidate),
+    ];
     for probe in stripped_candidates {
         let probe = probe.trim();
         if probe.is_empty() {
@@ -301,10 +303,9 @@ fn match_codex_model_candidate(
         if let Some(entry) = option_values.iter().find(|entry| entry.value == probe) {
             return Some((entry.value.clone(), None));
         }
-        if let Some(entry) = option_values
-            .iter()
-            .find(|entry| entry.value.eq_ignore_ascii_case(probe) || entry.name.eq_ignore_ascii_case(probe))
-        {
+        if let Some(entry) = option_values.iter().find(|entry| {
+            entry.value.eq_ignore_ascii_case(probe) || entry.name.eq_ignore_ascii_case(probe)
+        }) {
             return Some((entry.value.clone(), None));
         }
 
@@ -312,8 +313,7 @@ fn match_codex_model_candidate(
         for entry in &option_values {
             for sep in ['-', '/'] {
                 let prefix = format!("{}{}", entry.value, sep);
-                if probe.len() > prefix.len()
-                    && probe[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                if probe.len() > prefix.len() && probe[..prefix.len()].eq_ignore_ascii_case(&prefix)
                 {
                     family_matches.push((entry.value.as_str(), &probe[prefix.len()..]));
                 }
@@ -323,13 +323,11 @@ fn match_codex_model_candidate(
         for (family, suffix) in family_matches {
             let suffix_lower = suffix.trim().to_ascii_lowercase();
             let suffix_supported = CODEX_KNOWN_THOUGHT_LEVELS.contains(&suffix_lower.as_str())
-                || config_options
-                    .resolve_thought_level()
-                    .is_some_and(|opt| {
-                        opt.flattened_values()
-                            .iter()
-                            .any(|v| v.value.eq_ignore_ascii_case(&suffix_lower))
-                    });
+                || config_options.resolve_thought_level().is_some_and(|opt| {
+                    opt.flattened_values()
+                        .iter()
+                        .any(|v| v.value.eq_ignore_ascii_case(&suffix_lower))
+                });
             if suffix_supported {
                 return Some((family.to_string(), Some(suffix_lower)));
             }
@@ -736,7 +734,13 @@ fn normalize_codex_tool_call(info: &mut ToolCallInfo) {
 
 fn extract_command_string(obj: Option<&Map<String, Value>>) -> Option<String> {
     let obj = obj?;
-    for key in ["command", "commandLine", "command_line", "cmd", "CommandLine"] {
+    for key in [
+        "command",
+        "commandLine",
+        "command_line",
+        "cmd",
+        "CommandLine",
+    ] {
         let Some(value) = obj.get(key) else {
             continue;
         };

@@ -363,7 +363,10 @@ async fn agy_session_list_and_task_resume_backfills_history_binds_kv_and_syncs_p
     assert_eq!(peer_reset["laneGeneration"], next_gen);
     let peer_history = read_until_type(&mut ws_peer, "history").await;
     assert_eq!(peer_history["authoritative"], true);
-    assert_eq!(peer_history["items"].as_array().expect("peer items").len(), 2);
+    assert_eq!(
+        peer_history["items"].as_array().expect("peer items").len(),
+        2
+    );
 
     // Verify kv_state(web_acp_thread) was bound under the new generation's storage key.
     let logical_key = logical_history_key("user-1", "proj-1", "acopilot");
@@ -447,7 +450,11 @@ async fn codex_session_list_and_task_resume_backfills_rollout_and_binds_kv() {
     ];
     fs::write(
         &rollout_path,
-        lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+        lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
     )
     .expect("write rollout");
 
@@ -562,7 +569,9 @@ async fn native_session_archive_resume_isolation_and_clear_lifecycle() {
     {
         let conn = harness.db.connect().expect("conn");
         let store = NativeTranscriptStore::new(&conn, &[]);
-        store.claim_transcript("native-tx-1", "w1").expect("claim 1");
+        store
+            .claim_transcript("native-tx-1", "w1")
+            .expect("claim 1");
         let entries_val = json!([
             {
                 "kind": "message",
@@ -695,7 +704,10 @@ async fn native_session_archive_resume_isolation_and_clear_lifecycle() {
     assert_eq!(hist_items[0]["role"], "user");
     assert_eq!(hist_items[0]["text"], "Design native session resume");
     assert_eq!(hist_items[1]["role"], "ai");
-    assert_eq!(hist_items[1]["text"], "Here is the native session index design.");
+    assert_eq!(
+        hist_items[1]["text"],
+        "Here is the native session index design."
+    );
 
     let logical_key = logical_history_key("user-1", "proj-1", "acopilot");
     let resumed_history_key = history_key_for_generation(&logical_key, gen_after_resume);
@@ -764,7 +776,10 @@ async fn native_session_archive_resume_isolation_and_clear_lifecycle() {
         let turns = NativeTranscriptStore::new(&conn, &[])
             .list_turns("native-tx-1", None, true)
             .expect("list turns");
-        assert!(turns.is_empty(), "explicit clear_history must clear transcript turns");
+        assert!(
+            turns.is_empty(),
+            "explicit clear_history must clear transcript turns"
+        );
     }
 }
 

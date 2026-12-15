@@ -344,7 +344,8 @@ pub fn upsert_subagent_session_checked(
     let merged_mode = existing
         .as_ref()
         .map(|current| {
-            if transcript_mode_rank(&current.transcript_mode) > transcript_mode_rank(incoming_mode) {
+            if transcript_mode_rank(&current.transcript_mode) > transcript_mode_rank(incoming_mode)
+            {
                 current.transcript_mode.as_str()
             } else {
                 incoming_mode
@@ -388,10 +389,17 @@ pub fn upsert_subagent_session_checked(
                 .or_else(|| existing.as_ref().and_then(|c| c.elapsed_ms)),
         )
     };
-    let merged_upstream_session_id = opt_trimmed(input.upstream_session_id)
-        .or_else(|| existing.as_ref().and_then(|c| c.upstream_session_id.clone()));
-    let merged_parent_upstream_session_id = opt_trimmed(input.parent_upstream_session_id)
-        .or_else(|| existing.as_ref().and_then(|c| c.parent_upstream_session_id.clone()));
+    let merged_upstream_session_id = opt_trimmed(input.upstream_session_id).or_else(|| {
+        existing
+            .as_ref()
+            .and_then(|c| c.upstream_session_id.clone())
+    });
+    let merged_parent_upstream_session_id =
+        opt_trimmed(input.parent_upstream_session_id).or_else(|| {
+            existing
+                .as_ref()
+                .and_then(|c| c.parent_upstream_session_id.clone())
+        });
     let merged_transcript_path = opt_trimmed(input.transcript_path)
         .or_else(|| existing.as_ref().and_then(|c| c.transcript_path.clone()));
     let merged_background_async =
@@ -508,13 +516,12 @@ pub fn update_synced_subagent_session(
     }
 
     let incoming_mode = normalize_transcript_mode(input.transcript_mode);
-    let merged_mode = if transcript_mode_rank(&current.transcript_mode)
-        > transcript_mode_rank(incoming_mode)
-    {
-        current.transcript_mode.as_str()
-    } else {
-        incoming_mode
-    };
+    let merged_mode =
+        if transcript_mode_rank(&current.transcript_mode) > transcript_mode_rank(incoming_mode) {
+            current.transcript_mode.as_str()
+        } else {
+            incoming_mode
+        };
     let merged_model_id = opt_trimmed(input.model_id).or_else(|| current.model_id.clone());
     let merged_reasoning_effort =
         opt_trimmed(input.reasoning_effort).or_else(|| current.reasoning_effort.clone());
@@ -550,10 +557,7 @@ pub fn update_synced_subagent_session(
                 .completed_at
                 .filter(|v| *v > 0)
                 .or(current.completed_at),
-            input
-                .elapsed_ms
-                .filter(|v| *v >= 0)
-                .or(current.elapsed_ms),
+            input.elapsed_ms.filter(|v| *v >= 0).or(current.elapsed_ms),
         )
     };
     let merged_upstream_session_id =
@@ -680,9 +684,13 @@ pub fn fail_running_subagent_session_on_timeout(
         let already_progressed = current.ingested_step_count > 0;
         let metadata_changed =
             normalize_optional_discovery_field(current.upstream_session_id.as_deref())
-                != normalize_optional_discovery_field(guard.expected_upstream_session_id.as_deref())
+                != normalize_optional_discovery_field(
+                    guard.expected_upstream_session_id.as_deref(),
+                )
                 || normalize_optional_discovery_field(current.transcript_path.as_deref())
-                    != normalize_optional_discovery_field(guard.expected_transcript_path.as_deref());
+                    != normalize_optional_discovery_field(
+                        guard.expected_transcript_path.as_deref(),
+                    );
         if already_progressed || metadata_changed {
             transaction.commit()?;
             return Ok(None);
@@ -1004,7 +1012,12 @@ pub fn fail_interrupted_subagent_sessions(connection: &Connection, now: i64) -> 
                 "INSERT OR IGNORE INTO history_entries
                    (namespace, session_id, role, text, ts, kind)
                  VALUES (?1, ?2, 'status', ?3, ?4, 'error')",
-                params![WEB_SUBAGENT_NAMESPACE, child_history_key, reason, completed_at],
+                params![
+                    WEB_SUBAGENT_NAMESPACE,
+                    child_history_key,
+                    reason,
+                    completed_at
+                ],
             )?;
             updated += 1;
         }
@@ -1180,7 +1193,12 @@ pub fn finalize_running_subagent_sessions_for_parent_turn(
                     "INSERT OR IGNORE INTO history_entries
                        (namespace, session_id, role, text, ts, kind)
                      VALUES (?1, ?2, 'status', ?3, ?4, 'error')",
-                    params![WEB_SUBAGENT_NAMESPACE, child_history_key, reason, completed_at],
+                    params![
+                        WEB_SUBAGENT_NAMESPACE,
+                        child_history_key,
+                        reason,
+                        completed_at
+                    ],
                 )?;
             }
             if let Some(record) =
@@ -1338,7 +1356,10 @@ mod tests {
             },
         )
         .expect("initial upsert");
-        assert_eq!(initial.transcript_mode, SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT);
+        assert_eq!(
+            initial.transcript_mode,
+            SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT
+        );
         assert!(initial.read_only);
         assert_eq!(initial.upstream_session_id.as_deref(), Some("upstream-1"));
         assert_eq!(
@@ -1954,7 +1975,7 @@ mod tests {
 
     #[test]
     fn completed_background_async_subagent_is_not_overwritten_by_cancel_or_fail_and_running_check_tracks_state()
-    {
+     {
         let dir = tempfile::tempdir().expect("temp dir");
         let db = StateDb::open(dir.path().join("state.db")).expect("state db");
         let conn = db.connect().expect("conn");

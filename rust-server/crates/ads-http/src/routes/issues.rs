@@ -534,11 +534,7 @@ fn assignees_from(val: Option<&Value>) -> Vec<String> {
                 let trimmed = login.trim();
                 return (!trimmed.is_empty()).then(|| trimmed.to_string());
             }
-            let login = entry
-                .as_object()?
-                .get("login")?
-                .as_str()?
-                .trim();
+            let login = entry.as_object()?.get("login")?.as_str()?.trim();
             (!login.is_empty()).then(|| login.to_string())
         })
         .collect()

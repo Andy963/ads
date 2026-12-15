@@ -151,9 +151,7 @@ pub fn save_role_profile_agent(
             "role profile id is required".to_string(),
         ));
     }
-    let normalized = agent_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let normalized = agent_id.map(str::trim).filter(|value| !value.is_empty());
     match normalized {
         Some(value) => {
             connection.execute(

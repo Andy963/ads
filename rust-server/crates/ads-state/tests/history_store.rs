@@ -335,12 +335,8 @@ fn upsert_assistant_phase_preserves_chronological_position_and_terminal_promotio
     assert_eq!(
         entries[3].kind.as_deref(),
         Some(
-            ads_state::build_assistant_phase_history_kind(
-                "cm-803",
-                "cm-803-assistant-2",
-                true
-            )
-            .as_str()
+            ads_state::build_assistant_phase_history_kind("cm-803", "cm-803-assistant-2", true)
+                .as_str()
         )
     );
 }

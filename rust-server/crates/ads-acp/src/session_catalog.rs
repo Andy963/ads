@@ -321,8 +321,12 @@ fn line_might_be_message(line: &str) -> bool {
 }
 
 fn collect_rollout_files(dir: &Path, out: &mut Vec<(PathBuf, i64)>) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|error| format!("Failed to read Codex sessions dir {}: {error}", dir.display()))?;
+    let entries = fs::read_dir(dir).map_err(|error| {
+        format!(
+            "Failed to read Codex sessions dir {}: {error}",
+            dir.display()
+        )
+    })?;
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = entry.metadata() else {
@@ -778,7 +782,11 @@ mod tests {
         }));
         fs::write(
             &rollout,
-            lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n"),
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
         )
         .expect("write rollout");
 
@@ -802,9 +810,8 @@ mod tests {
         .expect("write sub rollout");
 
         // Workspace filter matches /repo/ads and excludes subagent.
-        let sessions =
-            list_codex_resumable_sessions(dir.path(), 50, Some(Path::new("/repo/ads")))
-                .expect("list");
+        let sessions = list_codex_resumable_sessions(dir.path(), 50, Some(Path::new("/repo/ads")))
+            .expect("list");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session_id, full_id);
         assert_eq!(sessions[0].cwd.as_deref(), Some("/repo/ads"));
@@ -813,13 +820,15 @@ mod tests {
         assert_eq!(sessions[0].message_count, 2);
 
         // Non-matching workspace filter returns empty cleanly.
-        let other =
-            list_codex_resumable_sessions(dir.path(), 50, Some(Path::new("/repo/other")))
-                .expect("list other");
+        let other = list_codex_resumable_sessions(dir.path(), 50, Some(Path::new("/repo/other")))
+            .expect("list other");
         assert!(other.is_empty());
 
         // Exact ID lookup succeeds; trailing UUID fragment and subagent ID are rejected.
-        assert_eq!(find_codex_rollout_path(dir.path(), full_id), Some(rollout.clone()));
+        assert_eq!(
+            find_codex_rollout_path(dir.path(), full_id),
+            Some(rollout.clone())
+        );
         assert_eq!(find_codex_rollout_path(dir.path(), "ed5b9633cbcf"), None);
         assert_eq!(find_codex_rollout_path(dir.path(), sub_id), None);
 

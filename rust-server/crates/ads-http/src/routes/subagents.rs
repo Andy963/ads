@@ -180,8 +180,7 @@ pub(super) async fn detail(
 
     let loaded = run_db(db.clone(), move |mut connection| {
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let Some(record) =
-            get_subagent_session(&tx, &user_id, &session_id, &child_session_id)?
+        let Some(record) = get_subagent_session(&tx, &user_id, &session_id, &child_session_id)?
         else {
             tx.commit()?;
             return Ok(None);

@@ -94,10 +94,8 @@ impl LoginRateLimiter {
                         self.max_lockout,
                         record.lock_level,
                     );
-                    saturated_retry = Some(
-                        saturated_retry
-                            .map_or(retry, |current| current.max(retry)),
-                    );
+                    saturated_retry =
+                        Some(saturated_retry.map_or(retry, |current| current.max(retry)));
                 }
             }
         }

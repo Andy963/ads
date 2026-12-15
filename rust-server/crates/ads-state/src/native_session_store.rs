@@ -106,10 +106,7 @@ pub fn strip_recalled_memory_prefix(raw: &str) -> String {
 
 pub fn normalize_session_snippet(raw: &str, max_chars: usize) -> String {
     let cleaned = strip_recalled_memory_prefix(raw);
-    let single_line = cleaned
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let single_line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = single_line.trim();
     if trimmed.is_empty() || max_chars == 0 {
         return String::new();
@@ -404,7 +401,11 @@ mod tests {
         assert!(record.archived_at.is_none());
 
         // Cross-user isolation.
-        assert!(get_native_session(&conn, "user-b", "tx-1").expect("get b").is_none());
+        assert!(
+            get_native_session(&conn, "user-b", "tx-1")
+                .expect("get b")
+                .is_none()
+        );
 
         archive_native_session(&conn, "user-a", "tx-1", 300).expect("archive");
         let archived = get_native_session(&conn, "user-a", "tx-1")
@@ -412,8 +413,13 @@ mod tests {
             .expect("exists");
         assert_eq!(archived.archived_at, Some(300));
 
-        save_native_transcript_override(&conn, "user-a::proj-1::acopilot:generation:2", "tx-1", 310)
-            .expect("save override");
+        save_native_transcript_override(
+            &conn,
+            "user-a::proj-1::acopilot:generation:2",
+            "tx-1",
+            310,
+        )
+        .expect("save override");
         assert_eq!(
             load_native_transcript_override(&conn, "user-a::proj-1::acopilot:generation:2")
                 .expect("load override")
@@ -428,7 +434,14 @@ mod tests {
                 .is_none()
         );
 
-        assert_eq!(delete_native_session(&conn, "user-a", "tx-1").expect("delete"), 1);
-        assert!(get_native_session(&conn, "user-a", "tx-1").expect("gone").is_none());
+        assert_eq!(
+            delete_native_session(&conn, "user-a", "tx-1").expect("delete"),
+            1
+        );
+        assert!(
+            get_native_session(&conn, "user-a", "tx-1")
+                .expect("gone")
+                .is_none()
+        );
     }
 }

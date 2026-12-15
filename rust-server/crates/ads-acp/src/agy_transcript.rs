@@ -864,8 +864,8 @@ fn discover_from_parent_transcript(
     let mut best: Option<(i64, AgyChildDiscovery)> = None;
     // Track positional pairing: `Some(...)` ONLY for `invoke_subagent` calls, `None` for any
     // other tool call so malicious file reads containing spawn JSON can never hijack discovery.
-    let mut pending_calls: VecDeque<Option<(String, String, String, Option<i64>)>> =
-        VecDeque::new();
+    type PendingSubagentCall = (String, String, String, Option<i64>);
+    let mut pending_calls: VecDeque<Option<PendingSubagentCall>> = VecDeque::new();
 
     for (idx, step) in steps.iter().enumerate() {
         let step_type = step.step_type.as_deref().unwrap_or("");
@@ -3009,7 +3009,7 @@ mod tests {
         fs::write(&sibling_path, format!("{sibling_step0}\n")).unwrap();
         fs::write(&reviewer_path, format!("{reviewer_step0}\n")).unwrap();
 
-        let parent_lines = vec![
+        let parent_lines = [
             json!({
                 "step_index": 14,
                 "type": "PLANNER_RESPONSE",

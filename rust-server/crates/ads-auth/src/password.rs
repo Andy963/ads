@@ -137,6 +137,9 @@ mod tests {
         assert_eq!(parsed.p, super::SCRYPT_P);
         assert_eq!(parsed.salt.len(), super::SCRYPT_SALT_LEN);
         assert_eq!(parsed.hash.len(), super::SCRYPT_OUTPUT_LEN);
-        assert!(!verify_password_scrypt("any-password", super::DUMMY_SCRYPT_HASH));
+        assert!(!verify_password_scrypt(
+            "any-password",
+            super::DUMMY_SCRYPT_HASH
+        ));
     }
 }

@@ -434,7 +434,8 @@ async fn list_issues_caches_and_deduplicates_in_flight_requests() {
     assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
 
     // Subsequent call within TTL hits cache without calling gh again.
-    let (status_c, _) = send_request(&ctx.router, "/api/issues?projectId=p1", Some(&ctx.cookie)).await;
+    let (status_c, _) =
+        send_request(&ctx.router, "/api/issues?projectId=p1", Some(&ctx.cookie)).await;
     assert_eq!(status_c, StatusCode::OK);
     assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
 }
@@ -489,12 +490,8 @@ async fn issue_detail_returns_body_comments_and_handles_upstream_error() {
     assert_eq!(body["item"]["comments"][0]["body"], "Please test iOS PWA.");
 
     // Invalid number -> 400
-    let (bad_status, _) = send_request(
-        &ctx.router,
-        "/api/issues/0?projectId=p1",
-        Some(&ctx.cookie),
-    )
-    .await;
+    let (bad_status, _) =
+        send_request(&ctx.router, "/api/issues/0?projectId=p1", Some(&ctx.cookie)).await;
     assert_eq!(bad_status, StatusCode::BAD_REQUEST);
 
     // Upstream failure -> 502 with error payload
