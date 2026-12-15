@@ -24,6 +24,7 @@ mod web_push_store;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use migrations::{migrate_state, migrate_workspace};
@@ -297,6 +298,36 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SqliteMetricsSnapshot {
+    pub busy_retries: u64,
+    pub busy_recoveries: u64,
+    pub busy_exhausted_failures: u64,
+}
+
+static SQLITE_BUSY_RETRIES: AtomicU64 = AtomicU64::new(0);
+static SQLITE_BUSY_RECOVERIES: AtomicU64 = AtomicU64::new(0);
+static SQLITE_BUSY_EXHAUSTED_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+pub fn sqlite_metrics_snapshot() -> SqliteMetricsSnapshot {
+    SqliteMetricsSnapshot {
+        busy_retries: SQLITE_BUSY_RETRIES.load(Ordering::Relaxed),
+        busy_recoveries: SQLITE_BUSY_RECOVERIES.load(Ordering::Relaxed),
+        busy_exhausted_failures: SQLITE_BUSY_EXHAUSTED_FAILURES.load(Ordering::Relaxed),
+    }
+}
+
+/// Probes an existing SQLite database in read-only mode with a bounded busy
+/// timeout and verifies that the ADS `schema_version` row is readable.
+pub fn probe_database_readonly(path: &Path, busy_timeout: Duration) -> StateResult<i64> {
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(busy_timeout)?;
+    read_schema_version(&connection)
+}
+
 /// Retries a fallible operation on SQLite busy/locked errors with default
 /// bounded backoff and jitter, logging recovered contention separately from
 /// exhausted persistence failures.
@@ -312,6 +343,8 @@ where
     ) {
         Ok((value, retries)) => {
             if retries > 0 {
+                SQLITE_BUSY_RETRIES.fetch_add(retries as u64, Ordering::Relaxed);
+                SQLITE_BUSY_RECOVERIES.fetch_add(1, Ordering::Relaxed);
                 eprintln!(
                     "[ads-sqlite] recovered from busy/locked contention op={label} retries={retries}"
                 );
@@ -320,11 +353,14 @@ where
         }
         Err((error, retries)) => {
             if retries > 0 {
+                SQLITE_BUSY_RETRIES.fetch_add(retries as u64, Ordering::Relaxed);
                 if let Some(state_error) = as_state_error(&error).filter(|err| err.is_busy()) {
+                    SQLITE_BUSY_EXHAUSTED_FAILURES.fetch_add(1, Ordering::Relaxed);
                     eprintln!(
                         "[ads-sqlite] persistence failed after busy/locked retries op={label} retries={retries}: {state_error}"
                     );
                 } else {
+                    SQLITE_BUSY_RECOVERIES.fetch_add(1, Ordering::Relaxed);
                     eprintln!(
                         "[ads-sqlite] recovered from busy/locked contention op={label} retries={retries}"
                     );

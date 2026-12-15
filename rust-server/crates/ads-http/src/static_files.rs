@@ -64,14 +64,10 @@ pub async fn handle_fallback(State(state): State<AppState>, request: Request) ->
     if request.method() != Method::GET {
         return text_response(StatusCode::NOT_FOUND, "Not Found");
     }
-    if path.starts_with("/healthz") {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::from("ok"))
-            .unwrap_or_else(|_| {
-                text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
-            });
+    if path == "/metrics" || path.starts_with("/metrics/") {
+        let mut response = text_response(StatusCode::NOT_FOUND, "Not Found");
+        insert_no_store(&mut response);
+        return response;
     }
 
     let Some(client_dir) = state.client_dir.clone() else {

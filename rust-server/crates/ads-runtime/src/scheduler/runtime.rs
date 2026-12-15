@@ -195,6 +195,14 @@ pub struct SchedulerRuntime {
     tick_task: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerStatusSnapshot {
+    pub enabled: bool,
+    pub running: bool,
+    pub registered_workspaces: usize,
+    pub in_flight_workspaces: usize,
+}
+
 impl SchedulerRuntime {
     pub fn new(options: SchedulerRuntimeOptions) -> Arc<Self> {
         Arc::new(Self {
@@ -210,6 +218,19 @@ impl SchedulerRuntime {
 
     pub fn enabled(&self) -> bool {
         self.options.enabled
+    }
+
+    pub fn status_snapshot(&self) -> SchedulerStatusSnapshot {
+        let started = self.started.load(Ordering::Relaxed);
+        let stopping = self.stopping.load(Ordering::Relaxed);
+        let registered_workspaces = self.workspaces.lock().expect("scheduler workspaces").len();
+        let in_flight_workspaces = self.in_flight.lock().expect("scheduler in-flight").len();
+        SchedulerStatusSnapshot {
+            enabled: self.options.enabled,
+            running: self.options.enabled && started && !stopping,
+            registered_workspaces,
+            in_flight_workspaces,
+        }
     }
 
     pub fn register_workspace(self: &Arc<Self>, workspace_root: &str) {

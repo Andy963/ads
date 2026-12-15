@@ -430,6 +430,23 @@ impl WebSocketHub {
         sent
     }
 
+    pub fn active_connection_count(&self) -> usize {
+        self.connections
+            .lock()
+            .expect("websocket connection registry lock")
+            .len()
+    }
+
+    pub fn active_physical_connection_count(&self) -> usize {
+        self.connections
+            .lock()
+            .expect("websocket connection registry lock")
+            .values()
+            .map(|entry| entry.physical_id.as_str())
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
     pub fn has_open_web_client(&self, auth_user_id: &str) -> bool {
         let target = auth_user_id.trim();
         if target.is_empty() {
@@ -8662,6 +8679,7 @@ mod tests {
             web_push,
             runtime_registry: None,
             credential_store: None,
+            started_at: std::time::Instant::now(),
         };
 
         let make_entry = |channel: Option<&str>| {
