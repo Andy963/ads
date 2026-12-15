@@ -12,6 +12,7 @@ mod model_service_store;
 mod native_session_store;
 mod native_transcript_store;
 mod note_store;
+mod ops;
 mod project_store;
 mod prompt_queue_store;
 mod review_queue_lease_store;
@@ -98,6 +99,10 @@ pub use native_transcript_store::{
 pub use note_store::{
     ProjectNote, create_project_note, delete_project_note, ensure_project_notes_table,
     get_project_note, list_project_notes, update_project_note,
+};
+pub use ops::{
+    BACKUP_MANIFEST_VERSION, BackupDatabaseEntry, BackupDatabases, BackupManifest,
+    DatabaseInspection, DoctorCheck, DoctorReport, backup_databases, inspect_database_readonly,
 };
 pub use project_store::{
     DEFAULT_PROJECT_CHAT_SESSION_ID, DEFAULT_PROJECT_ID, UpdateWebProject, UpsertWebProject,

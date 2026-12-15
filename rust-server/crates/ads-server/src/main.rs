@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ads_auth::{AuthConfig, AuthService, InitAdminOutcome, ResetAdminOutcome};
@@ -13,8 +14,10 @@ use ads_native::{
 use ads_runtime::PromptQueueRunner;
 use ads_runtime::scheduler::{ScheduleExecutor, SchedulerRuntime, SchedulerRuntimeOptions};
 use ads_state::{
-    CREDENTIAL_MASTER_KEY_ENV, StateDb, UpstreamCredentialStore, WorkspaceDb,
-    resolve_ads_state_dir, resolve_state_db_path, resolve_workspaces_db_path,
+    CREDENTIAL_MASTER_KEY_ENV, DoctorCheck, DoctorReport, STATE_SCHEMA_VERSION, StateDb,
+    UpstreamCredentialStore, WORKSPACE_SCHEMA_VERSION, WorkspaceDb, backup_databases,
+    inspect_database_readonly, resolve_ads_state_dir, resolve_state_db_path,
+    resolve_workspaces_db_path,
 };
 use tokio::net::TcpListener;
 
@@ -25,6 +28,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("init-admin") => std::process::exit(run_init_admin(&args[2..])?),
         Some("reset-admin") => std::process::exit(run_reset_admin(&args[2..])?),
         Some("rotate-credential-key") => std::process::exit(run_rotate_credential_key(&args[2..])?),
+        Some("backup") => std::process::exit(run_backup(&args[2..])?),
+        Some("doctor") => std::process::exit(run_doctor(&args[2..])?),
         _ => {}
     }
 
@@ -304,6 +309,220 @@ fn run_rotate_credential_key(args: &[String]) -> Result<i32, Box<dyn std::error:
 
 fn print_rotate_credential_key_usage() {
     eprintln!("Usage: ads-server rotate-credential-key [--dry-run]");
+}
+
+fn run_backup(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut json_output = false;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--out" => {
+                let Some(value) = args.get(index + 1) else {
+                    eprintln!("Error: --out requires a directory path.");
+                    print_backup_usage();
+                    return Ok(2);
+                };
+                out_dir = Some(PathBuf::from(value));
+                index += 2;
+            }
+            "--json" => {
+                json_output = true;
+                index += 1;
+            }
+            "--help" | "-h" => {
+                print_backup_usage();
+                return Ok(0);
+            }
+            other if other.starts_with("--out=") => {
+                let value = &other["--out=".len()..];
+                if value.trim().is_empty() {
+                    eprintln!("Error: --out requires a non-empty directory path.");
+                    print_backup_usage();
+                    return Ok(2);
+                }
+                out_dir = Some(PathBuf::from(value));
+                index += 1;
+            }
+            other => {
+                eprintln!("Error: unknown option '{other}'.");
+                print_backup_usage();
+                return Ok(2);
+            }
+        }
+    }
+
+    let Some(out_dir) = out_dir.filter(|path| !path.as_os_str().is_empty()) else {
+        eprintln!("Error: --out <dir> is required.");
+        print_backup_usage();
+        return Ok(2);
+    };
+
+    let state_db_path = resolve_state_db_path();
+    let workspaces_db_path = resolve_workspaces_db_path();
+    match backup_databases(&state_db_path, &workspaces_db_path, &out_dir) {
+        Ok(manifest) => {
+            if json_output {
+                println!("{}", manifest.to_pretty_json()?);
+            } else {
+                println!(
+                    "OK (dir={} state=v{}/{}B workspaces=v{}/{}B manifest=manifest.json)",
+                    out_dir.display(),
+                    manifest.databases.state.schema_version,
+                    manifest.databases.state.size_bytes,
+                    manifest.databases.workspaces.schema_version,
+                    manifest.databases.workspaces.size_bytes,
+                );
+            }
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            Ok(1)
+        }
+    }
+}
+
+fn print_backup_usage() {
+    eprintln!("Usage: ads-server backup --out <dir> [--json]");
+}
+
+fn run_doctor(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
+    let mut json_output = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_output = true,
+            "--help" | "-h" => {
+                print_doctor_usage();
+                return Ok(0);
+            }
+            other => {
+                eprintln!("Error: unknown option '{other}'.");
+                print_doctor_usage();
+                return Ok(2);
+            }
+        }
+    }
+
+    let state_db_path = resolve_state_db_path();
+    let workspaces_db_path = resolve_workspaces_db_path();
+    let mut checks = Vec::with_capacity(5);
+
+    let state_db_ok = match inspect_database_readonly(&state_db_path, "state", STATE_SCHEMA_VERSION)
+    {
+        Ok(inspection) => {
+            checks.push(DoctorCheck {
+                name: "state_db".to_string(),
+                ok: true,
+                detail: format!(
+                    "ok (schema_version={}, integrity={})",
+                    inspection.schema_version, inspection.integrity
+                ),
+            });
+            true
+        }
+        Err(error) => {
+            checks.push(DoctorCheck {
+                name: "state_db".to_string(),
+                ok: false,
+                detail: error,
+            });
+            false
+        }
+    };
+
+    match inspect_database_readonly(&workspaces_db_path, "workspaces", WORKSPACE_SCHEMA_VERSION) {
+        Ok(inspection) => {
+            checks.push(DoctorCheck {
+                name: "workspaces_db".to_string(),
+                ok: true,
+                detail: format!(
+                    "ok (schema_version={}, integrity={})",
+                    inspection.schema_version, inspection.integrity
+                ),
+            });
+        }
+        Err(error) => {
+            checks.push(DoctorCheck {
+                name: "workspaces_db".to_string(),
+                ok: false,
+                detail: error,
+            });
+        }
+    }
+
+    match AuthConfig::from_env_for_server() {
+        Ok(_) => checks.push(DoctorCheck {
+            name: "session_pepper".to_string(),
+            ok: true,
+            detail: "configured".to_string(),
+        }),
+        Err(error) => checks.push(DoctorCheck {
+            name: "session_pepper".to_string(),
+            ok: false,
+            detail: error.to_string(),
+        }),
+    }
+
+    let credential_store = UpstreamCredentialStore::for_state_db(&state_db_path);
+    let credential_config_ok = match credential_store.validate_configuration() {
+        Ok(()) => {
+            let mode = if credential_store.has_dedicated_master_key() {
+                "master_key"
+            } else {
+                "legacy_fallback"
+            };
+            checks.push(DoctorCheck {
+                name: "credential_config".to_string(),
+                ok: true,
+                detail: format!("valid (mode={mode})"),
+            });
+            true
+        }
+        Err(error) => {
+            checks.push(DoctorCheck {
+                name: "credential_config".to_string(),
+                ok: false,
+                detail: error.to_string(),
+            });
+            false
+        }
+    };
+
+    if state_db_ok && credential_config_ok {
+        match credential_store.verify_all_in_existing_db_path(&state_db_path) {
+            Ok(verified) => checks.push(DoctorCheck {
+                name: "upstream_credentials".to_string(),
+                ok: true,
+                detail: format!("ok (verified={verified})"),
+            }),
+            Err(error) => checks.push(DoctorCheck {
+                name: "upstream_credentials".to_string(),
+                ok: false,
+                detail: error.to_string(),
+            }),
+        }
+    } else {
+        checks.push(DoctorCheck {
+            name: "upstream_credentials".to_string(),
+            ok: false,
+            detail: "skipped because prerequisite state_db or credential_config check failed"
+                .to_string(),
+        });
+    }
+
+    let report = DoctorReport::from_checks(checks);
+    if json_output {
+        println!("{}", report.to_pretty_json()?);
+    } else {
+        println!("{}", report.render_text());
+    }
+    Ok(if report.ok { 0 } else { 1 })
+}
+
+fn print_doctor_usage() {
+    eprintln!("Usage: ads-server doctor [--json]");
 }
 
 fn read_password_from_stdin() -> Result<String, std::io::Error> {

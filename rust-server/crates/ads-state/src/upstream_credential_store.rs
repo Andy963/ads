@@ -460,6 +460,51 @@ impl UpstreamCredentialStore {
         self.rotate_all_in_db(&state_db, false)
     }
 
+    /// Verifies in strictly read-only mode that every persisted upstream credential
+    /// record in an existing `state.db` passes schema validation and decrypts with
+    /// the currently configured key(s). Never creates missing database or key files.
+    pub fn verify_all_in_existing_db_path(&self, db_path: impl AsRef<Path>) -> StateResult<usize> {
+        self.validate_configuration()?;
+        let db_path = db_path.as_ref();
+        if !db_path.is_file() {
+            return Err(StateError::InvalidInput(format!(
+                "State database not found at {}; check ADS_STATE_DIR or ADS_STATE_DB_PATH",
+                db_path.display()
+            )));
+        }
+
+        crate::retry_on_busy("credentials.verify_all", || {
+            let connection = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            connection.busy_timeout(crate::SESSION_BUSY_TIMEOUT)?;
+            connection.pragma_update(None, "query_only", "ON")?;
+            validate_existing_state_schema_readonly(&connection)?;
+
+            let mut stmt = connection
+                .prepare("SELECT key, value FROM kv_state WHERE namespace = ?1 ORDER BY key ASC")?;
+            let mapped = stmt.query_map(params![NAMESPACE], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
+            }
+            for (raw_key, raw_value) in &rows {
+                let (owner, profile) = parse_record_key(raw_key)?;
+                let envelope: CredentialEnvelope =
+                    serde_json::from_str(raw_value).map_err(|_| invalid_configuration_error())?;
+                validate_envelope(&envelope)?;
+                if envelope.profile.as_deref().unwrap_or("") != profile {
+                    return Err(decryption_error());
+                }
+                let _ = self.decrypt_envelope(&envelope, owner, profile)?;
+            }
+            Ok(rows.len())
+        })
+    }
+
     fn read_envelope(
         &self,
         connection: &rusqlite::Connection,
