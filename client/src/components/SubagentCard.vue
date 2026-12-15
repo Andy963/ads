@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import MarkdownContent from "./MarkdownContent.vue";
+import ModelBrandIcon from "./ModelBrandIcon.vue";
 import type { SubagentCardData, SubagentStep } from "../app/controllerTypes";
+import { resolveModelBrand } from "../lib/modelBrand";
 import { formatWorkDuration } from "../lib/workDuration";
 
 const props = withDefaults(
@@ -86,6 +88,18 @@ const roleBadge = computed(() => {
   return role.charAt(0).toUpperCase() + role.slice(1);
 });
 
+type RoleIconKind = "research" | "review" | "code" | "plan" | "default";
+
+const roleIconKind = computed<RoleIconKind>(() => {
+  const role = roleBadge.value.toLowerCase();
+  if (!role) return "default";
+  if (/(?:research|explore|search|audit|inspect|scout)/.test(role)) return "research";
+  if (/(?:review|security|verify|guard)/.test(role)) return "review";
+  if (/(?:code|dev|implement|build|fix|refactor|engineer)/.test(role)) return "code";
+  if (/(?:plan|architect|design)/.test(role)) return "plan";
+  return "default";
+});
+
 const statusLabel = computed(() => {
   switch (props.subagent.status) {
     case "running":
@@ -126,7 +140,56 @@ const durationLabel = computed(() => {
   return "";
 });
 
-const modelBadge = computed(() => {
+const modelBrand = computed(() =>
+  resolveModelBrand({
+    agentId: props.subagent.runtimeId,
+    modelId: props.subagent.modelId,
+  }),
+);
+
+const brandLabel = computed(() => {
+  const runtime = String(props.subagent.runtimeId ?? "").trim();
+  switch (modelBrand.value) {
+    case "antigravity":
+      return "Antigravity";
+    case "openai":
+      return runtime.toLowerCase().startsWith("codex") ? "Codex (OpenAI)" : "OpenAI";
+    case "anthropic":
+      return "Anthropic";
+    case "google":
+      return "Google";
+    case "deepseek":
+      return "DeepSeek";
+    case "generic":
+    default:
+      return runtime || "Model";
+  }
+});
+
+const modelDisplayText = computed(() => {
+  const runtime = String(props.subagent.runtimeId ?? "").trim();
+  const model = String(props.subagent.modelId ?? "").trim();
+  const effort = String(props.subagent.reasoningEffort ?? "").trim();
+  const parts: string[] = [];
+  if (model) {
+    if (
+      modelBrand.value === "generic" &&
+      runtime &&
+      !model.toLowerCase().startsWith(`${runtime.toLowerCase()}:`)
+    ) {
+      parts.push(runtime);
+    }
+    parts.push(model);
+  } else if (runtime) {
+    parts.push(runtime);
+  }
+  if (effort && (!model || !model.toLowerCase().endsWith(`-${effort.toLowerCase()}`))) {
+    parts.push(effort);
+  }
+  return parts.join(" · ");
+});
+
+const modelTooltip = computed(() => {
   const runtime = String(props.subagent.runtimeId ?? "").trim();
   const model = String(props.subagent.modelId ?? "").trim();
   const effort = String(props.subagent.reasoningEffort ?? "").trim();
@@ -134,9 +197,7 @@ const modelBadge = computed(() => {
   if (runtime && (!model || !model.toLowerCase().startsWith(`${runtime.toLowerCase()}:`))) {
     parts.push(runtime);
   }
-  if (model) {
-    parts.push(model);
-  }
+  if (model) parts.push(model);
   if (effort && (!model || !model.toLowerCase().endsWith(`-${effort.toLowerCase()}`))) {
     parts.push(effort);
   }
@@ -155,6 +216,16 @@ const stepCount = computed(() => {
   return Math.max(explicit, steps.value.length);
 });
 
+const hasMetadataRow = computed(() =>
+  Boolean(
+    roleBadge.value ||
+    modelDisplayText.value ||
+    props.subagent.readOnly ||
+    stepCount.value > 0 ||
+    durationLabel.value,
+  ),
+);
+
 const promptText = computed(() => String(props.subagent.prompt ?? "").trim());
 
 const outputContent = computed(() => {
@@ -171,12 +242,14 @@ function sanitizePreviewText(raw: string): string {
     const cleaned = trimmed
       .replace(/^#+\s*/, "")
       .replace(/^[-*•]\s+/, "")
+      .replace(/!?\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/`/g, "")
       .replace(/\*\*/g, "")
       .replace(/__/g, "")
       .trim();
     if (!cleaned) continue;
     lines.push(cleaned);
-    if (lines.length >= 3) break;
+    if (lines.length >= 2) break;
   }
   return lines.join("\n");
 }
@@ -305,84 +378,254 @@ function chevronPath(open: boolean): string {
     :data-status="subagent.status"
     data-testid="subagent-card"
   >
-    <!-- Primary T3-Code-style click-through entry for first-class child threads -->
     <button
-      v-if="hasChildThread"
       type="button"
-      class="subagentCardTrigger"
-      data-testid="subagent-card-open"
-      @click="openChildThread"
+      :class="hasChildThread ? 'subagentCardTrigger' : 'subagentCardHeader'"
+      :data-testid="hasChildThread ? 'subagent-card-open' : 'subagent-card-toggle'"
+      :aria-expanded="hasChildThread ? undefined : legacyExpanded"
+      @click="hasChildThread ? openChildThread() : toggleLegacyOuter()"
     >
       <div class="subagentCardHeaderRow">
-        <span
-          class="subagentStatusDot"
-          :class="`subagentStatusDot--${subagent.status}`"
-          aria-hidden="true"
-        ></span>
         <span class="subagentTitle" :title="displayTitle">{{ displayTitle }}</span>
-        <span v-if="roleBadge" class="subagentRoleTag" data-testid="subagent-role-badge">{{ roleBadge }}</span>
-        <span v-if="modelBadge" class="subagentModelBadge" :title="modelBadge">{{ modelBadge }}</span>
-        <span v-if="subagent.readOnly" class="subagentMetaPill" data-testid="subagent-readonly-badge">只读</span>
         <span class="subagentHeaderRight">
-          <span v-if="durationLabel" class="subagentDuration" data-testid="subagent-duration">{{ durationLabel }}</span>
-          <span class="subagentStatusPill" :class="`subagentStatusPill--${subagent.status}`" data-testid="subagent-status">
-            {{ statusLabel }}
+          <span
+            class="subagentStatusIcon"
+            :class="`subagentStatusIcon--${subagent.status}`"
+            role="img"
+            :data-status="subagent.status"
+            :title="statusLabel"
+            :aria-label="statusLabel"
+            data-testid="subagent-status"
+          >
+            <svg
+              v-if="subagent.status === 'running'"
+              class="subagentSpinnerSvg"
+              width="15"
+              height="15"
+              viewBox="0 0 20 20"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle cx="10" cy="10" r="7" stroke="currentColor" stroke-width="2" stroke-opacity="0.24" />
+              <path d="M10 3a7 7 0 0 1 7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            <svg
+              v-else-if="subagent.status === 'completed'"
+              width="15"
+              height="15"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="10" cy="10" r="7.25" />
+              <path d="M6.8 10.2l2.1 2.1 4.3-4.4" />
+            </svg>
+            <svg
+              v-else-if="subagent.status === 'cancelled'"
+              width="15"
+              height="15"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <circle cx="10" cy="10" r="7.25" />
+              <path d="M6.75 10h6.5" />
+            </svg>
+            <svg
+              v-else
+              width="15"
+              height="15"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="10" cy="10" r="7.25" />
+              <path d="M10 6.4v4.3" />
+              <circle cx="10" cy="13.4" r="0.8" fill="currentColor" stroke="none" />
+            </svg>
+          </span>
+          <span
+            v-if="hasChildThread"
+            class="subagentOpenChevron"
+            data-testid="subagent-open-chevron"
+            aria-hidden="true"
+          >
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7.5 5l5 5-5 5" />
+            </svg>
+          </span>
+          <span v-else class="subagentChevron" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path :d="chevronPath(legacyExpanded)" />
+            </svg>
           </span>
         </span>
       </div>
-      <div v-if="collapsedPreview" class="subagentVerdictPreview" data-testid="subagent-preview" :title="collapsedPreview">
+
+      <div v-if="hasMetadataRow" class="subagentMetaRow" data-testid="subagent-meta-row">
+        <div class="subagentMetaLeft">
+          <span
+            v-if="roleBadge"
+            class="subagentMetaIcon subagentRoleIcon"
+            role="img"
+            :data-role="roleIconKind"
+            :title="roleBadge"
+            :aria-label="roleBadge"
+            data-testid="subagent-role-badge"
+          >
+            <svg
+              v-if="roleIconKind === 'research'"
+              width="13"
+              height="13"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="9" cy="9" r="5.25" />
+              <path d="M13 13l3.75 3.75" />
+            </svg>
+            <svg
+              v-else-if="roleIconKind === 'review'"
+              width="13"
+              height="13"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M10 2.75L4 5.25v4.5c0 3.75 2.55 6.8 6 7.5 3.45-.7 6-3.75 6-7.5v-4.5l-6-2.5Z" />
+              <path d="M7.5 10.1l1.7 1.7 3.3-3.4" />
+            </svg>
+            <svg
+              v-else-if="roleIconKind === 'code'"
+              width="13"
+              height="13"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M7 6.5L3.25 10 7 13.5" />
+              <path d="M13 6.5L16.75 10 13 13.5" />
+              <path d="M11.2 4.5l-2.4 11" />
+            </svg>
+            <svg
+              v-else-if="roleIconKind === 'plan'"
+              width="13"
+              height="13"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="4" y="3.5" width="12" height="13" rx="2" />
+              <path d="M7.25 7.5h5.5M7.25 10.5h5.5M7.25 13.5h3.5" />
+            </svg>
+            <svg
+              v-else
+              width="13"
+              height="13"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="10" cy="10" r="6.5" />
+              <path d="M10 6.8v3.2l2.1 1.4" />
+            </svg>
+          </span>
+
+          <span v-if="modelDisplayText" class="subagentModelGroup" :title="modelTooltip">
+            <span
+              class="subagentMetaIcon subagentBrandIcon"
+              :data-brand="modelBrand"
+              :title="brandLabel"
+              :aria-label="brandLabel"
+              role="img"
+              data-testid="subagent-brand-icon"
+            >
+              <ModelBrandIcon :brand="modelBrand" :size="13" fallback="model" />
+            </span>
+            <span class="subagentModelText" data-testid="subagent-model">{{ modelDisplayText }}</span>
+          </span>
+
+          <span
+            v-if="subagent.readOnly"
+            class="subagentMetaIcon subagentReadonlyIcon"
+            role="img"
+            title="只读"
+            aria-label="只读"
+            data-testid="subagent-readonly-badge"
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 20 20"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="4.5" y="9" width="11" height="8" rx="2" />
+              <path d="M7 9V6.5a3 3 0 0 1 6 0V9" />
+            </svg>
+          </span>
+        </div>
+
+        <div v-if="stepCount > 0 || durationLabel" class="subagentMetaRight">
+          <span v-if="stepCount > 0" class="subagentStepCount" data-testid="subagent-step-count">{{ stepCount }} 步</span>
+          <span v-if="stepCount > 0 && durationLabel" class="subagentMetaSep" aria-hidden="true">·</span>
+          <span v-if="durationLabel" class="subagentDuration" data-testid="subagent-duration">{{ durationLabel }}</span>
+        </div>
+      </div>
+
+      <div
+        v-if="(hasChildThread || !legacyExpanded) && collapsedPreview"
+        class="subagentVerdictPreview"
+        data-testid="subagent-preview"
+        :title="collapsedPreview"
+      >
         {{ collapsedPreview }}
       </div>
-      <div class="subagentPreviewRow">
-        <span v-if="!collapsedPreview" class="subagentPreviewText subagentPreviewText--muted">
-          {{ isRunning ? "正在独立子会话中执行…" : "查看完整独立子会话记录" }}
-        </span>
-        <span v-if="stepCount > 0" class="subagentStepCountBadge" data-testid="subagent-step-count">{{ stepCount }} 步</span>
-        <span class="subagentOpenCta" data-testid="subagent-open-cta">
-          查看子会话
-          <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M7 5l5 5-5 5" />
-          </svg>
-        </span>
+      <div
+        v-else-if="hasChildThread && isRunning"
+        class="subagentVerdictPreview subagentVerdictPreview--muted"
+      >
+        正在独立子会话中执行…
       </div>
     </button>
 
-    <!-- Legacy fallback for historical cards saved prior to childSessionId -->
-    <template v-else>
-      <button
-        type="button"
-        class="subagentCardHeader"
-        :aria-expanded="legacyExpanded"
-        data-testid="subagent-card-toggle"
-        @click="toggleLegacyOuter"
-      >
-        <span class="subagentChevron" aria-hidden="true">
-          <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path :d="chevronPath(legacyExpanded)" />
-          </svg>
-        </span>
-        <span
-          class="subagentStatusDot"
-          :class="`subagentStatusDot--${subagent.status}`"
-          aria-hidden="true"
-        ></span>
-        <span class="subagentTitle" :title="displayTitle">{{ displayTitle }}</span>
-        <span v-if="roleBadge" class="subagentRoleTag">{{ roleBadge }}</span>
-        <span v-if="modelBadge" class="subagentModelBadge" :title="modelBadge">{{ modelBadge }}</span>
-        <span class="subagentHeaderRight">
-          <span v-if="durationLabel" class="subagentDuration" data-testid="subagent-duration">{{ durationLabel }}</span>
-          <span class="subagentStatusPill" :class="`subagentStatusPill--${subagent.status}`" data-testid="subagent-status">
-            {{ statusLabel }}
-          </span>
-        </span>
-      </button>
-
-      <div v-if="!legacyExpanded && (collapsedPreview || stepCount > 0)" class="subagentCollapsedPreview">
-        <span v-if="collapsedPreview" class="subagentPreviewText" :title="collapsedPreview">{{ collapsedPreview }}</span>
-        <span v-if="stepCount > 0" class="subagentStepCountBadge" data-testid="subagent-step-count">{{ stepCount }} 步</span>
-      </div>
-
-      <div v-if="legacyExpanded" class="subagentCardBody" data-testid="subagent-card-body">
+    <!-- Legacy fallback expandable body for historical cards saved prior to childSessionId -->
+    <div v-if="!hasChildThread && legacyExpanded" class="subagentCardBody" data-testid="subagent-card-body">
         <div v-if="promptText" class="subagentSection" data-testid="subagent-prompt-section">
           <button
             type="button"
@@ -476,7 +719,6 @@ function chevronPath(open: boolean): string {
           </div>
         </div>
       </div>
-    </template>
   </section>
 </template>
 
@@ -501,23 +743,16 @@ function chevronPath(open: boolean): string {
   border-color: var(--accent-border-soft);
 }
 
-.subagentCard--completed {
-  border-color: var(--success-border-soft);
-}
-
 .subagentCard--failed {
   border-color: var(--danger-border-soft);
 }
 
-.subagentCard--cancelled {
-  border-color: var(--border-strong);
-}
-
-.subagentCardTrigger {
+.subagentCardTrigger,
+.subagentCardHeader {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   padding: 10px 12px;
   border: 0;
   background: transparent;
@@ -529,11 +764,13 @@ function chevronPath(open: boolean): string {
   min-width: 0;
 }
 
-.subagentCardTrigger:hover {
+.subagentCardTrigger:hover,
+.subagentCardHeader:hover {
   background: var(--hover-subtle);
 }
 
-.subagentCardTrigger:focus-visible {
+.subagentCardTrigger:focus-visible,
+.subagentCardHeader:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -546,138 +783,6 @@ function chevronPath(open: boolean): string {
   min-width: 0;
 }
 
-.subagentPreviewRow {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--muted);
-  min-width: 0;
-}
-
-.subagentVerdictPreview {
-  width: 100%;
-  padding-left: 15px;
-  box-sizing: border-box;
-  font-size: 12.5px;
-  line-height: 1.48;
-  color: var(--text-secondary);
-  white-space: pre-line;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
-}
-
-.subagentStatusDot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  flex: 0 0 auto;
-  background: var(--muted);
-}
-
-.subagentStatusDot--running {
-  background: var(--accent);
-  animation: subagentPulse 1.5s ease-in-out infinite;
-}
-
-.subagentStatusDot--completed {
-  background: var(--success);
-}
-
-.subagentStatusDot--failed {
-  background: var(--danger);
-}
-
-.subagentStatusDot--cancelled {
-  background: var(--muted);
-}
-
-.subagentPreviewText--muted {
-  color: var(--muted-2);
-}
-
-.subagentMetaPill {
-  flex: 0 0 auto;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  background: var(--surface-muted);
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
-  padding: 1px 7px;
-  white-space: nowrap;
-}
-
-.subagentOpenCta {
-  flex: 0 0 auto;
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--accent);
-  white-space: nowrap;
-}
-
-.subagentCardHeader {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 0;
-  background: transparent;
-  color: var(--text-strong);
-  font: inherit;
-  font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-  min-width: 0;
-}
-
-.subagentCardHeader:hover {
-  background: var(--hover-subtle);
-}
-
-.subagentChevron {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--muted);
-  flex: 0 0 auto;
-}
-
-.subagentPulseDot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--accent);
-  flex: 0 0 auto;
-  animation: subagentPulse 1.5s ease-in-out infinite;
-}
-
-@keyframes subagentPulse {
-  0%, 100% { opacity: 0.35; transform: scale(0.85); }
-  50% { opacity: 1; transform: scale(1); }
-}
-
-.subagentRoleTag {
-  flex: 0 0 auto;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--text-secondary);
-  background: var(--surface-muted);
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
-  padding: 1px 8px;
-  white-space: nowrap;
-}
-
 .subagentTitle {
   flex: 1 1 auto;
   min-width: 0;
@@ -688,90 +793,138 @@ function chevronPath(open: boolean): string {
   white-space: nowrap;
 }
 
-.subagentModelBadge {
-  flex: 0 1 auto;
-  max-width: 180px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  color: var(--text-secondary);
-  background: var(--surface-subtle);
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  padding: 1px 6px;
-}
-
 .subagentHeaderRight {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex: 0 0 auto;
   margin-left: auto;
 }
 
-.subagentDuration {
-  font-size: 12px;
+.subagentStatusIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.subagentStatusIcon--running {
+  color: var(--accent);
+}
+
+.subagentStatusIcon--completed {
+  color: var(--success);
+}
+
+.subagentStatusIcon--failed {
+  color: var(--danger);
+}
+
+.subagentStatusIcon--cancelled {
   color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
-.subagentStatusPill {
-  font-size: 11px;
-  font-weight: 700;
-  border-radius: 999px;
-  padding: 2px 8px;
-  white-space: nowrap;
+.subagentSpinnerSvg {
+  animation: subagentSpin 0.9s linear infinite;
 }
 
-.subagentStatusPill--running {
-  background: var(--accent-soft);
-  color: var(--github-accent);
+@keyframes subagentSpin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
-.subagentStatusPill--completed {
-  background: var(--success-bg-soft);
-  color: var(--success-text);
+.subagentOpenChevron,
+.subagentChevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  flex: 0 0 auto;
 }
 
-.subagentStatusPill--failed {
-  background: var(--danger-bg-muted);
-  color: var(--danger-text);
-}
-
-.subagentStatusPill--cancelled {
-  background: var(--neutral-badge-bg);
-  color: var(--neutral-badge-fg);
-}
-
-.subagentCollapsedPreview {
+.subagentMetaRow {
+  width: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 12px 9px 34px;
+  flex-wrap: nowrap;
+  gap: 10px;
+  min-width: 0;
   font-size: 12px;
+  line-height: 1.35;
   color: var(--muted);
+}
+
+.subagentMetaLeft {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
-.subagentPreviewText {
-  flex: 1 1 auto;
+.subagentMetaIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.subagentModelGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.subagentModelText {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 11.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--text-secondary);
 }
 
-.subagentStepCountBadge {
+.subagentMetaRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--muted);
-  background: var(--surface-muted);
-  border-radius: 999px;
-  padding: 1px 7px;
+  margin-left: auto;
   white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.subagentMetaSep {
+  opacity: 0.65;
+}
+
+.subagentStepCount,
+.subagentDuration {
+  white-space: nowrap;
+}
+
+.subagentVerdictPreview {
+  width: 100%;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-secondary);
+  white-space: pre-line;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.subagentVerdictPreview--muted {
+  color: var(--muted-2);
 }
 
 .subagentCardBody {
@@ -968,17 +1121,5 @@ function chevronPath(open: boolean): string {
   color: var(--text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
-}
-
-@media (max-width: 640px) {
-  .subagentCardHeader,
-  .subagentCardHeaderRow {
-    flex-wrap: wrap;
-    row-gap: 4px;
-  }
-
-  .subagentModelBadge {
-    max-width: 140px;
-  }
 }
 </style>

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mount } from "@vue/test-utils";
 
 import MainChatComposerPanel from "../components/MainChatComposerPanel.vue";
+import ModelBrandIcon from "../components/ModelBrandIcon.vue";
 import type { ModelConfig } from "../api/types";
 import { resolveModelBrand } from "../lib/modelBrand";
 
@@ -211,6 +212,7 @@ describe("composer model controls", () => {
 
     const textarea = wrapper.get("textarea.composer-input");
     const sendBtn = wrapper.get('[data-testid="composer-send-btn"]');
+    expect(wrapper.findComponent(ModelBrandIcon).exists()).toBe(true);
     expect(sendBtn.attributes("data-brand")).toBe("antigravity");
     expect(sendBtn.classes()).toContain("sendIcon--branded");
     expect(sendBtn.attributes("data-send-ready")).toBe("false");
