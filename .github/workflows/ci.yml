@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+  workflow_call: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install client dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Verify client toolchain
+        run: |
+          set -euo pipefail
+          node -v
+          npm -v
+          npm --prefix client exec --no -- vitest --version
+
+      - name: Lint client
+        working-directory: client
+        run: npm run lint
+
+      - name: Test client
+        working-directory: client
+        run: npm test
+
+      - name: Build client
+        working-directory: client
+        run: npm run build
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-server
+
+      - name: Check Rust formatting
+        working-directory: rust-server
+        run: cargo fmt --all -- --check
+
+      - name: Lint Rust server
+        working-directory: rust-server
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test Rust server
+        working-directory: rust-server
+        run: cargo test --locked --workspace -- --test-threads=2

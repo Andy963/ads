@@ -4,11 +4,19 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
+  verify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  publish-release:
+    needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -19,53 +27,6 @@ jobs:
           node-version: "24"
           cache: "npm"
           cache-dependency-path: client/package-lock.json
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust-server
-
-      - name: Install client dependencies
-        working-directory: client
-        run: npm ci
-
-      - name: Verify dev toolchain
-        run: |
-          set -euo pipefail
-          node -v
-          npm -v
-          rustc --version
-          cargo --version
-          npm --prefix client exec --no -- vitest --version
-
-      - name: Lint client
-        working-directory: client
-        run: npm run lint
-
-      - name: Test client
-        working-directory: client
-        run: npm test
-
-      - name: Build client
-        working-directory: client
-        run: npm run build
-
-      - name: Lint Rust server
-        working-directory: rust-server
-        run: cargo clippy --workspace --all-targets
-
-      - name: Test Rust server
-        working-directory: rust-server
-        run: cargo test --workspace -- --test-threads=2
-
-      - name: Build Rust release binary
-        working-directory: rust-server
-        run: cargo build --release -p ads-server
 
       - name: Resolve release version and tag
         id: vars
@@ -85,6 +46,31 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "release=${RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Install client dependencies
+        if: steps.vars.outputs.release == 'true'
+        working-directory: client
+        run: npm ci
+
+      - name: Build client
+        if: steps.vars.outputs.release == 'true'
+        working-directory: client
+        run: npm run build
+
+      - name: Setup Rust
+        if: steps.vars.outputs.release == 'true'
+        uses: ./.github/actions/setup-rust
+
+      - name: Rust cache
+        if: steps.vars.outputs.release == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust-server
+
+      - name: Build Rust release binary
+        if: steps.vars.outputs.release == 'true'
+        working-directory: rust-server
+        run: cargo build --release --locked -p ads-server
 
       - name: Package dist
         if: steps.vars.outputs.release == 'true'
