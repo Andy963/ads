@@ -143,25 +143,31 @@ fn boundary_body() -> String {
 }
 
 #[tokio::test]
-async fn oversized_json_bodies_match_the_typescript_route_responses() {
+async fn oversized_json_bodies_return_413_payload_too_large_across_json_routes() {
     let app = test_app();
     let cookie = login_cookie(&app.router).await;
     let body = oversized_body();
 
     let (status, response) = login(&app.router, body.clone()).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(response, json!({"error": "Internal Server Error"}));
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(response, json!({"error": "Request body too large"}));
 
     for (method, uri) in [
         ("POST", "/api/projects"),
+        ("POST", "/api/notes"),
         ("POST", "/api/model-configs"),
         ("POST", "/api/model-providers"),
+        ("PUT", "/api/model-services/conversation"),
+        ("POST", "/api/schedules"),
+        ("PUT", "/api/voice/settings"),
+        ("PUT", "/api/voice/correction"),
+        ("POST", "/api/web-push/unsubscribe"),
     ] {
         let (status, response) = send(&app.router, method, uri, &cookie, body.clone()).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method} {uri}");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{method} {uri}");
         assert_eq!(
             response,
-            json!({"error": "Internal Server Error"}),
+            json!({"error": "Request body too large"}),
             "{method} {uri}"
         );
     }
@@ -171,25 +177,14 @@ async fn oversized_json_bodies_match_the_typescript_route_responses() {
         "POST",
         "/api/models/upstream/discover",
         &cookie,
-        body.clone(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        response,
-        json!({"ok": false, "models": [], "error": "Invalid JSON payload"})
-    );
-
-    let (status, response) = send(
-        &app.router,
-        "PUT",
-        "/api/model-services/conversation",
-        &cookie,
         body,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(response, json!({"error": "Request body too large"}));
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response,
+        json!({"ok": false, "models": [], "error": "Request body too large"})
+    );
 }
 
 #[tokio::test]
@@ -201,17 +196,49 @@ async fn json_body_at_the_exact_limit_is_not_rejected() {
 }
 
 #[tokio::test]
-async fn malformed_json_matches_the_route_error_contract() {
+async fn malformed_json_returns_400_bad_request_across_json_routes() {
     let app = test_app();
     let cookie = login_cookie(&app.router).await;
 
     let (status, response) = login(&app.router, "{".to_string()).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(response, json!({"error": "Internal Server Error"}));
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response, json!({"error": "Invalid JSON"}));
 
-    let (status, response) = send(&app.router, "POST", "/api/projects", &cookie, "{").await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(response, json!({"error": "Internal Server Error"}));
+    for (method, uri) in [
+        ("POST", "/api/projects"),
+        ("POST", "/api/notes"),
+        ("POST", "/api/model-configs"),
+        ("POST", "/api/model-providers"),
+        ("PUT", "/api/model-services/conversation"),
+        ("POST", "/api/schedules"),
+    ] {
+        let (status, response) = send(&app.router, method, uri, &cookie, "{").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+        assert_eq!(response, json!({"error": "Invalid JSON"}), "{method} {uri}");
+    }
+
+    for (method, uri) in [
+        ("PUT", "/api/voice/settings"),
+        ("PUT", "/api/voice/correction"),
+    ] {
+        let (status, response) = send(&app.router, method, uri, &cookie, "{").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+        assert!(
+            response["error"].as_str().is_some_and(|m| !m.is_empty()),
+            "{method} {uri}: {response}"
+        );
+    }
+
+    let (status, response) = send(
+        &app.router,
+        "POST",
+        "/api/web-push/unsubscribe",
+        &cookie,
+        "{",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response, json!({"error": "Invalid subscription endpoint"}));
 
     let (status, response) = send(
         &app.router,

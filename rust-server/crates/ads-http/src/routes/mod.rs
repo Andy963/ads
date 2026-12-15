@@ -505,8 +505,9 @@ where
 
 fn json_decode_api_error(error: JsonDecodeError) -> ApiError {
     match error {
+        JsonDecodeError::TooLarge => ApiError::payload_too_large("Request body too large"),
+        JsonDecodeError::InvalidJson => ApiError::bad_request("Invalid JSON"),
         JsonDecodeError::InvalidPayload => ApiError::bad_request("Invalid payload"),
-        JsonDecodeError::TooLarge | JsonDecodeError::InvalidJson => ApiError::internal(),
     }
 }
 
