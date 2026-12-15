@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use hkdf::Hkdf;
 use rand::RngCore;
 use rand::rngs::OsRng;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -426,6 +426,40 @@ impl UpstreamCredentialStore {
         })
     }
 
+    /// Runs `rotate_all` against an already-existing SQLite state database path.
+    /// Rejects missing paths without creating directories or files. Under `dry_run`,
+    /// opens SQLite strictly read-only without running `StateDb::open` DDL or migrations.
+    pub fn rotate_all_in_existing_db_path(
+        &self,
+        db_path: impl AsRef<Path>,
+        dry_run: bool,
+    ) -> StateResult<CredentialRotationReport> {
+        self.validate_configuration()?;
+        let db_path = db_path.as_ref();
+        if !db_path.is_file() {
+            return Err(StateError::InvalidInput(format!(
+                "State database not found at {}; check ADS_STATE_DIR or ADS_STATE_DB_PATH",
+                db_path.display()
+            )));
+        }
+
+        if dry_run {
+            return crate::retry_on_busy("credentials.rotate_all_dry_run", || {
+                let mut connection = Connection::open_with_flags(
+                    db_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                connection.busy_timeout(crate::SESSION_BUSY_TIMEOUT)?;
+                connection.pragma_update(None, "query_only", "ON")?;
+                validate_existing_state_schema_readonly(&connection)?;
+                self.rotate_all(&mut connection, true)
+            });
+        }
+
+        let state_db = StateDb::open(db_path)?;
+        self.rotate_all_in_db(&state_db, false)
+    }
+
     fn read_envelope(
         &self,
         connection: &rusqlite::Connection,
@@ -481,7 +515,7 @@ impl UpstreamCredentialStore {
         Ok(derive_default_key_id(aes_key))
     }
 
-    fn resolve_active_key(&self, create_key_file: bool) -> StateResult<Option<ActiveWriteKey>> {
+    fn resolve_active_in_memory_key(&self) -> StateResult<Option<ActiveWriteKey>> {
         if let Some(master_key) = self.trimmed_master_key() {
             let key = derive_key_v2(master_key)?;
             let key_id = self.resolve_master_key_id(&key)?;
@@ -499,6 +533,14 @@ impl UpstreamCredentialStore {
                 key_id: None,
                 key,
             }));
+        }
+
+        Ok(None)
+    }
+
+    fn resolve_active_key(&self, create_key_file: bool) -> StateResult<Option<ActiveWriteKey>> {
+        if let Some(in_memory) = self.resolve_active_in_memory_key()? {
+            return Ok(Some(in_memory));
         }
 
         let Some(key_file) = self.key_file.as_deref() else {
@@ -539,33 +581,35 @@ impl UpstreamCredentialStore {
             &envelope.base_url,
             &envelope.provider,
         );
-        let candidates = self.decryption_candidates(envelope)?;
+        let candidates = self.in_memory_decryption_candidates(envelope)?;
 
         for (key, is_exact_active) in candidates {
-            let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
-                continue;
-            };
-            let Ok(plaintext) = cipher.decrypt(
-                Nonce::from_slice(&iv),
-                Payload {
-                    msg: &sealed,
-                    aad: aad.as_bytes(),
-                },
-            ) else {
-                continue;
-            };
-            let api_key = String::from_utf8(plaintext).map_err(|_| decryption_error())?;
+            if let Some(api_key) = try_decrypt_with_key(&key, &iv, &sealed, aad.as_bytes())? {
+                return Ok((api_key, is_exact_active));
+            }
+        }
+
+        // Evaluate key-file fallback lazily only after all in-memory keys have been
+        // exhausted so a leftover/corrupt/non-private key file never blocks pepper
+        // or master-key decryption.
+        if envelope.version == 1
+            && let Some(key_file) = self.key_file.as_deref()
+            && let Some(file_key) = read_existing_private_key(key_file)?
+            && let Some(api_key) = try_decrypt_with_key(&file_key, &iv, &sealed, aad.as_bytes())?
+        {
+            let is_exact_active =
+                self.trimmed_master_key().is_none() && self.trimmed_pepper().is_none();
             return Ok((api_key, is_exact_active));
         }
 
         Err(decryption_error())
     }
 
-    fn decryption_candidates(
+    fn in_memory_decryption_candidates(
         &self,
         envelope: &CredentialEnvelope,
     ) -> StateResult<Vec<([u8; 32], bool)>> {
-        let active = self.resolve_active_key(false)?;
+        let active = self.resolve_active_in_memory_key()?;
         let mut candidates: Vec<([u8; 32], bool)> = Vec::new();
         let push_unique =
             |list: &mut Vec<([u8; 32], bool)>, key: [u8; 32], is_exact_active: bool| {
@@ -626,11 +670,6 @@ impl UpstreamCredentialStore {
                 }
                 if let Some(master) = self.trimmed_master_key() {
                     push_unique(&mut candidates, derive_key_v1(master)?, false);
-                }
-                if let Some(key_file) = self.key_file.as_deref()
-                    && let Some(file_key) = read_existing_private_key(key_file)?
-                {
-                    push_unique(&mut candidates, file_key, false);
                 }
             }
             _ => return Err(invalid_configuration_error()),
@@ -903,6 +942,49 @@ fn validate_envelope(value: &CredentialEnvelope) -> StateResult<()> {
         && (1..=32_768).contains(&utf16_len(&value.ciphertext));
     if !valid {
         return Err(invalid_configuration_error());
+    }
+    Ok(())
+}
+
+fn try_decrypt_with_key(
+    key: &[u8; 32],
+    iv: &[u8],
+    sealed: &[u8],
+    aad: &[u8],
+) -> StateResult<Option<String>> {
+    let Ok(cipher) = Aes256Gcm::new_from_slice(key) else {
+        return Ok(None);
+    };
+    let Ok(plaintext) = cipher.decrypt(Nonce::from_slice(iv), Payload { msg: sealed, aad }) else {
+        return Ok(None);
+    };
+    String::from_utf8(plaintext)
+        .map(Some)
+        .map_err(|_| decryption_error())
+}
+
+fn validate_existing_state_schema_readonly(connection: &Connection) -> StateResult<()> {
+    let has_schema_version: bool = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_schema_version {
+        let found: i64 = connection.query_row(
+            "SELECT version FROM schema_version WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        if found > crate::STATE_SCHEMA_VERSION {
+            return Err(StateError::UnsupportedSchemaVersion {
+                database: "state",
+                found,
+                expected: crate::STATE_SCHEMA_VERSION,
+            });
+        }
     }
     Ok(())
 }

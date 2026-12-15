@@ -525,6 +525,68 @@ fn rejects_invalid_or_orphaned_credential_key_id() {
 }
 
 #[test]
+fn corrupt_or_non_private_key_file_does_not_block_pepper_or_master_key_v1_decryption_and_rotation()
+{
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db_path = directory.path().join("state.db");
+    let db = StateDb::open(&db_path).expect("state db");
+    let mut connection = db.connect().expect("connection");
+
+    // Seed a v1 credential encrypted under ADS_WEB_SESSION_PEPPER.
+    UpstreamCredentialStore::with_pepper("legacy-pepper-ok")
+        .save(
+            &connection,
+            "owner-1",
+            &UpstreamCredentials {
+                base_url: "https://api.example.com/v1".to_string(),
+                provider: "provider-1".to_string(),
+                api_key: "sk-survives-bad-keyfile".to_string(),
+            },
+            Some("provider-1"),
+        )
+        .expect("seed v1 pepper credential");
+
+    // Place a truncated, world-readable leftover upstream-credentials.key beside state.db.
+    let bad_key_file = directory.path().join("upstream-credentials.key");
+    fs::write(&bad_key_file, b"short-corrupt-key").expect("write bad key file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bad_key_file, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    }
+
+    // Pepper-configured store with db_path still decrypts v1 without touching bad_key_file.
+    let pepper_store =
+        UpstreamCredentialStore::with_pepper("legacy-pepper-ok").with_db_path(&db_path);
+    assert_eq!(
+        pepper_store
+            .get_credentials(&connection, "owner-1", Some("provider-1"))
+            .expect("decrypt with pepper despite bad key file")
+            .expect("exists")
+            .api_key,
+        "sk-survives-bad-keyfile"
+    );
+
+    // Master-key store with previous pepper also decrypts and rotates cleanly without touching bad_key_file.
+    let rotating_store = UpstreamCredentialStore::with_master_key("new-master-secret")
+        .with_previous_keys(["legacy-pepper-ok"])
+        .with_db_path(&db_path);
+    let report = rotating_store
+        .rotate_all(&mut connection, false)
+        .expect("rotate despite bad key file");
+    assert_eq!(report.total, 1);
+    assert_eq!(report.rotated, 1);
+    assert_eq!(
+        rotating_store
+            .get_credentials(&connection, "owner-1", Some("provider-1"))
+            .expect("decrypt post-rotation")
+            .expect("exists")
+            .api_key,
+        "sk-survives-bad-keyfile"
+    );
+}
+
+#[test]
 fn normalizes_upstream_urls_like_node() {
     let cases = [
         ("api.example.com", "https://api.example.com/v1"),

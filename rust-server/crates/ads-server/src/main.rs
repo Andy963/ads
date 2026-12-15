@@ -271,8 +271,7 @@ fn run_rotate_credential_key(args: &[String]) -> Result<i32, Box<dyn std::error:
         return Ok(2);
     }
 
-    let state_db = StateDb::open(&db_path)?;
-    match store.rotate_all_in_db(&state_db, dry_run) {
+    match store.rotate_all_in_existing_db_path(&db_path, dry_run) {
         Ok(report) => {
             let key_id = report.target_key_id.as_deref().unwrap_or("legacy-v1");
             if report.dry_run {

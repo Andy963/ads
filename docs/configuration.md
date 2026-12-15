@@ -161,7 +161,9 @@ ADS_CREDENTIAL_PREVIOUS_KEYS="<old-pepper-or-key>" \
 ads-server rotate-credential-key
 ```
 
-2. **后续轮换 `ADS_CREDENTIAL_MASTER_KEY`**：将新密钥设为 `ADS_CREDENTIAL_MASTER_KEY`，把旧主密钥移入 `ADS_CREDENTIAL_PREVIOUS_KEYS`，执行 `ads-server rotate-credential-key --dry-run` 与 `ads-server rotate-credential-key`，重启服务后即可从环境中移除 `ADS_CREDENTIAL_PREVIOUS_KEYS`。
+2. **后续轮换 `ADS_CREDENTIAL_MASTER_KEY`**：
+   - 在线零停机轮换：先将新密钥设为 `ADS_CREDENTIAL_MASTER_KEY` 并把旧主密钥移入 `ADS_CREDENTIAL_PREVIOUS_KEYS`，重启 `ads-server` 使运行中服务同时识别新旧密钥；再执行 `ads-server rotate-credential-key --dry-run` 与 `ads-server rotate-credential-key` 完成原子重加密；最后移除 `ADS_CREDENTIAL_PREVIOUS_KEYS` 并再次重启即可。
+   - 离线轮换：也可先停止 `ads-server`，用新旧密钥执行 `ads-server rotate-credential-key --dry-run` 与 `ads-server rotate-credential-key`，随后仅配置新的 `ADS_CREDENTIAL_MASTER_KEY` 启动服务。
 3. **仅轮换 `ADS_WEB_SESSION_PEPPER`**：完成第 1 步后，直接替换 `ADS_WEB_SESSION_PEPPER` 并重启服务即可强制所有 Web Session 重新登录，已保存的服务商 API 密钥保持可读无需重新填写。
 
 每个服务商下面列出其模型，可以同步上游目录，也可以手动添加、编辑名称和模型选项。同步只新增模型，不覆盖已有别名、选项或推理强度，也不自动启用新模型。不同服务商的同名模型以配置 ID 区分。旧的未关联模型保留在待关联分组中，需要手动指定服务商。

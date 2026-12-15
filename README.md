@@ -45,7 +45,7 @@ cargo build --manifest-path rust-server/Cargo.toml --release -p ads-server
 ```
 
 ### 4. 启动服务
-启动 Web 服务前必须配置非空的 `ADS_WEB_SESSION_PEPPER`（用于 Session Token 哈希与凭据加密派生，详见 [`.env.example`](.env.example) 与 [环境变量手册](docs/configuration.md)）：
+启动 Web 服务前必须配置非空的 `ADS_WEB_SESSION_PEPPER`（用于 Session Token 哈希；建议同时配置独立的 `ADS_CREDENTIAL_MASTER_KEY` 加密服务商 API 密钥，详见 [`.env.example`](.env.example) 与 [环境变量手册](docs/configuration.md)）：
 
 - **生产方式启动 Web Console**：
   ```bash
