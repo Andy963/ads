@@ -1,4 +1,4 @@
-use ads_contract::schedule::ScheduleSpec;
+use ads_contract::schedule::{DeliveryChannel, ScheduleSpec};
 use ads_state::{
     CreateSchedule, InsertScheduleRun, ScheduleRunStatus, ScheduleStore, StateError,
     UpdateSchedule, UpdateScheduleRun, WorkspaceDb,
@@ -19,9 +19,8 @@ fn sample_spec(name: &str) -> ScheduleSpec {
         },
         "instruction": "summarize the inbox",
         "delivery": {
-            "channels": ["web", "telegram"],
-            "web": {"audience": "owner"},
-            "telegram": {"chatId": null}
+            "channels": ["web"],
+            "web": {"audience": "owner"}
         },
         "policy": {
             "workspaceWrite": true,
@@ -339,8 +338,7 @@ fn schedule_rows_reject_invalid_specs() {
                     "instruction": "",
                     "delivery": {
                         "channels": ["web"],
-                        "web": {"audience": "owner"},
-                        "telegram": {"chatId": null}
+                        "web": {"audience": "owner"}
                     },
                     "policy": {
                         "workspaceWrite": false,
@@ -361,4 +359,115 @@ fn schedule_rows_reject_invalid_specs() {
         .get_schedule(&schedule.id)
         .expect_err("invalid spec is rejected");
     assert!(matches!(error, StateError::InvalidInput(_)));
+}
+
+#[test]
+fn legacy_sqlite_schedule_rows_with_telegram_delivery_load_and_sanitize_cleanly() {
+    let directory = tempdir().expect("temp dir");
+    let db = WorkspaceDb::open(directory.path().join("ads.db")).expect("workspace db");
+    let connection = db.connect().expect("connection");
+    let store = ScheduleStore::new(&connection, "workspace-test");
+
+    let legacy_both = json!({
+        "version": 1,
+        "name": "Legacy Dual",
+        "enabled": true,
+        "schedule": { "type": "cron", "cron": "0 9 * * *", "timezone": "UTC" },
+        "instruction": "dual",
+        "delivery": {
+            "channels": ["web", "telegram"],
+            "web": { "audience": "owner" },
+            "telegram": { "chatId": "chat-42" }
+        },
+        "policy": {
+            "workspaceWrite": false,
+            "network": "deny",
+            "maxDurationMs": 60000,
+            "maxRetries": 0,
+            "concurrencyKey": "schedule:{scheduleId}",
+            "idempotencyKeyTemplate": "sch:{scheduleId}:{runAtIso}"
+        },
+        "compiledTask": {
+            "title": "Legacy dual",
+            "prompt": "Run",
+            "expectedResultSchema": { "type": "object" },
+            "verification": { "commands": [] }
+        },
+        "questions": []
+    });
+    let legacy_telegram_only = json!({
+        "version": 1,
+        "name": "Legacy Telegram Only",
+        "enabled": true,
+        "schedule": { "type": "cron", "cron": "0 10 * * *", "timezone": "UTC" },
+        "instruction": "tg-only",
+        "delivery": {
+            "channels": ["telegram"],
+            "web": { "audience": "owner" },
+            "telegram": { "chatId": "chat-99" }
+        },
+        "policy": {
+            "workspaceWrite": false,
+            "network": "deny",
+            "maxDurationMs": 60000,
+            "maxRetries": 0,
+            "concurrencyKey": "schedule:{scheduleId}",
+            "idempotencyKeyTemplate": "sch:{scheduleId}:{runAtIso}"
+        },
+        "compiledTask": {
+            "title": "Legacy tg only",
+            "prompt": "Run",
+            "expectedResultSchema": { "type": "object" },
+            "verification": { "commands": [] }
+        },
+        "questions": []
+    });
+
+    for (id, instruction, payload, created_at) in [
+        ("legacy-1", "dual", legacy_both, 100),
+        ("legacy-2", "tg-only", legacy_telegram_only, 200),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO schedules (
+                   workspace_id, id, instruction, spec_json, enabled, next_run_at,
+                   lease_owner, lease_until, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, 1, 500, NULL, NULL, ?5, ?5)",
+                rusqlite::params![
+                    "workspace-test",
+                    id,
+                    instruction,
+                    payload.to_string(),
+                    created_at
+                ],
+            )
+            .expect("insert legacy row");
+    }
+
+    let listed = store.list_schedules(None).expect("list legacy schedules");
+    assert_eq!(listed.len(), 2);
+    for schedule in &listed {
+        assert_eq!(schedule.spec.delivery.channels, vec![DeliveryChannel::Web]);
+        assert!(!schedule.spec.delivery.extra.contains_key("telegram"));
+    }
+
+    let updated = store
+        .update_schedule(
+            "legacy-1",
+            UpdateSchedule {
+                enabled: Some(false),
+                ..UpdateSchedule::default()
+            },
+            300,
+        )
+        .expect("update sanitized legacy schedule");
+    assert!(!updated.enabled);
+    let persisted_json: String = connection
+        .query_row(
+            "SELECT spec_json FROM schedules WHERE workspace_id = 'workspace-test' AND id = 'legacy-1'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read persisted spec_json");
+    assert!(!persisted_json.contains("telegram"));
 }

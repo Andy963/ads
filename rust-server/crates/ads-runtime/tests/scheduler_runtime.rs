@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ads_contract::schedule::{DeliveryChannel, ScheduleSpec};
+use ads_contract::schedule::ScheduleSpec;
 use ads_contract::time::now_unix_millis;
 use ads_runtime::scheduler::{
     ScheduleExecuteFuture, ScheduleExecutor, ScheduleNotifier, ScheduleTerminalEvent,
@@ -63,8 +63,7 @@ fn schedule_spec(max_retries: i64) -> ScheduleSpec {
         "instruction": "do work",
         "delivery": {
             "channels": ["web"],
-            "web": { "audience": "owner" },
-            "telegram": { "chatId": null }
+            "web": { "audience": "owner" }
         },
         "policy": {
             "workspaceWrite": false,
@@ -223,20 +222,23 @@ async fn due_schedule_runs_and_advances_next_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn telegram_terminal_notifier_receives_completed_schedule() {
-    let fixture = fixture();
+async fn web_terminal_notifier_receives_completed_and_failed_schedules() {
+    let completed_fixture = fixture();
     let old_run_at = now_unix_millis() - 60_000;
-    let mut spec = schedule_spec(0);
-    spec.delivery.channels = vec![DeliveryChannel::Telegram];
-    spec.delivery.telegram.chat_id = Some(Some("chat-42".to_string()));
-    let schedule = create_schedule(&fixture, spec, true, old_run_at);
+    let schedule = create_schedule(&completed_fixture, schedule_spec(0), true, old_run_at);
     let executor = Arc::new(FakeExecutor::success());
     let notifier = Arc::new(FakeNotifier::default());
-    let runtime = runtime_with_notifier(&fixture, Arc::clone(&executor), Some(notifier.clone()));
+    let runtime = runtime_with_notifier(
+        &completed_fixture,
+        Arc::clone(&executor),
+        Some(notifier.clone()),
+    );
 
-    runtime.tick_workspace(&fixture.workspace_root).await;
+    runtime
+        .tick_workspace(&completed_fixture.workspace_root)
+        .await;
     let external_id = build_external_id(&schedule, old_run_at);
-    wait_for_terminal(&fixture, &external_id).await;
+    wait_for_terminal(&completed_fixture, &external_id).await;
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if !notifier.events.lock().expect("events").is_empty() {
@@ -247,14 +249,47 @@ async fn telegram_terminal_notifier_receives_completed_schedule() {
     })
     .await
     .expect("terminal event");
-    let events = notifier.events.lock().expect("events");
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].task_id, external_id);
-    assert_eq!(events[0].status, "completed");
-    assert_eq!(events[0].title, "Test task");
-    assert_eq!(events[0].workspace_root, fixture.workspace_root);
-    assert_eq!(events[0].telegram_chat_id.as_deref(), Some("chat-42"));
+    {
+        let events = notifier.events.lock().expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].task_id, external_id);
+        assert_eq!(events[0].status, "completed");
+        assert_eq!(events[0].title, "Test task");
+        assert_eq!(events[0].workspace_root, completed_fixture.workspace_root);
+    }
     runtime.stop();
+
+    let failed_fixture = fixture();
+    let failed_run_at = now_unix_millis() - 60_000;
+    let failed_schedule = create_schedule(&failed_fixture, schedule_spec(0), true, failed_run_at);
+    let failed_executor = Arc::new(FakeExecutor::failure("boom"));
+    let failed_notifier = Arc::new(FakeNotifier::default());
+    let failed_runtime = runtime_with_notifier(
+        &failed_fixture,
+        Arc::clone(&failed_executor),
+        Some(failed_notifier.clone()),
+    );
+    failed_runtime
+        .tick_workspace(&failed_fixture.workspace_root)
+        .await;
+    let failed_external_id = build_external_id(&failed_schedule, failed_run_at);
+    wait_for_terminal(&failed_fixture, &failed_external_id).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !failed_notifier.events.lock().expect("events").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("failed terminal event");
+    let failed_events = failed_notifier.events.lock().expect("events");
+    assert_eq!(failed_events.len(), 1);
+    assert_eq!(failed_events[0].task_id, failed_external_id);
+    assert_eq!(failed_events[0].status, "failed");
+    assert_eq!(failed_events[0].result.as_deref(), Some("[Failed]\nboom"));
+    failed_runtime.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

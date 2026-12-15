@@ -13,7 +13,6 @@ pub type MiddlewareFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MiddlewareChannel {
     Web,
-    Telegram,
 }
 
 #[derive(Debug, Clone)]
