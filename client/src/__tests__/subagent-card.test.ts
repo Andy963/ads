@@ -66,16 +66,41 @@ describe("SubagentCard click-through entry and legacy fallback", () => {
     // Must not render an inline-only accordion when childSessionId is present
     expect(wrapper.find("[data-testid='subagent-card-body']").exists()).toBe(false);
     expect(wrapper.find("[data-testid='subagent-card-toggle']").exists()).toBe(false);
+    expect(wrapper.find("[data-testid='subagent-open-cta']").exists()).toBe(false);
+    expect(wrapper.find(".subagentStatusDot").exists()).toBe(false);
 
     expect(wrapper.find("[data-testid='subagent-card-open']").exists()).toBe(true);
-    expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("Done");
-    expect(wrapper.find("[data-testid='subagent-readonly-badge']").text()).toBe("只读");
+    expect(wrapper.find("[data-testid='subagent-open-chevron']").exists()).toBe(true);
+
+    const statusIcon = wrapper.get("[data-testid='subagent-status']");
+    expect(statusIcon.attributes("data-status")).toBe("completed");
+    expect(statusIcon.attributes("aria-label")).toBe("Done");
+    expect(statusIcon.attributes("title")).toBe("Done");
+    expect(statusIcon.text()).toBe("");
+    expect(statusIcon.find("svg").exists()).toBe(true);
+
+    const roleIcon = wrapper.get("[data-testid='subagent-role-badge']");
+    expect(roleIcon.attributes("data-role")).toBe("research");
+    expect(roleIcon.attributes("aria-label")).toBe("Research");
+    expect(roleIcon.attributes("title")).toBe("Research");
+    expect(roleIcon.text()).toBe("");
+
+    const brandIcon = wrapper.get("[data-testid='subagent-brand-icon']");
+    expect(brandIcon.attributes("data-brand")).toBe("openai");
+    expect(brandIcon.attributes("aria-label")).toBe("Codex (OpenAI)");
+    expect(brandIcon.find("svg").exists()).toBe(true);
+    expect(wrapper.get("[data-testid='subagent-model']").text()).toBe("gpt-5.3-codex · high");
+
+    const readonlyIcon = wrapper.get("[data-testid='subagent-readonly-badge']");
+    expect(readonlyIcon.attributes("aria-label")).toBe("只读");
+    expect(readonlyIcon.attributes("title")).toBe("只读");
+    expect(readonlyIcon.text()).toBe("");
+    expect(readonlyIcon.find("svg").exists()).toBe(true);
+
     expect(wrapper.find("[data-testid='subagent-snapshot-badge']").exists()).toBe(false);
-    expect(wrapper.find("[data-testid='subagent-role-badge']").text()).toBe("Research");
-    expect(wrapper.find("[data-testid='subagent-open-cta']").text()).toContain("查看子会话");
     expect(wrapper.text()).toContain("Inspect authentication middleware");
-    expect(wrapper.text()).toContain("codex · gpt-5.3-codex · high");
-    expect(wrapper.text()).toContain("2 步");
+    expect(wrapper.get("[data-testid='subagent-step-count']").text()).toBe("2 步");
+    expect(wrapper.get("[data-testid='subagent-duration']").text()).toBe("15s");
     expect(wrapper.find("[data-testid='subagent-preview']").text()).toContain(
       "Validated cookie auth flow and unit test coverage.",
     );
@@ -85,6 +110,103 @@ describe("SubagentCard click-through entry and legacy fallback", () => {
     expect(emitted).toHaveLength(1);
     expect(emitted?.[0]?.[0]).toEqual(subagent);
     wrapper.unmount();
+  });
+
+  it("maps status, role, and brand icons across Antigravity, Anthropic, Google, DeepSeek, and generic runtimes", () => {
+    const cases: Array<{
+      overrides: Partial<SubagentCardData>;
+      expectedStatus: string;
+      expectedStatusLabel: string;
+      expectedRole?: string;
+      expectedBrand: string;
+      expectedModel: string;
+    }> = [
+      {
+        overrides: {
+          status: "running",
+          role: "review",
+          runtimeId: "agy",
+          modelId: "gemini-4-neon",
+          readOnly: false,
+        },
+        expectedStatus: "running",
+        expectedStatusLabel: "Running",
+        expectedRole: "review",
+        expectedBrand: "antigravity",
+        expectedModel: "gemini-4-neon",
+      },
+      {
+        overrides: {
+          status: "cancelled",
+          role: "code",
+          runtimeId: "native",
+          modelId: "claude-sonnet-4",
+        },
+        expectedStatus: "cancelled",
+        expectedStatusLabel: "Cancelled",
+        expectedRole: "code",
+        expectedBrand: "anthropic",
+        expectedModel: "claude-sonnet-4",
+      },
+      {
+        overrides: {
+          status: "completed",
+          role: "plan",
+          runtimeId: "native",
+          modelId: "gemini-2.5-pro",
+        },
+        expectedStatus: "completed",
+        expectedStatusLabel: "Done",
+        expectedRole: "plan",
+        expectedBrand: "google",
+        expectedModel: "gemini-2.5-pro",
+      },
+      {
+        overrides: {
+          status: "failed",
+          role: "research",
+          runtimeId: "native",
+          modelId: "deepseek-r1",
+        },
+        expectedStatus: "failed",
+        expectedStatusLabel: "Failed",
+        expectedRole: "research",
+        expectedBrand: "deepseek",
+        expectedModel: "deepseek-r1",
+      },
+      {
+        overrides: {
+          status: "completed",
+          role: "research",
+          runtimeId: "native",
+          modelId: "custom-local-llm",
+        },
+        expectedStatus: "completed",
+        expectedStatusLabel: "Done",
+        expectedRole: "research",
+        expectedBrand: "generic",
+        expectedModel: "native · custom-local-llm",
+      },
+    ];
+
+    for (const item of cases) {
+      const wrapper = mount(SubagentCard, {
+        props: { subagent: sampleSubagent(item.overrides) },
+      });
+      const status = wrapper.get("[data-testid='subagent-status']");
+      expect(status.attributes("data-status")).toBe(item.expectedStatus);
+      expect(status.attributes("aria-label")).toBe(item.expectedStatusLabel);
+      if (item.expectedRole) {
+        expect(wrapper.get("[data-testid='subagent-role-badge']").attributes("data-role")).toBe(
+          item.expectedRole,
+        );
+      }
+      expect(wrapper.get("[data-testid='subagent-brand-icon']").attributes("data-brand")).toBe(
+        item.expectedBrand,
+      );
+      expect(wrapper.get("[data-testid='subagent-model']").text()).toBe(item.expectedModel);
+      wrapper.unmount();
+    }
   });
 
   it("deduplicates identical role and title labels and never echoes the user prompt in card preview", () => {
@@ -156,14 +278,16 @@ describe("SubagentCard click-through entry and legacy fallback", () => {
         subagent: sampleSubagent({
           status: "completed",
           summary: undefined,
-          output: "## Verdict: **PASS**\n\n- Zero leaks detected\n- Auth checks intact",
+          output:
+            "## Verdict: **PASS**\n\n- Check `authenticate_request` in [auth.rs](file:///home/andy/auth.rs)\n- Line 3 ignored",
         }),
       },
     });
     const preview = completedWrapper.find("[data-testid='subagent-preview']").text();
-    expect(preview).toContain("Verdict: PASS");
-    expect(preview).toContain("Zero leaks detected");
-    expect(preview).toContain("Auth checks intact");
+    expect(preview).toBe("Verdict: PASS\nCheck authenticate_request in auth.rs");
+    expect(preview).not.toContain("`");
+    expect(preview).not.toContain("file:///");
+    expect(preview).not.toContain("Line 3 ignored");
     completedWrapper.unmount();
   });
 
@@ -188,7 +312,9 @@ describe("SubagentCard click-through entry and legacy fallback", () => {
     });
 
     expect(wrapper.find("[data-testid='subagent-card-open']").exists()).toBe(false);
-    expect(wrapper.find("[data-testid='subagent-status']").text()).toBe("Failed");
+    const statusIcon = wrapper.get("[data-testid='subagent-status']");
+    expect(statusIcon.attributes("data-status")).toBe("failed");
+    expect(statusIcon.attributes("aria-label")).toBe("Failed");
     await wrapper.find("[data-testid='subagent-card-toggle']").trigger("click");
     expect(wrapper.find("[data-testid='subagent-output-body']").exists()).toBe(true);
     expect(wrapper.text()).toContain("Error: command exceeded timeout limit.");
