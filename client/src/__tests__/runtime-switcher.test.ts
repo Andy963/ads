@@ -365,7 +365,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     await flushPromises();
     expect(writeTextMock).toHaveBeenCalledWith(authUrl);
     expect(copyBtn.text()).toContain("Copied");
-    expect(wrapper.get('[role="status"]').text()).toContain("Sign-in link copied");
+    expect(wrapper.get('[data-testid="agy-accounts-block"] [role="status"]').text()).toContain(
+      "Sign-in link copied",
+    );
+    expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
 
     wrapper.unmount();
     const restoredWrapper = mount(ModelManager, { props: { api: api as any, initialTab: "models" } });
@@ -406,6 +409,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(restoredWrapper.find('[data-testid="agy-login-start-default"]').exists()).toBe(true);
     await restoredWrapper.get('[data-testid="agy-logout-default"]').trigger("click");
     await flushPromises();
+    expect(restoredWrapper.get('[data-testid="agy-accounts-block"] [role="status"]').text()).toContain(
+      "Signed out",
+    );
+    expect(restoredWrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
     expect(restoredWrapper.find('[data-testid="agy-account-actions-sheet"]').exists()).toBe(false);
     expect(restoredWrapper.get('[data-testid="agy-account-row-default"]').text()).toContain(
       "Signed out. Sign in with Google OAuth to use Antigravity.",
@@ -659,6 +666,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/default/usage", {});
     expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("41%");
     expect(wrapper.get('[data-testid="agy-usage-quota-default"]').text()).toContain("79%");
+    expect(wrapper.get('[data-testid="agy-accounts-block"] [role="status"]').text()).toContain(
+      'Updated 5h & weekly quota for "host@example.com".',
+    );
+    expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
 
     wrapper.unmount();
   });
@@ -821,7 +832,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       await Promise.resolve();
       await nextTick();
       expect(copyBtn.text()).toContain("Copied");
-      expect(wrapper.get('[role="status"]').text()).toContain("Sign-in link copied");
+      expect(wrapper.get('[data-testid="agy-accounts-block"] [role="status"]').text()).toContain(
+        "Sign-in link copied",
+      );
+      expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
 
       await vi.advanceTimersByTimeAsync(2000);
       await nextTick();
@@ -838,7 +852,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       await nextTick();
       expect(copyBtn.text()).toContain("Copy sign-in link");
       expect(copyBtn.text()).not.toContain("Copied");
-      expect(wrapper.get('[role="alert"]').text()).toContain("Unable to copy sign-in link.");
+      expect(wrapper.get('[data-testid="agy-accounts-block"] [role="alert"]').text()).toContain(
+        "Unable to copy sign-in link.",
+      );
+      expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
     } finally {
       vi.useRealTimers();
       if (originalExecCommand === undefined) {
@@ -852,5 +869,122 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       }
       wrapper.unmount();
     }
+  });
+
+  it("scopes account feedback inside agy-accounts-block while keeping panel/detected-runtime feedback at top", async () => {
+    const authUrl = "https://accounts.google.com/o/oauth2/auth?response_type=code&state=scope-test";
+    const snapshot: RuntimesSnapshot = {
+      activeAgentId: "agy",
+      agents: [
+        { id: "native", name: "Native", kind: "native", ready: true },
+        { id: "agy", name: "Antigravity", kind: "agy", ready: true, version: "1.5.24" },
+      ],
+    };
+    const account: AgyAccountView = {
+      id: "default",
+      agentId: "agy",
+      label: "alice@example.com",
+      authMethod: "oauth-personal",
+      ready: true,
+      status: "ready",
+      version: "1.5.24",
+      accountEmail: "alice@example.com",
+      error: null,
+      modelCount: 2,
+      loginPending: false,
+      authorizationUrl: null,
+      usageQuota: null,
+    };
+
+    const api = {
+      get: vi.fn(async (path: string) => {
+        if (path === "/api/runtimes") return structuredClone(snapshot);
+        if (path === "/api/runtimes/agy/accounts") return [structuredClone(account)];
+        throw new Error(`Unexpected GET ${path}`);
+      }),
+      post: vi.fn(async (path: string) => {
+        if (path === "/api/runtimes/agy/accounts/default/usage") {
+          throw new Error("Quota endpoint unavailable");
+        }
+        if (path === "/api/runtimes/agy/accounts/default/login/start") {
+          return {
+            accountId: "default",
+            agentId: "agy",
+            flowId: "flow-scope",
+            authorizationUrl: authUrl,
+            redirectUri: "https://antigravity.google/oauth-callback",
+            state: "scope-test",
+          };
+        }
+        if (path === "/api/runtimes/refresh") {
+          return structuredClone(snapshot);
+        }
+        return {};
+      }),
+      patch: vi.fn(async () => ({})),
+      put: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({})),
+    };
+
+    const wrapper = mount(ModelManager, {
+      props: { api: api as any, initialSection: "runtimes" },
+    });
+    await flushPromises();
+
+    // Query usage error stays inside agy-accounts-block, not above detected-runtimes-block.
+    await wrapper.get('[data-testid="agy-account-actions-default"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="agy-usage-query-default"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="agy-accounts-block"] [role="alert"]').text()).toContain(
+      "Quota endpoint unavailable",
+    );
+    expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
+
+    // Refresh all runtimes clears account feedback and renders notice at panel level.
+    await wrapper.get('[data-testid="runtimes-refresh-all"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="runtimes-panel-feedback"][role="status"]').text()).toContain(
+      "Runtimes re-probed.",
+    );
+    expect(wrapper.find('[data-testid="agy-account-feedback"]').exists()).toBe(false);
+
+    // Empty login code validation error renders inside agy-accounts-block.
+    await wrapper.get('[data-testid="agy-account-actions-default"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="agy-login-start-default"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="agy-login-complete-default"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="agy-accounts-block"] [role="alert"]').text()).toContain(
+      "Paste the code from the Antigravity page first.",
+    );
+    expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
+
+    wrapper.unmount();
+
+    // Initial load() failure renders alert at panel level when account is absent.
+    const failingApi = {
+      get: vi.fn(async () => {
+        throw new Error("Failed to probe runtimes");
+      }),
+      post: vi.fn(async () => ({})),
+      patch: vi.fn(async () => ({})),
+      put: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({})),
+    };
+    const failingWrapper = mount(ModelManager, {
+      props: { api: failingApi as any, initialSection: "runtimes" },
+    });
+    await flushPromises();
+
+    expect(failingWrapper.get('[data-testid="runtimes-panel-feedback"][role="alert"]').text()).toContain(
+      "Failed to probe runtimes",
+    );
+    expect(failingWrapper.find('[data-testid="agy-accounts-block"]').exists()).toBe(false);
+    failingWrapper.unmount();
   });
 });
