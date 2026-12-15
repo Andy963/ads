@@ -173,11 +173,13 @@ const prDetail = ref<PullRequestDetail | null>(null);
 const detailLoading = ref(false);
 const detailError = ref("");
 
+const listPaneRef = ref<HTMLElement | null>(null);
 const sentinel = ref<HTMLElement | null>(null);
 let listController: AbortController | null = null;
 let loadMoreController: AbortController | null = null;
 let detailController: AbortController | null = null;
 let requestGeneration = 0;
+let savedListScrollTop = 0;
 let observer: IntersectionObserver | null = null;
 
 const hasMore = computed(
@@ -287,10 +289,7 @@ async function loadScope(forceRefresh = false, preserveSelection = false): Promi
   prNextCursor.value = null;
   cacheRestored.value = false;
   if (!preserveSelection) {
-    selectedItem.value = null;
-    issueDetail.value = null;
-    prDetail.value = null;
-    detailError.value = "";
+    closeDetail(false);
   }
 
   const issueCache = getIssueFirstPageCache();
@@ -425,7 +424,38 @@ async function loadMore(): Promise<void> {
 // ---------------------------------------------------------------------------
 // Detail view & cross-references
 // ---------------------------------------------------------------------------
+const selectedRepository = computed(() => {
+  const selected = selectedItem.value;
+  if (!selected) return "";
+  if (selected.kind === "pr") {
+    return prDetail.value?.repository ?? prItems.value.find((item) => item.number === selected.number)?.repository ?? "";
+  }
+  return issueDetail.value?.repository ?? issueItems.value.find((item) => item.number === selected.number)?.repository ?? "";
+});
+
+function closeDetail(restoreScroll = true): void {
+  detailController?.abort();
+  detailController = null;
+  const hadSelection = selectedItem.value !== null;
+  selectedItem.value = null;
+  issueDetail.value = null;
+  prDetail.value = null;
+  detailLoading.value = false;
+  detailError.value = "";
+  if (restoreScroll && hadSelection) {
+    const targetScrollTop = savedListScrollTop;
+    void nextTick(() => {
+      if (listPaneRef.value) {
+        listPaneRef.value.scrollTop = targetScrollTop;
+      }
+    });
+  }
+}
+
 async function openDetailByKind(kind: GitHubItemKind, number: number): Promise<void> {
+  if (selectedItem.value === null) {
+    savedListScrollTop = listPaneRef.value?.scrollTop ?? 0;
+  }
   selectedItem.value = { kind, number };
   issueDetail.value = null;
   prDetail.value = null;
@@ -593,7 +623,9 @@ onBeforeUnmount(() => {
 <template>
   <section
     class="prWorkspace"
+    :class="{ 'prWorkspace--detail-open': selectedItem !== null }"
     :data-active="active !== false"
+    :data-detail-open="selectedItem !== null ? 'true' : 'false'"
     :data-kind="kindFilter"
     data-testid="pull-requests-workspace"
   >
@@ -681,14 +713,41 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="prContent">
-      <div class="prListPane" :aria-busy="loading">
+      <div ref="listPaneRef" class="prListPane" :aria-busy="loading">
         <div v-if="loading && !feedItems.length" class="prState" role="status">Loading issues and pull requests…</div>
         <div v-else-if="!feedItems.length" class="prState">
           <strong>No issues or pull requests found</strong>
           <span>Adjust the filters or confirm this project has a GitHub remote.</span>
         </div>
         <ul v-else class="prList" aria-label="GitHub issues and pull requests">
-          <li v-for="entry in feedItems" :key="`${entry.kind}:${entry.number}`" class="prRowContainer">
+          <li
+            v-for="entry in feedItems"
+            :key="`${entry.kind}:${entry.number}`"
+            class="prRowContainer"
+            :class="{ active: selectedItem?.kind === entry.kind && selectedItem.number === entry.number }"
+            :data-testid="entry.kind === 'pr' ? `pull-request-card-${entry.number}` : `issue-card-${entry.number}`"
+          >
+            <div class="prCardTop">
+              <div class="prCardTopLeft">
+                <span class="prStateMark" :class="stateMarkClass(entry)" aria-hidden="true" />
+                <span
+                  class="ghKindBadge"
+                  :class="entry.kind === 'pr' ? 'ghKindBadge--pr' : 'ghKindBadge--issue'"
+                  :data-testid="`github-kind-badge-${entry.number}`"
+                >{{ entry.kind === "pr" ? "PR" : "Issue" }}</span>
+                <span class="prRepoNumber">{{ entry.item.repository }} #{{ entry.number }}</span>
+                <span v-if="entry.kind === 'pr' && entry.item.isDraft" class="prDraft">Draft</span>
+              </div>
+              <button
+                type="button"
+                class="ghQuickHandoff"
+                :data-testid="entry.kind === 'pr' ? `pr-row-handoff-${entry.number}` : `issue-row-handoff-${entry.number}`"
+                title="引用到 Acopilot"
+                @click="handoffEntry(entry)"
+              >
+                引用到 Acopilot
+              </button>
+            </div>
             <button
               type="button"
               class="prRow"
@@ -696,18 +755,8 @@ onBeforeUnmount(() => {
               :data-testid="entry.kind === 'pr' ? `pull-request-row-${entry.number}` : `issue-row-${entry.number}`"
               @click="openFeedItem(entry)"
             >
-              <span class="prStateMark" :class="stateMarkClass(entry)" aria-hidden="true" />
               <span class="prRowMain">
-                <span class="prRowTitleLine">
-                  <span
-                    class="ghKindBadge"
-                    :class="entry.kind === 'pr' ? 'ghKindBadge--pr' : 'ghKindBadge--issue'"
-                    :data-testid="`github-kind-badge-${entry.number}`"
-                  >{{ entry.kind === "pr" ? "PR" : "Issue" }}</span>
-                  <span class="prRepoNumber">{{ entry.item.repository }} #{{ entry.number }}</span>
-                  <span v-if="entry.kind === 'pr' && entry.item.isDraft" class="prDraft">Draft</span>
-                  <span class="prTitle">{{ entry.item.title }}</span>
-                </span>
+                <span class="prTitle">{{ entry.item.title }}</span>
                 <span class="prMeta">
                   <span>{{ entry.item.author || "unknown" }}</span>
                   <span>updated {{ formatUpdatedAt(entry.item.updatedAt) }}</span>
@@ -725,15 +774,6 @@ onBeforeUnmount(() => {
                   <span v-for="label in entry.item.labels" :key="label.name" class="prLabel">{{ label.name }}</span>
                 </span>
               </span>
-            </button>
-            <button
-              type="button"
-              class="ghQuickHandoff"
-              :data-testid="entry.kind === 'pr' ? `pr-row-handoff-${entry.number}` : `issue-row-handoff-${entry.number}`"
-              title="引用到 Acopilot"
-              @click="handoffEntry(entry)"
-            >
-              引用到 Acopilot
             </button>
           </li>
         </ul>
@@ -756,135 +796,162 @@ onBeforeUnmount(() => {
         :aria-label="selectedItem.kind === 'pr' ? 'Pull request detail' : 'Issue detail'"
         :data-testid="selectedItem.kind === 'pr' ? 'pull-request-detail' : 'issue-detail'"
       >
-        <div v-if="detailLoading" class="prState" role="status">
-          {{ selectedItem.kind === "pr" ? "Loading PR detail…" : "Loading issue detail…" }}
+        <div class="prDetailTopBar" data-testid="github-detail-topbar">
+          <button
+            type="button"
+            class="prDetailBackBtn"
+            data-testid="github-detail-back"
+            aria-label="返回列表"
+            @click="closeDetail()"
+          >
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12.5 4.5L7 10l5.5 5.5" />
+            </svg>
+            <span>返回列表</span>
+          </button>
+          <div class="ghDetailTopMeta">
+            <span
+              class="ghKindBadge"
+              :class="selectedItem.kind === 'pr' ? 'ghKindBadge--pr' : 'ghKindBadge--issue'"
+              data-testid="detail-kind-badge"
+            >{{ selectedItem.kind === "pr" ? "PR" : "Issue" }}</span>
+            <span class="prRepoNumber">{{ selectedRepository ? `${selectedRepository} #${selectedItem.number}` : `#${selectedItem.number}` }}</span>
+          </div>
+          <button
+            type="button"
+            class="prDetailCloseBtn"
+            data-testid="github-detail-close"
+            aria-label="关闭详情"
+            title="关闭详情"
+            @click="closeDetail()"
+          >
+            ×
+          </button>
         </div>
-        <div
-          v-else-if="detailError && !issueDetail && !prDetail"
-          class="prNotice prNotice--error"
-          role="status"
-        >
-          {{ detailError }}
+
+        <div class="prDetailScroll">
+          <div v-if="detailLoading" class="prState" role="status">
+            {{ selectedItem.kind === "pr" ? "Loading PR detail…" : "Loading issue detail…" }}
+          </div>
+          <div
+            v-else-if="detailError && !issueDetail && !prDetail"
+            class="prNotice prNotice--error"
+            role="status"
+          >
+            {{ detailError }}
+          </div>
+          <template v-else-if="selectedItem.kind === 'issue' && issueDetail">
+            <header class="prDetailHeader">
+              <div>
+                <h2>{{ issueDetail.title }}</h2>
+              </div>
+              <div class="ghDetailActions">
+                <button
+                  type="button"
+                  class="ghHandoffBtn"
+                  data-testid="issue-handoff-acopilot"
+                  @click="handoffIssue(issueDetail)"
+                >
+                  引用到 Acopilot
+                </button>
+                <a :href="issueDetail.url" target="_blank" rel="noopener noreferrer" class="prOpenLink">Open on host</a>
+              </div>
+            </header>
+            <div v-if="detailError" class="prNotice prNotice--error" role="status">{{ detailError }}</div>
+            <div class="prDetailFacts">
+              <span>{{ issueDetail.state }}</span>
+              <span>by {{ issueDetail.author || "unknown" }}</span>
+              <span v-if="issueDetail.assignees.length">assignees: {{ issueDetail.assignees.join(", ") }}</span>
+              <span>{{ issueDetail.comments.length }} comments</span>
+            </div>
+            <div v-if="issueDetail.labels.length" class="prLabels ghDetailLabels">
+              <span v-for="label in issueDetail.labels" :key="label.name" class="prLabel">{{ label.name }}</span>
+            </div>
+            <pre v-if="issueDetail.body" class="prDetailBody">{{ issueDetail.body }}</pre>
+            <section v-if="issueDetail.comments.length" class="prDetailSection">
+              <h3>Comments</h3>
+              <ul class="ghCommentList">
+                <li
+                  v-for="(comment, idx) in issueDetail.comments"
+                  :key="`${comment.author}:${comment.createdAt}:${idx}`"
+                  class="ghCommentItem"
+                >
+                  <div class="ghCommentMeta">
+                    <strong>{{ comment.author || "unknown" }}</strong>
+                    <span>{{ formatUpdatedAt(comment.createdAt) }}</span>
+                  </div>
+                  <pre class="ghCommentBody">{{ comment.body }}</pre>
+                </li>
+              </ul>
+            </section>
+          </template>
+          <template v-else-if="selectedItem.kind === 'pr' && prDetail">
+            <header class="prDetailHeader">
+              <div>
+                <h2>{{ prDetail.title }}</h2>
+              </div>
+              <div class="ghDetailActions">
+                <button
+                  type="button"
+                  class="ghHandoffBtn"
+                  data-testid="pr-handoff-acopilot"
+                  @click="handoffPr(prDetail)"
+                >
+                  引用到 Acopilot
+                </button>
+                <a :href="prDetail.url" target="_blank" rel="noopener noreferrer" class="prOpenLink">Open on host</a>
+              </div>
+            </header>
+            <div v-if="detailError" class="prNotice prNotice--error" role="status">{{ detailError }}</div>
+            <div class="prDetailFacts">
+              <span>{{ prDetail.state }}</span>
+              <span>{{ prDetail.reviewDecision || "No review decision" }}</span>
+              <span>{{ prDetail.mergeable || "Mergeability unknown" }}</span>
+              <span>{{ prDetail.headRefName }} → {{ prDetail.baseRefName }}</span>
+            </div>
+            <div v-if="prReferencedIssues.length" class="ghRefRow" data-testid="pr-referenced-issues">
+              <span class="ghRefLabel">Referenced:</span>
+              <button
+                v-for="refNum in prReferencedIssues"
+                :key="refNum"
+                type="button"
+                class="ghRefChip"
+                :data-testid="`pr-issue-ref-${refNum}`"
+                @click="jumpToReferencedNumber(refNum)"
+              >
+                #{{ refNum }}
+              </button>
+            </div>
+            <pre v-if="prDetail.body" class="prDetailBody">{{ prDetail.body }}</pre>
+            <section v-if="prDetail.checksDetail.length" class="prDetailSection">
+              <h3>Checks</h3>
+              <ul>
+                <li v-for="check in prDetail.checksDetail" :key="check.name">
+                  <span>{{ check.name }}</span>
+                  <span>{{ check.conclusion || check.status }}</span>
+                </li>
+              </ul>
+            </section>
+            <section v-if="prDetail.files.length" class="prDetailSection">
+              <h3>Files</h3>
+              <ul>
+                <li v-for="file in prDetail.files" :key="file.path">
+                  <span>{{ file.path }}</span>
+                  <span>+{{ file.additions }} -{{ file.deletions }}</span>
+                </li>
+              </ul>
+            </section>
+            <section v-if="prDetail.reviews.length" class="prDetailSection">
+              <h3>Reviews</h3>
+              <ul>
+                <li v-for="review in prDetail.reviews" :key="`${review.author}:${review.submittedAt}`">
+                  <span>{{ review.author }}</span>
+                  <span>{{ review.state }} · {{ formatUpdatedAt(review.submittedAt) }}</span>
+                </li>
+              </ul>
+            </section>
+          </template>
         </div>
-        <template v-else-if="selectedItem.kind === 'issue' && issueDetail">
-          <header class="prDetailHeader">
-            <div>
-              <div class="ghDetailTitleMeta">
-                <span class="ghKindBadge ghKindBadge--issue" data-testid="detail-kind-badge">Issue</span>
-                <span class="prRepoNumber">{{ issueDetail.repository }} #{{ issueDetail.number }}</span>
-              </div>
-              <h2>{{ issueDetail.title }}</h2>
-            </div>
-            <div class="ghDetailActions">
-              <button
-                type="button"
-                class="ghHandoffBtn"
-                data-testid="issue-handoff-acopilot"
-                @click="handoffIssue(issueDetail)"
-              >
-                引用到 Acopilot
-              </button>
-              <a :href="issueDetail.url" target="_blank" rel="noopener noreferrer" class="prOpenLink">Open on host</a>
-            </div>
-          </header>
-          <div v-if="detailError" class="prNotice prNotice--error" role="status">{{ detailError }}</div>
-          <div class="prDetailFacts">
-            <span>{{ issueDetail.state }}</span>
-            <span>by {{ issueDetail.author || "unknown" }}</span>
-            <span v-if="issueDetail.assignees.length">assignees: {{ issueDetail.assignees.join(", ") }}</span>
-            <span>{{ issueDetail.comments.length }} comments</span>
-          </div>
-          <div v-if="issueDetail.labels.length" class="prLabels ghDetailLabels">
-            <span v-for="label in issueDetail.labels" :key="label.name" class="prLabel">{{ label.name }}</span>
-          </div>
-          <pre v-if="issueDetail.body" class="prDetailBody">{{ issueDetail.body }}</pre>
-          <section v-if="issueDetail.comments.length" class="prDetailSection">
-            <h3>Comments</h3>
-            <ul class="ghCommentList">
-              <li
-                v-for="(comment, idx) in issueDetail.comments"
-                :key="`${comment.author}:${comment.createdAt}:${idx}`"
-                class="ghCommentItem"
-              >
-                <div class="ghCommentMeta">
-                  <strong>{{ comment.author || "unknown" }}</strong>
-                  <span>{{ formatUpdatedAt(comment.createdAt) }}</span>
-                </div>
-                <pre class="ghCommentBody">{{ comment.body }}</pre>
-              </li>
-            </ul>
-          </section>
-        </template>
-        <template v-else-if="selectedItem.kind === 'pr' && prDetail">
-          <header class="prDetailHeader">
-            <div>
-              <div class="ghDetailTitleMeta">
-                <span class="ghKindBadge ghKindBadge--pr" data-testid="detail-kind-badge">PR</span>
-                <span class="prRepoNumber">{{ prDetail.repository }} #{{ prDetail.number }}</span>
-              </div>
-              <h2>{{ prDetail.title }}</h2>
-            </div>
-            <div class="ghDetailActions">
-              <button
-                type="button"
-                class="ghHandoffBtn"
-                data-testid="pr-handoff-acopilot"
-                @click="handoffPr(prDetail)"
-              >
-                引用到 Acopilot
-              </button>
-              <a :href="prDetail.url" target="_blank" rel="noopener noreferrer" class="prOpenLink">Open on host</a>
-            </div>
-          </header>
-          <div v-if="detailError" class="prNotice prNotice--error" role="status">{{ detailError }}</div>
-          <div class="prDetailFacts">
-            <span>{{ prDetail.state }}</span>
-            <span>{{ prDetail.reviewDecision || "No review decision" }}</span>
-            <span>{{ prDetail.mergeable || "Mergeability unknown" }}</span>
-            <span>{{ prDetail.headRefName }} → {{ prDetail.baseRefName }}</span>
-          </div>
-          <div v-if="prReferencedIssues.length" class="ghRefRow" data-testid="pr-referenced-issues">
-            <span class="ghRefLabel">Referenced:</span>
-            <button
-              v-for="refNum in prReferencedIssues"
-              :key="refNum"
-              type="button"
-              class="ghRefChip"
-              :data-testid="`pr-issue-ref-${refNum}`"
-              @click="jumpToReferencedNumber(refNum)"
-            >
-              #{{ refNum }}
-            </button>
-          </div>
-          <pre v-if="prDetail.body" class="prDetailBody">{{ prDetail.body }}</pre>
-          <section v-if="prDetail.checksDetail.length" class="prDetailSection">
-            <h3>Checks</h3>
-            <ul>
-              <li v-for="check in prDetail.checksDetail" :key="check.name">
-                <span>{{ check.name }}</span>
-                <span>{{ check.conclusion || check.status }}</span>
-              </li>
-            </ul>
-          </section>
-          <section v-if="prDetail.files.length" class="prDetailSection">
-            <h3>Files</h3>
-            <ul>
-              <li v-for="file in prDetail.files" :key="file.path">
-                <span>{{ file.path }}</span>
-                <span>+{{ file.additions }} -{{ file.deletions }}</span>
-              </li>
-            </ul>
-          </section>
-          <section v-if="prDetail.reviews.length" class="prDetailSection">
-            <h3>Reviews</h3>
-            <ul>
-              <li v-for="review in prDetail.reviews" :key="`${review.author}:${review.submittedAt}`">
-                <span>{{ review.author }}</span>
-                <span>{{ review.state }} · {{ formatUpdatedAt(review.submittedAt) }}</span>
-              </li>
-            </ul>
-          </section>
-        </template>
       </section>
     </div>
   </section>
@@ -907,37 +974,98 @@ onBeforeUnmount(() => {
 .prListPane { min-height: 0; overflow-y: auto; padding: 8px 12px 16px; }
 .prList { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
 .prRowContainer {
+  position: relative;
   display: flex;
-  align-items: stretch;
-  gap: 6px;
-}
-.prRow { flex: 1 1 auto; min-width: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); padding: 10px; display: flex; gap: 9px; text-align: left; cursor: pointer; }
-.prRow:hover, .prRow.active { border-color: var(--accent); background: var(--selection-bg); }
-.ghQuickHandoff {
-  flex: 0 0 auto;
-  align-self: center;
+  flex-direction: column;
+  gap: 5px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 12px;
   background: var(--surface);
-  color: var(--accent);
-  padding: 5px 9px;
-  font: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
+  color: var(--text);
+  padding: 10px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
 }
-.ghQuickHandoff:hover {
+.prRowContainer:hover, .prRowContainer.active {
   border-color: var(--accent);
   background: var(--selection-bg);
 }
-.prStateMark { width: 9px; height: 9px; border-radius: 999px; margin-top: 6px; flex: 0 0 auto; background: #16a34a; }
+.prCardTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.prCardTopLeft {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  min-height: 22px;
+  flex: 1 1 auto;
+}
+.prRow {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  display: flex;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.prRow::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: 12px;
+}
+.prRow:focus-visible {
+  outline: none;
+}
+.prRow:focus-visible::after {
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+.ghQuickHandoff {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 auto;
+  border: 1px solid var(--accent-border-soft);
+  border-radius: 999px;
+  background: var(--accent-bg-soft);
+  color: var(--accent-text);
+  padding: 2px 9px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ghQuickHandoff:hover, .prRowContainer.active .ghQuickHandoff:hover {
+  border-color: var(--accent);
+  background: var(--surface);
+  color: var(--accent);
+}
+.prRowContainer.active .ghQuickHandoff {
+  background: var(--surface);
+  border-color: var(--accent-border-soft);
+}
+.ghQuickHandoff:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+.prStateMark { width: 9px; height: 9px; border-radius: 999px; margin-top: 0; flex: 0 0 auto; background: #16a34a; }
 .prStateMark--closed { background: #dc2626; }
 .prStateMark--merged { background: #7c3aed; }
 .prStateMark--issue-open { background: #16a34a; }
 .prStateMark--issue-closed { background: #7c3aed; }
 .prRowMain { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 5px; }
-.prRowTitleLine { display: flex; gap: 7px; align-items: center; min-width: 0; flex-wrap: wrap; }
 .ghKindBadge {
   display: inline-flex;
   align-items: center;
@@ -960,12 +1088,7 @@ onBeforeUnmount(() => {
   border-color: var(--accent-border-soft);
   color: var(--accent-text);
 }
-.ghDetailTitleMeta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.prRepoNumber { color: var(--muted); font-size: 11px; font-family: var(--font-mono, monospace); }
+.prRepoNumber { color: var(--muted); font-size: 11px; font-family: var(--font-mono, monospace); overflow-wrap: anywhere; }
 .prTitle { font-size: 13px; font-weight: 650; }
 .prDraft { font-size: 10px; padding: 1px 5px; border-radius: 999px; background: var(--surface-2); color: var(--muted); }
 .prMeta { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; color: var(--muted); font-size: 11px; }
@@ -980,9 +1103,46 @@ onBeforeUnmount(() => {
 .prState { margin: 28px auto; max-width: 420px; display: flex; flex-direction: column; align-items: center; gap: 6px; color: var(--muted); text-align: center; }
 .prSentinel { height: 1px; }
 .prLoadMore { display: block; margin: 12px auto 0; border: 1px solid var(--border); border-radius: 9px; background: var(--surface); color: var(--accent); padding: 6px 12px; cursor: pointer; }
-.prDetail { min-height: 0; overflow-y: auto; padding: 12px; border-left: 1px solid var(--border); background: var(--surface); }
+.prDetail { min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-left: 1px solid var(--border); background: var(--surface); }
+.prDetailTopBar { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.prDetailBackBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 4px 10px 4px 6px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.prDetailBackBtn:hover { border-color: var(--accent); color: var(--accent); }
+.ghDetailTopMeta { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; overflow: hidden; }
+.ghDetailTopMeta .prRepoNumber { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prDetailCloseBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.prDetailCloseBtn:hover { border-color: var(--accent); color: var(--text); background: var(--surface-2); }
+.prDetailScroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px; -webkit-overflow-scrolling: touch; }
 .prDetailHeader { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
-.prDetailHeader h2 { margin: 4px 0 0; font-size: 17px; }
+.prDetailHeader h2 { margin: 0; font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
 .ghDetailActions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .ghHandoffBtn {
   border: 1px solid var(--accent);
@@ -1022,12 +1182,21 @@ onBeforeUnmount(() => {
 .ghCommentItem { flex-direction: column; gap: 4px; }
 .ghCommentMeta { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; }
 .ghCommentBody { margin: 0; white-space: pre-wrap; font: inherit; font-size: 12px; line-height: 1.45; color: var(--text); overflow-wrap: anywhere; }
-@media (min-width: 980px) { .prContent { grid-template-columns: minmax(0, 1.35fr) minmax(320px, .9fr); } }
-@media (max-width: 979px) { .prContent { display: flex; flex-direction: column; } .prListPane { flex: 1 1 auto; } .prDetail { flex: 0 0 min(52%, 440px); border-left: 0; border-top: 1px solid var(--border); } }
+@media (min-width: 980px) {
+  .prWorkspace--detail-open .prContent { grid-template-columns: minmax(0, 1.35fr) minmax(320px, .9fr); }
+  .prDetailBackBtn { display: none; }
+}
+@media (max-width: 979px) {
+  .prContent { display: flex; flex-direction: column; }
+  .prListPane { flex: 1 1 auto; }
+  .prWorkspace--detail-open .prFilterScroller,
+  .prWorkspace--detail-open > .prNotice,
+  .prWorkspace--detail-open .prListPane { display: none; }
+  .prDetail { flex: 1 1 auto; border-left: 0; }
+  .prDetailCloseBtn { display: none; }
+}
 @media (max-width: 640px) {
   .prFilterInput { width: 92px; }
-  .prRow { padding: 9px; }
-  .prRowContainer { flex-direction: column; gap: 4px; }
-  .ghQuickHandoff { align-self: flex-end; }
+  .prRowContainer { padding: 9px; }
 }
 </style>

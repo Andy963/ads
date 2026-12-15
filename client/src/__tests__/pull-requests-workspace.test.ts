@@ -5,18 +5,18 @@ import type { IssueDetail, IssueSummary } from "../shared/issues.js";
 import type { PullRequestDetail, PullRequestSummary } from "../shared/pullRequests.js";
 
 let prListImpl: (url: string) => Promise<unknown> = async () => ({ items: [], nextCursor: null, partial: false, fetchedAt: 1 });
-let prDetailImpl: (projectId: string, number: number) => Promise<unknown> = async () => ({ item: null, error: "missing", fetchedAt: 1 });
+let prDetailImpl: (projectId: string, number: number, signal?: AbortSignal) => Promise<unknown> = async () => ({ item: null, error: "missing", fetchedAt: 1 });
 let prCachedRecord: unknown = null;
 const prSavedPages: unknown[] = [];
 
 let issueListImpl: (url: string) => Promise<unknown> = async () => ({ items: [], nextCursor: null, partial: false, fetchedAt: 1 });
-let issueDetailImpl: (projectId: string, number: number) => Promise<unknown> = async () => ({ item: null, error: "missing", fetchedAt: 1 });
+let issueDetailImpl: (projectId: string, number: number, signal?: AbortSignal) => Promise<unknown> = async () => ({ item: null, error: "missing", fetchedAt: 1 });
 let issueCachedRecord: unknown = null;
 const issueSavedPages: unknown[] = [];
 
 vi.mock("../api/pullRequests", () => ({
   fetchPullRequests: (query: unknown, _signal?: AbortSignal) => prListImpl(queryToUrl(query as Record<string, unknown>)),
-  fetchPullRequestDetail: (projectId: string, number: number) => prDetailImpl(projectId, number),
+  fetchPullRequestDetail: (projectId: string, number: number, signal?: AbortSignal) => prDetailImpl(projectId, number, signal),
 }));
 
 vi.mock("../lib/pullRequestCache", () => ({
@@ -31,7 +31,7 @@ vi.mock("../lib/pullRequestCache", () => ({
 
 vi.mock("../api/issues", () => ({
   fetchIssues: (query: unknown, _signal?: AbortSignal) => issueListImpl(queryToUrl(query as Record<string, unknown>)),
-  fetchIssueDetail: (projectId: string, number: number) => issueDetailImpl(projectId, number),
+  fetchIssueDetail: (projectId: string, number: number, signal?: AbortSignal) => issueDetailImpl(projectId, number, signal),
 }));
 
 vi.mock("../lib/issueCache", () => ({
@@ -345,5 +345,144 @@ describe("PullRequestsWorkspace (Unified GitHub Feed)", () => {
     expect(wrapper.get('[data-testid="detail-kind-badge"]').text()).toBe("Issue");
     expect(wrapper.get('[data-testid="issue-detail"]').text()).toContain("Dark mode support");
     expect(wrapper.get('[data-testid="issue-detail"]').text()).toContain("Ship it!");
+  });
+
+  it("embeds quick handoff inside each card without nested buttons and keeps card click vs handoff isolated", async () => {
+    issueListImpl = async () => ({ items: [issueSummary(101, { title: "Card handoff issue" })], nextCursor: null, partial: false, fetchedAt: 1 });
+    prListImpl = async () => ({ items: [prSummary(42, { title: "Card handoff PR" })], nextCursor: null, partial: false, fetchedAt: 1 });
+
+    let issueDetailCalls = 0;
+    issueDetailImpl = async () => {
+      issueDetailCalls += 1;
+      return {
+        item: { ...issueSummary(101, { title: "Card handoff issue" }), body: "Issue details", comments: [] },
+        fetchedAt: 2,
+      };
+    };
+
+    const wrapper = await mountWorkspace();
+    const workspace = wrapper.get('[data-testid="pull-requests-workspace"]');
+    expect(workspace.attributes("data-detail-open")).toBe("false");
+    expect(workspace.classes()).not.toContain("prWorkspace--detail-open");
+
+    const issueCard = wrapper.get('[data-testid="issue-card-101"]');
+    const prCard = wrapper.get('[data-testid="pull-request-card-42"]');
+    expect(issueCard.find(".prCardTop").exists()).toBe(true);
+    expect(issueCard.find('[data-testid="github-kind-badge-101"]').exists()).toBe(true);
+    expect(issueCard.find('button.ghQuickHandoff[data-testid="issue-row-handoff-101"]').exists()).toBe(true);
+    expect(issueCard.find('button.prRow[data-testid="issue-row-101"]').exists()).toBe(true);
+    expect(prCard.find('button.ghQuickHandoff[data-testid="pr-row-handoff-42"]').exists()).toBe(true);
+    expect(prCard.find('button.prRow[data-testid="pull-request-row-42"]').exists()).toBe(true);
+
+    // Ensure no <button> contains another <button>.
+    for (const button of wrapper.findAll("button")) {
+      expect(button.findAll("button")).toHaveLength(0);
+    }
+
+    // Clicking in-card handoff emits referenceInAcopilot without opening detail.
+    await wrapper.get('[data-testid="issue-row-handoff-101"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.emitted("referenceInAcopilot")).toHaveLength(1);
+    expect(issueDetailCalls).toBe(0);
+    expect(workspace.attributes("data-detail-open")).toBe("false");
+
+    // Clicking the card row opens detail without emitting referenceInAcopilot.
+    await wrapper.get('[data-testid="issue-row-101"]').trigger("click");
+    await flushPromises();
+    expect(issueDetailCalls).toBe(1);
+    expect(wrapper.emitted("referenceInAcopilot")).toHaveLength(1);
+    expect(workspace.attributes("data-detail-open")).toBe("true");
+    expect(workspace.classes()).toContain("prWorkspace--detail-open");
+    expect(issueCard.classes()).toContain("active");
+  });
+
+  it("supports back and close actions from detail top bar while preserving feed scroll position across cross-references", async () => {
+    prListImpl = async () => ({ items: [prSummary(42, { title: "Fix #101" })], nextCursor: null, partial: false, fetchedAt: 1 });
+    issueListImpl = async () => ({ items: [issueSummary(101, { title: "Scroll anchor issue" })], nextCursor: null, partial: false, fetchedAt: 1 });
+    prDetailImpl = async () => ({
+      item: {
+        ...prSummary(42, { title: "Fix #101" }),
+        body: "Closes #101",
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        reviewDecision: "APPROVED",
+        checksDetail: [],
+        reviews: [],
+        files: [],
+      },
+      fetchedAt: 2,
+    });
+    issueDetailImpl = async () => ({
+      item: { ...issueSummary(101, { title: "Scroll anchor issue" }), body: "Body #101", comments: [] },
+      fetchedAt: 3,
+    });
+
+    const wrapper = await mountWorkspace();
+    const workspace = wrapper.get('[data-testid="pull-requests-workspace"]');
+    const listPane = wrapper.get(".prListPane").element as HTMLElement;
+    listPane.scrollTop = 180;
+
+    // Open PR #42 detail and simulate narrow-screen hidden list reporting scrollTop=0 before jumping to #101.
+    await wrapper.get('[data-testid="pull-request-row-42"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.get('[data-testid="github-detail-topbar"]').text()).toContain("Andy963/ads #42");
+    listPane.scrollTop = 0;
+
+    await wrapper.get('[data-testid="pr-issue-ref-101"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.get('[data-testid="github-detail-topbar"]').text()).toContain("Andy963/ads #101");
+
+    // Clicking back restores the feed and the original list scroll offset.
+    await wrapper.get('[data-testid="github-detail-back"]').trigger("click");
+    await flushPromises();
+    expect(workspace.attributes("data-detail-open")).toBe("false");
+    expect(wrapper.find('[data-testid="issue-detail"]').exists()).toBe(false);
+    expect(listPane.scrollTop).toBe(180);
+
+    // Desktop close button also closes an open detail pane.
+    await wrapper.get('[data-testid="pull-request-row-42"]').trigger("click");
+    await flushPromises();
+    expect(workspace.attributes("data-detail-open")).toBe("true");
+    await wrapper.get('[data-testid="github-detail-close"]').trigger("click");
+    await flushPromises();
+    expect(workspace.attributes("data-detail-open")).toBe("false");
+    expect(wrapper.find('[data-testid="pull-request-detail"]').exists()).toBe(false);
+  });
+
+  it("aborts in-flight detail fetches on back navigation and ignores stale completion", async () => {
+    issueListImpl = async () => ({ items: [issueSummary(101, { title: "Slow issue" })], nextCursor: null, partial: false, fetchedAt: 1 });
+    let capturedSignal: AbortSignal | undefined;
+    let resolveDetail!: (value: unknown) => void;
+    issueDetailImpl = (_projectId, _number, signal) => {
+      capturedSignal = signal;
+      return new Promise((resolve) => {
+        resolveDetail = resolve;
+      });
+    };
+
+    const wrapper = await mountWorkspace();
+    const workspace = wrapper.get('[data-testid="pull-requests-workspace"]');
+
+    await wrapper.get('[data-testid="issue-row-101"]').trigger("click");
+    await flushPromises();
+    expect(workspace.attributes("data-detail-open")).toBe("true");
+    expect(wrapper.get('[data-testid="github-detail-topbar"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="issue-detail"]').text()).toContain("Loading issue detail…");
+
+    // Back button remains accessible during loading and aborts the pending fetch.
+    await wrapper.get('[data-testid="github-detail-back"]').trigger("click");
+    await flushPromises();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(workspace.attributes("data-detail-open")).toBe("false");
+    expect(wrapper.find('[data-testid="issue-detail"]').exists()).toBe(false);
+
+    // Resolving the stale fetch afterward must not reopen detail.
+    resolveDetail({
+      item: { ...issueSummary(101, { title: "Slow issue" }), body: "Late body", comments: [] },
+      fetchedAt: 2,
+    });
+    await flushPromises();
+    expect(workspace.attributes("data-detail-open")).toBe("false");
+    expect(wrapper.find('[data-testid="issue-detail"]').exists()).toBe(false);
   });
 });
