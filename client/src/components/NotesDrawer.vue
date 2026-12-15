@@ -100,7 +100,7 @@ function resizeQuickAdd(): void {
   const el = quickAddRef.value;
   if (!el) return;
   el.style.height = "auto";
-  const maxHeight = 132;
+  const maxHeight = 180;
   const nextHeight = Math.min(el.scrollHeight, maxHeight);
   el.style.height = `${nextHeight}px`;
   el.style.overflowY = el.scrollHeight > maxHeight ? "auto" : "hidden";
@@ -225,6 +225,13 @@ function onQuickAddKeydown(ev: KeyboardEvent): void {
   if (ev.altKey || ev.shiftKey || ev.ctrlKey || ev.metaKey) return;
   ev.preventDefault();
   void addNote();
+}
+
+function onComposerClick(event: MouseEvent): void {
+  if (recording.value || transcribing.value) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest("button, a, input, textarea, [role='button']")) return;
+  quickAddRef.value?.focus();
 }
 
 function beginEdit(note: ProjectNoteItem): void {
@@ -390,6 +397,7 @@ onMounted(() => {
       class="notesComposer"
       :class="{ 'notesComposer--recording': recording || transcribing }"
       data-testid="notes-composer"
+      @click="onComposerClick"
     >
       <button
         v-if="recording || transcribing"
@@ -615,6 +623,7 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-shrink: 0;
 }
 .notesTitleGroup {
   display: inline-flex;
@@ -668,14 +677,16 @@ onMounted(() => {
 }
 
 .notesComposer {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: flex-end;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
   gap: 6px;
-  padding: 8px 8px 8px 14px;
+  flex-shrink: 0;
+  padding: 10px 10px 8px 14px;
   border: 1px solid var(--border);
   border-radius: 16px;
   background: var(--bg);
+  cursor: text;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.2s ease;
 }
 .notesComposer:focus-within {
@@ -683,18 +694,21 @@ onMounted(() => {
   box-shadow: 0 0 0 2px var(--focus-ring);
 }
 .notesComposer--recording {
+  display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   min-height: 52px;
   padding: 6px 8px;
   background: var(--surface-2, #f1f5f9);
+  cursor: default;
 }
 .notesComposerInput {
+  display: block;
   width: 100%;
   min-width: 0;
-  min-height: 34px;
+  min-height: 36px;
   margin: 0;
-  padding: 6px 2px;
+  padding: 2px 4px 2px 0;
   border: none;
   outline: none;
   resize: none;
@@ -710,12 +724,15 @@ onMounted(() => {
   color: var(--muted-2, #94a3b8);
 }
 .notesComposerActions {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
   flex-shrink: 0;
 }
 .notesComposerActions--recording {
+  display: inline-flex;
+  justify-content: flex-start;
   gap: 10px;
 }
 
