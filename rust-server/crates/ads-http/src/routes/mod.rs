@@ -1,6 +1,7 @@
 mod attachments;
 mod audio;
 mod auth;
+mod health;
 pub mod issues;
 mod models;
 mod notes;
@@ -198,6 +199,7 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         web_push,
         runtime_registry: config.runtime_registry,
         credential_store: config.credential_store,
+        started_at: std::time::Instant::now(),
     };
     if let Some(runner) = config.prompt_queue_runner {
         start_prompt_queue(&mut state, runner);
@@ -208,6 +210,7 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
+        .route("/api/health/metrics", get(health::json_metrics))
         .route("/api/web-push/config", get(web_push::config))
         .route("/api/web-push/subscription", post(web_push::subscribe))
         .route("/api/web-push/unsubscribe", post(web_push::unsubscribe))
@@ -342,6 +345,10 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
                 enforce_origin,
             ));
     let app = Router::new()
+        .route("/healthz", get(health::livez))
+        .route("/livez", get(health::livez))
+        .route("/readyz", get(health::readyz))
+        .route("/metrics", get(health::prometheus_metrics))
         .route("/ws", get(crate::ws::handler))
         .merge(api)
         .merge(Router::new().fallback(crate::static_files::handle_fallback));

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ads_auth::AuthService;
 use ads_runtime::PromptQueueService;
@@ -32,6 +33,7 @@ pub struct AppState {
     pub web_push: Arc<WebPushService>,
     pub runtime_registry: Option<Arc<crate::runtimes::RuntimeRegistry>>,
     pub credential_store: Option<UpstreamCredentialStore>,
+    pub started_at: Instant,
 }
 
 impl AppState {
