@@ -9,10 +9,7 @@ import "./global.css";
 import { installViewportCssVars } from "./lib/viewport";
 import { installThemeSync } from "./lib/theme";
 import { eagerMigratePreferencesToV2 } from "./lib/preferencesStore";
-import { diagAlert } from "./lib/diagAlert";
-import { crumb, crumbSnapshot } from "./lib/diagBreadcrumbs";
 import { notifyRuntimeRenderError } from "./lib/errorRecovery";
-import { dumpCrashTrees } from "./lib/diagVNodeTree";
 
 installThemeSync();
 installViewportCssVars();
@@ -25,15 +22,12 @@ type RuntimeDiagnosticRecord = {
   stack?: string;
   info?: string;
   component?: string;
-  tree?: string;
-  trail?: string;
   file?: string;
   line?: number;
   column?: number;
   ts: number;
 };
 
-const RUNTIME_DIAGNOSTICS_KEY = "ADS_RUNTIME_DIAGNOSTICS";
 const RUNTIME_DIAGNOSTICS_LIMIT = 20;
 
 function redactDiagnosticText(value: unknown, maxLength = 500): string {
@@ -57,16 +51,6 @@ function normalizeDiagnosticError(error: unknown): { name: string; message: stri
   return { name: "UnknownError", message: "Non-Error exception" };
 }
 
-// Keep the cycle marker in view: if the dump found an anomaly, show the nodes
-// around it; otherwise show the head of the dump.
-function excerptTree(tree: string, maxLength = 900): string {
-  if (tree.length <= maxLength) return tree;
-  const marker = tree.indexOf("⟳");
-  if (marker < 0) return `${tree.slice(0, maxLength)}…`;
-  const start = Math.max(0, marker - Math.floor(maxLength / 2));
-  return `${start > 0 ? "…" : ""}${tree.slice(start, start + maxLength)}…`;
-}
-
 function recordRuntimeDiagnostic(
   source: RuntimeDiagnosticRecord["source"],
   error: unknown,
@@ -74,14 +58,11 @@ function recordRuntimeDiagnostic(
 ): void {
   const normalized = normalizeDiagnosticError(error);
   const component = metadata.component ? redactDiagnosticText(metadata.component, 500) : "";
-  const trail = crumbSnapshot();
   const record: RuntimeDiagnosticRecord = {
     source,
     ...normalized,
     ...(metadata.info ? { info: redactDiagnosticText(metadata.info, 300) } : {}),
     ...(component ? { component } : {}),
-    ...(metadata.tree ? { tree: redactDiagnosticText(metadata.tree, 2600) } : {}),
-    ...(trail ? { trail: trail.slice(0, 400) } : {}),
     ...(metadata.file ? { file: redactDiagnosticText(metadata.file, 500) } : {}),
     ...(typeof metadata.line === "number" ? { line: metadata.line } : {}),
     ...(typeof metadata.column === "number" ? { column: metadata.column } : {}),
@@ -95,15 +76,8 @@ function recordRuntimeDiagnostic(
     ? diagnosticWindow.__ADS_RUNTIME_DIAGNOSTICS__
     : [];
   diagnosticWindow.__ADS_RUNTIME_DIAGNOSTICS__ = [...current, record].slice(-RUNTIME_DIAGNOSTICS_LIMIT);
-  const stackTop = record.stack ? `\n堆栈: ${record.stack.split("\n").slice(0, 6).join(" <- ")}` : "";
-  const treeExcerpt = record.tree ? `\n树: ${excerptTree(record.tree)}` : "";
-  diagAlert(
-    `错误/${source}`,
-    `${record.name}: ${record.message}${record.component ? ` @${record.component}` : ""}${record.info ? ` (${record.info})` : ""}${treeExcerpt}${stackTop}${trail ? `\n轨迹: ${trail}` : ""}`,
-  );
-
   try {
-    localStorage.setItem(RUNTIME_DIAGNOSTICS_KEY, JSON.stringify(diagnosticWindow.__ADS_RUNTIME_DIAGNOSTICS__));
+    console.error(`[ADS runtime ${source}]`, record);
   } catch {
     // Diagnostics must never interfere with application rendering.
   }
@@ -210,8 +184,7 @@ function describeInstance(instance: unknown): string | undefined {
 
 app.config.errorHandler = (error, instance, info) => {
   const component = describeInstance(instance);
-  const tree = dumpCrashTrees(instance);
-  recordRuntimeDiagnostic("vue", error, { info, ...(component ? { component } : {}), ...(tree ? { tree } : {}) });
+  recordRuntimeDiagnostic("vue", error, { info, ...(component ? { component } : {}) });
   notifyRuntimeRenderError(error, info);
 };
 window.addEventListener("error", (event) => {
@@ -224,27 +197,4 @@ window.addEventListener("error", (event) => {
 window.addEventListener("unhandledrejection", (event) => {
   recordRuntimeDiagnostic("unhandled-rejection", event.reason);
 });
-document.addEventListener("visibilitychange", () => {
-  crumb(`visibility:${document.visibilityState}`);
-});
 app.mount("#app");
-
-// Surface the earliest diagnostic from the previous (possibly crashed) session.
-// Cascade errors bury the origin; the first record is the one that matters.
-try {
-  const previous = localStorage.getItem(RUNTIME_DIAGNOSTICS_KEY);
-  if (previous) {
-    localStorage.removeItem(RUNTIME_DIAGNOSTICS_KEY);
-    const records = JSON.parse(previous) as RuntimeDiagnosticRecord[];
-    const earliest = Array.isArray(records) ? records.find((r) => r && r.source !== "unhandled-rejection") ?? records[0] : null;
-    if (earliest) {
-      const when = new Date(earliest.ts).toLocaleTimeString();
-      diagAlert(
-        "上次会话最早错误",
-        `${when} [${earliest.source}] ${earliest.name}: ${earliest.message}${earliest.component ? ` @${earliest.component}` : ""}${earliest.tree ? ` 树: ${excerptTree(earliest.tree, 1200)}` : ""}${earliest.trail ? ` 轨迹: ${earliest.trail}` : ""}${earliest.stack ? ` 堆栈: ${earliest.stack.split("\n").slice(0, 4).join(" <- ")}` : ""}`,
-      );
-    }
-  }
-} catch {
-  // Diagnostics must never break startup.
-}

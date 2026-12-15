@@ -27,7 +27,6 @@ import {
   useSubagentThread,
 } from "./composables/app/useSubagentThread";
 import { createTapActivation } from "./lib/tapActivation";
-import { crumb } from "./lib/diagBreadcrumbs";
 import { errorRecoveryGeneration } from "./lib/errorRecovery";
 import { readWorkspaceTab, writeWorkspaceTab } from "./lib/workspaceTabPreferences";
 import { purgeLatestPromptPreferences } from "./lib/preferencesStore";
@@ -565,7 +564,6 @@ function selectWorkspaceTab(tab: WorkspaceView): void {
     writeWorkspaceTab(activeProjectId.value, tab);
   }
   activeWorkspaceView.value = tab;
-  crumb(`workspace:${activeWorkspaceTab.value}->${tab}`);
   closeMobileContextMenu();
 }
 
