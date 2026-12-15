@@ -562,14 +562,16 @@ where
     }
 }
 
-pub(crate) async fn run_db<T, F>(db: StateDb, operation: F) -> Result<T, ApiError>
+pub(crate) async fn run_db<T, F>(db: StateDb, mut operation: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
-    F: FnOnce(Connection) -> Result<T, StateError> + Send + 'static,
+    F: FnMut(Connection) -> Result<T, StateError> + Send + 'static,
 {
     let result = tokio::task::spawn_blocking(move || {
-        let connection = db.connect()?;
-        operation(connection)
+        ads_state::retry_on_busy("http.db", || {
+            let connection = db.connect()?;
+            operation(connection)
+        })
     })
     .await
     .map_err(|error| {
@@ -582,15 +584,17 @@ where
 
 pub(crate) async fn run_workspace_db<T, F>(
     db: Arc<WorkspaceDb>,
-    operation: F,
+    mut operation: F,
 ) -> Result<T, ApiError>
 where
     T: Send + 'static,
-    F: FnOnce(Connection) -> Result<T, StateError> + Send + 'static,
+    F: FnMut(Connection) -> Result<T, StateError> + Send + 'static,
 {
     let result = tokio::task::spawn_blocking(move || {
-        let connection = db.connect()?;
-        operation(connection)
+        ads_state::retry_on_busy("http.workspace_db", || {
+            let connection = db.connect()?;
+            operation(connection)
+        })
     })
     .await
     .map_err(|error| {

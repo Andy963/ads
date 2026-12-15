@@ -1445,16 +1445,18 @@ async fn serve(
         let lane_for_bootstrap = lane.clone();
         let cwd_for_bootstrap = current_cwd.clone();
         let bootstrap_loaded = tokio::task::spawn_blocking(move || {
-            let mut connection = db_for_bootstrap.connect()?;
-            load_bootstrap_for_lane(
-                &mut connection,
-                registry_for_db.as_deref(),
-                &lane_for_bootstrap,
-                history_config,
-                &cwd_for_bootstrap,
-                resume,
-                BootstrapWorkspaceMode::FullGit,
-            )
+            ads_state::retry_on_busy("ws.bootstrap", || {
+                let mut connection = db_for_bootstrap.connect()?;
+                load_bootstrap_for_lane(
+                    &mut connection,
+                    registry_for_db.as_deref(),
+                    &lane_for_bootstrap,
+                    history_config,
+                    &cwd_for_bootstrap,
+                    resume,
+                    BootstrapWorkspaceMode::FullGit,
+                )
+            })
         })
         .await;
 
@@ -2020,9 +2022,11 @@ async fn load_prompt_queue_entries(
         lane_generation: lane.generation,
     };
     match tokio::task::spawn_blocking(move || {
-        let connection = db.connect()?;
-        let store = PromptQueueStore::new(&connection)?;
-        store.list_logical_lane(&queue_lane)
+        ads_state::retry_on_busy("ws.prompt_queue_list", || {
+            let connection = db.connect()?;
+            let store = PromptQueueStore::new(&connection)?;
+            store.list_logical_lane(&queue_lane)
+        })
     })
     .await
     {
@@ -2129,7 +2133,7 @@ fn prompt_queue_event_revision(entry: &PromptQueueEntry) -> i64 {
 pub(crate) fn emit_prompt_queue_snapshot(state: &AppState, fallback: &PromptQueueEntry) {
     let db = state.auth.db().clone();
     let fallback_entry = fallback.clone();
-    let loaded = (|| -> Result<(i64, String, Vec<PromptQueueEntry>), StateError> {
+    let loaded = ads_state::retry_on_busy("ws.prompt_queue_snapshot", || {
         let mut connection = db.connect()?;
         let generation = get_lane_generation(
             &mut connection,
@@ -2156,7 +2160,7 @@ pub(crate) fn emit_prompt_queue_snapshot(state: &AppState, fallback: &PromptQueu
         .filter(|entry| entry.status != PromptQueueStatus::Completed)
         .collect::<Vec<_>>();
         Ok((generation, history_key, entries))
-    })();
+    });
 
     let (generation, history_key, entries) = loaded.unwrap_or_else(|error| {
         eprintln!("[ads-ws] prompt queue snapshot emission failed: {error}");
@@ -2179,28 +2183,28 @@ pub(crate) fn emit_prompt_queue_snapshot(state: &AppState, fallback: &PromptQueu
             .map(public_prompt_queue_entry)
             .collect::<Vec<_>>(),
     });
-    let seq = db.connect().ok().and_then(|mut connection| {
-        SyncEventStore::default()
-            .append_coalesced(
-                &mut connection,
-                AppendSyncEvent {
-                    namespace: &current.lane_namespace,
-                    lane_key: &history_key,
-                    event_type: "prompt_queue",
-                    event_id: Some(&format!("prompt_queue:{}", current.client_message_id)),
-                    revision: Some(prompt_queue_event_revision(&current)),
-                    payload: &payload,
-                    ts: Some(ads_contract::time::now_unix_millis()),
-                    run_id: None,
-                },
-            )
-            .map_err(|error| {
-                eprintln!("[ads-ws] failed to persist prompt queue event: {error}");
-                error
-            })
-            .ok()
-            .flatten()
-    });
+    let seq = ads_state::retry_on_busy("ws.prompt_queue_event", || {
+        let mut connection = db.connect()?;
+        SyncEventStore::default().append_coalesced(
+            &mut connection,
+            AppendSyncEvent {
+                namespace: &current.lane_namespace,
+                lane_key: &history_key,
+                event_type: "prompt_queue",
+                event_id: Some(&format!("prompt_queue:{}", current.client_message_id)),
+                revision: Some(prompt_queue_event_revision(&current)),
+                payload: &payload,
+                ts: Some(ads_contract::time::now_unix_millis()),
+                run_id: None,
+            },
+        )
+    })
+    .map_err(|error| {
+        eprintln!("[ads-ws] failed to persist prompt queue event: {error}");
+        error
+    })
+    .ok()
+    .flatten();
     let framed = match seq {
         Some(seq) => {
             let mut frame = payload;
@@ -2417,10 +2421,11 @@ pub(crate) fn emit_lane_turn_event_with(
             .as_object()
             .and_then(|record| record.get("revision"))
             .and_then(Value::as_i64);
-        let seq = db.connect().ok().and_then(|mut connection| {
+        let seq = ads_state::retry_on_busy("ws.prompt_event", || {
+            let mut connection = db.connect()?;
             let store = SyncEventStore::default();
             let ts = ads_contract::time::now_unix_millis();
-            let result = if event_type == "prompt_queue" {
+            if event_type == "prompt_queue" {
                 store.append_coalesced(
                     &mut connection,
                     AppendSyncEvent {
@@ -2464,15 +2469,14 @@ pub(crate) fn emit_lane_turn_event_with(
                         run_id: None,
                     },
                 )
-            };
-            result
-                .map_err(|error| {
-                    eprintln!("[ads-ws] failed to persist prompt event: {error}");
-                    error
-                })
-                .ok()
-                .flatten()
-        });
+            }
+        })
+        .map_err(|error| {
+            eprintln!("[ads-ws] failed to persist prompt event: {error}");
+            error
+        })
+        .ok()
+        .flatten();
         if let Some(seq) = seq
             && let Some(record) = framed.as_object_mut()
         {
@@ -2579,25 +2583,28 @@ fn finalize_parent_turn_running_subagents(
     };
     let include_background_async = is_cancelled || parent_event_type == "error";
     let now = ads_contract::time::now_unix_millis();
-    let Ok(mut connection) = db.connect() else {
-        return;
-    };
-    let finalized = match finalize_running_subagent_sessions_for_parent_turn(
-        &connection,
-        &parent_turn.auth_user_id,
-        &parent_turn.session_id,
-        &parent_turn.logical_history_key,
-        &parent_turn.client_message_id,
-        terminal_status,
-        reason,
-        now,
-        include_background_async,
-    ) {
+    let finalized = match ads_state::retry_on_busy("ws.finalize_subagents", || {
+        let connection = db.connect()?;
+        finalize_running_subagent_sessions_for_parent_turn(
+            &connection,
+            &parent_turn.auth_user_id,
+            &parent_turn.session_id,
+            &parent_turn.logical_history_key,
+            &parent_turn.client_message_id,
+            terminal_status,
+            reason,
+            now,
+            include_background_async,
+        )
+    }) {
         Ok(records) => records,
         Err(error) => {
             eprintln!("[ads-ws] failed to finalize orphaned running subagents: {error}");
             return;
         }
+    };
+    let Ok(mut connection) = db.connect() else {
+        return;
     };
     let finalized_keys: Vec<String> = finalized
         .iter()
@@ -3593,28 +3600,28 @@ fn prompt_queue_cancelled_payload(
         "eventId": event_id,
     });
     if persist {
-        let seq = state.auth.db().connect().ok().and_then(|mut connection| {
-            SyncEventStore::default()
-                .append(
-                    &mut connection,
-                    AppendSyncEvent {
-                        namespace: &lane.namespace,
-                        lane_key: &lane.history_key,
-                        event_type: "prompt_queue_cancelled",
-                        event_id: Some(&event_id),
-                        revision: None,
-                        payload: &payload,
-                        ts: Some(ads_contract::time::now_unix_millis()),
-                        run_id: None,
-                    },
-                )
-                .map_err(|error| {
-                    eprintln!("[ads-ws] failed to persist prompt queue cancellation: {error}");
-                    error
-                })
-                .ok()
-                .flatten()
-        });
+        let seq = ads_state::retry_on_busy("ws.prompt_queue_cancelled", || {
+            let mut connection = state.auth.db().connect()?;
+            SyncEventStore::default().append(
+                &mut connection,
+                AppendSyncEvent {
+                    namespace: &lane.namespace,
+                    lane_key: &lane.history_key,
+                    event_type: "prompt_queue_cancelled",
+                    event_id: Some(&event_id),
+                    revision: None,
+                    payload: &payload,
+                    ts: Some(ads_contract::time::now_unix_millis()),
+                    run_id: None,
+                },
+            )
+        })
+        .map_err(|error| {
+            eprintln!("[ads-ws] failed to persist prompt queue cancellation: {error}");
+            error
+        })
+        .ok()
+        .flatten();
         if let Some(seq) = seq {
             if let Some(record) = payload.as_object_mut() {
                 record.insert("seq".to_string(), json!(seq));
@@ -5888,16 +5895,18 @@ async fn switch_chat_and_reply(
     let db_for_bootstrap = state.auth.db().clone();
     let lane_for_bootstrap = connection.lane.clone();
     let bootstrap_loaded = tokio::task::spawn_blocking(move || {
-        let mut connection = db_for_bootstrap.connect()?;
-        load_bootstrap_for_lane(
-            &mut connection,
-            registry_for_db.as_deref(),
-            &lane_for_bootstrap,
-            history_config,
-            &workspace_root,
-            None,
-            BootstrapWorkspaceMode::PathOnly,
-        )
+        ads_state::retry_on_busy("ws.switch_chat_session_bootstrap", || {
+            let mut connection = db_for_bootstrap.connect()?;
+            load_bootstrap_for_lane(
+                &mut connection,
+                registry_for_db.as_deref(),
+                &lane_for_bootstrap,
+                history_config,
+                &workspace_root,
+                None,
+                BootstrapWorkspaceMode::PathOnly,
+            )
+        })
     })
     .await;
     let bootstrap = match bootstrap_loaded {
@@ -5986,16 +5995,18 @@ async fn apply_session_switch(
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
     let loaded = tokio::task::spawn_blocking(move || {
-        let mut connection = db.connect()?;
-        load_bootstrap_for_lane(
-            &mut connection,
-            registry_for_db.as_deref(),
-            &lane_for_db,
-            history_config,
-            &workspace_root,
-            None,
-            BootstrapWorkspaceMode::PathOnly,
-        )
+        ads_state::retry_on_busy("ws.session_switch_bootstrap", || {
+            let mut connection = db.connect()?;
+            load_bootstrap_for_lane(
+                &mut connection,
+                registry_for_db.as_deref(),
+                &lane_for_db,
+                history_config,
+                &workspace_root,
+                None,
+                BootstrapWorkspaceMode::PathOnly,
+            )
+        })
     })
     .await;
     let bootstrap = match loaded {
@@ -6416,16 +6427,18 @@ async fn apply_lane_reset(
     let workspace_root = connection.current_cwd.clone();
     let history_config = connection.history_config;
     let loaded = tokio::task::spawn_blocking(move || {
-        let mut connection = db.connect()?;
-        load_bootstrap_for_lane(
-            &mut connection,
-            registry_for_db.as_deref(),
-            &lane_for_db,
-            history_config,
-            &workspace_root,
-            None,
-            BootstrapWorkspaceMode::PathOnly,
-        )
+        ads_state::retry_on_busy("ws.lane_reset_bootstrap", || {
+            let mut connection = db.connect()?;
+            load_bootstrap_for_lane(
+                &mut connection,
+                registry_for_db.as_deref(),
+                &lane_for_db,
+                history_config,
+                &workspace_root,
+                None,
+                BootstrapWorkspaceMode::PathOnly,
+            )
+        })
     })
     .await;
     let mut bootstrap = match loaded {

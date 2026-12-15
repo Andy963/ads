@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1361,6 +1361,170 @@ async fn websocket_delayed_quota_resume_exposes_metadata_promotes_without_self_a
             .expect("lookup acopilot")
             .is_some(),
         "shared main-chat clear_history must preserve independent acopilot pending quota resume"
+    );
+
+    drop(ws);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_cwd_and_http_auth_writes_survive_concurrent_sqlite_contention() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 20,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = directory.path().join("workspace");
+    let subdir = workspace.join("subproject");
+    std::fs::create_dir_all(&subdir).expect("workspace subdir");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces"));
+    let origin = "http://localhost:5173";
+    let origins = [origin.to_string()].into_iter().collect::<HashSet<_>>();
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        origins,
+        workspace_db,
+        workspace.clone(),
+    )
+    .with_workspace_state_dir(directory.path().join("state"));
+    let router = build_router(auth, config);
+    let (ws_url, server) = spawn_router(router.clone()).await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_writer = Arc::clone(&stop);
+    let db_writer = db.clone();
+    let contender = std::thread::spawn(move || {
+        let mut iter = 0_i64;
+        while !stop_writer.load(Ordering::Relaxed) {
+            if let Ok(conn) = db_writer.connect() {
+                let _ = conn.execute_batch(&format!(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO kv_state (namespace, key, value, updated_at)
+                     VALUES ('ws-http-contention', 'tick', 'v{iter}', {iter})
+                     ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;"
+                ));
+                std::thread::sleep(Duration::from_millis(12));
+                let _ = conn.execute_batch("COMMIT;");
+            }
+            iter += 1;
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    });
+
+    // Exercise concurrent HTTP auth logins and project persistence under write contention.
+    let mut cookies = Vec::new();
+    for idx in 0..4 {
+        let cookie = login_cookie(&router, origin).await;
+        let project_res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, origin)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::from(
+                        json!({
+                            "path": subdir.to_string_lossy(),
+                            "name": format!("Sub-{idx}")
+                        })
+                        .to_string(),
+                    ))
+                    .expect("create project request"),
+            )
+            .await
+            .expect("create project response");
+        assert_eq!(
+            project_res.status(),
+            StatusCode::OK,
+            "POST /api/projects failed under SQLite contention at iter {idx}"
+        );
+        cookies.push(cookie);
+    }
+
+    // Exercise WS bootstrap + initial cwd persist + /cd cwd update under contention.
+    let (mut ws, _) = connect_async(websocket_request(&ws_url, Some(&cookies[0]), Some(origin)))
+        .await
+        .expect("ws connect under contention");
+    let mut saw_welcome = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "welcome" {
+                saw_welcome = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("welcome timeout");
+    assert!(saw_welcome, "WS bootstrap must succeed under contention");
+
+    ws.send(Message::Text(
+        json!({
+            "type": "command",
+            "payload": { "command": format!("/cd {}", subdir.to_string_lossy()) }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send /cd");
+
+    let mut saw_cd_ok = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "result" && parsed["ok"] == true {
+                saw_cd_ok = true;
+                break;
+            }
+        }
+    })
+    .await
+    .expect("/cd result timeout");
+    assert!(saw_cd_ok, "/cd persistence must succeed under contention");
+
+    stop.store(true, Ordering::Relaxed);
+    contender.join().expect("contender thread");
+
+    let persisted_cwds: Vec<String> = {
+        let conn = db.connect().expect("verify conn");
+        let mut stmt = conn
+            .prepare("SELECT value FROM kv_state WHERE namespace = 'web_cwd'")
+            .expect("prepare");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect")
+    };
+    let expected_suffix = subdir.canonicalize().expect("canonical subdir");
+    assert!(
+        persisted_cwds
+            .iter()
+            .any(|path| std::path::Path::new(path) == expected_suffix),
+        "expected persisted cwd {:?} in {:?}",
+        expected_suffix,
+        persisted_cwds
     );
 
     drop(ws);

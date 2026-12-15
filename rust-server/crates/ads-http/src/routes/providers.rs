@@ -83,17 +83,18 @@ pub(super) async fn create_provider(
     let patch = validate_create(request)?;
     let db = state.auth.db().clone();
     let owner = session.user.id;
+    let provider_id = format!("provider-{}", Uuid::new_v4());
 
     let payload = spawn_db(db.clone(), move |connection| {
         let base_url = normalize_upstream_base_url(&patch.base_url)?;
         let provider = upsert_model_provider(
             &connection,
             &ModelProvider {
-                id: format!("provider-{}", Uuid::new_v4()),
-                name: patch.name,
+                id: provider_id.clone(),
+                name: patch.name.clone(),
                 base_url,
                 credential_profile: None,
-                wire_api: patch.wire_api,
+                wire_api: patch.wire_api.clone(),
                 is_enabled: patch.is_enabled.unwrap_or(true),
                 updated_at: None,
             },
@@ -148,10 +149,10 @@ pub(super) async fn update_provider(
             &connection,
             &ModelProvider {
                 id: existing.id,
-                name: patch.name.unwrap_or(existing.name),
+                name: patch.name.clone().unwrap_or(existing.name),
                 base_url,
                 credential_profile: existing.credential_profile,
-                wire_api: match patch.wire_api {
+                wire_api: match patch.wire_api.clone() {
                     Some(value) => value,
                     None => existing.wire_api,
                 },
@@ -976,14 +977,23 @@ fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
 }
 
-async fn spawn_db<T, F>(db: StateDb, operation: F) -> Result<T, ApiError>
+async fn spawn_db<T, F>(db: StateDb, mut operation: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
-    F: FnOnce(Connection) -> Result<T, ProviderRouteError> + Send + 'static,
+    F: FnMut(Connection) -> Result<T, ProviderRouteError> + Send + 'static,
 {
     let result = tokio::task::spawn_blocking(move || {
-        let connection = db.connect().map_err(ProviderRouteError::State)?;
-        operation(connection)
+        ads_state::retry_on_busy_with(
+            "http.providers",
+            |error| match error {
+                ProviderRouteError::State(state_err) => Some(state_err),
+                _ => None,
+            },
+            || {
+                let connection = db.connect().map_err(ProviderRouteError::State)?;
+                operation(connection)
+            },
+        )
     })
     .await
     .map_err(|error| {

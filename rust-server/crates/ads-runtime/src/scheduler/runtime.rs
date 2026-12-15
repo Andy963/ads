@@ -446,10 +446,12 @@ impl SchedulerRuntime {
     fn with_store<T>(
         &self,
         state: &WorkspaceSchedulerState,
-        operation: impl FnOnce(ScheduleStore<'_>) -> StateResult<T>,
+        mut operation: impl FnMut(ScheduleStore<'_>) -> StateResult<T>,
     ) -> StateResult<T> {
-        let connection = self.options.workspace_db.connect()?;
-        operation(ScheduleStore::new(&connection, &state.workspace_id))
+        ads_state::retry_on_busy("scheduler.with_store", || {
+            let connection = self.options.workspace_db.connect()?;
+            operation(ScheduleStore::new(&connection, &state.workspace_id))
+        })
     }
 
     fn trigger_schedule_run(
@@ -555,7 +557,7 @@ impl SchedulerRuntime {
                     store.update_schedule(
                         &schedule.id,
                         UpdateSchedule {
-                            spec: Some(spec),
+                            spec: Some(spec.clone()),
                             enabled: Some(false),
                             next_run_at: Some(None),
                             lease_owner: Some(None),

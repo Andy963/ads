@@ -444,7 +444,6 @@ pub struct PromptQueueStore<'a> {
 
 impl<'a> PromptQueueStore<'a> {
     pub fn new(connection: &'a Connection) -> StateResult<Self> {
-        ensure_prompt_queue_tables(connection)?;
         Ok(Self { connection })
     }
 

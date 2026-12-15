@@ -133,8 +133,11 @@ pub(super) async fn upload(
     let workspace_id = derive_workspace_state_id(&workspace_root);
     let db = state.workspace_db.clone();
     let attachment = tokio::task::spawn_blocking(move || {
-        let connection = db.connect()?;
-        AttachmentStore::new(&connection, &workspace_id).create_or_get_image_attachment(input)
+        ads_state::retry_on_busy("http.attachments.create", || {
+            let connection = db.connect()?;
+            AttachmentStore::new(&connection, &workspace_id)
+                .create_or_get_image_attachment(input.clone())
+        })
     })
     .await
     .map_err(|error| {
@@ -176,8 +179,10 @@ pub(super) async fn raw(
     let workspace_id = derive_workspace_state_id(&workspace_root);
     let db = state.workspace_db.clone();
     let attachment = tokio::task::spawn_blocking(move || {
-        let connection = db.connect()?;
-        AttachmentStore::new(&connection, &workspace_id).get_attachment(&id)
+        ads_state::retry_on_busy("http.attachments.raw", || {
+            let connection = db.connect()?;
+            AttachmentStore::new(&connection, &workspace_id).get_attachment(&id)
+        })
     })
     .await
     .map_err(|error| {

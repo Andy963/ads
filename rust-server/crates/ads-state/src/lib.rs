@@ -30,6 +30,8 @@ use migrations::{migrate_state, migrate_workspace};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngCore;
+use rand::rngs::OsRng;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -114,9 +116,9 @@ pub use review_queue_lease_store::{
     release_review_queue_lease, renew_review_queue_lease,
 };
 pub use role_profile_store::{
-    REASONING_EFFORTS, ROLE_ACOPILOT, ROLE_PROFILE_AGENT_NAMESPACE, ROLE_REVIEWER,
-    SaveRoleProfile, get_default_role_profile, get_role_profile_agent, get_role_profile_by_id,
-    list_role_profiles, save_role_profile, save_role_profile_agent, save_role_profile_with_agent,
+    REASONING_EFFORTS, ROLE_ACOPILOT, ROLE_PROFILE_AGENT_NAMESPACE, ROLE_REVIEWER, SaveRoleProfile,
+    get_default_role_profile, get_role_profile_agent, get_role_profile_by_id, list_role_profiles,
+    save_role_profile, save_role_profile_agent, save_role_profile_with_agent,
 };
 pub use schedule_store::{
     CreateSchedule, InsertScheduleRun, ScheduleRunStatus, ScheduleStore, StoredSchedule,
@@ -127,8 +129,7 @@ pub use subagent_session_store::{
     SUBAGENT_SYNC_TIMEOUT_DISCOVERY_REASON, SUBAGENT_SYNC_TIMEOUT_WATCH_REASON,
     SUBAGENT_TRANSCRIPT_ACP_BRIDGED, SUBAGENT_TRANSCRIPT_FULL_STREAM,
     SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, SubagentSessionRecord, SubagentTimeoutDiscoveryGuard,
-    UpdateSyncedSubagentSession,
-    UpsertSubagentSession, advance_subagent_ingested_steps,
+    UpdateSyncedSubagentSession, UpsertSubagentSession, advance_subagent_ingested_steps,
     background_subagent_activity_for_parent_turn, delete_subagent_sessions_for_parent,
     delete_subagent_sessions_for_project, ensure_subagent_session_tables,
     fail_interrupted_subagent_sessions, fail_running_subagent_session_on_timeout,
@@ -217,6 +218,7 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 pub const STATE_SCHEMA_VERSION: i64 = 56;
 pub const WORKSPACE_SCHEMA_VERSION: i64 = 29;
 pub const SESSION_BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+pub const DEFAULT_SQLITE_BUSY_RETRY_DELAYS_MS: [u64; 5] = [25, 75, 150, 300, 600];
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -255,6 +257,90 @@ impl StateError {
                 )
         )
     }
+}
+
+fn busy_retry_delay(base_ms: u64) -> Duration {
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let max_jitter = (base_ms / 4).max(1);
+    let jitter = OsRng.next_u64() % (max_jitter + 1);
+    Duration::from_millis(base_ms.saturating_add(jitter))
+}
+
+/// Retries an operation on SQLite busy/locked errors using bounded backoff with
+/// positive jitter (up to +25%). Returns the retry count alongside the outcome
+/// so callers can distinguish recovered contention from terminal failures.
+pub fn retry_on_busy_custom<T, E, F, P>(
+    delays_ms: &[u64],
+    is_busy: P,
+    mut op: F,
+) -> Result<(T, usize), (E, usize)>
+where
+    F: FnMut() -> Result<T, E>,
+    P: Fn(&E) -> bool,
+{
+    let mut retries = 0usize;
+    loop {
+        match op() {
+            Ok(value) => return Ok((value, retries)),
+            Err(error) if is_busy(&error) && retries < delays_ms.len() => {
+                let delay = busy_retry_delay(delays_ms[retries]);
+                retries += 1;
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+            Err(error) => return Err((error, retries)),
+        }
+    }
+}
+
+/// Retries a fallible operation on SQLite busy/locked errors with default
+/// bounded backoff and jitter, logging recovered contention separately from
+/// exhausted persistence failures.
+pub fn retry_on_busy_with<T, E, F, M>(label: &str, as_state_error: M, op: F) -> Result<T, E>
+where
+    F: FnMut() -> Result<T, E>,
+    M: Fn(&E) -> Option<&StateError>,
+{
+    match retry_on_busy_custom(
+        &DEFAULT_SQLITE_BUSY_RETRY_DELAYS_MS,
+        |error| as_state_error(error).is_some_and(StateError::is_busy),
+        op,
+    ) {
+        Ok((value, retries)) => {
+            if retries > 0 {
+                eprintln!(
+                    "[ads-sqlite] recovered from busy/locked contention op={label} retries={retries}"
+                );
+            }
+            Ok(value)
+        }
+        Err((error, retries)) => {
+            if retries > 0 {
+                if let Some(state_error) = as_state_error(&error).filter(|err| err.is_busy()) {
+                    eprintln!(
+                        "[ads-sqlite] persistence failed after busy/locked retries op={label} retries={retries}: {state_error}"
+                    );
+                } else {
+                    eprintln!(
+                        "[ads-sqlite] recovered from busy/locked contention op={label} retries={retries}"
+                    );
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Retries a `StateResult` operation on `StateError::is_busy()` with default
+/// bounded backoff and jitter.
+pub fn retry_on_busy<T, F>(label: &str, op: F) -> StateResult<T>
+where
+    F: FnMut() -> StateResult<T>,
+{
+    retry_on_busy_with(label, |error| Some(error), op)
 }
 
 /// Starts a `BEGIN IMMEDIATE` write transaction so SQLite acquires the write

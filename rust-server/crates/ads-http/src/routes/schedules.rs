@@ -78,8 +78,8 @@ pub(super) async fn create(
     let schedule = run_workspace_db(state.workspace_db.clone(), move |connection| {
         ScheduleStore::new(&connection, &workspace_id).create_schedule(
             CreateSchedule {
-                instruction,
-                spec: Some(spec),
+                instruction: instruction.clone(),
+                spec: Some(spec.clone()),
                 enabled,
                 next_run_at,
             },
@@ -121,8 +121,8 @@ pub(super) async fn update(
         ScheduleStore::new(&connection, &workspace_id).update_schedule(
             &schedule_id,
             UpdateSchedule {
-                instruction: Some(instruction),
-                spec: Some(spec),
+                instruction: Some(instruction.clone()),
+                spec: Some(spec.clone()),
                 enabled: Some(enabled),
                 next_run_at: Some(next_run_at),
                 lease_owner: Some(None),
@@ -181,7 +181,7 @@ pub(super) async fn enable(
         ScheduleStore::new(&connection, &workspace_id).update_schedule(
             &schedule_id,
             UpdateSchedule {
-                spec: Some(spec),
+                spec: Some(spec.clone()),
                 enabled: Some(true),
                 next_run_at: Some(Some(next_run_at)),
                 lease_owner: Some(None),
@@ -217,7 +217,7 @@ pub(super) async fn disable(
         ScheduleStore::new(&connection, &workspace_id).update_schedule(
             &schedule_id,
             UpdateSchedule {
-                spec: Some(spec),
+                spec: Some(spec.clone()),
                 enabled: Some(false),
                 next_run_at: Some(None),
                 lease_owner: Some(None),

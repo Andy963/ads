@@ -133,6 +133,7 @@ pub(super) async fn create(
     validate_patch(&patch, true)?;
 
     let db = state.auth.db().clone();
+    let generated_id = format!("model-{}", Uuid::new_v4());
     let saved = model_db(db, move |mut connection| {
         initialize_model_services(&connection)?;
         let agent_model_id = normalize_model_config_id(patch.model_id.as_deref())
@@ -152,7 +153,7 @@ pub(super) async fn create(
         let id = existing
             .as_ref()
             .map(|model| model.id.clone())
-            .unwrap_or_else(|| format!("model-{}", Uuid::new_v4()));
+            .unwrap_or_else(|| generated_id.clone());
         let payload = build_payload(&id, &patch, existing.as_ref());
         Ok(upsert_model_config(
             &mut connection,
@@ -544,14 +545,23 @@ fn normalize(value: Option<&str>) -> Option<String> {
         .map(ToString::to_string)
 }
 
-async fn model_db<T, F>(db: ads_state::StateDb, operation: F) -> Result<T, ApiError>
+async fn model_db<T, F>(db: ads_state::StateDb, mut operation: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
-    F: FnOnce(Connection) -> Result<T, ModelRouteError> + Send + 'static,
+    F: FnMut(Connection) -> Result<T, ModelRouteError> + Send + 'static,
 {
     let result = tokio::task::spawn_blocking(move || {
-        let connection = db.connect().map_err(ModelRouteError::State)?;
-        operation(connection)
+        ads_state::retry_on_busy_with(
+            "http.models",
+            |error| match error {
+                ModelRouteError::State(state_err) => Some(state_err),
+                _ => None,
+            },
+            || {
+                let connection = db.connect().map_err(ModelRouteError::State)?;
+                operation(connection)
+            },
+        )
     })
     .await
     .map_err(|error| {

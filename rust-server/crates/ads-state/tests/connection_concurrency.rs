@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -5,11 +6,13 @@ use std::time::{Duration, Instant};
 use ads_contract::native_transcript::NativeTranscriptTurnStatus;
 use ads_contract::ws::HistoryEntry;
 use ads_state::{
-    AppendNativeTurn, AppendSyncEvent, BeginNativeTurn, HistoryStore, NativeTranscriptStore,
-    StateDb, StateError, SyncEventStore, UpdateNativeTurn, WorkspaceDb, bump_lane_generation,
-    get_lane_generation,
+    AppendNativeTurn, AppendSyncEvent, BeginNativeTurn, EnqueuePromptInput, HistoryStore,
+    NativeTranscriptStore, NewWebSession, PromptQueueLane, PromptQueueStore, StateDb, StateError,
+    SyncEventStore, UpdateNativeTurn, WorkspaceDb, bump_lane_generation, create_session,
+    get_lane_generation, get_user_cwd, insert_user, record_login, retry_on_busy,
+    retry_on_busy_custom, revoke_session_by_token_hash, set_user_cwd, touch_session,
 };
-use serde_json::json;
+use serde_json::{Map, json};
 
 #[test]
 fn opens_a_state_connection_while_another_connection_holds_a_write_lock() {
@@ -322,4 +325,234 @@ fn state_error_is_busy_matches_sqlite_busy_and_locked_codes() {
     assert!(locked.is_busy());
     assert!(!constraint.is_busy());
     assert!(!StateError::InvalidInput("bad".to_string()).is_busy());
+}
+
+#[test]
+fn prompt_queue_store_new_and_reads_do_not_block_on_write_lock() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    let writer = db.connect().expect("writer connection");
+    writer.execute_batch("BEGIN IMMEDIATE").expect("write lock");
+
+    let started = Instant::now();
+    let reader = db.connect().expect("reader connection");
+    let store = PromptQueueStore::new(&reader).expect("PromptQueueStore::new must not run DDL");
+    assert!(
+        store
+            .list_recoverable(1_700_000_000_000)
+            .expect("list_recoverable")
+            .is_empty()
+    );
+    assert!(
+        store
+            .get_by_client_message_id("missing")
+            .expect("get_by_client_message_id")
+            .is_none()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "PromptQueueStore::new and reads must not block on an active write lock"
+    );
+
+    writer.execute_batch("ROLLBACK").expect("release lock");
+}
+
+#[test]
+fn retry_on_busy_custom_recovers_from_transient_busy_and_short_circuits_non_busy() {
+    let attempts = AtomicUsize::new(0);
+    let recovered = retry_on_busy_custom(&[1, 2, 5], StateError::is_busy, || {
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            Err(StateError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("database is locked".to_string()),
+            )))
+        } else if attempt == 1 {
+            Err(StateError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+                Some("database is locked".to_string()),
+            )))
+        } else {
+            Ok("ok")
+        }
+    });
+    assert_eq!(recovered.expect("recovered"), ("ok", 2));
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+    let exhausted_attempts = AtomicUsize::new(0);
+    let exhausted: Result<((), usize), (StateError, usize)> =
+        retry_on_busy_custom(&[1, 1, 1], StateError::is_busy, || {
+            exhausted_attempts.fetch_add(1, Ordering::SeqCst);
+            Err(StateError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                Some("database table is locked".to_string()),
+            )))
+        });
+    let (err, retries) = exhausted.expect_err("should exhaust retries");
+    assert!(err.is_busy());
+    assert_eq!(retries, 3);
+    assert_eq!(exhausted_attempts.load(Ordering::SeqCst), 4);
+
+    let non_busy_attempts = AtomicUsize::new(0);
+    let non_busy: Result<((), usize), (StateError, usize)> =
+        retry_on_busy_custom(&[10, 20, 30], StateError::is_busy, || {
+            non_busy_attempts.fetch_add(1, Ordering::SeqCst);
+            Err(StateError::InvalidInput("bad input".to_string()))
+        });
+    let (err, retries) = non_busy.expect_err("non-busy error should not retry");
+    assert!(!err.is_busy());
+    assert_eq!(retries, 0);
+    assert_eq!(non_busy_attempts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn concurrent_auth_cwd_and_prompt_queue_writes_recover_without_lock_errors() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(&db, "user-1", "admin", "hash-1", 1_700_000_000).expect("seed user");
+
+    let stop_contender = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(4));
+
+    // Thread 1: Auth session & login writes.
+    let db_auth = db.clone();
+    let barrier_auth = Arc::clone(&barrier);
+    let auth_handle = thread::spawn(move || {
+        barrier_auth.wait();
+        for idx in 0..30_i64 {
+            let sid = format!("sess-{idx}");
+            let token_hash = format!("tok-{idx}");
+            create_session(
+                &db_auth,
+                NewWebSession {
+                    id: &sid,
+                    user_id: "user-1",
+                    token_hash: &token_hash,
+                    created_at: 1_700_000_000 + idx,
+                    expires_at: 1_700_003_600 + idx,
+                    last_seen_ip: Some("127.0.0.1"),
+                    user_agent: Some("stress-test"),
+                },
+            )
+            .unwrap_or_else(|error| panic!("create_session failed at {idx}: {error}"));
+            touch_session(
+                &db_auth,
+                &token_hash,
+                1_700_000_100 + idx,
+                Some("127.0.0.1"),
+                Some("stress-test"),
+                None,
+            )
+            .unwrap_or_else(|error| panic!("touch_session failed at {idx}: {error}"));
+            record_login(&db_auth, "user-1", 1_700_000_100 + idx)
+                .unwrap_or_else(|error| panic!("record_login failed at {idx}: {error}"));
+            revoke_session_by_token_hash(&db_auth, &token_hash, 1_700_000_200 + idx)
+                .unwrap_or_else(|error| panic!("revoke_session failed at {idx}: {error}"));
+        }
+    });
+
+    // Thread 2: CWD persistence writes + reads.
+    let db_cwd = db.clone();
+    let barrier_cwd = Arc::clone(&barrier);
+    let cwd_handle = thread::spawn(move || {
+        barrier_cwd.wait();
+        for idx in 0..40_i64 {
+            let path = format!("/workspace/project-{idx}");
+            let updated = set_user_cwd(&db_cwd, "user-1::main", &path)
+                .unwrap_or_else(|error| panic!("set_user_cwd failed at {idx}: {error}"));
+            assert!(updated);
+            let loaded = get_user_cwd(&db_cwd, "user-1::main")
+                .unwrap_or_else(|error| panic!("get_user_cwd failed at {idx}: {error}"));
+            assert!(loaded.is_some());
+        }
+    });
+
+    // Thread 3: PromptQueue ownership renewal + enqueues under shared retry_on_busy.
+    let db_pq = db.clone();
+    let barrier_pq = Arc::clone(&barrier);
+    let pq_handle = thread::spawn(move || {
+        barrier_pq.wait();
+        let lane = PromptQueueLane {
+            auth_user_id: "user-1".to_string(),
+            session_id: "session-1".to_string(),
+            chat_session_id: "acopilot".to_string(),
+            history_key: "user-1::session-1::acopilot".to_string(),
+            logical_history_key: "user-1::session-1::acopilot".to_string(),
+            lane_namespace: "web-acopilot".to_string(),
+            lane_generation: 1,
+        };
+        for idx in 0..30_i64 {
+            let now = 1_700_000_000_000 + idx * 100;
+            retry_on_busy("test.pq.claim_and_enqueue", || {
+                let conn = db_pq.connect()?;
+                let store = PromptQueueStore::new(&conn)?;
+                let claim = store.claim_ownership("worker-1", 100, now, 30_000, |_| true)?;
+                assert!(claim.claimed);
+                let mut payload = Map::new();
+                payload.insert("text".to_string(), json!(format!("msg-{idx}")));
+                store.enqueue(
+                    EnqueuePromptInput {
+                        client_message_id: format!("cm-stress-{idx}"),
+                        lane: lane.clone(),
+                        user_id: 1,
+                        workspace_root: "/workspace".to_string(),
+                        payload,
+                        retry_failed: false,
+                        retry_original: false,
+                        created_at: Some(now),
+                        not_before_ms: None,
+                    },
+                    now,
+                )?;
+                Ok(())
+            })
+            .unwrap_or_else(|error| panic!("prompt queue write failed at {idx}: {error}"));
+        }
+    });
+
+    // Thread 4: Contending SyncEventStore writes and brief IMMEDIATE write locks.
+    let db_sync = db.clone();
+    let barrier_sync = Arc::clone(&barrier);
+    let stop_flag = Arc::clone(&stop_contender);
+    let sync_handle = thread::spawn(move || {
+        let store = SyncEventStore::default();
+        barrier_sync.wait();
+        let mut seq = 1_i64;
+        while !stop_flag.load(Ordering::Relaxed) && seq <= 120 {
+            let mut conn = db_sync.connect().expect("sync conn");
+            retry_on_busy("test.sync.append", || {
+                store.append_coalesced(
+                    &mut conn,
+                    AppendSyncEvent {
+                        namespace: "web-acopilot",
+                        lane_key: "user-1::session-1::acopilot",
+                        event_type: "delta_snapshot",
+                        event_id: Some("stream:stress"),
+                        revision: Some(seq),
+                        payload: &json!({ "type": "delta_snapshot", "revision": seq }),
+                        ts: Some(1_700_000_000_000 + seq),
+                        run_id: None,
+                    },
+                )
+            })
+            .unwrap_or_else(|error| panic!("append_coalesced failed at {seq}: {error}"));
+            if seq % 15 == 0 {
+                let _ = conn.execute_batch("BEGIN IMMEDIATE");
+                thread::sleep(Duration::from_millis(10));
+                let _ = conn.execute_batch("COMMIT");
+            }
+            seq += 1;
+        }
+    });
+
+    auth_handle.join().expect("auth thread");
+    cwd_handle.join().expect("cwd thread");
+    pq_handle.join().expect("pq thread");
+    stop_contender.store(true, Ordering::Relaxed);
+    sync_handle.join().expect("sync thread");
+
+    assert_eq!(
+        get_user_cwd(&db, "user-1::main").expect("final cwd"),
+        Some("/workspace/project-39".to_string())
+    );
 }
