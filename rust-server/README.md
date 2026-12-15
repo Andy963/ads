@@ -14,7 +14,7 @@
 - **Native Runtime（`ads-native`）**：Chat Completions 与 Responses 的 SSE/非流式执行、上下文投影与 token 校准、图片、scoped Responses replay、history 与 native transcript 持久化；多轮工具调用包括 `read_file`、`search`、`apply_patch`、`exec_command`、`wait_command`、`cancel_command` 与通用 `invoke_subagent`；支持 execution compaction、terminal continuation、瞬时上游重试、middleware hooks、`<tool.memory.update>` / `<tool.session_search>` 指令与可选 CFMem 长期记忆中间件。
 - **统一 ACP 运行时内核（`ads-acp`）**：同时支撑 Antigravity（`AgyDriver`）与 Codex（`CodexDriver`，通过 `codex-acp` stdio ACP 接入），提供进程监督、活动感知看门狗、空闲进程 TTL 回收、能力与模型探测、流式事件与通用 Subagent 桥接、权限控制与多账号/持久化凭据复用；遗留 `ads-codex-app-server`、`ads-actions`、`ads-reviewer` 与 `ads-telegram` 已彻底移除（详见 [ADR 0072–0080](../docs/adr/README.md)）。
 - **Skill 命令（`ads-http`）**：`$CODEX_HOME/skills` 与内置 skill 发现、frontmatter v1/legacy 解析、`metadata.yaml` overlay/whitelist，以及 legacy 状态目录非破坏迁移。
-- **服务入口（`ads-server`）**：启动 HTTP/WebSocket 服务与后台 Scheduler，并提供 `init-admin` / `reset-admin` / `rotate-credential-key` 管理子命令。
+- **服务入口（`ads-server`）**：启动 HTTP/WebSocket 服务与后台 Scheduler，并提供 `init-admin` / `reset-admin` / `rotate-credential-key` / `backup` / `doctor` 管理子命令。
 
 ## 命令
 
@@ -23,6 +23,8 @@ cd rust-server
 cargo fmt --all
 cargo test --workspace
 ADS_WEB_SESSION_PEPPER="dev-session-pepper" cargo run -p ads-server
+ADS_STATE_DIR=/path/to/.ads cargo run -p ads-server -- backup --out /path/to/backup-dir
+ADS_STATE_DIR=/path/to/.ads ADS_WEB_SESSION_PEPPER="dev-session-pepper" cargo run -p ads-server -- doctor
 ```
 
 在 4 线程或内存受限环境编译测试时建议降低并行度：
