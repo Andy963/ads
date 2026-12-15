@@ -365,7 +365,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     await flushPromises();
     expect(writeTextMock).toHaveBeenCalledWith(authUrl);
     expect(copyBtn.text()).toContain("Copied");
-    expect(wrapper.get('[role="status"]').text()).toContain("Sign-in link copied");
+    expect(wrapper.get('[data-testid="agy-accounts-block"] [role="status"]').text()).toContain(
+      "Sign-in link copied",
+    );
+    expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
 
     wrapper.unmount();
     const restoredWrapper = mount(ModelManager, { props: { api: api as any, initialTab: "models" } });
@@ -406,6 +409,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(restoredWrapper.find('[data-testid="agy-login-start-default"]').exists()).toBe(true);
     await restoredWrapper.get('[data-testid="agy-logout-default"]').trigger("click");
     await flushPromises();
+    expect(restoredWrapper.get('[data-testid="agy-accounts-block"] [role="status"]').text()).toContain(
+      "Signed out",
+    );
+    expect(restoredWrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
     expect(restoredWrapper.find('[data-testid="agy-account-actions-sheet"]').exists()).toBe(false);
     expect(restoredWrapper.get('[data-testid="agy-account-row-default"]').text()).toContain(
       "Signed out. Sign in with Google OAuth to use Antigravity.",
@@ -825,7 +832,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       await Promise.resolve();
       await nextTick();
       expect(copyBtn.text()).toContain("Copied");
-      expect(wrapper.get('[role="status"]').text()).toContain("Sign-in link copied");
+      expect(wrapper.get('[data-testid="agy-accounts-block"] [role="status"]').text()).toContain(
+        "Sign-in link copied",
+      );
+      expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
 
       await vi.advanceTimersByTimeAsync(2000);
       await nextTick();
@@ -842,7 +852,10 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
       await nextTick();
       expect(copyBtn.text()).toContain("Copy sign-in link");
       expect(copyBtn.text()).not.toContain("Copied");
-      expect(wrapper.get('[role="alert"]').text()).toContain("Unable to copy sign-in link.");
+      expect(wrapper.get('[data-testid="agy-accounts-block"] [role="alert"]').text()).toContain(
+        "Unable to copy sign-in link.",
+      );
+      expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
     } finally {
       vi.useRealTimers();
       if (originalExecCommand === undefined) {

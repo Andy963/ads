@@ -1081,10 +1081,7 @@ p.settingsNote.agySheetMeta {
   color: var(--settings-tint);
   font-weight: 500;
 }
-.agyVerificationPrimaryRow .settingsFeedback.agyAccountFeedback {
-  margin: 10px 16px 0;
-}
-.agyLoginRowIcon {
+.agyVerificationPrimaryRow .agyLoginRowIcon {
   color: var(--settings-tint);
 }
 .agyVerificationLearnMore {
