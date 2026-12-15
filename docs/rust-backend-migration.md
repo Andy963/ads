@@ -1,6 +1,10 @@
-# ADS Rust 后端迁移
+# ADS Rust 后端迁移（历史归档记录）
 
-## 当前状态
+> **历史归档说明**：本文档记录的是 TypeScript 到 Rust 后端切换完成前的迁移过程与验证快照。该迁移已完成，原 TypeScript 后端（`ts-server/`）及双端黑盒对齐脚本（`extract-contracts.mjs`、`conformance-*.mjs`）已归档至 `archive/ts-server-deprecated` 分支；`ads-telegram`、`ads-actions`、`ads-reviewer` 与 `ads-codex-app-server` 也已按后续 ADR 移除。
+>
+> 下文中出现的 `state 0→42`（30 张表）、`codex/rust-backend` worktree 与 `ts-server/` 命令均为**历史迁移阶段基线**，不代表当前 `dev` 分支现状。当前活跃的纯 Rust 基线（`state.db` schema `56` / 34 张表、`workspaces.db` schema `29` / 21 张表、Rust 合同维护流程与演进记录）请以 [rust-server/README.md](../rust-server/README.md)、[rust-server/contracts/README.md](../rust-server/contracts/README.md)、[rust-server/contracts/sqlite/manifest.json](../rust-server/contracts/sqlite/manifest.json) 与 [docs/adr/README.md](adr/README.md) 为准。
+
+## 历史迁移阶段快照（迁移完成前）
 
 本次迁移采用兼容优先策略。TypeScript 后端继续作为唯一的行为基准和受支持后端，
 直到 Rust 实现通过完整一致性测试。
@@ -599,6 +603,8 @@ cargo fmt --all -- --check
 CARGO_BUILD_JOBS=2 cargo clippy --workspace --all-targets -- -D warnings
 CARGO_BUILD_JOBS=2 cargo test --workspace -- --test-threads=2
 ```
+
+> 以下双端黑盒命令仅适用于历史归档分支 `archive/ts-server-deprecated`，当前 `dev` 分支已移除 `ts-server/`、`extract-contracts.mjs` 与 `conformance-*.mjs`。
 
 ```bash
 node --import ./ts-server/node_modules/tsx/dist/loader.mjs rust-server/scripts/extract-contracts.mjs
