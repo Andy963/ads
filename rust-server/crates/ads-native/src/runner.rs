@@ -966,8 +966,7 @@ impl NativePromptRunner {
                 .expect("active stream text")
                 .trim()
                 .to_string();
-            if !partial_stream.is_empty()
-                && !assistant_phases.iter().any(|(id, _)| id == &item_id)
+            if !partial_stream.is_empty() && !assistant_phases.iter().any(|(id, _)| id == &item_id)
             {
                 let _ = retry_sqlite_busy(|| {
                     let connection = self.options.db.connect()?;

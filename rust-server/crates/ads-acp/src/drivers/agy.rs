@@ -626,7 +626,7 @@ fn extract_agy_verification_from_value_inner(
                 }
             }
 
-            if primary_url.is_some() {
+            if let Some(url) = primary_url {
                 for key in [
                     "validation_url_link_text",
                     "validationUrlLinkText",
@@ -671,7 +671,7 @@ fn extract_agy_verification_from_value_inner(
                     }
                 }
                 return Some(AgyVerificationChallenge {
-                    url: primary_url.expect("checked some"),
+                    url,
                     link_text: link_text
                         .or_else(|| Some(DEFAULT_VERIFICATION_LINK_TEXT.to_string())),
                     message,

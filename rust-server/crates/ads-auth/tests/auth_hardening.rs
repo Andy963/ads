@@ -99,7 +99,11 @@ fn missing_disabled_and_wrong_password_each_perform_one_equivalent_scrypt_verifi
     assert!(matches!(disabled_user, LoginOutcome::Unauthorized));
 
     let hashes = recorded_hashes.lock().expect("recorded hashes lock");
-    assert_eq!(hashes.len(), 3, "expected exactly one verification per attempt");
+    assert_eq!(
+        hashes.len(),
+        3,
+        "expected exactly one verification per attempt"
+    );
     assert_eq!(hashes[0], active_hash);
     assert_eq!(hashes[1], DUMMY_SCRYPT_HASH);
     assert_eq!(hashes[2], DUMMY_SCRYPT_HASH);

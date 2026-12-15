@@ -394,7 +394,12 @@ fn codex_driver_hooks_handle_prefix_alignment_modes_auth_errors_and_tool_plan_no
     assert_eq!(aligned_edge.mode, None);
 
     // Auth RPC error classification.
-    let err = driver.map_rpc_error("session/new", -32603, "Not logged in; run codex login", None);
+    let err = driver.map_rpc_error(
+        "session/new",
+        -32603,
+        "Not logged in; run codex login",
+        None,
+    );
     assert!(err.is_auth_required());
 
     // Tool call normalization (`cmd` array -> normalized command, cwd, output, exitCode).
@@ -478,8 +483,12 @@ async fn probe_codex_runtime_discovers_models_and_reuses_persisted_auth_without_
     let mock_bin = write_mock_codex_acp_script(temp.path());
 
     // 1. Missing binary -> BinaryNotFound.
-    let missing_cfg = CodexDriverConfig::default()
-        .with_binary(temp.path().join("no-such-codex-acp").to_string_lossy().as_ref());
+    let missing_cfg = CodexDriverConfig::default().with_binary(
+        temp.path()
+            .join("no-such-codex-acp")
+            .to_string_lossy()
+            .as_ref(),
+    );
     let missing = probe_codex_runtime(&missing_cfg, &workspace).await;
     assert_eq!(missing.status, CodexProbeStatus::BinaryNotFound);
 

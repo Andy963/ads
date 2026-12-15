@@ -30,7 +30,9 @@ pub fn resolve_native_stream_idle_timeout() -> Option<Duration> {
         })
 }
 
-pub(crate) fn effective_stream_idle_timeout(override_timeout: Option<Duration>) -> Option<Duration> {
+pub(crate) fn effective_stream_idle_timeout(
+    override_timeout: Option<Duration>,
+) -> Option<Duration> {
     match override_timeout {
         Some(duration) if duration.is_zero() => None,
         Some(duration) => Some(duration),
@@ -179,7 +181,9 @@ async fn complete_chat(
         )
         .await?;
         let completion = parse_chat_response(&payload)?;
-        if let (Some(callback), Some(reasoning)) = (on_thought.as_ref(), completion.reasoning.as_deref()) {
+        if let (Some(callback), Some(reasoning)) =
+            (on_thought.as_ref(), completion.reasoning.as_deref())
+        {
             if !reasoning.is_empty() {
                 callback(reasoning);
             }

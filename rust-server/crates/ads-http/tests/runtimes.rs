@@ -707,7 +707,10 @@ async fn single_host_default_agy_oauth_login_logout_refresh_and_removed_multi_ac
     assert_eq!(logged_out["label"], "Google OAuth");
     assert!(logged_out.get("accountEmail").is_none());
     assert!(logged_out.get("tier").is_none());
-    assert!(!host_token_path.exists(), "logout must remove host OAuth token");
+    assert!(
+        !host_token_path.exists(),
+        "logout must remove host OAuth token"
+    );
     assert_eq!(
         fs::read_to_string(host_cli_dir.join("settings.json")).expect("host settings preserved"),
         r#"{"theme":"dark"}"#
@@ -2570,7 +2573,11 @@ async fn startup_cleanup_deletes_legacy_multi_account_agy_state_and_preserves_ho
         .expect("seed legacy quota");
         conn.execute(
             "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES (?1, ?2, ?3, 1000)",
-            rusqlite::params![AGY_USAGE_QUOTA_NAMESPACE, AGY_DEFAULT_ACCOUNT_ID, &quota_json],
+            rusqlite::params![
+                AGY_USAGE_QUOTA_NAMESPACE,
+                AGY_DEFAULT_ACCOUNT_ID,
+                &quota_json
+            ],
         )
         .expect("seed default quota");
         conn.execute(
@@ -2990,8 +2997,7 @@ async fn agy_usage_and_refresh_sync_external_host_credential_drift() {
     seed_host_agy_credentials(&host_gemini_dir, "first.user@example.com", "first-tok");
     let mock_agy = write_mock_agy_usage_script(dir.path(), &usage_counter, &usage_mode);
 
-    let mut reg_cfg =
-        RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
     reg_cfg.preferred_default_agent_id = NATIVE_AGENT_ID.to_string();
     reg_cfg.codex_acp_binary = dir
         .path()
@@ -3092,7 +3098,10 @@ async fn agy_usage_and_refresh_sync_external_host_credential_drift() {
     let (status, post_race) =
         authed_request(&app, "GET", "/api/runtimes/agy/accounts", &cookie, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(post_race[0]["accountEmail"], json!("third.user@example.com"));
+    assert_eq!(
+        post_race[0]["accountEmail"],
+        json!("third.user@example.com")
+    );
     assert!(
         post_race[0].get("usageQuota").is_none(),
         "mid-flight account drift must invalidate stale quota: {post_race}"
@@ -3526,8 +3535,7 @@ for raw in sys.stdin:
             .expect("chmod mock script");
     }
 
-    let mut reg_cfg =
-        RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
     reg_cfg.preferred_default_agent_id = AGY_DEFAULT_AGENT_ID.to_string();
     reg_cfg.codex_acp_binary = dir
         .path()
@@ -3880,8 +3888,7 @@ for raw in sys.stdin:
             .expect("chmod ws mock script");
     }
 
-    let mut reg_cfg =
-        RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
     reg_cfg.preferred_default_agent_id = AGY_DEFAULT_AGENT_ID.to_string();
     reg_cfg.codex_acp_binary = dir
         .path()

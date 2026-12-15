@@ -418,7 +418,10 @@ async fn subagent_child_threads_persist_stream_enforce_ownership_and_cleanup_on_
     })
     .await
     .expect("running subagent card timeout");
-    assert_eq!(running_card["subagent"]["childSessionId"], expected_child_id);
+    assert_eq!(
+        running_card["subagent"]["childSessionId"],
+        expected_child_id
+    );
     assert_eq!(running_card["subagent"]["readOnly"], true);
     assert_eq!(
         running_card["subagent"]["transcriptMode"],
@@ -485,22 +488,18 @@ async fn subagent_child_threads_persist_stream_enforce_ownership_and_cleanup_on_
             .any(|item| item["role"] == "user"
                 && item["text"] == "Audit the diff against issue #799")
     );
-    assert!(
-        history_items
-            .iter()
-            .any(|item| item["kind"] == "thought"
-                && item["text"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("subagent_sessions schema")))
-    );
-    assert!(
-        history_items
-            .iter()
-            .any(|item| item["kind"] == "command"
-                && item["text"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("line 1: use ads_state::WEB_SUBAGENT_NAMESPACE;")))
-    );
+    assert!(history_items.iter().any(|item| {
+        item["kind"] == "thought"
+            && item["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("subagent_sessions schema"))
+    }));
+    assert!(history_items.iter().any(|item| {
+        item["kind"] == "command"
+            && item["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("line 1: use ads_state::WEB_SUBAGENT_NAMESPACE;"))
+    }));
 
     // 3. Ownership isolation: bob and wrong project sessionId both receive 404.
     let bob_resp = router
@@ -669,7 +668,11 @@ async fn subagent_child_threads_persist_stream_enforce_ownership_and_cleanup_on_
     assert_eq!(final_json["inFlight"], false);
     assert_eq!(final_json["session"]["status"], "completed");
     let final_history = final_json["history"].as_array().expect("final history");
-    assert!(final_history.iter().any(|item| item["kind"] == "file_change"));
+    assert!(
+        final_history
+            .iter()
+            .any(|item| item["kind"] == "file_change")
+    );
     assert!(
         final_history
             .iter()
@@ -831,7 +834,10 @@ async fn subagent_default_workspace_allowlist_multiplex_switch_and_project_delet
     )
     .expect("list json");
     assert_eq!(list_json["sessions"].as_array().unwrap().len(), 1);
-    assert_eq!(list_json["sessions"][0]["childSessionId"], expected_child_id);
+    assert_eq!(
+        list_json["sessions"][0]["childSessionId"],
+        expected_child_id
+    );
 
     // Cross-user list on default session returns empty.
     let bob_list_resp = router
@@ -860,7 +866,9 @@ async fn subagent_default_workspace_allowlist_multiplex_switch_and_project_delet
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/api/subagents/{expected_child_id}?sessionId=default"))
+                .uri(format!(
+                    "/api/subagents/{expected_child_id}?sessionId=default"
+                ))
                 .header(header::COOKIE, &alice_cookie)
                 .body(Body::empty())
                 .expect("detail req"),
@@ -1301,7 +1309,7 @@ impl PromptQueueRunner for MultiPhaseEdgeCaseRunner {
 
 #[tokio::test]
 async fn multi_phase_assistant_persistence_thought_sync_hygiene_and_metadata_only_subagent_stream_continuity()
-{
+ {
     let directory = tempfile::tempdir().expect("temp dir");
     let db = StateDb::open(directory.path().join("state.db")).expect("state db");
     insert_user(
@@ -1410,7 +1418,10 @@ async fn multi_phase_assistant_persistence_thought_sync_hygiene_and_metadata_onl
     })
     .await
     .expect("phase2 deltas timeout");
-    assert!(saw_live_thought, "main-lane thought frames must still broadcast live");
+    assert!(
+        saw_live_thought,
+        "main-lane thought frames must still broadcast live"
+    );
     assert_eq!(phase2_deltas[0]["startOffset"], json!(0));
     assert_eq!(phase2_deltas[0]["endOffset"], json!(6));
     assert_eq!(phase2_deltas[1]["startOffset"], json!(6));
@@ -1480,9 +1491,18 @@ async fn multi_phase_assistant_persistence_thought_sync_hygiene_and_metadata_onl
     let conn = db.connect().expect("conn");
     let history_key = ads_state::logical_history_key("user-1", "proj-803", "acopilot");
     let sync_read = ads_state::SyncEventStore::default()
-        .read_after(&conn, ads_state::WEB_ACOPILOT_NAMESPACE, &history_key, Some(0), Some(500))
+        .read_after(
+            &conn,
+            ads_state::WEB_ACOPILOT_NAMESPACE,
+            &history_key,
+            Some(0),
+            Some(500),
+        )
         .expect("sync read");
-    assert!(!sync_read.truncated, "main-lane thought flood must not truncate durable sync_events");
+    assert!(
+        !sync_read.truncated,
+        "main-lane thought flood must not truncate durable sync_events"
+    );
     assert!(
         !sync_read.events.iter().any(|e| e.event_type == "thought"),
         "main-lane thought events must not persist into sync_events"
@@ -1510,10 +1530,19 @@ async fn multi_phase_assistant_persistence_thought_sync_hygiene_and_metadata_onl
     .expect("read parent history");
     let ai_and_subagents: Vec<(&str, &str)> = history_entries
         .iter()
-        .filter(|e| e.role == "ai" || e.kind.as_deref().is_some_and(|k| k.starts_with("subagent:")))
+        .filter(|e| {
+            e.role == "ai"
+                || e.kind
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("subagent:"))
+        })
         .map(|e| (e.role.as_str(), e.text.as_str()))
         .collect();
-    assert_eq!(ai_and_subagents.len(), 3, "expected [phase1, subagent, phase2], got {ai_and_subagents:?}");
+    assert_eq!(
+        ai_and_subagents.len(),
+        3,
+        "expected [phase1, subagent, phase2], got {ai_and_subagents:?}"
+    );
     assert_eq!(ai_and_subagents[0], ("ai", "Phase 1 before subagent."));
     assert_eq!(ai_and_subagents[1].0, "status");
     assert_eq!(ai_and_subagents[2], ("ai", "Hello world!"));
@@ -1705,7 +1734,9 @@ async fn agy_async_subagent_survives_parent_turn_syncs_transcript_and_backfills_
             ..AuthConfig::default()
         },
     ));
-    let ws_hub = Arc::new(ads_http::WebSocketHub::new(ads_http::WebSocketConfig::default()));
+    let ws_hub = Arc::new(ads_http::WebSocketHub::new(
+        ads_http::WebSocketConfig::default(),
+    ));
 
     let runner: Arc<dyn PromptQueueRunner> = Arc::new(AgyAsyncSubagentRunner {
         acp_dir: acp_dir.clone(),
@@ -1938,23 +1969,23 @@ async fn agy_async_subagent_survives_parent_turn_syncs_transcript_and_backfills_
     );
 
     let history = detail["history"].as_array().expect("history array");
-    assert!(history.iter().any(|h| h["role"] == "user" && h["text"] == "Audit PR #808 thoroughly."));
     assert!(
         history
             .iter()
-            .any(|h| h["kind"] == "thought"
-                && h["text"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("Verified all WebSocket close paths")))
+            .any(|h| h["role"] == "user" && h["text"] == "Audit PR #808 thoroughly.")
     );
-    assert!(
-        history
-            .iter()
-            .any(|h| h["kind"] == "command"
-                && h["text"]
-                    .as_str()
-                    .is_some_and(|t| t.contains("Run HTTP tests") && t.contains("test result: ok.")))
-    );
+    assert!(history.iter().any(|h| {
+        h["kind"] == "thought"
+            && h["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Verified all WebSocket close paths"))
+    }));
+    assert!(history.iter().any(|h| {
+        h["kind"] == "command"
+            && h["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Run HTTP tests") && t.contains("test result: ok."))
+    }));
     assert!(
         history
             .iter()
@@ -2213,11 +2244,8 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
         },
     ));
     let origin = "https://allowed.example";
-    let mut reg_cfg = ads_http::RuntimeRegistryConfig::new(
-        db.clone(),
-        state_dir.clone(),
-        workspace.clone(),
-    );
+    let mut reg_cfg =
+        ads_http::RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
     reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir);
     let registry = ads_http::RuntimeRegistry::new(reg_cfg);
     let config = RouterConfig::new(
@@ -2262,24 +2290,36 @@ async fn agy_subagent_http_detail_backfills_interrupted_record_after_restart() {
     );
     let history = detail["history"].as_array().expect("history");
     // Multi-turn user prompts must both survive without colliding on unique client_message_id.
-    assert!(history.iter().any(|h| h["role"] == "user" && h["text"] == "Inspect restart recovery."));
-    assert!(history
-        .iter()
-        .any(|h| h["role"] == "user" && h["text"] == "Also check generation-2 history key."));
+    assert!(
+        history
+            .iter()
+            .any(|h| h["role"] == "user" && h["text"] == "Inspect restart recovery.")
+    );
+    assert!(
+        history
+            .iter()
+            .any(|h| h["role"] == "user" && h["text"] == "Also check generation-2 history key.")
+    );
     // Stale server-restart interruption notice must have been cleaned up on recovery to completed.
     assert!(
-        !history.iter().any(|h| h["kind"] == "error"
-            && h["text"] == ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON),
+        !history
+            .iter()
+            .any(|h| h["kind"] == "error"
+                && h["text"] == ads_state::SUBAGENT_RESTART_INTERRUPTED_REASON),
         "stale restart error row must be removed after recovery to completed"
     );
-    assert!(history.iter().any(|h| h["kind"] == "thought"
-        && h["text"]
-            .as_str()
-            .is_some_and(|t| t.contains("Checked interrupted subagent recovery"))));
-    assert!(history.iter().any(|h| h["role"] == "ai"
-        && h["text"]
-            .as_str()
-            .is_some_and(|t| t.starts_with("### Backfill Verdict: PASS"))));
+    assert!(history.iter().any(|h| {
+        h["kind"] == "thought"
+            && h["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Checked interrupted subagent recovery"))
+    }));
+    assert!(history.iter().any(|h| {
+        h["role"] == "ai"
+            && h["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("### Backfill Verdict: PASS"))
+    }));
 
     // Parent card at lane_generation = 2 must have been repaired in-place to completed with
     // valid (non-truncated) JSON even though the formal report exceeded 64 KiB!
@@ -2341,7 +2381,12 @@ impl PromptQueueRunner for ParentCancelBgSubagentsRunner {
 
             // Spawn both background_async subagents (seed a preview step on the running child).
             for (sub_id, child_id, title, steps) in [
-                (done_sub_id, done_child_id.as_str(), "Completed Reviewer", json!([])),
+                (
+                    done_sub_id,
+                    done_child_id.as_str(),
+                    "Completed Reviewer",
+                    json!([]),
+                ),
                 (
                     run_sub_id,
                     run_child_id.as_str(),
@@ -2446,7 +2491,8 @@ impl PromptQueueRunner for ParentCancelBgSubagentsRunner {
 }
 
 #[tokio::test]
-async fn parent_turn_cancel_preserves_completed_background_async_subagent_and_cancels_running_one() {
+async fn parent_turn_cancel_preserves_completed_background_async_subagent_and_cancels_running_one()
+{
     let dir = tempfile::tempdir().expect("tempdir");
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace");
@@ -2570,14 +2616,24 @@ async fn parent_turn_cancel_preserves_completed_background_async_subagent_and_ca
         ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
         ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
     );
-    let done_history = child_history.get(&conn, &done_child_key).expect("done hist");
+    let done_history = child_history
+        .get(&conn, &done_child_key)
+        .expect("done hist");
     assert!(
-        !done_history.iter().any(|h| h.kind.as_deref() == Some("error")),
+        !done_history
+            .iter()
+            .any(|h| h.kind.as_deref() == Some("error")),
         "already-completed background_async child must NOT get synthetic cancel error in history: {done_history:?}"
     );
     let sync = ads_state::SyncEventStore::default();
     let done_sync = sync
-        .read_after(&conn, ads_state::WEB_SUBAGENT_NAMESPACE, &done_child_key, None, Some(50))
+        .read_after(
+            &conn,
+            ads_state::WEB_SUBAGENT_NAMESPACE,
+            &done_child_key,
+            None,
+            Some(50),
+        )
         .expect("done sync");
     assert!(
         !done_sync.events.iter().any(|e| e.event_type == "error"),
@@ -2599,7 +2655,13 @@ async fn parent_turn_cancel_preserves_completed_background_async_subagent_and_ca
         "running child must have exactly one persisted cancel error row: {run_history:?}"
     );
     let run_sync = sync
-        .read_after(&conn, ads_state::WEB_SUBAGENT_NAMESPACE, &run_child_key, None, Some(50))
+        .read_after(
+            &conn,
+            ads_state::WEB_SUBAGENT_NAMESPACE,
+            &run_child_key,
+            None,
+            Some(50),
+        )
         .expect("run sync");
     assert!(
         run_sync.events.iter().any(|e| e.event_type == "error"),
@@ -2631,7 +2693,7 @@ async fn parent_turn_cancel_preserves_completed_background_async_subagent_and_ca
 
 #[tokio::test]
 async fn parent_turn_timeout_or_error_fails_running_background_async_subagent_without_touching_completed_one()
-{
+ {
     let dir = tempfile::tempdir().expect("tempdir");
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace");

@@ -707,11 +707,8 @@ mod tests {
         ]
         .join("\n");
         let operations = parse_patch_operations(&patch).expect("operations");
-        let result = apply_operation(
-            Some("one\ntwo\nthree\n".to_string()),
-            &operations[0],
-        )
-        .expect("patched");
+        let result = apply_operation(Some("one\ntwo\nthree\n".to_string()), &operations[0])
+            .expect("patched");
         assert_eq!(result.as_deref(), Some("one\ntwo\ninserted\nthree\n"));
     }
 
@@ -752,7 +749,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unanchored_ambiguous_and_out_of_bounds_insertion_only_hunks_without_modifying_file() {
+    fn rejects_unanchored_ambiguous_and_out_of_bounds_insertion_only_hunks_without_modifying_file()
+    {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("target.txt");
         let original = "dup\none\ndup\n";
@@ -760,12 +758,14 @@ mod tests {
         let cancel = Cancellation::new();
 
         // 1. Bare @@ insertion-only hunk (no coordinate, no anchor)
-        let unanchored = "*** Begin Patch\n*** Update File: target.txt\n@@\n+injected\n*** End Patch";
+        let unanchored =
+            "*** Begin Patch\n*** Update File: target.txt\n@@\n+injected\n*** End Patch";
         assert!(apply_patch(dir.path(), unanchored, &cancel).is_err());
         assert_eq!(fs::read_to_string(&file).expect("read"), original);
 
         // 2. Ambiguous anchor insertion-only hunk
-        let ambiguous = "*** Begin Patch\n*** Update File: target.txt\n@@ dup\n+injected\n*** End Patch";
+        let ambiguous =
+            "*** Begin Patch\n*** Update File: target.txt\n@@ dup\n+injected\n*** End Patch";
         assert!(apply_patch(dir.path(), ambiguous, &cancel).is_err());
         assert_eq!(fs::read_to_string(&file).expect("read"), original);
 

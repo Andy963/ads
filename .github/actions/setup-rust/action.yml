@@ -1,0 +1,43 @@
+name: Setup pinned Rust toolchain
+description: Resolve and install the pinned Rust toolchain from rust-server/rust-toolchain.toml
+
+outputs:
+  channel:
+    description: Pinned Rust toolchain channel read from rust-server/rust-toolchain.toml
+    value: ${{ steps.toolchain.outputs.channel }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned Rust toolchain
+      id: toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        CHANNEL="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-server/rust-toolchain.toml", "rb"))["toolchain"]["channel"].strip())')"
+        if [[ ! "$CHANNEL" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "Expected pinned semantic version in rust-server/rust-toolchain.toml, got: ${CHANNEL}" >&2
+          exit 1
+        fi
+        echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ steps.toolchain.outputs.channel }}
+        components: rustfmt, clippy
+
+    - name: Verify Rust toolchain
+      shell: bash
+      working-directory: rust-server
+      run: |
+        set -euo pipefail
+        RUSTC_VERSION="$(rustc --version)"
+        echo "$RUSTC_VERSION"
+        cargo --version
+        cargo fmt --version
+        cargo clippy --version
+        if [[ "$RUSTC_VERSION" != "rustc ${{ steps.toolchain.outputs.channel }} "* ]]; then
+          echo "Expected rustc ${{ steps.toolchain.outputs.channel }}, got: ${RUSTC_VERSION}" >&2
+          exit 1
+        fi

@@ -1873,7 +1873,10 @@ print(json.dumps({{
         json!(["-p", "/usage", "--output-format", "json"])
     );
     assert_eq!(captured["home"], json!(fake_home.to_string_lossy()));
-    assert_eq!(captured["gemini_home"], json!(fake_gemini.to_string_lossy()));
+    assert_eq!(
+        captured["gemini_home"],
+        json!(fake_gemini.to_string_lossy())
+    );
     assert_eq!(
         captured["staged_token"],
         json!(r#"{"token":"host-secret","id_token_email":"host@example.com"}"#)
@@ -2287,7 +2290,10 @@ fn normalizes_schedule_and_manage_task_lifecycle_and_strips_spoofed_extras() {
     let SessionUpdate::ToolCallUpdate(empty_obj_info) = empty_obj_done else {
         panic!("expected ToolCallUpdate");
     };
-    assert_eq!(empty_obj_info.title.as_deref(), Some("Schedule timer (45s)"));
+    assert_eq!(
+        empty_obj_info.title.as_deref(),
+        Some("Schedule timer (45s)")
+    );
     assert_eq!(
         empty_obj_info.extra.get(TOOL_EXTRA_SCHEDULE_WAIT_SECONDS),
         Some(&json!(45))
@@ -2400,7 +2406,10 @@ fn normalizes_schedule_and_manage_task_lifecycle_and_strips_spoofed_extras() {
         panic!("expected ToolCallUpdate");
     };
     assert_eq!(late_cmd_info.kind.as_deref(), Some("execute"));
-    assert_eq!(late_cmd_info.title.as_deref(), Some("./scripts/schedule.sh"));
+    assert_eq!(
+        late_cmd_info.title.as_deref(),
+        Some("./scripts/schedule.sh")
+    );
     assert_eq!(
         late_cmd_info
             .extra
@@ -2461,7 +2470,9 @@ fn agy_verification_url_validation_and_extraction() {
         )
         .is_none()
     );
-    assert!(validate_agy_verification_url("http://accounts.google.com/v3/signin/continue").is_none());
+    assert!(
+        validate_agy_verification_url("http://accounts.google.com/v3/signin/continue").is_none()
+    );
     assert!(
         validate_agy_verification_url("https://accounts.google.com:8443/v3/signin/continue")
             .is_none()
@@ -2470,9 +2481,7 @@ fn agy_verification_url_validation_and_extraction() {
         validate_agy_verification_url("https://user@accounts.google.com/v3/signin/continue")
             .is_none()
     );
-    assert!(
-        validate_agy_verification_url("https://evil.example.com/v3/signin/continue").is_none()
-    );
+    assert!(validate_agy_verification_url("https://evil.example.com/v3/signin/continue").is_none());
     assert!(
         validate_agy_appeal_or_help_url("https://evil.example.com/accounts?p=al_alert").is_none()
     );
@@ -2498,8 +2507,7 @@ fn agy_verification_url_validation_and_extraction() {
             ]
         }
     });
-    let extracted =
-        extract_agy_verification_from_value(&rpc_json).expect("extract from rpc json");
+    let extracted = extract_agy_verification_from_value(&rpc_json).expect("extract from rpc json");
     assert_eq!(extracted.url, valid_verify);
     assert_eq!(extracted.link_text.as_deref(), Some("Verify your account"));
     assert_eq!(
@@ -2809,7 +2817,10 @@ for raw in sys.stdin:
     .await
     .expect("spawn session");
     session.initialize().await.expect("init");
-    session.new_session(&session_ctx).await.expect("new_session");
+    session
+        .new_session(&session_ctx)
+        .await
+        .expect("new_session");
     assert!(
         extract_agy_verification_from_pid_log(&live_cfg, session.transport().pid(), 0).is_some()
     );
@@ -2829,7 +2840,11 @@ for raw in sys.stdin:
     let details = rpc_err
         .verification_details()
         .expect("must classify as VerificationRequired");
-    assert!(details.url.contains("plt=turnFreshPlt"), "url={}", details.url);
+    assert!(
+        details.url.contains("plt=turnFreshPlt"),
+        "url={}",
+        details.url
+    );
     assert!(!rpc_err.is_retryable());
 
     // Turn 3: RPC error WITHOUT new log bytes must NOT reuse stale turnFreshPlt from Turn 2.
@@ -2848,12 +2863,11 @@ for raw in sys.stdin:
 #[cfg(unix)]
 #[tokio::test]
 async fn agy_verification_review_regressions_supervisor_graceful_close_parser_and_probe_error_fallback()
-{
+ {
     use ads_acp::{
         AcpDriver, AcpError, AcpPromptRequest, AcpSessionSupervisor, AcpSupervisorConfig,
-        AutoDenyPermissionHandler, SupervisedSessionRequest,
-        extract_agy_verification_from_text, extract_agy_verification_from_value,
-        validate_agy_verification_url,
+        AutoDenyPermissionHandler, SupervisedSessionRequest, extract_agy_verification_from_text,
+        extract_agy_verification_from_value, validate_agy_verification_url,
     };
 
     // 1. Parser edge cases:
@@ -2863,8 +2877,10 @@ async fn agy_verification_review_regressions_supervisor_graceful_close_parser_an
     //    - ignore unrelated trailing accounts.google.com URL without local cue after structured JSON
     //    - support `=` prefix and snake_case `verification_url` in JSON extraction
     assert!(
-        validate_agy_verification_url("https://accounts.google.com/.well-known/openid-configuration")
-            .is_none()
+        validate_agy_verification_url(
+            "https://accounts.google.com/.well-known/openid-configuration"
+        )
+        .is_none()
     );
     assert!(validate_agy_verification_url("https://accounts.google.com/").is_none());
 

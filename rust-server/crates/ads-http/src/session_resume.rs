@@ -121,7 +121,11 @@ pub fn normalize_workspace_path(path: &Path) -> (String, Option<String>) {
     (raw, canonical)
 }
 
-fn candidate_matches_workspace(candidate: &str, raw_cwd: &str, canonical_cwd: Option<&str>) -> bool {
+fn candidate_matches_workspace(
+    candidate: &str,
+    raw_cwd: &str,
+    canonical_cwd: Option<&str>,
+) -> bool {
     let trimmed = candidate.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return false;
@@ -237,8 +241,9 @@ pub fn backfill_legacy_native_sessions_for_user(
         else {
             return;
         };
-        let Ok(rows) = stmt.query_map(rusqlite::params![auth_user_id], |row| row.get::<_, String>(0))
-        else {
+        let Ok(rows) = stmt.query_map(rusqlite::params![auth_user_id], |row| {
+            row.get::<_, String>(0)
+        }) else {
             return;
         };
         rows.flatten().collect()
@@ -269,10 +274,12 @@ pub fn backfill_legacy_native_sessions_for_user(
             .max(1);
         let start_gen = (max_gen - MAX_LEGACY_NATIVE_GENERATIONS_SCAN + 1).max(1);
         for generation in start_gen..=max_gen {
-            let user_id = derive_web_user_id_for_parts(auth_user_id, &project_id, "acopilot", generation);
+            let user_id =
+                derive_web_user_id_for_parts(auth_user_id, &project_id, "acopilot", generation);
             let transcript_id =
                 derive_native_transcript_id(auth_user_id, user_id, &cwd, WEB_ACOPILOT_NAMESPACE);
-            if already_indexed.contains(&transcript_id) || !existing_turns.contains(&transcript_id) {
+            if already_indexed.contains(&transcript_id) || !existing_turns.contains(&transcript_id)
+            {
                 continue;
             }
             let summary = summarize_native_transcript_turns(connection, &transcript_id);
@@ -309,7 +316,9 @@ fn summarize_native_transcript_turns(
     transcript_id: &str,
 ) -> NativeTranscriptSummary {
     let store = NativeTranscriptStore::new(connection, &[]);
-    let turns = store.list_turns(transcript_id, None, false).unwrap_or_default();
+    let turns = store
+        .list_turns(transcript_id, None, false)
+        .unwrap_or_default();
     let mut title = String::new();
     let mut preview = String::new();
     let mut created_at = 0i64;
@@ -349,7 +358,9 @@ pub fn read_native_backfill_messages(
     max_text_len: usize,
 ) -> Vec<BackfillChatMessage> {
     let store = NativeTranscriptStore::new(connection, &[]);
-    let turns = store.list_turns(transcript_id, None, false).unwrap_or_default();
+    let turns = store
+        .list_turns(transcript_id, None, false)
+        .unwrap_or_default();
     let mut messages: Vec<BackfillChatMessage> = Vec::new();
     for turn in &turns {
         for msg in extract_messages_from_native_turn(turn, max_text_len) {
@@ -498,8 +509,8 @@ pub fn list_resumable_sessions_for_lane(
                                 continue;
                             }
                         }
-                        let is_current = current_session_id.as_deref()
-                            == Some(conv.conversation_id.as_str());
+                        let is_current =
+                            current_session_id.as_deref() == Some(conv.conversation_id.as_str());
                         let is_empty_noise =
                             conv.step_count <= 1 && conv.title.trim().is_empty() && !is_current;
                         let title = compact_snippet(&conv.title, 120);
@@ -510,7 +521,8 @@ pub fn list_resumable_sessions_for_lane(
                             cwd: conv.cwd,
                             title: (!title.is_empty()).then_some(title),
                             preview: (!preview.is_empty()).then_some(preview),
-                            message_count: (conv.step_count > 0).then_some(conv.step_count as usize),
+                            message_count: (conv.step_count > 0)
+                                .then_some(conv.step_count as usize),
                             user_turns: None,
                             single_turn: Some(is_empty_noise),
                             created_at: None,
@@ -535,7 +547,8 @@ pub fn list_resumable_sessions_for_lane(
     } else if effective_agent_id == CODEX_AGENT_ID {
         let codex_home = registry.and_then(RuntimeRegistry::codex_home_dir);
         if let Some(home) = codex_home {
-            let workspace_filter = (!query.include_all_cwds).then_some(ctx.workspace_root.as_path());
+            let workspace_filter =
+                (!query.include_all_cwds).then_some(ctx.workspace_root.as_path());
             match list_codex_resumable_sessions(&home, MAX_CODEX_ROLLOUT_SCAN, workspace_filter) {
                 Ok(sessions) => {
                     for session in sessions {
@@ -555,7 +568,8 @@ pub fn list_resumable_sessions_for_lane(
                                 .then_some(session.message_count),
                             user_turns: (session.user_turns > 0).then_some(session.user_turns),
                             single_turn: Some(is_noise),
-                            created_at: (session.created_at_ms > 0).then_some(session.created_at_ms),
+                            created_at: (session.created_at_ms > 0)
+                                .then_some(session.created_at_ms),
                             updated_at: session.updated_at_ms,
                             source: "rollout_file",
                             is_current,
@@ -703,8 +717,7 @@ pub fn prepare_session_resume(
             if !is_safe_agy_conversation_id(&target_session_id) {
                 return Err("无效的 Antigravity 会话 ID".to_string());
             }
-            let registry = registry
-                .ok_or_else(|| "Antigravity 运行时当前不可用".to_string())?;
+            let registry = registry.ok_or_else(|| "Antigravity 运行时当前不可用".to_string())?;
             let data_dirs = registry.agy_data_dirs();
             let mut matched_dir: Option<PathBuf> = None;
             let mut title = String::new();

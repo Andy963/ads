@@ -325,15 +325,10 @@ fn request_is_secure(headers: &HeaderMap) -> bool {
         return true;
     }
 
-    if headers
+    headers
         .get("x-forwarded-ssl")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("on"))
-    {
-        return true;
-    }
-
-    false
 }
 
 #[cfg(test)]
