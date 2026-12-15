@@ -239,21 +239,28 @@ pub(super) async fn delete(
 
     let user_id = session.user.id;
     let db = state.auth.db().clone();
-    let (success, active_project_id, deleted_subagent_keys) = run_db(db, move |connection| {
-        let (deleted, deleted_subagent_keys) =
-            ads_state::delete_web_project_with_subagents(&connection, &user_id, &project_id)?;
+    let delete_user_id = user_id.clone();
+    let delete_project_id = project_id.clone();
+    let (success, deleted_subagent_keys) = run_db(db.clone(), move |connection| {
+        ads_state::delete_web_project_with_subagents(
+            &connection,
+            &delete_user_id,
+            &delete_project_id,
+        )
+    })
+    .await?;
+    let active_project_id = run_db(db, move |connection| {
         let current = get_active_project_id(&connection, &user_id)?;
-        let mut next_active = current.clone();
-        if deleted && current.as_deref() == Some(project_id.as_str()) {
+        if success && current.as_deref() == Some(project_id.as_str()) {
             let remaining = list_web_projects(&connection, &user_id)?;
             let next = remaining
                 .first()
                 .map(|project| project.id.clone())
                 .unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string());
             set_active_project_id(&connection, &user_id, Some(&next), now_unix_millis())?;
-            next_active = Some(next);
+            return Ok(Some(next));
         }
-        Ok((deleted, next_active, deleted_subagent_keys))
+        Ok(current)
     })
     .await?;
     if !deleted_subagent_keys.is_empty() {

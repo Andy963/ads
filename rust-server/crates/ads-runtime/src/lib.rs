@@ -354,7 +354,7 @@ impl PromptQueueService {
         if !self.is_owner() {
             return Err(PromptQueueServiceError::NotOwner);
         }
-        let result = self.with_store(|store| store.enqueue(input, now_ms()))?;
+        let result = self.with_store(|store| store.enqueue(input.clone(), now_ms()))?;
         (self.emit_snapshot)(result.entry.clone());
         if result.entry.not_before_ms.is_some() {
             self.delayed_wakeup_notify.notify_one();
@@ -420,7 +420,7 @@ impl PromptQueueService {
         if !self.is_owner() {
             return Err(PromptQueueServiceError::NotOwner);
         }
-        let result = self.with_store(|store| store.cancel(input, now_ms()))?;
+        let result = self.with_store(|store| store.cancel(input.clone(), now_ms()))?;
         if result.cancelled {
             self.delayed_wakeup_notify.notify_one();
         }
@@ -475,7 +475,7 @@ impl PromptQueueService {
             return Err(PromptQueueServiceError::NotOwner);
         }
         let lane = input.lane.clone();
-        let result = self.with_store(|store| store.promote(input, now_ms()))?;
+        let result = self.with_store(|store| store.promote(input.clone(), now_ms()))?;
         if result.promoted {
             if let Some(entry) = result.entry.clone() {
                 (self.emit_snapshot)(entry);
@@ -493,7 +493,7 @@ impl PromptQueueService {
         if !self.is_owner() {
             return Err(PromptQueueServiceError::NotOwner);
         }
-        Ok(self.with_store(|store| store.reconcile(input))?)
+        Ok(self.with_store(|store| store.reconcile(input.clone()))?)
     }
 
     /// Whether this process currently owns a running prompt for the lane.
@@ -801,7 +801,7 @@ impl PromptQueueService {
                             store.complete_and_enqueue_deferred(
                                 running.id,
                                 &self.worker_id,
-                                input,
+                                input.clone(),
                                 now,
                             )
                         }) {
@@ -828,19 +828,22 @@ impl PromptQueueService {
                         )
                     }
                 }
-                Ok(outcome) => (
-                    self.with_store(|store| {
-                        store.mark_failed(
-                            running.id,
-                            outcome
-                                .error
-                                .unwrap_or_else(|| "Prompt execution failed".to_string()),
-                            &self.worker_id,
-                            now_ms(),
-                        )
-                    }),
-                    None,
-                ),
+                Ok(outcome) => {
+                    let message = outcome
+                        .error
+                        .unwrap_or_else(|| "Prompt execution failed".to_string());
+                    (
+                        self.with_store(|store| {
+                            store.mark_failed(
+                                running.id,
+                                message.clone(),
+                                &self.worker_id,
+                                now_ms(),
+                            )
+                        }),
+                        None,
+                    )
+                }
                 Err(error) => {
                     self.report_error(error.to_string());
                     (
@@ -908,7 +911,7 @@ impl PromptQueueService {
                         entry.id,
                         &self.worker_id,
                         previous_owner_id.as_deref(),
-                        message,
+                        message.clone(),
                         now_ms(),
                     )
                 })?
@@ -957,11 +960,13 @@ impl PromptQueueService {
 
     fn with_store<T>(
         &self,
-        operation: impl FnOnce(&PromptQueueStore<'_>) -> StateResult<T>,
+        mut operation: impl FnMut(&PromptQueueStore<'_>) -> StateResult<T>,
     ) -> StateResult<T> {
-        let connection = self.store.connect()?;
-        let store = PromptQueueStore::new(&connection)?;
-        operation(&store)
+        ads_state::retry_on_busy("prompt_queue.with_store", || {
+            let connection = self.store.connect()?;
+            let store = PromptQueueStore::new(&connection)?;
+            operation(&store)
+        })
     }
 }
 

@@ -1777,17 +1777,26 @@ async fn correct_dictation_text(
     }
 }
 
-async fn run_voice_db<T, F>(db: StateDb, operation: F) -> Result<T, VoiceStoreError>
+async fn run_voice_db<T, F>(db: StateDb, mut operation: F) -> Result<T, VoiceStoreError>
 where
     T: Send + 'static,
-    F: FnOnce(&mut Connection, &UpstreamCredentialStore) -> Result<T, VoiceStoreError>
+    F: FnMut(&mut Connection, &UpstreamCredentialStore) -> Result<T, VoiceStoreError>
         + Send
         + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let mut connection = db.connect()?;
-        let cred_store = UpstreamCredentialStore::for_state_db(db.path());
-        operation(&mut connection, &cred_store)
+        ads_state::retry_on_busy_with(
+            "http.audio",
+            |error| match error {
+                VoiceStoreError::State(state_err) => Some(state_err),
+                _ => None,
+            },
+            || {
+                let mut connection = db.connect()?;
+                let cred_store = UpstreamCredentialStore::for_state_db(db.path());
+                operation(&mut connection, &cred_store)
+            },
+        )
     })
     .await
     .map_err(|error| {
@@ -1840,7 +1849,7 @@ pub(super) async fn save_settings(
     let db = state.auth.db().clone();
     let owner = session.user.id;
     let response = run_voice_db(db, move |connection, cred_store| {
-        save_voice_settings_inner(connection, cred_store, &owner, body)
+        save_voice_settings_inner(connection, cred_store, &owner, body.clone())
     })
     .await
     .map_err(map_voice_store_error)?;
@@ -1864,7 +1873,7 @@ pub(super) async fn save_correction(
     let db = state.auth.db().clone();
     let owner = session.user.id;
     let response = run_voice_db(db, move |connection, cred_store| {
-        save_correction_settings_inner(connection, cred_store, &owner, body)
+        save_correction_settings_inner(connection, cred_store, &owner, body.clone())
     })
     .await
     .map_err(map_voice_store_error)?;

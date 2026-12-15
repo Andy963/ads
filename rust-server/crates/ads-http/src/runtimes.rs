@@ -27,7 +27,7 @@ use ads_state::{
     HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult, list_service_models,
     resolve_conversation_model,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -1678,48 +1678,51 @@ fn cleanup_legacy_multi_account_agy_state(db: &StateDb, state_dir: &Path) {
 }
 
 fn cleanup_legacy_agy_db_state(db: &StateDb) -> StateResult<()> {
-    let mut connection = db.connect()?;
-    let tx = connection.transaction()?;
-    tx.execute(
-        "DELETE FROM kv_state WHERE namespace IN (?1, ?2)",
-        params![
-            LEGACY_AGY_ACCOUNTS_NAMESPACE,
-            LEGACY_AGY_DEFAULT_ACCOUNT_NAMESPACE
-        ],
-    )?;
-    tx.execute(
-        "DELETE FROM kv_state WHERE namespace = ?1 AND key != ?2",
-        params![AGY_USAGE_QUOTA_NAMESPACE, AGY_DEFAULT_ACCOUNT_ID],
-    )?;
-    let legacy_cred_keys: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT key FROM kv_state WHERE namespace = ?1")?;
-        let rows = stmt.query_map(params![LEGACY_UPSTREAM_CREDENTIALS_NAMESPACE], |row| {
-            row.get::<_, String>(0)
-        })?;
-        rows.filter_map(Result::ok)
-            .filter(|key| {
-                key == LEGACY_AGY_CREDENTIAL_OWNER || key.starts_with(LEGACY_AGY_CREDENTIAL_PREFIX)
-            })
-            .collect()
-    };
-    for key in legacy_cred_keys {
+    ads_state::retry_on_busy("http.cleanup_legacy_agy_db_state", || {
+        let mut connection = db.connect()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
-            params![LEGACY_UPSTREAM_CREDENTIALS_NAMESPACE, key],
+            "DELETE FROM kv_state WHERE namespace IN (?1, ?2)",
+            params![
+                LEGACY_AGY_ACCOUNTS_NAMESPACE,
+                LEGACY_AGY_DEFAULT_ACCOUNT_NAMESPACE
+            ],
         )?;
-    }
-    tx.execute(
-        "UPDATE kv_state
-         SET value = ?1, updated_at = ?2
-         WHERE namespace = ?3 AND lower(substr(value, 1, 4)) = 'agy:'",
-        params![
-            AGY_DEFAULT_AGENT_ID,
-            now_unix_millis(),
-            LANE_AGENT_NAMESPACE
-        ],
-    )?;
-    tx.commit()?;
-    Ok(())
+        tx.execute(
+            "DELETE FROM kv_state WHERE namespace = ?1 AND key != ?2",
+            params![AGY_USAGE_QUOTA_NAMESPACE, AGY_DEFAULT_ACCOUNT_ID],
+        )?;
+        let legacy_cred_keys: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT key FROM kv_state WHERE namespace = ?1")?;
+            let rows = stmt.query_map(params![LEGACY_UPSTREAM_CREDENTIALS_NAMESPACE], |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.filter_map(Result::ok)
+                .filter(|key| {
+                    key == LEGACY_AGY_CREDENTIAL_OWNER
+                        || key.starts_with(LEGACY_AGY_CREDENTIAL_PREFIX)
+                })
+                .collect()
+        };
+        for key in legacy_cred_keys {
+            tx.execute(
+                "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+                params![LEGACY_UPSTREAM_CREDENTIALS_NAMESPACE, key],
+            )?;
+        }
+        tx.execute(
+            "UPDATE kv_state
+             SET value = ?1, updated_at = ?2
+             WHERE namespace = ?3 AND lower(substr(value, 1, 4)) = 'agy:'",
+            params![
+                AGY_DEFAULT_AGENT_ID,
+                now_unix_millis(),
+                LANE_AGENT_NAMESPACE
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 fn remove_legacy_isolated_agy_dir(state_dir: &Path) {

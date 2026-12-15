@@ -654,22 +654,22 @@ fn append_row(
     payload: &Value,
     ts: i64,
 ) -> Option<i64> {
-    let Ok(mut connection) = db.connect() else {
-        return None;
-    };
-    match SyncEventStore::default().append_coalesced(
-        &mut connection,
-        AppendSyncEvent {
-            namespace,
-            lane_key,
-            event_type: COMMAND_SNAPSHOT_EVENT_TYPE,
-            event_id: Some(event_id),
-            revision: Some(revision),
-            payload,
-            ts: Some(ts),
-            run_id: None,
-        },
-    ) {
+    match ads_state::retry_on_busy("ws.command_snapshot.persist", || {
+        let mut connection = db.connect()?;
+        SyncEventStore::default().append_coalesced(
+            &mut connection,
+            AppendSyncEvent {
+                namespace,
+                lane_key,
+                event_type: COMMAND_SNAPSHOT_EVENT_TYPE,
+                event_id: Some(event_id),
+                revision: Some(revision),
+                payload,
+                ts: Some(ts),
+                run_id: None,
+            },
+        )
+    }) {
         Ok(seq) => seq,
         Err(error) => {
             eprintln!("[ads-ws] failed to persist command snapshot: {error}");
@@ -679,16 +679,16 @@ fn append_row(
 }
 
 fn delete_row(db: &StateDb, namespace: &str, lane_key: &str, event_id: &str) {
-    let Ok(connection) = db.connect() else {
-        return;
-    };
-    if let Err(error) = SyncEventStore::default().delete_coalesced(
-        &connection,
-        namespace,
-        lane_key,
-        COMMAND_SNAPSHOT_EVENT_TYPE,
-        event_id,
-    ) {
+    if let Err(error) = ads_state::retry_on_busy("ws.command_snapshot.delete", || {
+        let connection = db.connect()?;
+        SyncEventStore::default().delete_coalesced(
+            &connection,
+            namespace,
+            lane_key,
+            COMMAND_SNAPSHOT_EVENT_TYPE,
+            event_id,
+        )
+    }) {
         eprintln!("[ads-ws] failed to retire command snapshot: {error}");
     }
 }

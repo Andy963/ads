@@ -366,22 +366,22 @@ fn flush_locked(state: &mut DeltaState, db: &StateDb, active: bool, now: i64) {
     );
     payload.insert("active".to_string(), json!(active));
     let payload = Value::Object(payload);
-    let Ok(mut connection) = db.connect() else {
-        return;
-    };
-    let result = SyncEventStore::default().append_coalesced(
-        &mut connection,
-        AppendSyncEvent {
-            namespace: &state.namespace,
-            lane_key: &state.lane_key,
-            event_type: DELTA_SNAPSHOT_EVENT_TYPE,
-            event_id: Some(&state.stream_id),
-            revision: Some(state.revision),
-            payload: &payload,
-            ts: Some(now),
-            run_id: None,
-        },
-    );
+    let result = ads_state::retry_on_busy("ws.delta_snapshot.persist", || {
+        let mut connection = db.connect()?;
+        SyncEventStore::default().append_coalesced(
+            &mut connection,
+            AppendSyncEvent {
+                namespace: &state.namespace,
+                lane_key: &state.lane_key,
+                event_type: DELTA_SNAPSHOT_EVENT_TYPE,
+                event_id: Some(&state.stream_id),
+                revision: Some(state.revision),
+                payload: &payload,
+                ts: Some(now),
+                run_id: None,
+            },
+        )
+    });
     match result {
         Ok(Some(seq)) => state.latest_snapshot_seq = Some(seq),
         Ok(None) => {}
@@ -390,31 +390,31 @@ fn flush_locked(state: &mut DeltaState, db: &StateDb, active: bool, now: i64) {
 }
 
 fn mark_inactive_locked(state: &mut DeltaState, db: &StateDb) {
-    let Ok(connection) = db.connect() else {
-        return;
-    };
-    if let Err(error) = SyncEventStore::default().mark_coalesced_inactive(
-        &connection,
-        &state.namespace,
-        &state.lane_key,
-        DELTA_SNAPSHOT_EVENT_TYPE,
-        &state.stream_id,
-    ) {
+    if let Err(error) = ads_state::retry_on_busy("ws.delta_snapshot.seal", || {
+        let connection = db.connect()?;
+        SyncEventStore::default().mark_coalesced_inactive(
+            &connection,
+            &state.namespace,
+            &state.lane_key,
+            DELTA_SNAPSHOT_EVENT_TYPE,
+            &state.stream_id,
+        )
+    }) {
         eprintln!("[ads-ws] failed to seal delta snapshot: {error}");
     }
 }
 
 fn delete_locked(state: &mut DeltaState, db: &StateDb, event_id: &str) {
-    let Ok(connection) = db.connect() else {
-        return;
-    };
-    if let Err(error) = SyncEventStore::default().delete_coalesced(
-        &connection,
-        &state.namespace,
-        &state.lane_key,
-        DELTA_SNAPSHOT_EVENT_TYPE,
-        event_id,
-    ) {
+    if let Err(error) = ads_state::retry_on_busy("ws.delta_snapshot.delete", || {
+        let connection = db.connect()?;
+        SyncEventStore::default().delete_coalesced(
+            &connection,
+            &state.namespace,
+            &state.lane_key,
+            DELTA_SNAPSHOT_EVENT_TYPE,
+            event_id,
+        )
+    }) {
         eprintln!("[ads-ws] failed to retire delta snapshot: {error}");
     }
 }

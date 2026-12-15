@@ -24,7 +24,7 @@ use ads_state::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -2027,44 +2027,18 @@ fn upsert_assistant_phase_with_retry(
     ts: i64,
     terminal: bool,
 ) -> StateResult<bool> {
-    for delay_ms in [0u64, 10, 25, 60, 120] {
-        if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-        }
-        let result = db.connect().and_then(|connection| {
-            history.upsert_assistant_phase(
-                &connection,
-                history_key,
-                client_message_id,
-                assistant_item_id,
-                text,
-                ts,
-                terminal,
-            )
-        });
-        match result {
-            Ok(updated) => return Ok(updated),
-            Err(StateError::Sqlite(ref err)) if is_sqlite_busy(err) => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    let connection = db.connect()?;
-    history.upsert_assistant_phase(
-        &connection,
-        history_key,
-        client_message_id,
-        assistant_item_id,
-        text,
-        ts,
-        terminal,
-    )
-}
-
-fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-    )
+    ads_state::retry_on_busy("acp.upsert_assistant_phase", || {
+        let connection = db.connect()?;
+        history.upsert_assistant_phase(
+            &connection,
+            history_key,
+            client_message_id,
+            assistant_item_id,
+            text,
+            ts,
+            terminal,
+        )
+    })
 }
 
 fn wrap_context_with_activity(
@@ -2308,7 +2282,7 @@ fn clear_acp_runner_session_states(
     account_id: Option<&str>,
 ) -> StateResult<usize> {
     let mut connection = db.connect()?;
-    let tx = connection.transaction()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let matching_keys: Vec<String> = {
         let mut stmt = tx.prepare("SELECT key FROM kv_state WHERE namespace = ?1")?;
         let rows = stmt.query_map(params![ACP_THREAD_NAMESPACE], |row| row.get::<_, String>(0))?;
@@ -2337,17 +2311,9 @@ fn clear_acp_runner_session_states_with_retry(
     driver_id: &str,
     account_id: Option<&str>,
 ) -> StateResult<usize> {
-    for delay_ms in [0u64, 10, 25, 60, 120] {
-        if delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-        }
-        match clear_acp_runner_session_states(db, driver_id, account_id) {
-            Ok(deleted) => return Ok(deleted),
-            Err(StateError::Sqlite(ref err)) if is_sqlite_busy(err) => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    clear_acp_runner_session_states(db, driver_id, account_id)
+    ads_state::retry_on_busy("acp.clear_runner_session_states", || {
+        clear_acp_runner_session_states(db, driver_id, account_id)
+    })
 }
 
 fn resolve_acp_idle_timeout() -> Option<Duration> {

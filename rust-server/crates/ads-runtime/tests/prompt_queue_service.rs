@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ads_runtime::{
@@ -817,5 +818,94 @@ async fn lane_generation_change_suppresses_deferred_resume_and_cancel_clears_pen
         entry_status(&db, "cm-user-delayed"),
         Some(PromptQueueStatus::Queued)
     );
+    service.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownership_renewal_and_enqueue_recover_under_concurrent_sqlite_write_contention() {
+    let directory = tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    let runner = FakeRunner::new(Duration::from_millis(5));
+    let generation = Arc::new(AtomicI64::new(1));
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let errors_for_cb = Arc::clone(&errors);
+
+    let service = PromptQueueService::new(PromptQueueServiceOptions {
+        store: db.clone(),
+        worker_id: "worker-contention".to_string(),
+        owner_pid: Some(100),
+        is_owner_alive: None,
+        ownership_renewal_interval: Some(Duration::from_millis(15)),
+        resolve_current_generation: Arc::new(move |_entry| generation.load(Ordering::SeqCst)),
+        runner,
+        emit_snapshot: Arc::new(move |entry| {
+            snapshots.lock().expect("snapshots").push(entry);
+        }),
+        emit_event: Arc::new(|_, _| {}),
+        on_error: Some(Arc::new(move |message| {
+            errors_for_cb.lock().expect("errors").push(message);
+        })),
+    });
+
+    service.start().await.expect("start service");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_writer = Arc::clone(&stop);
+    let db_writer = db.clone();
+    let contender = thread::spawn(move || {
+        let mut iter = 0_i64;
+        while !stop_writer.load(Ordering::Relaxed) {
+            if let Ok(conn) = db_writer.connect() {
+                let _ = conn.execute_batch(&format!(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO kv_state (namespace, key, value, updated_at)
+                     VALUES ('contention', 'k', 'v{iter}', {iter})
+                     ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;"
+                ));
+                thread::sleep(Duration::from_millis(15));
+                let _ = conn.execute_batch("COMMIT;");
+            }
+            iter += 1;
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let base_now = now_ms();
+    for idx in 0..8_i64 {
+        service
+            .enqueue(prompt_input(
+                &format!("cm-contention-{idx}"),
+                1,
+                &format!("prompt {idx}"),
+                base_now + idx,
+            ))
+            .unwrap_or_else(|error| panic!("enqueue {idx} failed under contention: {error}"));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    wait_until(
+        || {
+            (0..8).all(|idx| {
+                entry_status(&db, &format!("cm-contention-{idx}"))
+                    == Some(PromptQueueStatus::Completed)
+            })
+        },
+        "all contended prompts completed",
+    )
+    .await;
+
+    stop.store(true, Ordering::Relaxed);
+    contender.join().expect("contender thread");
+
+    assert!(service.is_owner(), "service should keep ownership lease");
+    let reported_errors = errors.lock().expect("errors").clone();
+    assert!(
+        reported_errors
+            .iter()
+            .all(|msg| !msg.to_ascii_lowercase().contains("database is locked")),
+        "unexpected SQLite lock errors reported during renewal/enqueue: {reported_errors:?}"
+    );
+
     service.stop().await;
 }

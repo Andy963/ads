@@ -685,7 +685,7 @@ fn promote_moves_queued_entry_to_front_while_preserving_running_and_remaining_or
 
 #[test]
 fn migrates_legacy_prompt_queue_without_not_before_ms_column() {
-    let (_directory, _db, connection) = open_store();
+    let (directory, _db, connection) = open_store();
     connection
         .execute_batch(
             "DROP INDEX IF EXISTS idx_prompt_queue_due;
@@ -727,6 +727,9 @@ fn migrates_legacy_prompt_queue_without_not_before_ms_column() {
         )
         .expect("legacy table setup");
 
+    drop(connection);
+    let reopened = StateDb::open(directory.path().join("state.db")).expect("reopen migrated db");
+    let connection = reopened.connect().expect("reopened connection");
     let store = PromptQueueStore::new(&connection).expect("migrated store");
     let has_column: i64 = connection
         .query_row(
