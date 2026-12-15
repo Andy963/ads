@@ -153,12 +153,19 @@ describe("AntigravityAccountsPanel verification card", () => {
     await flushPromises();
     expect(writeText).toHaveBeenCalledWith(VALID_VERIFY_URL);
     expect(wrapper.get('[data-testid="agy-verification-copy-default"]').text()).toContain("Copied");
+    expect(wrapper.get('[data-testid="agy-accounts-block"] [role="status"]').text()).toContain(
+      "Verification link copied",
+    );
+    expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
 
     await wrapper.get('[data-testid="agy-verification-recheck-default"]').trigger("click");
     await flushPromises();
     expect(api.post).toHaveBeenCalledWith("/api/runtimes/agy/accounts/default/refresh", {});
     expect(wrapper.find('[data-testid="agy-verification-flow-default"]').exists()).toBe(false);
-    expect(wrapper.text()).toContain("Verified and refreshed");
+    expect(wrapper.get('[data-testid="agy-accounts-block"] [role="status"]').text()).toContain(
+      "Verified and refreshed",
+    );
+    expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
     expect(wrapper.emitted("changed")?.length).toBeGreaterThanOrEqual(1);
 
     wrapper.unmount();

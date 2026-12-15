@@ -23,15 +23,54 @@ import SettingsSheet from "./SettingsSheet.vue";
 const props = defineProps<{ api: ApiClient }>();
 const emit = defineEmits<{ (e: "changed"): void }>();
 
+type FeedbackScope = "panel" | "account";
+type FeedbackState = {
+  scope: FeedbackScope;
+  kind: "error" | "notice";
+  message: string;
+};
+
 const runtimes = ref<RuntimeAgentDescriptor[]>([]);
 const account = ref<AgyAccountView | null>(null);
 const busy = ref(false);
-const error = ref("");
-const notice = ref("");
+const feedback = ref<FeedbackState | null>(null);
 const copied = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 const verificationCopied = ref(false);
 let verificationCopiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearFeedback(): void {
+  feedback.value = null;
+}
+
+function setNotice(scope: FeedbackScope, message: string): void {
+  feedback.value = { scope, kind: "notice", message };
+}
+
+function setError(scope: FeedbackScope, message: string): void {
+  feedback.value = { scope, kind: "error", message };
+}
+
+const panelError = computed(() =>
+  feedback.value?.kind === "error" && (feedback.value.scope === "panel" || !account.value)
+    ? feedback.value.message
+    : "",
+);
+const panelNotice = computed(() =>
+  feedback.value?.kind === "notice" && (feedback.value.scope === "panel" || !account.value)
+    ? feedback.value.message
+    : "",
+);
+const accountError = computed(() =>
+  feedback.value?.kind === "error" && feedback.value.scope === "account" && Boolean(account.value)
+    ? feedback.value.message
+    : "",
+);
+const accountNotice = computed(() =>
+  feedback.value?.kind === "notice" && feedback.value.scope === "account" && Boolean(account.value)
+    ? feedback.value.message
+    : "",
+);
 
 const accountActionsOpen = ref(false);
 const activeLogin = ref<{ authorizationUrl: string; code: string } | null>(null);
@@ -190,15 +229,14 @@ async function load(): Promise<void> {
   syncPendingLogin(account.value);
 }
 
-async function perform(work: () => Promise<void>): Promise<void> {
+async function perform(work: () => Promise<void>, scope: FeedbackScope = "panel"): Promise<void> {
   if (busy.value) return;
   busy.value = true;
-  error.value = "";
-  notice.value = "";
+  clearFeedback();
   try {
     await work();
   } catch (err) {
-    error.value = err instanceof Error ? err.message : "Operation failed.";
+    setError(scope, err instanceof Error ? err.message : "Operation failed.");
   } finally {
     busy.value = false;
   }
@@ -217,8 +255,8 @@ async function refreshAllRuntimes(): Promise<void> {
     await props.api.post<RuntimesSnapshot>("/api/runtimes/refresh", {});
     await load();
     emit("changed");
-    notice.value = "Runtimes re-probed.";
-  });
+    setNotice("panel", "Runtimes re-probed.");
+  }, "panel");
 }
 
 async function refreshAccount(target: AgyAccountView): Promise<void> {
@@ -229,8 +267,8 @@ async function refreshAccount(target: AgyAccountView): Promise<void> {
     );
     await load();
     emit("changed");
-    notice.value = `Refreshed "${accountDisplayName(account.value ?? target)}".`;
-  });
+    setNotice("account", `Refreshed "${accountDisplayName(account.value ?? target)}".`);
+  }, "account");
 }
 
 async function queryUsage(target: AgyAccountView): Promise<void> {
@@ -251,12 +289,12 @@ async function queryUsage(target: AgyAccountView): Promise<void> {
       ) {
         emit("changed");
       }
-      notice.value = `Updated 5h & weekly quota for "${accountDisplayName(updated)}".`;
+      setNotice("account", `Updated 5h & weekly quota for "${accountDisplayName(updated)}".`);
     } catch (err) {
       await load().catch(() => {});
       throw err;
     }
-  });
+  }, "account");
 }
 
 async function startLogin(target: AgyAccountView): Promise<void> {
@@ -270,7 +308,7 @@ async function startLogin(target: AgyAccountView): Promise<void> {
       code: "",
     };
     markPendingAgyLoginView();
-  });
+  }, "account");
 }
 
 async function recheckVerification(target: AgyAccountView): Promise<void> {
@@ -282,11 +320,11 @@ async function recheckVerification(target: AgyAccountView): Promise<void> {
     await load();
     emit("changed");
     if (verificationForAccount(account.value)) {
-      notice.value = "Google account verification is still required. Open the updated link and try again.";
+      setNotice("account", "Google account verification is still required. Open the updated link and try again.");
     } else {
-      notice.value = `Verified and refreshed "${accountDisplayName(account.value ?? target)}".`;
+      setNotice("account", `Verified and refreshed "${accountDisplayName(account.value ?? target)}".`);
     }
-  });
+  }, "account");
 }
 
 function openSignInLink(event: MouseEvent, url: string): void {
@@ -320,12 +358,11 @@ function clearVerificationCopiedState(): void {
 async function copyVerificationLink(): Promise<void> {
   const url = activeVerification.value?.url?.trim();
   if (!url || !isValidAgyVerificationUrl(url)) return;
-  error.value = "";
+  clearFeedback();
   const ok = await copyTextToClipboard(url);
   if (!ok) {
     clearVerificationCopiedState();
-    notice.value = "";
-    error.value = "Unable to copy verification link.";
+    setError("account", "Unable to copy verification link.");
     return;
   }
   verificationCopied.value = true;
@@ -334,18 +371,20 @@ async function copyVerificationLink(): Promise<void> {
     verificationCopied.value = false;
     verificationCopiedTimer = null;
   }, 2000);
-  notice.value = "Verification link copied. Open it in your browser, complete verification, then click Re-check.";
+  setNotice(
+    "account",
+    "Verification link copied. Open it in your browser, complete verification, then click Re-check.",
+  );
 }
 
 async function copySignInLink(): Promise<void> {
   const url = activeLogin.value?.authorizationUrl?.trim();
   if (!url) return;
-  error.value = "";
+  clearFeedback();
   const ok = await copyTextToClipboard(url);
   if (!ok) {
     clearCopiedState();
-    notice.value = "";
-    error.value = "Unable to copy sign-in link.";
+    setError("account", "Unable to copy sign-in link.");
     return;
   }
   copied.value = true;
@@ -354,13 +393,13 @@ async function copySignInLink(): Promise<void> {
     copied.value = false;
     copiedTimer = null;
   }, 2000);
-  notice.value = "Sign-in link copied. Open it in your browser, then paste the code below.";
+  setNotice("account", "Sign-in link copied. Open it in your browser, then paste the code below.");
 }
 
 async function completeLogin(target: AgyAccountView): Promise<void> {
   const code = activeLogin.value?.code.trim() ?? "";
   if (!code) {
-    error.value = "Paste the code from the Antigravity page first.";
+    setError("account", "Paste the code from the Antigravity page first.");
     return;
   }
   await perform(async () => {
@@ -378,8 +417,8 @@ async function completeLogin(target: AgyAccountView): Promise<void> {
     clearPendingAgyLoginView();
     await load();
     emit("changed");
-    notice.value = `Signed in to "${accountDisplayName(account.value ?? target)}".`;
-  });
+    setNotice("account", `Signed in to "${accountDisplayName(account.value ?? target)}".`);
+  }, "account");
 }
 
 async function cancelLogin(target: AgyAccountView): Promise<void> {
@@ -391,7 +430,7 @@ async function cancelLogin(target: AgyAccountView): Promise<void> {
     activeLogin.value = null;
     clearCopiedState();
     clearPendingAgyLoginView();
-  });
+  }, "account");
 }
 
 async function logoutAccount(target: AgyAccountView): Promise<void> {
@@ -402,11 +441,11 @@ async function logoutAccount(target: AgyAccountView): Promise<void> {
     );
     await load();
     emit("changed");
-    notice.value = `Signed out "${accountDisplayName(target)}".`;
-  });
+    setNotice("account", `Signed out "${accountDisplayName(target)}".`);
+  }, "account");
 }
 
-onMounted(() => perform(load));
+onMounted(() => perform(load, "panel"));
 onBeforeUnmount(() => {
   clearCopiedState();
   clearVerificationCopiedState();
@@ -415,8 +454,8 @@ onBeforeUnmount(() => {
 
 <template>
   <div data-testid="settings-runtimes-panel">
-    <p v-if="error" class="settingsFeedback" role="alert">{{ error }}</p>
-    <p v-if="notice" class="settingsFeedback" role="status">{{ notice }}</p>
+    <p v-if="panelError" class="settingsFeedback" role="alert" data-testid="runtimes-panel-feedback">{{ panelError }}</p>
+    <p v-if="panelNotice" class="settingsFeedback" role="status" data-testid="runtimes-panel-feedback">{{ panelNotice }}</p>
 
     <article class="settingsBlock" data-testid="detected-runtimes-block">
       <h2 class="settingsBlockTitle">Detected runtimes</h2>
@@ -724,6 +763,12 @@ onBeforeUnmount(() => {
           </template>
         </div>
       </div>
+      <p v-if="accountError" class="settingsFeedback agyAccountFeedback" role="alert" data-testid="agy-account-feedback">
+        {{ accountError }}
+      </p>
+      <p v-if="accountNotice" class="settingsFeedback agyAccountFeedback" role="status" data-testid="agy-account-feedback">
+        {{ accountNotice }}
+      </p>
       <p class="settingsNote" data-testid="agy-accounts-note">
         Uses the host Antigravity CLI Google OAuth session. Query usage fetches 5h and weekly remaining quota on demand.
       </p>
@@ -1036,7 +1081,10 @@ p.settingsNote.agySheetMeta {
   color: var(--settings-tint);
   font-weight: 500;
 }
-.agyVerificationPrimaryRow .agyLoginRowIcon {
+.agyVerificationPrimaryRow .settingsFeedback.agyAccountFeedback {
+  margin: 10px 16px 0;
+}
+.agyLoginRowIcon {
   color: var(--settings-tint);
 }
 .agyVerificationLearnMore {
@@ -1132,6 +1180,9 @@ p.settingsNote.agySheetMeta {
 .agyLoginActionRow:active:not(:disabled) {
   background: var(--hover-bg);
 }
+.settingsFeedback.agyAccountFeedback {
+  margin: 10px 16px 0;
+}
 .agyLoginRowIcon {
   width: 20px;
   height: 20px;
@@ -1148,6 +1199,9 @@ p.settingsNote.agySheetMeta {
   }
   .agyUsageQuotaBox {
     margin: 0 12px 12px;
+  }
+  .settingsFeedback.agyAccountFeedback {
+    margin: 10px 12px 0;
   }
 }
 </style>
