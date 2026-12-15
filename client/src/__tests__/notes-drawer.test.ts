@@ -498,4 +498,59 @@ describe("NotesDrawer", () => {
       }
     }
   });
+
+  it("uses full-width composer input, focuses textarea when clicking empty composer space, and caps autosize at 180px", async () => {
+    vi.stubGlobal("AudioContext", undefined);
+    const api = createMockApi([]);
+    const wrapper = mount(NotesDrawer, {
+      attachTo: document.body,
+      props: {
+        api,
+        projectId: "proj-a",
+        projectName: "ads",
+        active: true,
+      },
+    });
+    await flushPromises();
+
+    const composer = wrapper.get('[data-testid="notes-composer"]');
+    const actions = wrapper.get(".notesComposerActions");
+    const textarea = wrapper.get('[data-testid="notes-quick-input"]');
+    const textareaEl = textarea.element as HTMLTextAreaElement;
+
+    expect(composer.classes()).not.toContain("notesComposer--recording");
+    expect(document.activeElement).not.toBe(textareaEl);
+
+    // Clicking composer container padding or empty space in bottom actions row focuses textarea.
+    await composer.trigger("click");
+    expect(document.activeElement).toBe(textareaEl);
+
+    textareaEl.blur();
+    expect(document.activeElement).not.toBe(textareaEl);
+
+    await actions.trigger("click");
+    expect(document.activeElement).toBe(textareaEl);
+
+    // Autosize grows cleanly up to 180px before enabling scroll.
+    Object.defineProperty(textareaEl, "scrollHeight", {
+      configurable: true,
+      get: () => 240,
+    });
+    await textarea.setValue("Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7");
+    await nextTick();
+    expect(textareaEl.style.height).toBe("180px");
+    expect(textareaEl.style.overflowY).toBe("auto");
+
+    // In recording mode, clicking the composer shell must not focus the hidden textarea.
+    textareaEl.blur();
+    await wrapper.get('[data-testid="notes-mic-btn"]').trigger("click");
+    await flushPromises();
+    expect(composer.classes()).toContain("notesComposer--recording");
+    await composer.trigger("click");
+    expect(document.activeElement).not.toBe(textareaEl);
+
+    await wrapper.get('[data-testid="notes-voice-cancel-btn"]').trigger("click");
+    await flushPromises();
+    wrapper.unmount();
+  });
 });
