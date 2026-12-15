@@ -143,8 +143,9 @@ pub use sync_event_store::{
     TRANSIENT_SYNC_EVENT_TYPES,
 };
 pub use upstream_credential_store::{
-    UpstreamCredentialMetadata, UpstreamCredentialStore, UpstreamCredentials,
-    normalize_upstream_base_url,
+    CREDENTIAL_KEY_ID_ENV, CREDENTIAL_MASTER_KEY_ENV, CREDENTIAL_PREVIOUS_KEYS_ENV,
+    CredentialRotationReport, UpstreamCredentialMetadata, UpstreamCredentialStore,
+    UpstreamCredentials, normalize_upstream_base_url,
 };
 pub use web_push_store::{
     StoredWebPushSubscription, ensure_web_push_tables, list_web_push_subscriptions_by_user,

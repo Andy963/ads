@@ -95,7 +95,8 @@ JSON.stringify(composerReport, null, 2);
 | `ADS_WEB_ALLOWED_ORIGINS` | 未设置 | 跨域与 WebSocket 允许来源，未设置时仅放行同源与 localhost |
 | `ADS_TRUSTED_PROXIES` | 未设置 | 可信反向代理 IP/CIDR 列表（逗号分隔） |
 | `ADS_WEB_SESSION_TTL_SECONDS` | `604800` (7天) | 登录 Session Cookie 有效期（秒） |
-| `ADS_WEB_SESSION_PEPPER` | 必填（Web 服务启动） | Session Token 哈希与上游凭据密钥派生 Pepper |
+| `ADS_WEB_SESSION_PEPPER` | 必填（Web 服务启动） | Web Session Token 哈希 Pepper（未配置独立主密钥时兼容回退用于凭据 v1 加密） |
+| `ADS_CREDENTIAL_MASTER_KEY` | 未设置 | 推荐配置；专用于上游服务商 API 密钥加密的独立主密钥（与 Session Pepper 解耦，支持 `rotate-credential-key` 轮换） |
 | `ADS_WEB_COOKIE_SECURE` | `auto` | Cookie Secure 策略 (`auto` / `true` / `false`) |
 | `ADS_WEB_PUSH_PUBLIC_KEY` | 未设置 | Web Push VAPID 公钥 |
 | `ADS_WEB_PUSH_PRIVATE_KEY` | 未设置 | Web Push VAPID 私钥，仅服务端使用 |

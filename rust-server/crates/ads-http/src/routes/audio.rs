@@ -1777,7 +1777,11 @@ async fn correct_dictation_text(
     }
 }
 
-async fn run_voice_db<T, F>(db: StateDb, mut operation: F) -> Result<T, VoiceStoreError>
+async fn run_voice_db<T, F>(
+    db: StateDb,
+    cred_store: UpstreamCredentialStore,
+    mut operation: F,
+) -> Result<T, VoiceStoreError>
 where
     T: Send + 'static,
     F: FnMut(&mut Connection, &UpstreamCredentialStore) -> Result<T, VoiceStoreError>
@@ -1793,7 +1797,6 @@ where
             },
             || {
                 let mut connection = db.connect()?;
-                let cred_store = UpstreamCredentialStore::for_state_db(db.path());
                 operation(&mut connection, &cred_store)
             },
         )
@@ -1823,8 +1826,9 @@ pub(super) async fn get_settings(
 ) -> Result<Response, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
     let db = state.auth.db().clone();
+    let cred_store = state.credential_store();
     let owner = session.user.id;
-    let response = run_voice_db(db, move |connection, cred_store| {
+    let response = run_voice_db(db, cred_store, move |connection, cred_store| {
         load_voice_settings_response(connection, cred_store, &owner)
     })
     .await
@@ -1847,8 +1851,9 @@ pub(super) async fn save_settings(
             | JsonDecodeError::InvalidPayload => ApiError::bad_request(SAVE_VALIDATION_ERROR),
         })?;
     let db = state.auth.db().clone();
+    let cred_store = state.credential_store();
     let owner = session.user.id;
-    let response = run_voice_db(db, move |connection, cred_store| {
+    let response = run_voice_db(db, cred_store, move |connection, cred_store| {
         save_voice_settings_inner(connection, cred_store, &owner, body.clone())
     })
     .await
@@ -1871,8 +1876,9 @@ pub(super) async fn save_correction(
             | JsonDecodeError::InvalidPayload => ApiError::bad_request(SAVE_VALIDATION_ERROR),
         })?;
     let db = state.auth.db().clone();
+    let cred_store = state.credential_store();
     let owner = session.user.id;
-    let response = run_voice_db(db, move |connection, cred_store| {
+    let response = run_voice_db(db, cred_store, move |connection, cred_store| {
         save_correction_settings_inner(connection, cred_store, &owner, body.clone())
     })
     .await
@@ -1906,8 +1912,9 @@ pub(super) async fn transcribe(
     };
 
     let db = state.auth.db().clone();
+    let cred_store = state.credential_store();
     let owner = session.user.id;
-    let resolved = run_voice_db(db, move |connection, cred_store| {
+    let resolved = run_voice_db(db, cred_store, move |connection, cred_store| {
         resolve_voice_execution(connection, cred_store, &owner)
     })
     .await

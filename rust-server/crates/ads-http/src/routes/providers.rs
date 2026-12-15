@@ -52,9 +52,9 @@ pub(super) async fn list_providers(
 ) -> Result<Json<Vec<ModelProviderPayload>>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
     let db = state.auth.db().clone();
+    let store = state.credential_store();
     let owner = session.user.id;
-    let providers = spawn_db(db.clone(), move |connection| {
-        let store = UpstreamCredentialStore::for_state_db(db.path());
+    let providers = spawn_db(db, move |connection| {
         let providers = list_model_providers(&connection)?
             .into_iter()
             .map(|provider| {
@@ -82,10 +82,11 @@ pub(super) async fn create_provider(
     let request = read_json_payload::<CreateModelProviderRequest>(body, &state).await?;
     let patch = validate_create(request)?;
     let db = state.auth.db().clone();
+    let store = state.credential_store();
     let owner = session.user.id;
     let provider_id = format!("provider-{}", Uuid::new_v4());
 
-    let payload = spawn_db(db.clone(), move |connection| {
+    let payload = spawn_db(db, move |connection| {
         let base_url = normalize_upstream_base_url(&patch.base_url)?;
         let provider = upsert_model_provider(
             &connection,
@@ -100,7 +101,6 @@ pub(super) async fn create_provider(
             },
             now_unix_millis(),
         )?;
-        let store = UpstreamCredentialStore::for_state_db(db.path());
         if let Some(api_key) = patch.api_key.as_deref() {
             save_provider_credential(&connection, &store, &owner, &provider, api_key)?;
         }
@@ -126,16 +126,16 @@ pub(super) async fn update_provider(
     let request = read_json_payload::<UpdateModelProviderRequest>(body, &state).await?;
     let patch = validate_update(request)?;
     let db = state.auth.db().clone();
+    let store = state.credential_store();
     let owner = session.user.id;
 
-    let payload = spawn_db(db.clone(), move |connection| {
+    let payload = spawn_db(db, move |connection| {
         let existing = get_model_provider(&connection, &provider_id)?
             .ok_or(ProviderRouteError::NotFound)?;
         let base_url = match patch.base_url.as_deref() {
             Some(value) => normalize_upstream_base_url(value)?,
             None => existing.base_url.clone(),
         };
-        let store = UpstreamCredentialStore::for_state_db(db.path());
         if base_url != existing.base_url
             && patch.api_key.is_none()
             && provider_has_credential(&connection, &store, &owner, &existing)
@@ -226,14 +226,13 @@ pub(super) async fn sync_provider_models(
     let provider_id = provider_id.trim().to_string();
     let owner = session.user.id;
     let db = state.auth.db().clone();
-    let db_for_read = db.clone();
+    let store = state.credential_store();
     let (provider, credentials) = spawn_db(db.clone(), move |connection| {
         let provider = get_model_provider(&connection, &provider_id)?
             .filter(|provider| provider.is_enabled)
             .ok_or_else(|| {
                 ProviderRouteError::BadRequest("Provider is missing or disabled.".to_string())
             })?;
-        let store = UpstreamCredentialStore::for_state_db(db_for_read.path());
         let profile = provider
             .credential_profile
             .as_deref()
@@ -286,8 +285,8 @@ pub(super) async fn upstream_config(
     let session = require_session(&state, &headers, peer_ip).await?;
     let owner = session.user.id;
     let db = state.auth.db().clone();
-    let response = spawn_db(db.clone(), move |connection| {
-        let store = UpstreamCredentialStore::for_state_db(db.path());
+    let store = state.credential_store();
+    let response = spawn_db(db, move |connection| {
         if let Some(metadata) = store.get_metadata(&connection, &owner, None)? {
             return Ok(UpstreamConfigResponse {
                 base_url: metadata.base_url,
@@ -345,9 +344,9 @@ pub(super) async fn discover_upstream(
     };
     let owner = session.user.id;
     let db = state.auth.db().clone();
+    let store = state.credential_store();
     let owner_for_resolve = owner.clone();
-    let resolved = spawn_db(db.clone(), move |connection| {
-        let store = UpstreamCredentialStore::for_state_db(db.path());
+    let resolved = spawn_db(db, move |connection| {
         resolve_discovery_credentials(&connection, &store, &owner_for_resolve, &input)
     })
     .await;
@@ -363,8 +362,8 @@ pub(super) async fn discover_upstream(
         let profile = profile.clone();
         let config = config.clone();
         let db_for_save = state.auth.db().clone();
-        let save = spawn_db(db_for_save.clone(), move |connection| {
-            let store = UpstreamCredentialStore::for_state_db(db_for_save.path());
+        let store = state.credential_store();
+        let save = spawn_db(db_for_save, move |connection| {
             store
                 .save(&connection, &owner, &config, profile.as_deref())
                 .map_err(ProviderRouteError::State)
@@ -385,8 +384,8 @@ pub(super) async fn discover_saved_upstream(
     let session = require_session(&state, &headers, peer_ip).await?;
     let owner = session.user.id;
     let db = state.auth.db().clone();
-    let resolved = spawn_db(db.clone(), move |connection| {
-        let store = UpstreamCredentialStore::for_state_db(db.path());
+    let store = state.credential_store();
+    let resolved = spawn_db(db, move |connection| {
         resolve_discovery_credentials(&connection, &store, &owner, &DiscoveryInput::default())
     })
     .await;
