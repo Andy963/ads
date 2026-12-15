@@ -5,7 +5,7 @@ use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{PeerIp, read_json_payload, require_session};
+use super::{JsonDecodeError, PeerIp, read_json, require_session};
 use crate::AppState;
 use crate::error::ApiError;
 use crate::web_push::{is_allowed_web_push_endpoint, validate_subscription_keys};
@@ -58,9 +58,14 @@ pub(crate) async fn subscribe(
             "Web Push is not configured on the server",
         ));
     }
-    let raw = read_json_payload::<Value>(body, &state)
+    let raw = read_json::<Value>(body, &state)
         .await
-        .map_err(|_| ApiError::bad_request("Invalid subscription"))?;
+        .map_err(|error| match error {
+            JsonDecodeError::TooLarge => ApiError::payload_too_large("Request body too large"),
+            JsonDecodeError::InvalidJson | JsonDecodeError::InvalidPayload => {
+                ApiError::bad_request("Invalid subscription")
+            }
+        })?;
     let parsed: SubscriptionPayload =
         serde_json::from_value(raw).map_err(|_| ApiError::bad_request("Invalid subscription"))?;
     if parsed.endpoint.is_empty()
@@ -91,9 +96,14 @@ pub(crate) async fn unsubscribe(
     body: Request,
 ) -> Result<Json<Value>, ApiError> {
     let session = require_session(&state, &headers, peer_ip).await?;
-    let raw = read_json_payload::<Value>(body, &state)
+    let raw = read_json::<Value>(body, &state)
         .await
-        .map_err(|_| ApiError::bad_request("Invalid subscription endpoint"))?;
+        .map_err(|error| match error {
+            JsonDecodeError::TooLarge => ApiError::payload_too_large("Request body too large"),
+            JsonDecodeError::InvalidJson | JsonDecodeError::InvalidPayload => {
+                ApiError::bad_request("Invalid subscription endpoint")
+            }
+        })?;
     let parsed: UnsubscribePayload = serde_json::from_value(raw)
         .map_err(|_| ApiError::bad_request("Invalid subscription endpoint"))?;
     if parsed.endpoint.is_empty()

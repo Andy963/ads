@@ -19,7 +19,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{JsonDecodeError, PeerIp, read_json, read_json_payload, require_session};
+use super::{PeerIp, read_json_payload, require_session};
 use crate::AppState;
 use crate::error::ApiError;
 
@@ -287,13 +287,7 @@ pub(super) async fn save_service(
     if !MODEL_SERVICES.contains(&service.as_str()) {
         return Err(ApiError::not_found("Not Found"));
     }
-    let request = read_json::<SaveModelServiceRequest>(body, &state)
-        .await
-        .map_err(|error| match error {
-            JsonDecodeError::TooLarge => ApiError::bad_request("Request body too large"),
-            JsonDecodeError::InvalidJson => ApiError::bad_request("Invalid JSON body"),
-            JsonDecodeError::InvalidPayload => ApiError::bad_request("Invalid payload"),
-        })?;
+    let request = read_json_payload::<SaveModelServiceRequest>(body, &state).await?;
     let Some(default_model_id) = request.default_model_id else {
         return Err(ApiError::bad_request("Invalid payload"));
     };

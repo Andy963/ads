@@ -1846,9 +1846,10 @@ pub(super) async fn save_settings(
     let body = read_json::<SaveVoiceSettingsRequest>(request, &state)
         .await
         .map_err(|error| match error {
-            JsonDecodeError::TooLarge
-            | JsonDecodeError::InvalidJson
-            | JsonDecodeError::InvalidPayload => ApiError::bad_request(SAVE_VALIDATION_ERROR),
+            JsonDecodeError::TooLarge => ApiError::payload_too_large("Request body too large"),
+            JsonDecodeError::InvalidJson | JsonDecodeError::InvalidPayload => {
+                ApiError::bad_request(SAVE_VALIDATION_ERROR)
+            }
         })?;
     let db = state.auth.db().clone();
     let cred_store = state.credential_store();
@@ -1871,9 +1872,10 @@ pub(super) async fn save_correction(
     let body = read_json::<SaveCorrectionSettingsRequest>(request, &state)
         .await
         .map_err(|error| match error {
-            JsonDecodeError::TooLarge
-            | JsonDecodeError::InvalidJson
-            | JsonDecodeError::InvalidPayload => ApiError::bad_request(SAVE_VALIDATION_ERROR),
+            JsonDecodeError::TooLarge => ApiError::payload_too_large("Request body too large"),
+            JsonDecodeError::InvalidJson | JsonDecodeError::InvalidPayload => {
+                ApiError::bad_request(SAVE_VALIDATION_ERROR)
+            }
         })?;
     let db = state.auth.db().clone();
     let cred_store = state.credential_store();

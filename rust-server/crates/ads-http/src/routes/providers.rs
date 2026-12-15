@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{PeerIp, read_json_payload, read_request_bytes, require_session};
+use super::{JsonDecodeError, PeerIp, read_json_payload, read_request_bytes, require_session};
 use crate::AppState;
 use crate::error::ApiError;
 
@@ -328,6 +328,13 @@ pub(super) async fn discover_upstream(
     };
     let body = match read_request_bytes(body, &state).await {
         Ok(body) => body,
+        Err(JsonDecodeError::TooLarge) => {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(discovery_error("Request body too large")),
+            )
+                .into_response();
+        }
         Err(_) => {
             return (
                 StatusCode::BAD_REQUEST,
