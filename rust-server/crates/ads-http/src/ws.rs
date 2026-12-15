@@ -8707,7 +8707,7 @@ mod tests {
             &make_entry(Some("web")),
             json!({ "type": "error", "message": "boom" }),
         );
-        // Non-terminal event ("delta") and non-web channel ("telegram") must NOT dispatch.
+        // Non-terminal event ("delta") and non-web channel ("other") must NOT dispatch.
         emit_prompt_event(
             &state,
             &make_entry(None),
@@ -8715,8 +8715,8 @@ mod tests {
         );
         emit_prompt_event(
             &state,
-            &make_entry(Some("telegram")),
-            json!({ "type": "result", "text": "tg" }),
+            &make_entry(Some("other")),
+            json!({ "type": "result", "text": "non-web" }),
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(transport.sent.lock().expect("sent").len(), 2);

@@ -475,7 +475,7 @@ impl ScheduleRow {
                 "Schedule row missing id".to_string(),
             ));
         }
-        let spec = serde_json::from_str::<ScheduleSpec>(&self.spec_json).map_err(|error| {
+        let spec = ScheduleSpec::from_stored_json(&self.spec_json).map_err(|error| {
             StateError::InvalidInput(format!("Invalid schedule spec_json (id={id}): {error}"))
         })?;
         spec.validate().map_err(|_| {

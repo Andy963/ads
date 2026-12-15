@@ -79,7 +79,7 @@ fn configure_model(db: &StateDb, base_url: &str) {
     .expect("model service");
 }
 
-async fn upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
+async fn upstream_with_content(content: &'static str) -> (String, Arc<Mutex<Vec<Value>>>) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&requests);
     let router = Router::new().route(
@@ -92,7 +92,7 @@ async fn upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
                     "choices": [{
                         "message": {
                             "role": "assistant",
-                            "content": "```json\n{\"version\":1,\"name\":\"daily-water\",\"enabled\":true,\"schedule\":{\"type\":\"cron\",\"cron\":\"0 9 * * *\",\"timezone\":\"Asia/Shanghai\"},\"instruction\":\"original\",\"delivery\":{\"channels\":[\"web\"],\"web\":{\"audience\":\"owner\"},\"telegram\":{\"chatId\":null}},\"policy\":{\"workspaceWrite\":false,\"network\":\"deny\",\"maxDurationMs\":600000,\"maxRetries\":0,\"concurrencyKey\":\"schedule:{scheduleId}\",\"idempotencyKeyTemplate\":\"sch:{scheduleId}:{runAtIso}\"},\"compiledTask\":{\"title\":\"Remind to drink water\",\"prompt\":\"Return a reminder message.\",\"expectedResultSchema\":{\"type\":\"object\"},\"verification\":{\"commands\":[]}},\"questions\":[]}\n```"
+                            "content": content
                         },
                         "finish_reason": "stop"
                     }],
@@ -113,7 +113,10 @@ async fn upstream() -> (String, Arc<Mutex<Vec<Value>>>) {
 
 #[tokio::test]
 async fn compiles_and_normalizes_a_schedule_spec_with_a_real_upstream() {
-    let (base_url, requests) = upstream().await;
+    let (base_url, requests) = upstream_with_content(
+        "```json\n{\"version\":1,\"name\":\"daily-water\",\"enabled\":true,\"schedule\":{\"type\":\"cron\",\"cron\":\"0 9 * * *\",\"timezone\":\"Asia/Shanghai\"},\"instruction\":\"original\",\"delivery\":{\"channels\":[\"web\"],\"web\":{\"audience\":\"owner\"}},\"policy\":{\"workspaceWrite\":false,\"network\":\"deny\",\"maxDurationMs\":600000,\"maxRetries\":0,\"concurrencyKey\":\"schedule:{scheduleId}\",\"idempotencyKeyTemplate\":\"sch:{scheduleId}:{runAtIso}\"},\"compiledTask\":{\"title\":\"Remind to drink water\",\"prompt\":\"Return a reminder message.\",\"expectedResultSchema\":{\"type\":\"object\"},\"verification\":{\"commands\":[]}},\"questions\":[]}\n```",
+    )
+    .await;
     let directory = tempdir().expect("temp dir");
     let workspace = directory.path().join("workspace");
     fs::create_dir_all(&workspace).expect("workspace");
@@ -151,5 +154,40 @@ async fn compiles_and_normalizes_a_schedule_spec_with_a_real_upstream() {
             .as_str()
             .expect("prompt")
             .contains("每天 09:00 提醒我喝水")
+    );
+}
+
+#[tokio::test]
+async fn compiler_rejects_obsolete_telegram_delivery_specs() {
+    let (base_url, _requests) = upstream_with_content(
+        "```json\n{\"version\":1,\"name\":\"daily-water\",\"enabled\":true,\"schedule\":{\"type\":\"cron\",\"cron\":\"0 9 * * *\",\"timezone\":\"UTC\"},\"instruction\":\"original\",\"delivery\":{\"channels\":[\"telegram\"],\"web\":{\"audience\":\"owner\"},\"telegram\":{\"chatId\":\"chat-42\"}},\"policy\":{\"workspaceWrite\":false,\"network\":\"deny\",\"maxDurationMs\":600000,\"maxRetries\":0,\"concurrencyKey\":\"schedule:{scheduleId}\",\"idempotencyKeyTemplate\":\"sch:{scheduleId}:{runAtIso}\"},\"compiledTask\":{\"title\":\"Remind\",\"prompt\":\"Remind\",\"expectedResultSchema\":{\"type\":\"object\"},\"verification\":{\"commands\":[]}},\"questions\":[]}\n```",
+    )
+    .await;
+    let directory = tempdir().expect("temp dir");
+    let workspace = directory.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    configure_model(&db, &base_url);
+
+    let resolver =
+        ModelResolver::new(db).with_credential_store(UpstreamCredentialStore::with_pepper(PEPPER));
+    let compiler =
+        NativeScheduleCompiler::new(resolver).with_options(NativeScheduleCompilerOptions {
+            timeout: Duration::from_secs(5),
+            max_attempts: 1,
+            model: None,
+        });
+    let workspace_root = workspace.to_string_lossy().to_string();
+    let error = compiler
+        .compile(ScheduleCompileRequest {
+            owner: OWNER,
+            workspace_root: &workspace_root,
+            instruction: "Send daily telegram reminder",
+        })
+        .await
+        .expect_err("telegram delivery must be rejected");
+    assert!(
+        error.contains("ScheduleSpec schema validation failed"),
+        "{error}"
     );
 }

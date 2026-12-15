@@ -18,7 +18,7 @@ pub use runtime::{
     ScheduleExecuteFuture, ScheduleExecutor, ScheduleNotifier, ScheduleTerminalEvent,
     SchedulerExecutionInput, SchedulerJobPayload, SchedulerRuntime, SchedulerRuntimeOptions,
     build_effective_task_prompt, build_external_id, format_iso_millis, normalize_workspace_root,
-    render_idempotency_key, resolve_schedule_telegram_chat_id, schedule_requests_telegram,
+    render_idempotency_key, schedule_requests_web,
 };
 
 pub type ScheduleCompileFuture<'a> =

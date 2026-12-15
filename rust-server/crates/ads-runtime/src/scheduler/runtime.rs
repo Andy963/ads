@@ -116,7 +116,6 @@ pub struct ScheduleTerminalEvent {
     pub completed_at: i64,
     pub result: Option<String>,
     pub event_ts: i64,
-    pub telegram_chat_id: Option<String>,
 }
 
 pub trait ScheduleNotifier: Send + Sync {
@@ -897,23 +896,18 @@ impl SchedulerRuntime {
         }
 
         if let Some(schedule) = schedule.as_ref()
-            && schedule_requests_telegram(schedule)
+            && schedule_requests_web(schedule)
         {
-            self.notify_terminal(
-                "notify-telegram-completed",
-                &payload.schedule_id,
-                ScheduleTerminalEvent {
-                    task_id: payload.external_id.clone(),
-                    title: schedule.spec.compiled_task.title.clone(),
-                    status: "completed",
-                    workspace_root: payload.workspace_root.clone(),
-                    started_at: current_run.as_ref().and_then(|run| run.started_at),
-                    completed_at: now,
-                    result: result_summary,
-                    event_ts: now,
-                    telegram_chat_id: resolve_schedule_telegram_chat_id(schedule),
-                },
-            );
+            self.notify_terminal(ScheduleTerminalEvent {
+                task_id: payload.external_id.clone(),
+                title: schedule.spec.compiled_task.title.clone(),
+                status: "completed",
+                workspace_root: payload.workspace_root.clone(),
+                started_at: current_run.as_ref().and_then(|run| run.started_at),
+                completed_at: now,
+                result: result_summary,
+                event_ts: now,
+            });
         }
     }
 
@@ -970,38 +964,25 @@ impl SchedulerRuntime {
 
         if terminal
             && let Some(schedule) = schedule.as_ref()
-            && schedule_requests_telegram(schedule)
+            && schedule_requests_web(schedule)
         {
-            self.notify_terminal(
-                "notify-telegram-failed",
-                &payload.schedule_id,
-                ScheduleTerminalEvent {
-                    task_id: payload.external_id.clone(),
-                    title: schedule.spec.compiled_task.title.clone(),
-                    status: "failed",
-                    workspace_root: payload.workspace_root.clone(),
-                    started_at: current_run.as_ref().and_then(|run| run.started_at),
-                    completed_at: now,
-                    result: Some(format!("[Failed]\n{error}")),
-                    event_ts: now,
-                    telegram_chat_id: resolve_schedule_telegram_chat_id(schedule),
-                },
-            );
+            self.notify_terminal(ScheduleTerminalEvent {
+                task_id: payload.external_id.clone(),
+                title: schedule.spec.compiled_task.title.clone(),
+                status: "failed",
+                workspace_root: payload.workspace_root.clone(),
+                started_at: current_run.as_ref().and_then(|run| run.started_at),
+                completed_at: now,
+                result: Some(format!("[Failed]\n{error}")),
+                event_ts: now,
+            });
         }
     }
 
-    fn notify_terminal(&self, stage: &str, schedule_id: &str, event: ScheduleTerminalEvent) {
-        let Some(notifier) = self.options.notifier.as_ref() else {
-            self.warn(
-                stage,
-                &event.workspace_root,
-                schedule_id,
-                Some(&event.task_id),
-                "Telegram delivery unavailable: connector is not implemented in the Rust runtime",
-            );
-            return;
-        };
-        notifier.notify(event);
+    fn notify_terminal(&self, event: ScheduleTerminalEvent) {
+        if let Some(notifier) = self.options.notifier.as_ref() {
+            notifier.notify(event);
+        }
     }
 
     fn warn(
@@ -1088,26 +1069,12 @@ pub fn format_iso_millis(ms: i64) -> String {
         .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
 }
 
-pub fn schedule_requests_telegram(schedule: &StoredSchedule) -> bool {
+pub fn schedule_requests_web(schedule: &StoredSchedule) -> bool {
     schedule
         .spec
         .delivery
         .channels
-        .contains(&DeliveryChannel::Telegram)
-}
-
-pub fn resolve_schedule_telegram_chat_id(schedule: &StoredSchedule) -> Option<String> {
-    match schedule.spec.delivery.telegram.chat_id.as_ref() {
-        Some(Some(chat_id)) => {
-            let trimmed = chat_id.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        }
-        _ => None,
-    }
+        .contains(&DeliveryChannel::Web)
 }
 
 pub fn normalize_workspace_root(raw: &str) -> String {

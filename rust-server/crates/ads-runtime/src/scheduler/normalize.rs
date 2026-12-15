@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use ads_contract::schedule::{DeliveryChannel, ScheduleSpec};
+use ads_contract::schedule::ScheduleSpec;
 
 use super::cron::{parse_supported_cron, validate_time_zone};
 
@@ -46,23 +46,6 @@ pub fn normalize_compiled_schedule_spec(mut spec: ScheduleSpec, instruction: &st
         ));
     }
 
-    if spec.delivery.channels.contains(&DeliveryChannel::Telegram) {
-        let explicit_chat_id = spec
-            .delivery
-            .telegram
-            .chat_id
-            .as_ref()
-            .and_then(|value| value.as_deref())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        spec.delivery.telegram.chat_id = Some(explicit_chat_id.clone());
-        if explicit_chat_id.is_none() {
-            spec.questions
-                .push("Which Telegram chatId should receive the schedule result?".to_string());
-        }
-    }
-
     spec.questions = normalize_questions(&spec.questions);
     if !spec.questions.is_empty() {
         spec.enabled = false;
@@ -73,8 +56,8 @@ pub fn normalize_compiled_schedule_spec(mut spec: ScheduleSpec, instruction: &st
 #[cfg(test)]
 mod tests {
     use ads_contract::schedule::{
-        CompiledScheduleTask, ScheduleCron, ScheduleDelivery, SchedulePolicy, ScheduleVerification,
-        TelegramDelivery, WebDelivery,
+        CompiledScheduleTask, DeliveryChannel, ScheduleCron, ScheduleDelivery, SchedulePolicy,
+        ScheduleVerification, WebDelivery,
     };
     use serde_json::json;
 
@@ -96,10 +79,6 @@ mod tests {
                 channels: vec![DeliveryChannel::Web],
                 web: WebDelivery {
                     audience: "owner".to_string(),
-                    extra: Default::default(),
-                },
-                telegram: TelegramDelivery {
-                    chat_id: Some(None),
                     extra: Default::default(),
                 },
                 extra: Default::default(),
@@ -133,18 +112,17 @@ mod tests {
         let normalized = normalize_compiled_schedule_spec(spec(), " new instruction ");
         assert_eq!(normalized.instruction, "new instruction");
         assert_eq!(normalized.questions, vec!["Duplicate".to_string()]);
+        assert!(!normalized.enabled);
     }
 
     #[test]
-    fn disables_specs_with_delivery_questions() {
+    fn keeps_valid_web_schedule_enabled_without_delivery_questions() {
         let mut input = spec();
-        input.delivery.channels = vec![DeliveryChannel::Telegram];
-        input.delivery.telegram.chat_id = Some(None);
+        input.questions.clear();
         let normalized = normalize_compiled_schedule_spec(input, "send it");
-        assert!(!normalized.enabled);
-        assert!(normalized.questions.iter().any(|question| {
-            question == "Which Telegram chatId should receive the schedule result?"
-        }));
+        assert!(normalized.enabled);
+        assert!(normalized.questions.is_empty());
+        assert_eq!(normalized.delivery.channels, vec![DeliveryChannel::Web]);
     }
 
     #[test]

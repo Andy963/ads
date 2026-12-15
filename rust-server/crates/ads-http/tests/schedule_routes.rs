@@ -43,8 +43,7 @@ fn schedule_spec(questions: Vec<String>) -> ScheduleSpec {
         "instruction": "original",
         "delivery": {
             "channels": ["web"],
-            "web": { "audience": "owner" },
-            "telegram": { "chatId": null }
+            "web": { "audience": "owner" }
         },
         "policy": {
             "workspaceWrite": false,
@@ -225,7 +224,7 @@ async fn schedule_routes_create_list_enable_disable_and_list_runs() {
 #[tokio::test]
 async fn schedule_routes_require_clarification_before_enable() {
     let app = test_app(schedule_spec(vec![
-        "Which Telegram chatId should receive the schedule result?".to_string(),
+        "Which timezone should be used?".to_string(),
     ]));
     let cookie = login(&app.router).await;
     let (status, body) = send(
@@ -249,10 +248,7 @@ async fn schedule_routes_require_clarification_before_enable() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(
-        body["questions"],
-        json!(["Which Telegram chatId should receive the schedule result?"])
-    );
+    assert_eq!(body["questions"], json!(["Which timezone should be used?"]));
 }
 
 #[tokio::test]

@@ -1000,8 +1000,7 @@ async fn acp_prompt_runner_lifecycle_cancel_timeout_isolation_and_images() {
         "instruction": "full_stream",
         "delivery": {
             "channels": ["web"],
-            "web": { "audience": "owner" },
-            "telegram": { "chatId": null }
+            "web": { "audience": "owner" }
         },
         "policy": {
             "workspaceWrite": true,
