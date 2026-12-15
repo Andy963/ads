@@ -1,6 +1,5 @@
 import { getProjectWebSocketLane } from "../../api/ws";
 import type { SyncEventsResponse, LaneName } from "../../api/types";
-import { diagAlert } from "../../lib/diagAlert";
 import {
   normalizeModelId,
   normalizeReasoningEffort,
@@ -209,8 +208,6 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       if (rt) {
         if (!runtimeByProjectId.has(nextKey)) {
           runtimeByProjectId.set(nextKey, rt);
-        } else if (rt.ws || rt.connected.value) {
-          diagAlert("runtime分裂: worker旧runtime被丢弃且连接未关闭", { oldKey, nextKey });
         }
         runtimeByProjectId.delete(oldKey);
       }
@@ -218,8 +215,6 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       if (acopilotRt) {
         if (!acopilotRuntimeByProjectId.has(nextKey)) {
           acopilotRuntimeByProjectId.set(nextKey, acopilotRt);
-        } else if (acopilotRt.ws || acopilotRt.connected.value) {
-          diagAlert("runtime分裂: advisor旧runtime被丢弃且连接未关闭", { oldKey, nextKey });
         }
         acopilotRuntimeByProjectId.delete(oldKey);
       }
@@ -770,12 +765,6 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
 
         if (!rt.awaitingBootstrapHistory && !rt.inputLocked.value) return;
         if (rt.busy.value || rt.turnInFlight || rt.resumeReplacePending) {
-          diagAlert("bootstrap watchdog skipped unlock while busy", {
-            chatSessionId: rt.chatSessionId,
-            busy: rt.busy.value,
-            turnInFlight: rt.turnInFlight,
-            awaiting: rt.awaitingBootstrapHistory,
-          });
           return;
         }
 

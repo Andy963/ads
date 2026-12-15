@@ -10,7 +10,6 @@
  } from "../lib/preferencesStore";
  import { supportsAgentModel } from "../lib/model_agent";
  import { isPassiveModelSync } from "../lib/modelSyncContext";
- import { crumb } from "../lib/diagBreadcrumbs";
 
  import type { ModelConfig } from "../api/types";
  import type { AppContext } from "./controller";
@@ -147,7 +146,6 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
    };
 
    const sendMainPrompt = (content: string): void => {
-     crumb(`send:worker(${String(content ?? "").length}字)`);
      apiError.value = null;
      const worker = activeRuntime.value;
      const text = String(content ?? "");
@@ -163,7 +161,6 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
    };
 
    const sendMainPromptImmediate = (content: string): void => {
-     crumb(`send:worker:immediate(${String(content ?? "").length}字)`);
      apiError.value = null;
      const worker = activeRuntime.value;
      const text = String(content ?? "");
@@ -179,7 +176,6 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
    };
 
    const sendAcopilotPrompt = (content: string): void => {
-     crumb(`send:advisor(${String(content ?? "").length}字)`);
      apiError.value = null;
      const text = String(content ?? "");
      const advisor = activeAcopilotRuntime.value;
@@ -195,7 +191,6 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
    };
 
    const sendAcopilotPromptImmediate = (content: string): void => {
-     crumb(`send:advisor:immediate(${String(content ?? "").length}字)`);
      apiError.value = null;
      const text = String(content ?? "");
      const advisor = activeAcopilotRuntime.value;

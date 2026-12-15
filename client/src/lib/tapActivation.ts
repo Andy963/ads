@@ -1,5 +1,3 @@
-import { diagAlert } from "./diagAlert";
-
 type Press<Value> = {
   pointerId: number;
   target: EventTarget | null;
@@ -19,12 +17,6 @@ export function createTapActivation<Value>(
   const suppressClick = (target: EventTarget | null): void => {
     if (target) suppressedClicks.set(target, Date.now() + 700);
   };
-
-  function describeTarget(target: EventTarget | null): string {
-    if (!(target instanceof HTMLElement)) return String(target);
-    const testId = target.getAttribute?.("data-testid");
-    return target.className ? `${target.tagName}.${String(target.className).split(" ")[0]}${testId ? `#${testId}` : ""}` : target.tagName;
-  }
 
   const onPointerDown = (event: PointerEvent, value: Value): void => {
     if (event.pointerType === "mouse") {
@@ -63,10 +55,6 @@ export function createTapActivation<Value>(
     press = null;
     suppressClick(current.target);
     if (current.target !== event.currentTarget) {
-      diagAlert(`${options.name ?? "tap"}: 抬起时目标已漂移,点击被忽略`, {
-        down: describeTarget(current.target),
-        up: describeTarget(event.currentTarget),
-      });
       return;
     }
     event.preventDefault();

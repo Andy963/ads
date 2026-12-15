@@ -6,7 +6,6 @@ import type { ChatActions } from "../chat";
 import { deriveProjectNameFromPath } from "./projectName";
 import type { ProjectDeps } from "./types";
 import { clearPreviousSessionInputs, persistChatSessionSelection, requestChatSessionSwitch } from "./chatSessionSelection";
-import { diagAlert } from "../../lib/diagAlert";
 import {
   readAppNavigationState,
   removeProjectPreferences,
@@ -193,13 +192,6 @@ export function createProjectActions(ctx: AppContext & ChatActions, deps: Projec
         : hasStoredProject(lastRealActive)
           ? lastRealActive
           : normalized.find((p) => p.id !== "default")?.id ?? "default";
-    if (initialActive === "default" && lastRealActive && lastRealActive !== "default") {
-      diagAlert("项目恢复失败:仍落到default", {
-        storedActive,
-        lastRealActive,
-        storedIds: normalized.map((p) => p.id).slice(0, 8),
-      });
-    }
     activeProjectId.value = initialActive;
     projects.value = normalized.map((p) => ({ ...p, expanded: p.id === initialActive }));
     persistProjects();
@@ -279,12 +271,6 @@ export function createProjectActions(ctx: AppContext & ChatActions, deps: Projec
         next.find((p) => p.id !== "default")?.id ||
         "default";
 
-      // A default→real rewrite is the intended merge of the default workspace
-      // with its server-known identity; only a rewrite that moves away from a
-      // REAL selection is an anomaly worth surfacing.
-      if (currentActive && currentActive !== "default" && nextActive !== currentActive) {
-        diagAlert("activeProjectId被后台改写", { from: currentActive, to: nextActive });
-      }
       activeProjectId.value = nextActive;
       projects.value = next.map((p) => ({ ...p, expanded: p.id === nextActive }));
       persistProjects();
