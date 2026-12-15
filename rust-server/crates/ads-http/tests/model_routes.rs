@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ads_auth::{AuthConfig, AuthService, hash_password_scrypt};
 use ads_http::{CookieSecureMode, RouterConfig, build_router};
-use ads_state::{StateDb, WorkspaceDb, insert_user};
+use ads_state::{StateDb, UpstreamCredentialStore, WorkspaceDb, insert_user};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -680,6 +680,210 @@ async fn provider_model_sync_prunes_missing_upstream_models_and_cleans_reference
         .expect("conversation service");
     assert_eq!(conv["modelIds"], json!([keep_id]));
     assert_eq!(conv["defaultModelId"], json!(keep_id));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn rotating_session_pepper_invalidates_sessions_while_preserving_decoupled_provider_credentials()
+ {
+    use axum::Json;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+
+    let upstream_app = Router::new().route(
+        "/v1/models",
+        get(|headers: HeaderMap| async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth != "Bearer sk-decoupled-secret" && auth != "Bearer sk-legacy-v1-secret" {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "wrong bearer token" })),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "data": [{ "id": "decoupled-model" }] })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream_app).await;
+    });
+    let base_url = format!("http://{addr}/v1");
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces db"));
+
+    let build_with = |pepper: &str, cred_store: UpstreamCredentialStore| {
+        let auth = Arc::new(AuthService::new(
+            db.clone(),
+            AuthConfig {
+                session_ttl_seconds: 3_600,
+                session_pepper: pepper.to_string(),
+                sliding_sessions: false,
+                login_max_attempts: 20,
+                login_base_lockout: Duration::from_secs(1),
+                ..AuthConfig::default()
+            },
+        ));
+        let config = RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![],
+            HashSet::new(),
+            Arc::clone(&workspace_db),
+            workspace.clone(),
+        )
+        .with_workspace_state_dir(directory.path().join("state"))
+        .with_credential_store(cred_store);
+        build_router(auth, config)
+    };
+
+    // 1. Create a legacy v1 pepper-encrypted provider first.
+    let legacy_router = build_with(
+        "pepper-v1",
+        UpstreamCredentialStore::with_pepper("pepper-v1"),
+    );
+    let legacy_cookie = login(&legacy_router).await;
+    let (status, legacy_provider) = send(
+        &legacy_router,
+        "POST",
+        "/api/model-providers",
+        &legacy_cookie,
+        Some(json!({
+            "name": "LegacyV1Provider",
+            "baseUrl": base_url,
+            "apiKey": "sk-legacy-v1-secret",
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{legacy_provider}");
+    let legacy_provider_id = legacy_provider["id"]
+        .as_str()
+        .expect("legacy provider id")
+        .to_string();
+
+    // 2. Create a decoupled v2 provider under master-v1 while session_pepper is pepper-v1.
+    let router_v1 = build_with(
+        "pepper-v1",
+        UpstreamCredentialStore::with_master_key("master-v1"),
+    );
+    let cookie_v1 = login(&router_v1).await;
+    let (status, decoupled_provider) = send(
+        &router_v1,
+        "POST",
+        "/api/model-providers",
+        &cookie_v1,
+        Some(json!({
+            "name": "DecoupledV2Provider",
+            "baseUrl": base_url,
+            "apiKey": "sk-decoupled-secret",
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decoupled_provider}");
+    let decoupled_provider_id = decoupled_provider["id"]
+        .as_str()
+        .expect("decoupled provider id")
+        .to_string();
+
+    // 3. Rotate session_pepper to pepper-v2 while keeping master-v1:
+    //    old session must be invalidated (401), while decoupled provider still syncs after re-login.
+    let router_v2 = build_with(
+        "pepper-v2",
+        UpstreamCredentialStore::with_master_key("master-v1"),
+    );
+    let (me_status, _) = send(&router_v2, "GET", "/api/auth/me", &cookie_v1, None).await;
+    assert_eq!(
+        me_status,
+        StatusCode::UNAUTHORIZED,
+        "rotating ADS_WEB_SESSION_PEPPER must invalidate existing Web sessions"
+    );
+
+    let cookie_v2 = login(&router_v2).await;
+    let (sync_status, sync_body) = send(
+        &router_v2,
+        "POST",
+        &format!("/api/model-providers/{decoupled_provider_id}/models/sync"),
+        &cookie_v2,
+        None,
+    )
+    .await;
+    assert_eq!(
+        sync_status,
+        StatusCode::OK,
+        "decoupled provider must remain decryptable after rotating session pepper: {sync_body}"
+    );
+
+    // 4. Transition to master-v2 with previous keys [master-v1, pepper-v1]:
+    //    both legacy v1 and v2 providers decrypt and sync before rotation.
+    let transition_store = UpstreamCredentialStore::with_master_key("master-v2")
+        .with_key_id("http-v2")
+        .with_previous_keys(["master-v1", "pepper-v1"]);
+    let router_transition = build_with("pepper-v2", transition_store.clone());
+    for pid in [&legacy_provider_id, &decoupled_provider_id] {
+        let (status, body) = send(
+            &router_transition,
+            "POST",
+            &format!("/api/model-providers/{pid}/models/sync"),
+            &cookie_v2,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "multi-key fallback sync failed for {pid}: {body}"
+        );
+    }
+
+    // 5. Rotate stored envelopes atomically to master-v2, then drop all previous keys.
+    let report = transition_store
+        .rotate_all_in_db(&db, false)
+        .expect("rotate credentials");
+    assert_eq!(report.total, 2);
+    assert_eq!(report.rotated, 2);
+    assert_eq!(report.skipped_already_active, 0);
+
+    let router_final = build_with(
+        "pepper-v2",
+        UpstreamCredentialStore::with_master_key("master-v2").with_key_id("http-v2"),
+    );
+    for pid in [&legacy_provider_id, &decoupled_provider_id] {
+        let (status, body) = send(
+            &router_final,
+            "POST",
+            &format!("/api/model-providers/{pid}/models/sync"),
+            &cookie_v2,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "post-rotation sync failed for {pid}: {body}"
+        );
+    }
 
     server_handle.abort();
 }

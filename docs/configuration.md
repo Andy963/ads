@@ -30,7 +30,10 @@ ADS (`rust-server`) 在启动时直接读取进程环境变量（不会自动解
 | `ADS_WEB_ALLOWED_ORIGINS` | 未设置 | 跨域与 WebSocket 握手白名单（逗号分隔），未设置时仅放行同源与 localhost |
 | `ADS_TRUSTED_PROXIES` | 未设置 | 可信反向代理 IP/CIDR 列表（逗号分隔），用于从 `X-Forwarded-For` / `Forwarded` 中自右向左剥离可信代理跳数 |
 | `ADS_WEB_SESSION_TTL_SECONDS` | `604800` (7天) | 登录状态认证 Cookie 的有效期（秒） |
-| `ADS_WEB_SESSION_PEPPER` | 必填（Web 服务启动） | 仅用于 Web Session Token 哈希与上游凭据密钥派生的混淆密钥（不影响用户密码的 `scrypt` 哈希）；启动 Web 服务时未设置或为空白将直接报错退出，`init-admin` / `reset-admin` 管理命令不要求该变量。首次启用或修改该值会使所有既有 Session 失效并要求重新登录（见 [ADR 0079](adr/0079-harden-web-auth-boundary-and-require-session-pepper.md)） |
+| `ADS_WEB_SESSION_PEPPER` | 必填（Web 服务启动） | 用于 Web Session Token 哈希的混淆密钥（不影响用户密码的 `scrypt` 哈希）；启动 Web 服务时未设置或为空白将直接报错退出，`init-admin` / `reset-admin` / `rotate-credential-key` 管理命令不要求该变量。配置独立 `ADS_CREDENTIAL_MASTER_KEY` 后，修改本变量仅会使既有 Web Session 失效而不会影响已保存的服务商 API 密钥；未配置 `ADS_CREDENTIAL_MASTER_KEY` 时仍按旧版兼容路径用于派生上游凭据 v1 密钥（见 [ADR 0079](adr/0079-harden-web-auth-boundary-and-require-session-pepper.md)、[ADR 0087](adr/0087-decouple-credential-master-key-and-support-key-rotation.md)） |
+| `ADS_CREDENTIAL_MASTER_KEY` | 未设置（兼容回退至 `ADS_WEB_SESSION_PEPPER`） | 专用于上游服务商 API 密钥 AES-256-GCM 加密的独立主密钥（启用后写入带 `keyId` 的 v2 信封，与 Web Session Pepper 解耦）；推荐生产部署显式配置 |
+| `ADS_CREDENTIAL_KEY_ID` | 自动派生（`k-<16位十六进制>`） | 可选的当前凭据主密钥标识（1–64 位 ASCII 字母/数字/`. _ -`，须与 `ADS_CREDENTIAL_MASTER_KEY` 同时设置）；未设置时由派生密钥确定性计算 |
+| `ADS_CREDENTIAL_PREVIOUS_KEYS` | 未设置 | 可选的旧凭据密钥列表（逗号或换行分隔，建议密钥不含逗号），用于密钥轮换窗口期内的只读回退解密（同时兼容旧 v1 与 v2 信封）；执行 `ads-server rotate-credential-key` 后即可安全移除 |
 | `ADS_WEB_COOKIE_SECURE` | `auto` | 认证 Cookie 的 Secure 属性 (`auto` / `true` / `false`) |
 | `ADS_WEB_PUSH_PUBLIC_KEY` | 未设置 | Web Push 的 VAPID 公钥；仅在服务端完成配置后返回给已登录客户端 |
 | `ADS_WEB_PUSH_PRIVATE_KEY` | 未设置 | Web Push 的 VAPID 私钥，只能保存在服务端环境中 |
@@ -141,6 +144,25 @@ Native Runtime 是默认后端，使用 **Settings → Providers** 中配置的 
 ### 服务商（多上游）
 
 「模型配置 → 服务商」管理命名的上游服务商：名称、Base URL、API 密钥与可选的 Wire API 提示（默认 `responses`）。可随时查看和编辑已有服务商；相同地址下留空密钥表示保留，更换服务地址必须重新填写匹配的新密钥。密钥仅保存在服务端 AES-256-GCM 加密存储中，读取接口只返回是否已配置，不返回密钥。
+
+### 凭据主密钥拆分与轮换手册
+
+推荐将 `ADS_CREDENTIAL_MASTER_KEY` 与 `ADS_WEB_SESSION_PEPPER` 分开配置（见 [ADR 0087](adr/0087-decouple-credential-master-key-and-support-key-rotation.md)）：
+
+1. **从旧版 `ADS_WEB_SESSION_PEPPER` 迁移到独立主密钥**：在环境中新增 `ADS_CREDENTIAL_MASTER_KEY`（保留现有 `ADS_WEB_SESSION_PEPPER`，或将旧 Pepper 放入 `ADS_CREDENTIAL_PREVIOUS_KEYS`），先预检再原子重加密：
+
+```bash
+ADS_CREDENTIAL_MASTER_KEY="<new-master-key>" \
+ADS_CREDENTIAL_PREVIOUS_KEYS="<old-pepper-or-key>" \
+ads-server rotate-credential-key --dry-run
+
+ADS_CREDENTIAL_MASTER_KEY="<new-master-key>" \
+ADS_CREDENTIAL_PREVIOUS_KEYS="<old-pepper-or-key>" \
+ads-server rotate-credential-key
+```
+
+2. **后续轮换 `ADS_CREDENTIAL_MASTER_KEY`**：将新密钥设为 `ADS_CREDENTIAL_MASTER_KEY`，把旧主密钥移入 `ADS_CREDENTIAL_PREVIOUS_KEYS`，执行 `ads-server rotate-credential-key --dry-run` 与 `ads-server rotate-credential-key`，重启服务后即可从环境中移除 `ADS_CREDENTIAL_PREVIOUS_KEYS`。
+3. **仅轮换 `ADS_WEB_SESSION_PEPPER`**：完成第 1 步后，直接替换 `ADS_WEB_SESSION_PEPPER` 并重启服务即可强制所有 Web Session 重新登录，已保存的服务商 API 密钥保持可读无需重新填写。
 
 每个服务商下面列出其模型，可以同步上游目录，也可以手动添加、编辑名称和模型选项。同步只新增模型，不覆盖已有别名、选项或推理强度，也不自动启用新模型。不同服务商的同名模型以配置 ID 区分。旧的未关联模型保留在待关联分组中，需要手动指定服务商。
 

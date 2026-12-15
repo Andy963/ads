@@ -5,7 +5,7 @@ use std::sync::Arc;
 use ads_auth::AuthService;
 use ads_runtime::PromptQueueService;
 use ads_runtime::scheduler::{ScheduleCompiler, SchedulerRuntime};
-use ads_state::WorkspaceDb;
+use ads_state::{UpstreamCredentialStore, WorkspaceDb};
 
 use crate::web_push::WebPushService;
 use crate::ws::WebSocketHub;
@@ -31,4 +31,13 @@ pub struct AppState {
     pub issue_manager: Arc<crate::routes::issues::IssueManager>,
     pub web_push: Arc<WebPushService>,
     pub runtime_registry: Option<Arc<crate::runtimes::RuntimeRegistry>>,
+    pub credential_store: Option<UpstreamCredentialStore>,
+}
+
+impl AppState {
+    pub(crate) fn credential_store(&self) -> UpstreamCredentialStore {
+        self.credential_store
+            .clone()
+            .unwrap_or_else(|| UpstreamCredentialStore::for_state_db(self.auth.db().path()))
+    }
 }

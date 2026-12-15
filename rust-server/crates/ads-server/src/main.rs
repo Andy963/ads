@@ -13,7 +13,8 @@ use ads_native::{
 use ads_runtime::PromptQueueRunner;
 use ads_runtime::scheduler::{ScheduleExecutor, SchedulerRuntime, SchedulerRuntimeOptions};
 use ads_state::{
-    StateDb, WorkspaceDb, resolve_ads_state_dir, resolve_state_db_path, resolve_workspaces_db_path,
+    CREDENTIAL_MASTER_KEY_ENV, StateDb, UpstreamCredentialStore, WorkspaceDb,
+    resolve_ads_state_dir, resolve_state_db_path, resolve_workspaces_db_path,
 };
 use tokio::net::TcpListener;
 
@@ -23,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.get(1).map(String::as_str) {
         Some("init-admin") => std::process::exit(run_init_admin(&args[2..])?),
         Some("reset-admin") => std::process::exit(run_reset_admin(&args[2..])?),
+        Some("rotate-credential-key") => std::process::exit(run_rotate_credential_key(&args[2..])?),
         _ => {}
     }
 
@@ -42,6 +44,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address: SocketAddr = format!("{host}:{port}").parse()?;
 
     let db_path = resolve_state_db_path();
+    let credential_store = UpstreamCredentialStore::for_state_db(&db_path);
+    if let Err(error) = credential_store.validate_configuration() {
+        eprintln!("[ads-rust] configuration error: {error}");
+        std::process::exit(1);
+    }
     let state_db = StateDb::open(&db_path)?;
     if let Ok(connection) = state_db.connect() {
         let now = std::time::SystemTime::now()
@@ -66,7 +73,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let current_dir = std::env::current_dir()?;
     let fallback_allowed_dir = detect_workspace_root(&current_dir);
     let state_dir = resolve_ads_state_dir();
-    let model_resolver = ModelResolver::new(state_db.clone());
+    let model_resolver =
+        ModelResolver::new(state_db.clone()).with_credential_store(credential_store.clone());
     let mut native_options =
         NativePromptRunnerOptions::new(state_db.clone(), model_resolver.clone());
     native_options.agent_id = NATIVE_AGENT_ID.to_string();
@@ -114,7 +122,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_schedule_compiler(schedule_compiler)
     .with_scheduler(Arc::clone(&scheduler))
     .with_websocket_hub(Arc::clone(&websocket_hub))
-    .with_runtime_registry(Arc::clone(&runtime_registry));
+    .with_runtime_registry(Arc::clone(&runtime_registry))
+    .with_credential_store(credential_store);
     let app = build_router(auth, config);
 
     let listener = TcpListener::bind(address).await?;
@@ -230,6 +239,72 @@ fn run_reset_admin(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
             Ok(1)
         }
     }
+}
+
+fn run_rotate_credential_key(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
+    let mut dry_run = false;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => dry_run = true,
+            "--help" | "-h" => {
+                print_rotate_credential_key_usage();
+                return Ok(0);
+            }
+            other => {
+                eprintln!("Error: unknown option '{other}'.");
+                print_rotate_credential_key_usage();
+                return Ok(2);
+            }
+        }
+    }
+
+    let db_path = resolve_state_db_path();
+    let store = UpstreamCredentialStore::for_state_db(&db_path);
+    if !store.has_dedicated_master_key() {
+        eprintln!(
+            "Error: {CREDENTIAL_MASTER_KEY_ENV} must be set to a non-empty secret to run rotate-credential-key."
+        );
+        return Ok(2);
+    }
+    if let Err(error) = store.validate_configuration() {
+        eprintln!("Error: {error}");
+        return Ok(2);
+    }
+
+    let state_db = StateDb::open(&db_path)?;
+    match store.rotate_all_in_db(&state_db, dry_run) {
+        Ok(report) => {
+            let key_id = report.target_key_id.as_deref().unwrap_or("legacy-v1");
+            if report.dry_run {
+                println!(
+                    "DRY-RUN OK (total={} would_rotate={} already_active={} target_version={} target_key_id={})",
+                    report.total,
+                    report.rotated,
+                    report.skipped_already_active,
+                    report.target_version,
+                    key_id
+                );
+            } else {
+                println!(
+                    "OK (total={} rotated={} already_active={} target_version={} target_key_id={})",
+                    report.total,
+                    report.rotated,
+                    report.skipped_already_active,
+                    report.target_version,
+                    key_id
+                );
+            }
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("Error: {error}");
+            Ok(1)
+        }
+    }
+}
+
+fn print_rotate_credential_key_usage() {
+    eprintln!("Usage: ads-server rotate-credential-key [--dry-run]");
 }
 
 fn read_password_from_stdin() -> Result<String, std::io::Error> {

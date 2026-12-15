@@ -64,6 +64,7 @@ pub struct RouterConfig {
     pub gh_runner: Option<Arc<dyn pull_requests::GhRunner>>,
     pub web_push_service: Option<Arc<WebPushService>>,
     pub runtime_registry: Option<Arc<crate::runtimes::RuntimeRegistry>>,
+    pub credential_store: Option<ads_state::UpstreamCredentialStore>,
 }
 
 impl RouterConfig {
@@ -90,6 +91,7 @@ impl RouterConfig {
             gh_runner: None,
             web_push_service: None,
             runtime_registry: None,
+            credential_store: None,
         }
     }
 
@@ -145,6 +147,14 @@ impl RouterConfig {
         self.runtime_registry = Some(registry);
         self
     }
+
+    pub fn with_credential_store(
+        mut self,
+        credential_store: ads_state::UpstreamCredentialStore,
+    ) -> Self {
+        self.credential_store = Some(credential_store);
+        self
+    }
 }
 
 pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
@@ -187,6 +197,7 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         issue_manager,
         web_push,
         runtime_registry: config.runtime_registry,
+        credential_store: config.credential_store,
     };
     if let Some(runner) = config.prompt_queue_runner {
         start_prompt_queue(&mut state, runner);

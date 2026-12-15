@@ -8661,6 +8661,7 @@ mod tests {
             ))),
             web_push,
             runtime_registry: None,
+            credential_store: None,
         };
 
         let make_entry = |channel: Option<&str>| {

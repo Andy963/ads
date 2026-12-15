@@ -95,4 +95,5 @@
 - 0084 - [ADR 0084: Single Host-Default Google OAuth Antigravity Account](0084-single-host-default-oauth-antigravity-account.md)
 - 0085 - [ADR 0085: Unified Acopilot Session Resume Picker and Transcript Backfill Across Antigravity, Codex, and Native Runtimes](0085-unified-acopilot-session-resume-and-transcript-backfill.md)
 - 0086 - [ADR 0086: Delayed Prompt Queue Scheduling and Antigravity Quota Auto-Resume](0086-delayed-prompt-queue-and-agy-quota-auto-resume.md)
+- 0087 - [ADR 0087: Decouple Upstream Credential Encryption Key from Session Pepper and Support Key Rotation](0087-decouple-credential-master-key-and-support-key-rotation.md)
 <!-- ADS:ADR_INDEX_END -->
