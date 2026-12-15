@@ -324,6 +324,11 @@ fn run_backup(args: &[String]) -> Result<i32, Box<dyn std::error::Error>> {
                     print_backup_usage();
                     return Ok(2);
                 };
+                if value.trim().is_empty() || matches!(value.as_str(), "--json" | "--help" | "-h") {
+                    eprintln!("Error: --out requires a valid directory path.");
+                    print_backup_usage();
+                    return Ok(2);
+                }
                 out_dir = Some(PathBuf::from(value));
                 index += 2;
             }

@@ -187,7 +187,104 @@ fn inspect_and_credential_verification_detect_schema_corruption_and_wrong_key() 
         "{err}"
     );
 
+    // Unsupported negative schema version on workspaces.db is rejected cleanly.
+    let ws_conn = workspace_db.connect().expect("ws conn for negative");
+    ws_conn
+        .execute("UPDATE schema_version SET version = -1 WHERE id = 1", [])
+        .expect("set negative version");
+    drop(ws_conn);
+    let err = inspect_database_readonly(&workspaces_path, "workspaces", WORKSPACE_SCHEMA_VERSION)
+        .expect_err("negative schema rejected");
+    assert!(
+        err.contains("unsupported negative schema version -1"),
+        "{err}"
+    );
+
+    // Empty 0-byte file reports missing schema_version table instead of passing integrity_check.
+    let empty_db = dir.path().join("empty.db");
+    fs::write(&empty_db, b"").expect("create empty db");
+    let err = inspect_database_readonly(&empty_db, "state", STATE_SCHEMA_VERSION)
+        .expect_err("empty db rejected");
+    assert!(err.contains("missing schema_version table"), "{err}");
+
     // Corrupted state.db fails integrity/open check.
     fs::write(&state_path, b"corrupted-not-sqlite").expect("corrupt state");
     assert!(inspect_database_readonly(&state_path, "state", STATE_SCHEMA_VERSION).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn backup_preflight_preserves_existing_dir_permissions_and_rejects_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempdir().expect("temp dir");
+    let state_path = dir.path().join("state.db");
+    let workspaces_path = dir.path().join("workspaces.db");
+    let _state_db = StateDb::open(&state_path).expect("state db");
+    let _workspace_db = WorkspaceDb::open(&workspaces_path).expect("workspace db");
+
+    // 1. Pre-existing directory with a conflicting file keeps its original permissions untouched.
+    let conflict_dir = dir.path().join("conflict-dir");
+    fs::create_dir(&conflict_dir).expect("create conflict dir");
+    fs::set_permissions(&conflict_dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    fs::write(conflict_dir.join("manifest.json"), b"existing").expect("seed manifest");
+    let err = backup_databases(&state_path, &workspaces_path, &conflict_dir)
+        .expect_err("conflicting manifest rejected");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert_eq!(
+        fs::metadata(&conflict_dir)
+            .expect("conflict dir meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert!(!conflict_dir.join("state.db").exists());
+
+    // 2. Pre-existing empty directory succeeds without altering its mode; output files are 0600.
+    let existing_empty = dir.path().join("existing-empty");
+    fs::create_dir(&existing_empty).expect("create existing empty");
+    fs::set_permissions(&existing_empty, fs::Permissions::from_mode(0o750)).expect("chmod 750");
+    backup_databases(&state_path, &workspaces_path, &existing_empty)
+        .expect("backup into existing empty dir");
+    assert_eq!(
+        fs::metadata(&existing_empty)
+            .expect("existing empty meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750
+    );
+    for file in ["state.db", "workspaces.db", "manifest.json"] {
+        assert_eq!(
+            fs::metadata(existing_empty.join(file))
+                .expect("backed file meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // 3. Dangling symlink at a backup target path is rejected without creating its target.
+    let symlink_target_dir = dir.path().join("dangling-target-dir");
+    fs::create_dir(&symlink_target_dir).expect("create dangling dir");
+    let outside_target = dir.path().join("never-create-state.db");
+    symlink(&outside_target, symlink_target_dir.join("state.db")).expect("create dangling symlink");
+    let err = backup_databases(&state_path, &workspaces_path, &symlink_target_dir)
+        .expect_err("dangling symlink rejected");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert!(!outside_target.exists());
+
+    // 4. Symlinked output directory is rejected.
+    let real_empty = dir.path().join("real-empty");
+    fs::create_dir(&real_empty).expect("create real empty");
+    let linked_out = dir.path().join("linked-out");
+    symlink(&real_empty, &linked_out).expect("create dir symlink");
+    let err = backup_databases(&state_path, &workspaces_path, &linked_out)
+        .expect_err("symlinked out_dir rejected");
+    assert!(
+        err.to_string().contains("must be a real directory"),
+        "{err}"
+    );
 }

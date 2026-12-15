@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use ads_contract::time::now_unix_millis;
@@ -124,23 +124,48 @@ pub fn backup_databases(
         )));
     }
 
-    fs::create_dir_all(out_dir)?;
-    restrict_dir_permissions(out_dir)?;
-
     let out_state = out_dir.join("state.db");
     let out_workspaces = out_dir.join("workspaces.db");
     let out_manifest = out_dir.join("manifest.json");
 
-    for target in [&out_state, &out_workspaces, &out_manifest] {
-        if target.exists() {
-            return Err(StateError::InvalidInput(format!(
-                "Backup target already exists: {}; choose an empty output directory",
-                target.display()
-            )));
+    // Preflight checks BEFORE creating or changing permissions on any directory.
+    let out_dir_existed = match fs::symlink_metadata(out_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(StateError::InvalidInput(format!(
+                    "Backup destination must be a real directory: {}",
+                    out_dir.display()
+                )));
+            }
+            for target in [&out_state, &out_workspaces, &out_manifest] {
+                if fs::symlink_metadata(target).is_ok() {
+                    return Err(StateError::InvalidInput(format!(
+                        "Backup target already exists: {}; choose an empty output directory",
+                        target.display()
+                    )));
+                }
+            }
+            ensure_distinct_destination(state_db_path, &out_state)?;
+            ensure_distinct_destination(workspaces_db_path, &out_workspaces)?;
+            true
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+
+    if !out_dir_existed {
+        create_private_dir_all(out_dir)?;
+        for target in [&out_state, &out_workspaces, &out_manifest] {
+            if fs::symlink_metadata(target).is_ok() {
+                return Err(StateError::InvalidInput(format!(
+                    "Backup target already exists: {}; choose an empty output directory",
+                    target.display()
+                )));
+            }
+        }
+        ensure_distinct_destination(state_db_path, &out_state)?;
+        ensure_distinct_destination(workspaces_db_path, &out_workspaces)?;
     }
-    ensure_distinct_destination(state_db_path, &out_state)?;
-    ensure_distinct_destination(workspaces_db_path, &out_workspaces)?;
 
     let state_entry =
         backup_single_database(state_db_path, &out_state, "state.db", STATE_SCHEMA_VERSION)?;
@@ -166,7 +191,7 @@ pub fn backup_databases(
         },
     };
     let manifest_json = format!("{}\n", manifest.to_pretty_json()?);
-    if let Err(error) = write_private_file(&out_manifest, manifest_json.as_bytes()) {
+    if let Err(error) = write_private_new_file(&out_manifest, manifest_json.as_bytes()) {
         let _ = fs::remove_file(&out_state);
         let _ = fs::remove_file(&out_workspaces);
         return Err(error.into());
@@ -196,13 +221,18 @@ pub fn inspect_database_readonly(
         connection.pragma_update(None, "query_only", "ON")?;
         verify_integrity_check(&connection)?;
         if !table_exists(&connection, "schema_version")? {
-            return Err(StateError::MissingSchemaVersion { database });
+            return Err(StateError::InvalidInput(format!(
+                "{database} database is missing schema_version table"
+            )));
         }
         let version = read_schema_version(&connection)?;
         Ok(version)
     });
 
     match result {
+        Ok(found) if found < 0 => Err(format!(
+            "unsupported negative schema version {found} (expected {expected_version})"
+        )),
         Ok(found) if found > expected_version => Err(format!(
             "unsupported future schema version {found} (expected {expected_version})"
         )),
@@ -232,8 +262,11 @@ fn backup_single_database(
     })?;
 
     retry_on_busy("ops.vacuum_into", || {
-        if dst_path.exists() {
-            let _ = fs::remove_file(dst_path);
+        if fs::symlink_metadata(dst_path).is_ok() {
+            return Err(StateError::InvalidInput(format!(
+                "Backup target already exists: {}",
+                dst_path.display()
+            )));
         }
         let connection = Connection::open_with_flags(
             src_path,
@@ -241,7 +274,10 @@ fn backup_single_database(
         )?;
         connection.busy_timeout(SESSION_BUSY_TIMEOUT)?;
         if let Err(error) = connection.execute("VACUUM INTO ?1", params![dst_str]) {
-            let _ = fs::remove_file(dst_path);
+            let message = error.to_string();
+            if !message.to_ascii_lowercase().contains("already exists") {
+                let _ = fs::remove_file(dst_path);
+            }
             return Err(StateError::Sqlite(error));
         }
         Ok(())
@@ -343,20 +379,42 @@ fn ensure_distinct_destination(src_path: &Path, dst_path: &Path) -> StateResult<
     Ok(())
 }
 
-fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    fs::write(path, contents)?;
-    restrict_file_permissions(path)?;
-    Ok(())
-}
-
-fn restrict_dir_permissions(path: &Path) -> std::io::Result<()> {
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
-    let _ = path;
+    Ok(())
+}
+
+fn write_private_new_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    if let Err(error) = restrict_file_permissions(path) {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
     Ok(())
 }
 
