@@ -1,16 +1,5 @@
-# HTTP 合同状态
+# HTTP 历史静态路由清单
 
-`routes.json` 是从 TypeScript 路由文件提取的静态清单。动态分发可能导致推断出的
-HTTP method 不完整，因此它只是兼容检查表。
+> **归档说明**：`routes.json` 是在 TypeScript 到 Rust 迁移期从旧版 `ts-server/` 提取的冻结静态清单，已不再重新生成，也不代表当前完整路由集合。
 
-首个 Rust 切片已实现鉴权接口：
-
-| Method | Path | 成功响应 | 是否需要鉴权 |
-| --- | --- | --- | --- |
-| `GET` | `/api/auth/status` | `200 {"initialized": boolean}` | 否 |
-| `POST` | `/api/auth/login` | `200 {"success": true}` + `Set-Cookie` | 否 |
-| `POST` | `/api/auth/logout` | `200 {"success": true}` + clear cookie | 否 |
-| `GET` | `/api/auth/me` | `200 {"id": string, "username": string}` | 是 |
-
-Rust 集成测试和黑盒脚本已经验证这些行为。其余路由必须在 Rust 服务成为默认后端
-之前加入黑盒测试。
+当前活跃的 HTTP 路由、鉴权边界、状态码与响应结构以 `crates/ads-http/src/routes/`、`crates/ads-contract/` 及 `crates/ads-http/tests/` 中的 Rust 集成测试为唯一事实来源。

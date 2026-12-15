@@ -623,6 +623,62 @@ fn checked_in_state_contract_matches_the_runtime_version() {
 }
 
 #[test]
+fn checked_in_workspace_contract_and_readme_match_runtime_versions() {
+    let workspace_sql = include_str!("../../../contracts/sqlite/workspace.sql");
+    assert!(
+        workspace_sql.contains(&format!("-- schema_version: {WORKSPACE_SCHEMA_VERSION}")),
+        "checked-in workspace contract must match WORKSPACE_SCHEMA_VERSION"
+    );
+
+    let manifest = include_str!("../../../contracts/sqlite/manifest.json");
+    let manifest_value: serde_json::Value = serde_json::from_str(manifest).expect("manifest json");
+    assert_eq!(
+        manifest_value["workspace"]["schema_version"].as_i64(),
+        Some(WORKSPACE_SCHEMA_VERSION)
+    );
+    assert_eq!(
+        manifest_value["workspace_migration_count"].as_i64(),
+        Some(WORKSPACE_SCHEMA_VERSION)
+    );
+
+    let contract_connection = Connection::open_in_memory().expect("workspace contract db");
+    contract_connection
+        .execute_batch(workspace_sql)
+        .expect("execute checked-in workspace SQLite contract");
+    for (object_type, manifest_field) in [
+        ("table", "tables"),
+        ("index", "indexes"),
+        ("trigger", "triggers"),
+        ("view", "views"),
+    ] {
+        let contract_count: i64 = contract_connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = ?1 AND sql IS NOT NULL
+                   AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts_%'",
+                params![object_type],
+                |row| row.get(0),
+            )
+            .expect("workspace contract object count");
+        assert_eq!(
+            manifest_value["workspace"][manifest_field].as_i64(),
+            Some(contract_count),
+            "workspace {object_type} manifest count"
+        );
+    }
+
+    let rust_readme = include_str!("../../../README.md");
+    assert!(
+        rust_readme.contains(&format!("0→{STATE_SCHEMA_VERSION}")),
+        "rust-server/README.md must match STATE_SCHEMA_VERSION ({STATE_SCHEMA_VERSION})"
+    );
+    assert!(
+        rust_readme.contains(&format!("0→{WORKSPACE_SCHEMA_VERSION}")),
+        "rust-server/README.md must match WORKSPACE_SCHEMA_VERSION ({WORKSPACE_SCHEMA_VERSION})"
+    );
+}
+
+#[test]
 fn refuses_to_open_a_future_schema_version() {
     let directory = tempdir().expect("temp dir");
     let path = directory.path().join("stale.db");
