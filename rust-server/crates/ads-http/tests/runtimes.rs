@@ -2068,6 +2068,15 @@ if "-p" in args and "/usage" in args:
         sys.exit(2)
     pct_5h = 0.6331 if mode == "ok" else 0.4211
     pct_weekly = 0.8612 if mode == "ok" else 0.7501
+    reset_5h = "2026-11-30T03:58:31Z"
+    if mode.startswith("future_reset:"):
+        import datetime, math, time
+        _, offset_str, frac_str = mode.split(":", 2)
+        pct_5h = float(frac_str)
+        reset_dt = datetime.datetime.fromtimestamp(
+            math.ceil(time.time() + float(offset_str)), tz=datetime.timezone.utc
+        )
+        reset_5h = reset_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     print(json.dumps({{
         "conversation_id": "",
         "status": "SUCCESS",
@@ -2093,7 +2102,7 @@ if "-p" in args and "/usage" in args:
                                 "name": "Five Hour Limit Remaining",
                                 "window": "5h",
                                 "remaining_fraction": pct_5h,
-                                "reset_time": "2026-11-30T03:58:31Z"
+                                "reset_time": reset_5h
                             }}
                         ]
                     }},
@@ -2326,6 +2335,19 @@ async fn agy_usage_quota_routes_are_on_demand_cached_and_invalidated_on_logout_a
         updated["usageQuota"]["groups"][0]["buckets"][1]["remainingPercent"],
         json!(86)
     );
+    let (rt_status, runtimes_body) =
+        authed_request(&app, "GET", "/api/runtimes", &cookie, None).await;
+    assert_eq!(rt_status, StatusCode::OK);
+    let agy_desc = runtimes_body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|agent| agent["id"] == "agy")
+        .expect("agy descriptor");
+    assert_eq!(
+        agy_desc["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(63)
+    );
     assert!(updated["usageQuota"]["queriedAt"].as_i64().is_some());
     let serialized = updated.to_string();
     assert!(!serialized.contains("input_tokens"));
@@ -2417,6 +2439,18 @@ async fn agy_usage_quota_routes_are_on_demand_cached_and_invalidated_on_logout_a
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(logged_out.get("usageQuota").is_none());
+    let (_, runtimes_after_logout) =
+        authed_request(&restarted_app, "GET", "/api/runtimes", &cookie, None).await;
+    let agy_after_logout = runtimes_after_logout["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|agent| agent["id"] == "agy")
+        .expect("agy descriptor");
+    assert!(
+        agy_after_logout.get("usageQuota").is_none(),
+        "GET /api/runtimes must omit usageQuota after logout: {agy_after_logout}"
+    );
     assert_eq!(
         count_quota_rows(),
         0,
@@ -2510,6 +2544,255 @@ async fn agy_usage_quota_routes_are_on_demand_cached_and_invalidated_on_logout_a
 
     registry.shutdown_all().await;
     restarted_registry.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_heavy_turn_auto_refreshes_usage_and_persists_quota_checker() {
+    use ads_acp::TurnSuccessMetrics;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
+
+    let usage_counter = dir.path().join("auto-usage-counter.txt");
+    let usage_mode = dir.path().join("auto-usage-mode.txt");
+    let host_gemini_dir = dir.path().join("host-gemini");
+    seed_host_agy_credentials(&host_gemini_dir, "auto.usage@example.com", "auto-tok");
+    let mock_agy = write_mock_agy_usage_script(dir.path(), &usage_counter, &usage_mode);
+
+    let read_usage_calls = || -> usize {
+        fs::read_to_string(&usage_counter)
+            .map(|content| content.lines().count())
+            .unwrap_or(0)
+    };
+
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    reg_cfg.preferred_default_agent_id = NATIVE_AGENT_ID.to_string();
+    reg_cfg.codex_acp_binary = dir
+        .path()
+        .join("missing-codex")
+        .to_string_lossy()
+        .to_string();
+    reg_cfg.agy_binary = mock_agy.to_string_lossy().to_string();
+    reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+    reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir.clone());
+    reg_cfg.agy_usage_auto_refresh_enabled = true;
+    reg_cfg.agy_usage_auto_refresh_min_turn_ms = 90_000;
+    reg_cfg.agy_usage_auto_refresh_min_tool_calls = 6;
+    reg_cfg.agy_usage_auto_refresh_cooldown_ms = 60_000;
+    reg_cfg.agy_usage_auto_refresh_failure_cooldown_ms = 60_000;
+
+    let registry = RuntimeRegistry::new(reg_cfg);
+    registry.probe_all().await;
+
+    let mut origins = HashSet::new();
+    origins.insert("http://localhost".to_string());
+    let app = build_router(
+        Arc::clone(&auth),
+        RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![workspace.clone()],
+            origins,
+            Arc::clone(&workspace_db),
+            workspace.clone(),
+        )
+        .with_workspace_state_dir(state_dir.clone())
+        .with_runtime_registry(Arc::clone(&registry)),
+    );
+    let cookie = login_cookie(&app).await;
+    let current_gen = registry.agy_generation();
+
+    // 1. Short/trivial turn must NOT trigger background /usage.
+    registry.handle_agy_turn_succeeded(TurnSuccessMetrics {
+        turn_generation: Some(current_gen),
+        elapsed_ms: 5_000,
+        tool_call_count: 2,
+        subagent_count: 0,
+        workspace_root: workspace.clone(),
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(read_usage_calls(), 0);
+
+    // 2. Heavy turn past threshold emits future 5h reset 2s ahead, stores cache + exposes via GET /api/runtimes.
+    fs::write(&usage_mode, "future_reset:2:0.55").expect("set future_reset mode");
+    registry.handle_agy_turn_succeeded(TurnSuccessMetrics {
+        turn_generation: Some(current_gen),
+        elapsed_ms: 10_000,
+        tool_call_count: 6,
+        subagent_count: 0,
+        workspace_root: workspace.clone(),
+    });
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while read_usage_calls() < 1 && std::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(read_usage_calls(), 1);
+    let quota_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let recorded_reset_ms = loop {
+        let (_, body) = authed_request(&app, "GET", "/api/runtimes", &cookie, None).await;
+        let bucket = body["agents"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|item| item["id"] == "agy"))
+            .and_then(|agy| agy["usageQuota"]["groups"][0]["buckets"].as_array())
+            .and_then(|buckets| buckets.iter().find(|b| b["window"] == "5h"));
+        if bucket.and_then(|b| b["remainingPercent"].as_u64()) == Some(55) {
+            let reset_str = bucket
+                .and_then(|b| b["resetTime"].as_str())
+                .expect("resetTime string");
+            break ads_acp::parse_agy_timestamp_ms(reset_str).expect("valid resetTime");
+        }
+        assert!(
+            std::time::Instant::now() < quota_deadline,
+            "timed out waiting for GET /api/runtimes to reflect auto-refreshed quota: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // 3. Second heavy turn within cooldown and before reset_time must NOT trigger /usage.
+    registry.handle_agy_turn_succeeded(TurnSuccessMetrics {
+        turn_generation: Some(current_gen),
+        elapsed_ms: 120_000,
+        tool_call_count: 0,
+        subagent_count: 1,
+        workspace_root: workspace.clone(),
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(read_usage_calls(), 1);
+
+    // 4. Once the recorded 5h reset_time elapses, a heavy turn bypasses cooldown and refreshes.
+    let wait_for_reset_ms = recorded_reset_ms
+        .saturating_sub(ads_contract::time::now_unix_millis())
+        .max(0) as u64
+        + 150;
+    tokio::time::sleep(Duration::from_millis(wait_for_reset_ms)).await;
+    fs::write(&usage_mode, "updated").expect("set updated mode");
+    registry.handle_agy_turn_succeeded(TurnSuccessMetrics {
+        turn_generation: Some(current_gen),
+        elapsed_ms: 100_000,
+        tool_call_count: 0,
+        subagent_count: 0,
+        workspace_root: workspace.clone(),
+    });
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while read_usage_calls() < 2 && std::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(read_usage_calls(), 2);
+
+    // 5. 429 quota_usage_checker path persists snapshot back into kv_state and RuntimeAgentDescriptor.
+    fs::write(&usage_mode, "ok").expect("set ok mode");
+    let checked = registry
+        .query_agy_usage_for_quota_check(workspace.clone())
+        .await
+        .expect("quota_usage_checker succeeds");
+    assert_eq!(checked.groups[0].buckets[0].remaining_percent, 63);
+    assert_eq!(read_usage_calls(), 3);
+    let agy_desc = registry
+        .list_agents()
+        .into_iter()
+        .find(|agent| agent.id == "agy")
+        .expect("agy agent");
+    assert_eq!(
+        agy_desc
+            .usage_quota
+            .as_ref()
+            .expect("cached quota after precheck")
+            .groups[0]
+            .buckets[0]
+            .remaining_percent,
+        63
+    );
+
+    // 6. Failure circuit breaker: build a zero-cooldown registry, fail once on auth_required,
+    //    verify no alert/recycle occurs and subsequent heavy turns do not retry.
+    let breaker_counter = dir.path().join("breaker-counter.txt");
+    let breaker_mode = dir.path().join("breaker-mode.txt");
+    fs::write(&breaker_mode, "auth_required").expect("set auth_required");
+    let breaker_agy = write_mock_agy_usage_script(dir.path(), &breaker_counter, &breaker_mode);
+    let mut breaker_cfg =
+        RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    breaker_cfg.codex_acp_binary = dir
+        .path()
+        .join("missing-codex")
+        .to_string_lossy()
+        .to_string();
+    breaker_cfg.agy_binary = breaker_agy.to_string_lossy().to_string();
+    breaker_cfg.agy_probe_timeout = Duration::from_secs(10);
+    breaker_cfg.agy_host_gemini_dir = Some(host_gemini_dir);
+    breaker_cfg.agy_usage_auto_refresh_min_turn_ms = 1;
+    breaker_cfg.agy_usage_auto_refresh_cooldown_ms = 0;
+    breaker_cfg.agy_usage_auto_refresh_failure_cooldown_ms = 60_000;
+    let breaker_registry = RuntimeRegistry::new(breaker_cfg);
+    breaker_registry.probe_all().await;
+    let breaker_gen = breaker_registry.agy_generation();
+
+    breaker_registry.handle_agy_turn_succeeded(TurnSuccessMetrics {
+        turn_generation: Some(breaker_gen),
+        elapsed_ms: 1_000,
+        tool_call_count: 1,
+        subagent_count: 0,
+        workspace_root: workspace.clone(),
+    });
+    let wait_breaker = std::time::Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&breaker_counter)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+        < 1
+        && std::time::Instant::now() < wait_breaker
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Trigger another heavy turn immediately: circuit breaker must keep calls at 1 and agy ready.
+    breaker_registry.handle_agy_turn_succeeded(TurnSuccessMetrics {
+        turn_generation: Some(breaker_gen),
+        elapsed_ms: 1_000,
+        tool_call_count: 1,
+        subagent_count: 0,
+        workspace_root: workspace,
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let breaker_calls = fs::read_to_string(&breaker_counter)
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+    assert_eq!(breaker_calls, 1, "circuit breaker must stop retries");
+    let breaker_agy_desc = breaker_registry
+        .list_agents()
+        .into_iter()
+        .find(|agent| agent.id == "agy")
+        .expect("agy agent");
+    assert!(
+        breaker_agy_desc.ready,
+        "silent background /usage failure must not mark agy unready or emit noisy alert"
+    );
+
+    registry.shutdown_all().await;
+    breaker_registry.shutdown_all().await;
 }
 
 #[tokio::test]

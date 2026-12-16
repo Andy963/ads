@@ -10,7 +10,8 @@ use ads_acp::{
     AcpPromptRunnerConfig, AgyDriver, AgyDriverConfig, AgyLoginHandle, AgyProbeResult,
     AgyProbeStatus, AgyUsageQuotaError, AgyUsageQuotaSnapshot, AgyVerificationChallenge,
     CODEX_ACP_BINARY_ENV, CodexDriver, CodexDriverConfig, CodexProbeResult, CodexProbeStatus,
-    DEFAULT_CODEX_ACP_BINARY, clear_host_agy_oauth_credentials, probe_agy_runtime,
+    DEFAULT_CODEX_ACP_BINARY, QuotaUsageChecker, TurnSuccessMetrics,
+    clear_host_agy_oauth_credentials, earliest_agy_five_hour_reset_ms, probe_agy_runtime,
     probe_codex_runtime, query_agy_usage_quota, read_agy_profile_email, resolve_acp_probe_timeout,
     resolve_agy_binary, resolve_agy_data_dirs, resolve_agy_host_gemini_dir,
     resolve_codex_acp_binary, start_agy_login, validate_agy_login_response,
@@ -40,6 +41,19 @@ pub const AGY_DEFAULT_AGENT_ID: &str = "agy";
 pub const AGY_DEFAULT_ACCOUNT_ID: &str = "default";
 pub const AGY_USAGE_QUOTA_NAMESPACE: &str = "web_agy_usage_quota";
 pub const LANE_AGENT_NAMESPACE: &str = "web_lane_agent";
+pub const AGY_USAGE_AUTO_REFRESH_ENABLED_ENV: &str = "ADS_AGY_USAGE_AUTO_REFRESH_ENABLED";
+pub const AGY_USAGE_AUTO_REFRESH_MIN_TURN_MS_ENV: &str = "ADS_AGY_USAGE_AUTO_REFRESH_MIN_TURN_MS";
+pub const AGY_USAGE_AUTO_REFRESH_MIN_TOOL_CALLS_ENV: &str =
+    "ADS_AGY_USAGE_AUTO_REFRESH_MIN_TOOL_CALLS";
+pub const AGY_USAGE_AUTO_REFRESH_COOLDOWN_MS_ENV: &str = "ADS_AGY_USAGE_AUTO_REFRESH_COOLDOWN_MS";
+pub const AGY_USAGE_AUTO_REFRESH_FAILURE_COOLDOWN_MS_ENV: &str =
+    "ADS_AGY_USAGE_AUTO_REFRESH_FAILURE_COOLDOWN_MS";
+
+pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_ENABLED: bool = true;
+pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_MIN_TURN_MS: i64 = 90_000;
+pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_MIN_TOOL_CALLS: usize = 6;
+pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_COOLDOWN_MS: i64 = 15 * 60 * 1_000;
+pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_FAILURE_COOLDOWN_MS: i64 = 30 * 60 * 1_000;
 
 const LEGACY_AGY_ACCOUNTS_NAMESPACE: &str = "web_agy_accounts";
 const LEGACY_AGY_DEFAULT_ACCOUNT_NAMESPACE: &str = "web_agy_default_account";
@@ -49,7 +63,7 @@ const LEGACY_AGY_CREDENTIAL_PREFIX: &str = "runtime:agy\0";
 const ACTIVE_LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
 const EFFORT_ORDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeAgentDescriptor {
     pub id: String,
@@ -70,6 +84,8 @@ pub struct RuntimeAgentDescriptor {
     pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<AgyVerificationChallenge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_quota: Option<AgyUsageQuotaSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -142,11 +158,19 @@ impl From<StateError> for RuntimeApiError {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct AgyAutoUsageRefreshState {
+    in_flight: bool,
+    last_attempt_at_ms: Option<i64>,
+    cooldown_until_ms: Option<i64>,
+}
+
 struct AgyRuntimeState {
     generation: u64,
     probe: AgyProbeResult,
     verification: Option<AgyVerificationChallenge>,
     usage_quota: Option<AgyUsageQuotaSnapshot>,
+    auto_usage_refresh: AgyAutoUsageRefreshState,
 }
 
 struct ActiveAgyLogin {
@@ -169,6 +193,38 @@ pub struct RuntimeRegistryConfig {
     pub agy_binary: String,
     pub agy_probe_timeout: Duration,
     pub agy_host_gemini_dir: Option<PathBuf>,
+    pub agy_usage_auto_refresh_enabled: bool,
+    pub agy_usage_auto_refresh_min_turn_ms: i64,
+    pub agy_usage_auto_refresh_min_tool_calls: usize,
+    pub agy_usage_auto_refresh_cooldown_ms: i64,
+    pub agy_usage_auto_refresh_failure_cooldown_ms: i64,
+}
+
+fn parse_bool_env(name: &str, default: bool) -> bool {
+    match std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => default,
+    }
+}
+
+fn parse_i64_env(name: &str, default: i64, min: i64) -> i64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .map(|value| value.max(min))
+        .unwrap_or(default)
+}
+
+fn parse_usize_env(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(default)
 }
 
 impl RuntimeRegistryConfig {
@@ -203,6 +259,29 @@ impl RuntimeRegistryConfig {
             agy_binary,
             agy_probe_timeout: probe_timeout,
             agy_host_gemini_dir: None,
+            agy_usage_auto_refresh_enabled: parse_bool_env(
+                AGY_USAGE_AUTO_REFRESH_ENABLED_ENV,
+                DEFAULT_AGY_USAGE_AUTO_REFRESH_ENABLED,
+            ),
+            agy_usage_auto_refresh_min_turn_ms: parse_i64_env(
+                AGY_USAGE_AUTO_REFRESH_MIN_TURN_MS_ENV,
+                DEFAULT_AGY_USAGE_AUTO_REFRESH_MIN_TURN_MS,
+                0,
+            ),
+            agy_usage_auto_refresh_min_tool_calls: parse_usize_env(
+                AGY_USAGE_AUTO_REFRESH_MIN_TOOL_CALLS_ENV,
+                DEFAULT_AGY_USAGE_AUTO_REFRESH_MIN_TOOL_CALLS,
+            ),
+            agy_usage_auto_refresh_cooldown_ms: parse_i64_env(
+                AGY_USAGE_AUTO_REFRESH_COOLDOWN_MS_ENV,
+                DEFAULT_AGY_USAGE_AUTO_REFRESH_COOLDOWN_MS,
+                0,
+            ),
+            agy_usage_auto_refresh_failure_cooldown_ms: parse_i64_env(
+                AGY_USAGE_AUTO_REFRESH_FAILURE_COOLDOWN_MS_ENV,
+                DEFAULT_AGY_USAGE_AUTO_REFRESH_FAILURE_COOLDOWN_MS,
+                0,
+            ),
         }
     }
 }
@@ -220,6 +299,11 @@ pub struct RuntimeRegistry {
     agy_driver_config: AgyDriverConfig,
     agy_runner: Arc<AcpPromptRunner>,
     agy_state: RwLock<AgyRuntimeState>,
+    agy_usage_auto_refresh_enabled: bool,
+    agy_usage_auto_refresh_min_turn_ms: i64,
+    agy_usage_auto_refresh_min_tool_calls: usize,
+    agy_usage_auto_refresh_cooldown_ms: i64,
+    agy_usage_auto_refresh_failure_cooldown_ms: i64,
     next_generation: AtomicU64,
     initial_probe_done: AtomicBool,
     active_agy_login: Mutex<Option<ActiveAgyLogin>>,
@@ -260,6 +344,8 @@ impl RuntimeRegistry {
             let weak_for_gen = weak.clone();
             let weak_for_verify = weak.clone();
             let weak_for_success = weak.clone();
+            let weak_for_quota = weak.clone();
+            let fallback_quota_cfg = agy_cfg.clone();
             let agy_runner = build_agy_runner_with_hooks(
                 config.db.clone(),
                 agy_cfg.clone(),
@@ -277,9 +363,21 @@ impl RuntimeRegistry {
                         );
                     }
                 })),
-                Some(Arc::new(move |turn_generation| {
+                Some(Arc::new(move |metrics| {
                     if let Some(registry) = weak_for_success.upgrade() {
-                        registry.clear_agy_verification_if_present_for_generation(turn_generation);
+                        registry.handle_agy_turn_succeeded(metrics);
+                    }
+                })),
+                Some(Arc::new(move |workspace_root| {
+                    if let Some(registry) = weak_for_quota.upgrade() {
+                        Box::pin(async move {
+                            registry
+                                .query_agy_usage_for_quota_check(workspace_root)
+                                .await
+                        })
+                    } else {
+                        let cfg = fallback_quota_cfg.clone();
+                        Box::pin(async move { query_agy_usage_quota(&cfg, &workspace_root).await })
                     }
                 })),
             );
@@ -300,7 +398,17 @@ impl RuntimeRegistry {
                     probe: agy_initial,
                     verification: None,
                     usage_quota: cached_quota,
+                    auto_usage_refresh: AgyAutoUsageRefreshState::default(),
                 }),
+                agy_usage_auto_refresh_enabled: config.agy_usage_auto_refresh_enabled,
+                agy_usage_auto_refresh_min_turn_ms: config.agy_usage_auto_refresh_min_turn_ms,
+                agy_usage_auto_refresh_min_tool_calls: config.agy_usage_auto_refresh_min_tool_calls,
+                agy_usage_auto_refresh_cooldown_ms: config
+                    .agy_usage_auto_refresh_cooldown_ms
+                    .max(0),
+                agy_usage_auto_refresh_failure_cooldown_ms: config
+                    .agy_usage_auto_refresh_failure_cooldown_ms
+                    .max(0),
                 next_generation: AtomicU64::new(2),
                 initial_probe_done: AtomicBool::new(false),
                 active_agy_login: Mutex::new(None),
@@ -507,6 +615,7 @@ impl RuntimeRegistry {
                 account_email: None,
                 tier: None,
                 verification: None,
+                usage_quota: None,
             });
         }
         {
@@ -524,6 +633,7 @@ impl RuntimeRegistry {
                 account_email: ready.then(|| codex_probe.account_email.clone()).flatten(),
                 tier: None,
                 verification: None,
+                usage_quota: None,
             });
         }
         {
@@ -1219,6 +1329,7 @@ impl RuntimeRegistry {
                 state.generation = new_generation;
                 state.verification = None;
                 state.usage_quota = None;
+                state.auto_usage_refresh = AgyAutoUsageRefreshState::default();
             }
             self.agy_runner.recycle().await;
             let db = self.db.clone();
@@ -1282,6 +1393,7 @@ impl RuntimeRegistry {
                 );
                 state.verification = None;
                 state.usage_quota = None;
+                state.auto_usage_refresh = AgyAutoUsageRefreshState::default();
             }
         }
         // Recycle once more after marking AuthenticationRequired so no subprocess that raced
@@ -1386,7 +1498,9 @@ impl RuntimeRegistry {
                         let mut state = self.agy_state.write().expect("agy state write lock");
                         if state.generation == captured_generation {
                             state.verification = None;
-                            state.usage_quota = None;
+                            if state.usage_quota.take().is_some() {
+                                should_broadcast = true;
+                            }
                             if state.probe.status != AgyProbeStatus::AuthenticationRequired {
                                 state.probe = signed_out_agy_probe(&state.probe, message.clone());
                                 should_broadcast = true;
@@ -1453,7 +1567,9 @@ impl RuntimeRegistry {
                                 .to_string(),
                         ));
                     }
-                    state.usage_quota = None;
+                    if state.usage_quota.take().is_some() {
+                        should_broadcast = true;
+                    }
                     if let Some(email) = disk_email_after {
                         state.probe.account_email = Some(email);
                         state.probe.tier = None;
@@ -1486,9 +1602,10 @@ impl RuntimeRegistry {
                     ));
                 }
                 state.usage_quota = Some(snapshot);
+                state.auto_usage_refresh.cooldown_until_ms = None;
+                should_broadcast = true;
                 if state.verification.take().is_some() {
                     cleared_verification = true;
-                    should_broadcast = true;
                 }
                 if let Some(email) = disk_email_after
                     && state
@@ -1575,6 +1692,9 @@ impl RuntimeRegistry {
                 if state.generation == captured_generation {
                     if account_switched || signed_out {
                         state.usage_quota = None;
+                        state.auto_usage_refresh = AgyAutoUsageRefreshState::default();
+                    } else if probe.status == AgyProbeStatus::Ready {
+                        state.auto_usage_refresh.cooldown_until_ms = None;
                     }
                     state.verification = probe.verification.clone();
                     state.probe = probe;
@@ -1583,6 +1703,188 @@ impl RuntimeRegistry {
         }
         self.broadcast_agents_snapshot();
         Ok(self.default_account_view().await)
+    }
+
+    pub async fn query_agy_usage_for_quota_check(
+        &self,
+        workspace_root: PathBuf,
+    ) -> Result<AgyUsageQuotaSnapshot, AgyUsageQuotaError> {
+        let captured_generation = self
+            .agy_state
+            .read()
+            .expect("agy state read lock")
+            .generation;
+        let _usage_guard = self.usage_query_lock.lock().await;
+        let driver_cfg_before = self.agy_driver_config.clone();
+        let disk_email_before =
+            tokio::task::spawn_blocking(move || read_agy_profile_email(&driver_cfg_before))
+                .await
+                .ok()
+                .flatten();
+        let snapshot = query_agy_usage_quota(&self.agy_driver_config, &workspace_root).await?;
+        let should_broadcast = self
+            .store_agy_usage_snapshot_if_current(
+                captured_generation,
+                disk_email_before,
+                snapshot.clone(),
+            )
+            .await;
+        if should_broadcast {
+            self.broadcast_agents_snapshot();
+        }
+        Ok(snapshot)
+    }
+
+    pub fn handle_agy_turn_succeeded(self: &Arc<Self>, metrics: TurnSuccessMetrics) {
+        self.clear_agy_verification_if_present_for_generation(metrics.turn_generation);
+        if !is_heavy_agy_turn(
+            &metrics,
+            self.agy_usage_auto_refresh_enabled,
+            self.agy_usage_auto_refresh_min_turn_ms,
+            self.agy_usage_auto_refresh_min_tool_calls,
+        ) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let captured_generation = {
+            let now_ms = now_unix_millis();
+            let mut state = self.agy_state.write().expect("agy state write lock");
+            if metrics
+                .turn_generation
+                .is_some_and(|generation| state.generation != generation)
+            {
+                return;
+            }
+            if !should_trigger_background_usage_refresh(
+                &state,
+                now_ms,
+                self.agy_usage_auto_refresh_cooldown_ms,
+            ) {
+                return;
+            }
+            state.auto_usage_refresh.in_flight = true;
+            state.auto_usage_refresh.last_attempt_at_ms = Some(now_ms);
+            state.generation
+        };
+        let registry = Arc::clone(self);
+        let workspace_root = if metrics.workspace_root.as_os_str().is_empty() {
+            self.default_workspace_root.clone()
+        } else {
+            metrics.workspace_root
+        };
+        handle.spawn(async move {
+            registry
+                .run_background_agy_usage_refresh(captured_generation, workspace_root)
+                .await;
+        });
+    }
+
+    async fn run_background_agy_usage_refresh(
+        self: Arc<Self>,
+        captured_generation: u64,
+        workspace_root: PathBuf,
+    ) {
+        struct InFlightResetGuard {
+            registry: Arc<RuntimeRegistry>,
+        }
+        impl Drop for InFlightResetGuard {
+            fn drop(&mut self) {
+                if let Ok(mut state) = self.registry.agy_state.write() {
+                    state.auto_usage_refresh.in_flight = false;
+                }
+            }
+        }
+        let _in_flight_guard = InFlightResetGuard {
+            registry: Arc::clone(&self),
+        };
+
+        let Ok(_usage_guard) = self.usage_query_lock.try_lock() else {
+            return;
+        };
+        if self.agy_generation() != captured_generation {
+            return;
+        }
+        let driver_cfg_before = self.agy_driver_config.clone();
+        let Ok(disk_email_before) =
+            tokio::task::spawn_blocking(move || read_agy_profile_email(&driver_cfg_before)).await
+        else {
+            return;
+        };
+        match query_agy_usage_quota(&self.agy_driver_config, &workspace_root).await {
+            Ok(snapshot) => {
+                if self
+                    .store_agy_usage_snapshot_if_current(
+                        captured_generation,
+                        disk_email_before,
+                        snapshot,
+                    )
+                    .await
+                {
+                    self.broadcast_agents_snapshot();
+                }
+            }
+            Err(_) => {
+                // Background auto-refresh must never retry or surface noisy verification/auth
+                // alerts; silently trip the circuit-breaker cooldown for the current generation.
+                let mut state = self.agy_state.write().expect("agy state write lock");
+                if state.generation == captured_generation {
+                    state.auto_usage_refresh.cooldown_until_ms = Some(
+                        now_unix_millis()
+                            .saturating_add(self.agy_usage_auto_refresh_failure_cooldown_ms),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn store_agy_usage_snapshot_if_current(
+        &self,
+        captured_generation: u64,
+        disk_email_before: Option<String>,
+        snapshot: AgyUsageQuotaSnapshot,
+    ) -> bool {
+        let _mutation = self.mutation_lock.lock().await;
+        if self
+            .agy_state
+            .read()
+            .expect("agy state read lock")
+            .generation
+            != captured_generation
+        {
+            return false;
+        }
+        let driver_cfg_after = self.agy_driver_config.clone();
+        let Ok(disk_email_after) =
+            tokio::task::spawn_blocking(move || read_agy_profile_email(&driver_cfg_after)).await
+        else {
+            return false;
+        };
+        let raced_on_disk =
+            emails_differ(disk_email_before.as_deref(), disk_email_after.as_deref())
+                || (disk_email_before.is_some() && disk_email_after.is_none());
+        if raced_on_disk {
+            return false;
+        }
+        let db = self.db.clone();
+        let snapshot_for_db = snapshot.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || {
+                save_default_agy_usage_quota(&db, &snapshot_for_db)
+            })
+            .await,
+            Ok(Ok(()))
+        ) {
+            return false;
+        }
+        let mut state = self.agy_state.write().expect("agy state write lock");
+        if state.generation != captured_generation {
+            return false;
+        }
+        state.usage_quota = Some(snapshot);
+        state.auto_usage_refresh.cooldown_until_ms = None;
+        true
     }
 
     pub async fn shutdown_all(&self) {
@@ -2147,22 +2449,82 @@ fn build_host_agy_driver_config(
     cfg
 }
 
+fn is_heavy_agy_turn(
+    metrics: &TurnSuccessMetrics,
+    enabled: bool,
+    min_turn_ms: i64,
+    min_tool_calls: usize,
+) -> bool {
+    if !enabled {
+        return false;
+    }
+    (min_turn_ms > 0 && metrics.elapsed_ms >= min_turn_ms)
+        || (min_tool_calls > 0 && metrics.tool_call_count >= min_tool_calls)
+        || metrics.subagent_count > 0
+}
+
+fn should_trigger_background_usage_refresh(
+    state: &AgyRuntimeState,
+    now_ms: i64,
+    cooldown_ms: i64,
+) -> bool {
+    if state.probe.status != AgyProbeStatus::Ready || state.verification.is_some() {
+        return false;
+    }
+    if state.auto_usage_refresh.in_flight {
+        return false;
+    }
+    if state
+        .auto_usage_refresh
+        .cooldown_until_ms
+        .is_some_and(|until| now_ms < until)
+    {
+        return false;
+    }
+    let attempt_in_cooldown = state
+        .auto_usage_refresh
+        .last_attempt_at_ms
+        .is_some_and(|att| now_ms.saturating_sub(att) < cooldown_ms);
+    if let Some(snapshot) = state.usage_quota.as_ref() {
+        let next_reset_ms = earliest_agy_five_hour_reset_ms(snapshot);
+        let reset_elapsed = next_reset_ms.is_some_and(|reset_ms| {
+            now_ms >= reset_ms
+                && state
+                    .auto_usage_refresh
+                    .last_attempt_at_ms
+                    .is_none_or(|att| att < reset_ms)
+        });
+        if reset_elapsed {
+            return true;
+        }
+        if now_ms.saturating_sub(snapshot.queried_at) < cooldown_ms || attempt_in_cooldown {
+            return false;
+        }
+        return true;
+    }
+    !attempt_in_cooldown
+}
+
 fn build_agy_runner_with_hooks(
     db: StateDb,
     driver_config: AgyDriverConfig,
     turn_generation_reader: Option<ads_acp::prompt_runner::TurnGenerationReader>,
     on_verification_required: Option<ads_acp::prompt_runner::VerificationRequiredCallback>,
     on_turn_succeeded: Option<ads_acp::prompt_runner::TurnSucceededCallback>,
+    quota_usage_checker: Option<QuotaUsageChecker>,
 ) -> Arc<AcpPromptRunner> {
     let usage_cfg = driver_config.clone();
     let driver: Arc<dyn AcpDriver> = Arc::new(AgyDriver::new(driver_config));
+    let checker = quota_usage_checker.unwrap_or_else(|| {
+        Arc::new(move |workspace_root| {
+            let cfg = usage_cfg.clone();
+            Box::pin(async move { query_agy_usage_quota(&cfg, &workspace_root).await })
+        })
+    });
     let mut runner_cfg = AcpPromptRunnerConfig::new(driver)
         .with_agent_id(AGY_DEFAULT_AGENT_ID)
         .with_account_id(AGY_DEFAULT_ACCOUNT_ID)
-        .with_quota_usage_checker(Arc::new(move |workspace_root| {
-            let cfg = usage_cfg.clone();
-            Box::pin(async move { query_agy_usage_quota(&cfg, &workspace_root).await })
-        }));
+        .with_quota_usage_checker(checker);
     if let Some(reader) = turn_generation_reader {
         runner_cfg = runner_cfg.with_turn_generation_reader(reader);
     }
@@ -2240,6 +2602,7 @@ fn agy_state_to_descriptor(state: &AgyRuntimeState) -> RuntimeAgentDescriptor {
             .flatten(),
         tier: ready.then(|| state.probe.tier.clone()).flatten(),
         verification: state.verification.clone(),
+        usage_quota: state.usage_quota.clone(),
     }
 }
 
@@ -2374,5 +2737,228 @@ mod tests {
                 && AGY_ADS_HOST_SYSTEM_PROMPT_APPEND.contains("node_modules/"),
             "host prompt should instruct agy to cancel unneeded background tasks and scope searches"
         );
+    }
+
+    fn make_ready_agy_state(usage_quota: Option<AgyUsageQuotaSnapshot>) -> AgyRuntimeState {
+        AgyRuntimeState {
+            generation: 1,
+            probe: AgyProbeResult {
+                status: AgyProbeStatus::Ready,
+                binary_path: Some("agy".to_string()),
+                version: Some("1.5.24".to_string()),
+                account_email: Some("dev@example.com".to_string()),
+                tier: Some("Pro".to_string()),
+                verification: None,
+                auth_methods: Vec::new(),
+                models: Vec::new(),
+                thought_levels: Vec::new(),
+                modes: None,
+                config_options: Vec::new(),
+                message: None,
+                probed_at_ms: 1_000,
+            },
+            verification: None,
+            usage_quota,
+            auto_usage_refresh: AgyAutoUsageRefreshState::default(),
+        }
+    }
+
+    fn sample_snapshot(queried_at: i64, reset_time: Option<&str>) -> AgyUsageQuotaSnapshot {
+        use ads_acp::{AgyUsageQuotaBucket, AgyUsageQuotaGroup};
+        AgyUsageQuotaSnapshot {
+            queried_at,
+            groups: vec![AgyUsageQuotaGroup {
+                name: "Gemini Models".to_string(),
+                description: Some("Gemini 4".to_string()),
+                buckets: vec![AgyUsageQuotaBucket {
+                    id: "gemini-5h".to_string(),
+                    name: "Five Hour Limit Remaining".to_string(),
+                    window: "5h".to_string(),
+                    remaining_fraction: 0.72,
+                    remaining_percent: 72,
+                    reset_time: reset_time.map(str::to_string),
+                }],
+            }],
+        }
+    }
+
+    #[test]
+    fn heavy_turn_gating_respects_enabled_flag_duration_tools_and_subagents() {
+        let base = TurnSuccessMetrics {
+            turn_generation: Some(1),
+            elapsed_ms: 12_000,
+            tool_call_count: 2,
+            subagent_count: 0,
+            workspace_root: PathBuf::from("/tmp/ws"),
+        };
+        assert!(!is_heavy_agy_turn(&base, true, 90_000, 6));
+        assert!(!is_heavy_agy_turn(
+            &TurnSuccessMetrics {
+                elapsed_ms: 180_000,
+                tool_call_count: 10,
+                subagent_count: 2,
+                ..base.clone()
+            },
+            false,
+            90_000,
+            6
+        ));
+        assert!(is_heavy_agy_turn(
+            &TurnSuccessMetrics {
+                elapsed_ms: 90_000,
+                ..base.clone()
+            },
+            true,
+            90_000,
+            6
+        ));
+        assert!(is_heavy_agy_turn(
+            &TurnSuccessMetrics {
+                tool_call_count: 6,
+                ..base.clone()
+            },
+            true,
+            90_000,
+            6
+        ));
+        assert!(is_heavy_agy_turn(
+            &TurnSuccessMetrics {
+                subagent_count: 1,
+                ..base
+            },
+            true,
+            90_000,
+            6
+        ));
+    }
+
+    #[test]
+    fn background_usage_refresh_enforces_cooldown_reset_bypass_and_circuit_breaker() {
+        let reset_at = ads_acp::parse_agy_timestamp_ms("2026-12-16T05:00:00Z").expect("reset");
+        let queried_at = reset_at - 120_000;
+        let cooldown_ms = 900_000;
+
+        let mut state = make_ready_agy_state(Some(sample_snapshot(
+            queried_at,
+            Some("2026-12-16T05:00:00Z"),
+        )));
+
+        // Within cooldown and before reset -> suppressed.
+        assert!(!should_trigger_background_usage_refresh(
+            &state,
+            reset_at - 10_000,
+            cooldown_ms
+        ));
+        // Crossing future 5h reset_time bypasses cooldown once.
+        assert!(should_trigger_background_usage_refresh(
+            &state,
+            reset_at + 1_000,
+            cooldown_ms
+        ));
+
+        // After an attempt post-reset, cooldown applies again even if reset_time stays unbumped.
+        state.auto_usage_refresh.last_attempt_at_ms = Some(reset_at + 1_000);
+        assert!(!should_trigger_background_usage_refresh(
+            &state,
+            reset_at + 20_000,
+            cooldown_ms
+        ));
+
+        // Stale reset_time <= queried_at must never bypass cooldown.
+        let stale_state = make_ready_agy_state(Some(sample_snapshot(
+            reset_at + 60_000,
+            Some("2026-12-16T05:00:00Z"),
+        )));
+        assert!(!should_trigger_background_usage_refresh(
+            &stale_state,
+            reset_at + 120_000,
+            cooldown_ms
+        ));
+
+        // Mixed-group snapshot: a past reset_time on one group must not shadow a valid future reset_time on another group.
+        let mut mixed_snapshot = sample_snapshot(queried_at, Some("2026-12-16T05:00:00Z"));
+        mixed_snapshot.groups.push(ads_acp::AgyUsageQuotaGroup {
+            name: "Claude".to_string(),
+            description: None,
+            buckets: vec![ads_acp::AgyUsageQuotaBucket {
+                id: "3p-5h".to_string(),
+                name: "Five Hour Limit Remaining".to_string(),
+                window: "5h".to_string(),
+                remaining_fraction: 1.0,
+                remaining_percent: 100,
+                reset_time: Some("2026-11-30T00:00:00Z".to_string()),
+            }],
+        });
+        let mixed_state = make_ready_agy_state(Some(mixed_snapshot));
+        assert!(should_trigger_background_usage_refresh(
+            &mixed_state,
+            reset_at + 1_000,
+            cooldown_ms
+        ));
+
+        // Failure circuit breaker holds even across reset_time.
+        let mut broken = make_ready_agy_state(Some(sample_snapshot(
+            queried_at,
+            Some("2026-12-16T05:00:00Z"),
+        )));
+        broken.auto_usage_refresh.cooldown_until_ms = Some(reset_at + 1_800_000);
+        assert!(!should_trigger_background_usage_refresh(
+            &broken,
+            reset_at + 5_000,
+            cooldown_ms
+        ));
+        assert!(should_trigger_background_usage_refresh(
+            &broken,
+            reset_at + 1_800_000,
+            cooldown_ms
+        ));
+
+        // Pending verification or non-ready status suppresses refresh.
+        let mut verifying = make_ready_agy_state(None);
+        verifying.verification = Some(AgyVerificationChallenge {
+            url: "https://accounts.google.com/v3/signin/continue?plt=1".to_string(),
+            link_text: None,
+            message: None,
+            learn_more_url: None,
+            detected_at: None,
+        });
+        assert!(!should_trigger_background_usage_refresh(
+            &verifying,
+            reset_at,
+            cooldown_ms
+        ));
+    }
+
+    #[test]
+    fn runtime_agent_descriptor_serializes_usage_quota_only_when_present() {
+        let with_quota = RuntimeAgentDescriptor {
+            id: "agy".to_string(),
+            name: "Antigravity".to_string(),
+            kind: "agy".to_string(),
+            ready: true,
+            error: None,
+            account_id: Some("default".to_string()),
+            auth_method: Some("oauth-personal".to_string()),
+            version: Some("1.5.24".to_string()),
+            account_email: Some("dev@example.com".to_string()),
+            tier: Some("Pro".to_string()),
+            verification: None,
+            usage_quota: Some(sample_snapshot(
+                1_700_000_000_000,
+                Some("2026-12-16T05:00:00Z"),
+            )),
+        };
+        let json_with = serde_json::to_value(&with_quota).expect("serialize");
+        assert_eq!(
+            json_with["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+            json!(72)
+        );
+
+        let without_quota = RuntimeAgentDescriptor {
+            usage_quota: None,
+            ..with_quota
+        };
+        let json_without = serde_json::to_value(&without_quota).expect("serialize");
+        assert!(json_without.get("usageQuota").is_none());
     }
 }

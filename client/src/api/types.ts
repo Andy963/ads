@@ -57,27 +57,6 @@ export interface AgyVerificationChallenge {
   detectedAt?: number | null;
 }
 
-export interface RuntimeAgentDescriptor {
-  id: string;
-  name: string;
-  kind: string;
-  ready: boolean;
-  error?: string | null;
-  accountId?: string | null;
-  authMethod?: string | null;
-  version?: string | null;
-  accountEmail?: string | null;
-  tier?: string | null;
-  verification?: AgyVerificationChallenge | null;
-}
-
-export interface RuntimesSnapshot {
-  activeAgentId: string;
-  agents: RuntimeAgentDescriptor[];
-}
-
-export type AgyAuthMethod = "oauth-personal";
-
 export interface AgyUsageQuotaBucket {
   id: string;
   name: string;
@@ -97,6 +76,28 @@ export interface AgyUsageQuotaSnapshot {
   groups: AgyUsageQuotaGroup[];
   queriedAt: number;
 }
+
+export interface RuntimeAgentDescriptor {
+  id: string;
+  name: string;
+  kind: string;
+  ready: boolean;
+  error?: string | null;
+  accountId?: string | null;
+  authMethod?: string | null;
+  version?: string | null;
+  accountEmail?: string | null;
+  tier?: string | null;
+  verification?: AgyVerificationChallenge | null;
+  usageQuota?: AgyUsageQuotaSnapshot | null;
+}
+
+export interface RuntimesSnapshot {
+  activeAgentId: string;
+  agents: RuntimeAgentDescriptor[];
+}
+
+export type AgyAuthMethod = "oauth-personal";
 
 export interface AgyAccountView {
   id: string;

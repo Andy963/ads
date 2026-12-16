@@ -5,7 +5,7 @@ import MainChatMessageList from "./MainChatMessageList.vue";
 
 import type { ChatMessage, IncomingImage, QueuedPrompt } from "./mainChat/types";
 import type { LaneStatusAction, SubagentCardData } from "../app/controllerTypes";
-import type { ModelConfig } from "../api/types";
+import type { AgyUsageQuotaSnapshot, ModelConfig } from "../api/types";
 import { useCopyMessage } from "./mainChat/useCopyMessage";
 import { loadMarkdown, loadedMarkdown } from "../lib/markdown/loader";
 import { createTapActivation } from "../lib/tapActivation";
@@ -36,6 +36,7 @@ const props = withDefaults(defineProps<{
     error?: string;
     accountEmail?: string | null;
     tier?: string | null;
+    usageQuota?: AgyUsageQuotaSnapshot | null;
   }>;
   activeAgentId?: string;
   models?: ModelConfig[];

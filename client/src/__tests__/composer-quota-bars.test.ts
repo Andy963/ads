@@ -1,0 +1,221 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mount } from "@vue/test-utils";
+import { nextTick } from "vue";
+
+import MainChatComposerPanel from "../components/MainChatComposerPanel.vue";
+import type { AgyUsageQuotaSnapshot, ModelConfig } from "../api/types";
+import { normalizeAgyUsageQuotaSnapshot } from "../lib/agyUsageQuota";
+
+function makeModels(): ModelConfig[] {
+  return [
+    {
+      id: "m-gemini",
+      modelId: "gemini-4-neon",
+      displayName: "Gemini 4 Neon",
+      provider: "antigravity",
+      isEnabled: true,
+      isDefault: true,
+      configJson: { allowedAgents: ["agy"], reasoningEfforts: ["high"] },
+    },
+    {
+      id: "m-claude",
+      modelId: "claude-sonnet-4",
+      displayName: "Claude Sonnet 4",
+      provider: "antigravity",
+      isEnabled: true,
+      isDefault: false,
+      configJson: { allowedAgents: ["agy"], reasoningEfforts: ["high"] },
+    },
+    {
+      id: "m-native",
+      modelId: "gpt-5",
+      displayName: "GPT-5",
+      provider: "OpenAI",
+      isEnabled: true,
+      isDefault: true,
+    },
+  ];
+}
+
+function makeSnapshot(nowMs: number): AgyUsageQuotaSnapshot {
+  const future5h = new Date(nowMs + 2 * 60 * 60 * 1000).toISOString();
+  const futureWeekly = new Date(nowMs + 48 * 60 * 60 * 1000).toISOString();
+  return {
+    queriedAt: nowMs - 60_000,
+    groups: [
+      {
+        name: "Gemini Models",
+        description: "Gemini 4 Hydrogen, Gemini 3.8 Flash",
+        buckets: [
+          {
+            id: "gemini-5h",
+            name: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 0.72,
+            remainingPercent: 72,
+            resetTime: future5h,
+          },
+          {
+            id: "gemini-weekly",
+            name: "Weekly Limit Remaining",
+            window: "weekly",
+            remainingFraction: 0.35,
+            remainingPercent: 35,
+            resetTime: futureWeekly,
+          },
+        ],
+      },
+      {
+        name: "Claude and GPT models",
+        description: "Third-party models",
+        buckets: [
+          {
+            id: "3p-5h",
+            name: "Five Hour Limit Remaining",
+            window: "5h",
+            remainingFraction: 0.12,
+            remainingPercent: 12,
+            resetTime: future5h,
+          },
+          {
+            id: "3p-weekly",
+            name: "Weekly Limit Remaining",
+            window: "weekly",
+            remainingFraction: 0.9,
+            remainingPercent: 90,
+            resetTime: futureWeekly,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+describe("MainChatComposerPanel Antigravity quota top/bottom border bars", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("renders 5h (top) and weekly (bottom) border progress vars for active agy model group without extra DOM rows, and hides on native/codex", async () => {
+    const fixedNow = Date.UTC(2026, 11, 16, 8, 0, 0);
+    vi.useFakeTimers();
+    vi.setSystemTime(fixedNow);
+
+    const quota = makeSnapshot(fixedNow);
+    const wrapper = mount(MainChatComposerPanel, {
+      props: {
+        queuedPrompts: [],
+        pendingImages: [],
+        connected: true,
+        busy: false,
+        agents: [
+          { id: "native", name: "Native", ready: true },
+          { id: "codex", name: "Codex", ready: true },
+          { id: "agy", name: "Antigravity", ready: true, usageQuota: quota },
+        ],
+        activeAgentId: "agy",
+        models: makeModels(),
+        modelId: "m-gemini",
+        modelReasoningEffort: "high",
+      },
+    });
+    await nextTick();
+
+    const inputWrap = wrapper.get('[data-testid="composer-input-wrap"]');
+    const wrapEl = inputWrap.element as HTMLElement;
+
+    // Renders purely via .inputWrap styling without extra quota widgets outside or inside .composer.
+    expect(wrapper.find(".composer").element.children).toHaveLength(1);
+    expect(inputWrap.classes()).toContain("inputWrap--quota");
+    expect(inputWrap.attributes("data-quota-group")).toBe("Gemini Models");
+    expect(inputWrap.attributes("data-quota-5h-percent")).toBe("72");
+    expect(inputWrap.attributes("data-quota-5h-tone")).toBe("healthy");
+    expect(inputWrap.attributes("data-quota-weekly-percent")).toBe("35");
+    expect(inputWrap.attributes("data-quota-weekly-tone")).toBe("medium");
+    expect(wrapEl.style.getPropertyValue("--quota-5h-pct")).toBe("72%");
+    expect(wrapEl.style.getPropertyValue("--quota-5h-color")).toBe("#34c759");
+    expect(wrapEl.style.getPropertyValue("--quota-weekly-pct")).toBe("35%");
+    expect(wrapEl.style.getPropertyValue("--quota-weekly-color")).toBe("#ff9f0a");
+    expect(inputWrap.attributes("title")).toContain("Gemini Models");
+    expect(inputWrap.attributes("title")).toContain("5h 72%");
+    expect(inputWrap.attributes("title")).toContain("Weekly 35%");
+
+    // Switching to Claude model selects the Claude/GPT quota group and updates semantic colors.
+    await wrapper.setProps({ modelId: "m-claude" });
+    await nextTick();
+    expect(inputWrap.attributes("data-quota-group")).toBe("Claude and GPT models");
+    expect(inputWrap.attributes("data-quota-5h-percent")).toBe("12");
+    expect(inputWrap.attributes("data-quota-5h-tone")).toBe("low");
+    expect(inputWrap.attributes("data-quota-weekly-percent")).toBe("90");
+    expect(inputWrap.attributes("data-quota-weekly-tone")).toBe("healthy");
+    expect(wrapEl.style.getPropertyValue("--quota-5h-color")).toBe("#ff3b30");
+    expect(wrapEl.style.getPropertyValue("--quota-weekly-color")).toBe("#34c759");
+
+    // Switching runtime to native or codex hides both quota bars cleanly.
+    await wrapper.setProps({ activeAgentId: "native", modelId: "m-native" });
+    await nextTick();
+    expect(inputWrap.classes()).not.toContain("inputWrap--quota");
+    expect(inputWrap.attributes("data-quota-group")).toBeUndefined();
+    expect(wrapEl.style.getPropertyValue("--quota-5h-pct")).toBe("");
+    expect(inputWrap.attributes("title")).toBeUndefined();
+
+    await wrapper.setProps({ activeAgentId: "codex" });
+    await nextTick();
+    expect(inputWrap.classes()).not.toContain("inputWrap--quota");
+
+    wrapper.unmount();
+  });
+
+  it("marks elapsed resetTime buckets as stale muted tone while keeping unexpired buckets active", async () => {
+    const fixedNow = Date.UTC(2026, 11, 16, 8, 0, 0);
+    vi.useFakeTimers();
+    vi.setSystemTime(fixedNow);
+
+    const quota = makeSnapshot(fixedNow);
+    quota.groups[0]!.buckets[0]!.resetTime = new Date(fixedNow - 60_000).toISOString();
+
+    const wrapper = mount(MainChatComposerPanel, {
+      props: {
+        queuedPrompts: [],
+        pendingImages: [],
+        connected: true,
+        busy: false,
+        agents: [{ id: "agy", name: "Antigravity", ready: true, usageQuota: quota }],
+        activeAgentId: "agy",
+        models: makeModels(),
+        modelId: "m-gemini",
+      },
+    });
+    await nextTick();
+
+    const inputWrap = wrapper.get('[data-testid="composer-input-wrap"]');
+    const wrapEl = inputWrap.element as HTMLElement;
+    expect(inputWrap.attributes("data-quota-5h-tone")).toBe("stale");
+    expect(wrapEl.style.getPropertyValue("--quota-5h-color")).toBe("rgba(148, 163, 184, 0.5)");
+    expect(inputWrap.attributes("data-quota-weekly-tone")).toBe("medium");
+    expect(inputWrap.attributes("title")).toContain("awaiting refresh");
+
+    wrapper.unmount();
+  });
+
+  it("preserves explicit 0% fraction without null coercion clobbering", () => {
+    const normalized = normalizeAgyUsageQuotaSnapshot({
+      queried_at: 1_795_900_000_000,
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            {
+              id: "gemini-5h",
+              window: "5h",
+              remaining_fraction: 0.44,
+              remaining_percent: null,
+            },
+          ],
+        },
+      ],
+    });
+    expect(normalized?.groups[0]?.buckets[0]?.remainingPercent).toBe(44);
+  });
+});

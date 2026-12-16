@@ -4,10 +4,11 @@ import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from "vue";
 import MainChatPendingImageViewer from "./MainChatPendingImageViewer.vue";
 import MainChatModelSelectors from "./MainChatModelSelectors.vue";
 import ModelBrandIcon from "./ModelBrandIcon.vue";
-import type { ModelConfig } from "../api/types";
+import type { AgyUsageQuotaSnapshot, ModelConfig } from "../api/types";
 import type { LaneStatusAction } from "../app/controllerTypes";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { isValidAgyVerificationUrl, openExternalAuthUrl } from "../lib/agyVerification";
+import { buildComposerQuotaBorderStyle, resolveComposerQuotaBars } from "../lib/agyUsageQuota";
 import { resolveComposerImagePreview } from "./mainChat/attachmentPreview";
 import type { IncomingImage, QueuedPrompt } from "./mainChat/types";
 import { useMainChatComposer } from "./mainChat/useComposer";
@@ -48,6 +49,7 @@ const props = withDefaults(defineProps<{
     error?: string;
     accountEmail?: string | null;
     tier?: string | null;
+    usageQuota?: AgyUsageQuotaSnapshot | null;
   }>;
   activeAgentId?: string;
   models?: ModelConfig[];
@@ -93,19 +95,6 @@ function stopQuotaCountdownTimer(): void {
     quotaCountdownTimer = null;
   }
 }
-
-watch(
-  hasScheduledQuotaResume,
-  (active) => {
-    stopQuotaCountdownTimer();
-    if (!active) return;
-    quotaNowMs.value = Date.now();
-    quotaCountdownTimer = setInterval(() => {
-      quotaNowMs.value = Date.now();
-    }, 15_000);
-  },
-  { immediate: true },
-);
 
 function isQuotaResumePrompt(prompt: QueuedPrompt): boolean {
   return prompt.resumeOrigin === "quota_reset";
@@ -501,6 +490,42 @@ function attachFromActionMenu(): void {
 
 const modelSelectorsRef = ref<InstanceType<typeof MainChatModelSelectors> | null>(null);
 
+const activeModelOption = computed(() => {
+  const list = Array.isArray(props.models) ? props.models : [];
+  const target = String(props.modelId ?? "").trim();
+  if (!target) return null;
+  return list.find((m) => m.id === target || m.modelId === target) ?? null;
+});
+
+const composerQuotaBars = computed(() =>
+  resolveComposerQuotaBars({
+    activeAgentId: props.activeAgentId,
+    agents: props.agents,
+    modelId: activeModelOption.value?.modelId || props.modelId,
+    modelDisplayName: activeModelOption.value?.displayName || modelSelectorsRef.value?.selectedModelLabel,
+    nowMs: quotaNowMs.value,
+  }),
+);
+
+const composerQuotaStyle = computed(() => buildComposerQuotaBorderStyle(composerQuotaBars.value));
+
+const needsQuotaClock = computed(
+  () => hasScheduledQuotaResume.value || Boolean(composerQuotaBars.value?.hasActiveFutureReset),
+);
+
+watch(
+  needsQuotaClock,
+  (active) => {
+    stopQuotaCountdownTimer();
+    if (!active) return;
+    quotaNowMs.value = Date.now();
+    quotaCountdownTimer = setInterval(() => {
+      quotaNowMs.value = Date.now();
+    }, 15_000);
+  },
+  { immediate: true },
+);
+
 const canChangeModel = computed(() => {
   if (props.inputLocked || !props.connected || props.busy) return false;
   return Boolean(modelSelectorsRef.value?.compatibleModelOptions?.length);
@@ -839,7 +864,18 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="inputWrap">
+    <div
+      class="inputWrap"
+      :class="{ 'inputWrap--quota': Boolean(composerQuotaBars) }"
+      :style="composerQuotaStyle"
+      :title="composerQuotaBars?.tooltip || undefined"
+      :data-quota-group="composerQuotaBars?.groupName || undefined"
+      :data-quota-5h-percent="composerQuotaBars?.fiveHour ? String(composerQuotaBars.fiveHour.percent) : undefined"
+      :data-quota-5h-tone="composerQuotaBars?.fiveHour?.tone || undefined"
+      :data-quota-weekly-percent="composerQuotaBars?.weekly ? String(composerQuotaBars.weekly.percent) : undefined"
+      :data-quota-weekly-tone="composerQuotaBars?.weekly?.tone || undefined"
+      data-testid="composer-input-wrap"
+    >
       <div class="composerHiddenModelSelectors" aria-hidden="true">
         <MainChatModelSelectors
           ref="modelSelectorsRef"
@@ -1530,6 +1566,29 @@ onBeforeUnmount(() => {
 .inputWrap:focus-within {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.inputWrap--quota {
+  background-color: var(--surface);
+  background-image:
+    linear-gradient(
+      to right,
+      var(--quota-5h-color, transparent) 0%,
+      var(--quota-5h-color, transparent) var(--quota-5h-pct, 0%),
+      var(--quota-5h-track, transparent) var(--quota-5h-pct, 0%),
+      var(--quota-5h-track, transparent) 100%
+    ),
+    linear-gradient(
+      to right,
+      var(--quota-weekly-color, transparent) 0%,
+      var(--quota-weekly-color, transparent) var(--quota-weekly-pct, 0%),
+      var(--quota-weekly-track, transparent) var(--quota-weekly-pct, 0%),
+      var(--quota-weekly-track, transparent) 100%
+    );
+  background-size: 100% 2.5px, 100% 2.5px;
+  background-position: left top, left bottom;
+  background-repeat: no-repeat, no-repeat;
+  background-clip: padding-box, padding-box;
 }
 
 .hiddenFileInput {

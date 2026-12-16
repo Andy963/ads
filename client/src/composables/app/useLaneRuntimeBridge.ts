@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";
 // needs four parent hops to reach the repo root. A type-only import is erased
 // at build time, so a wrong depth here would not fail build or vitest.
 import type { CanonicalLaneId } from "../../shared/terminology.js";
+import type { AgyUsageQuotaSnapshot } from "../../api/types.js";
 import type { PendingAgentHandoffItem, QueuedPrompt } from "../../app/controllerTypes.js";
 
 export type ChatLane = CanonicalLaneId;
@@ -18,6 +19,7 @@ type AgentOption = {
   error?: string;
   accountEmail?: string;
   tier?: string;
+  usageQuota?: AgyUsageQuotaSnapshot | null;
 };
 type LaneStatus = { kind: "info" | "progress" | "disconnected" | "error"; message: string };
 type ResumableSessionShape = { sessionId: string; updatedAt: number };
