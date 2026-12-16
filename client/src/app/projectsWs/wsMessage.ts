@@ -33,6 +33,8 @@ import {
   isValidAgyVerificationUrl,
   normalizeAgyVerificationChallenge,
 } from "../../lib/agyVerification";
+import { normalizeAgyUsageQuotaSnapshot } from "../../lib/agyUsageQuota";
+import type { AgyUsageQuotaSnapshot } from "../../api/types";
 import { isNoActiveTurnNotice, isUserAbortFailure, upsertTurnFailureCard } from "../../lib/turnFailure";
 import type { ExecuteBlockUpdate } from "../chatExecute";
 import { normalizeLaneId } from "../../lib/laneIds";
@@ -1789,6 +1791,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           const rawTier = obj.tier;
           const tier = typeof rawTier === "string" && rawTier.trim() ? rawTier.trim() : undefined;
           const verification = normalizeAgyVerificationChallenge(obj.verification);
+          const usageQuota = normalizeAgyUsageQuotaSnapshot(obj.usageQuota ?? obj.usage_quota);
           return {
             id,
             name,
@@ -1797,6 +1800,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
             ...(accountEmail ? { accountEmail } : {}),
             ...(tier ? { tier } : {}),
             ...(verification ? { verification } : {}),
+            ...(usageQuota ? { usageQuota } : {}),
           };
         })
         .filter(Boolean) as Array<{
@@ -1807,6 +1811,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           accountEmail?: string;
           tier?: string;
           verification?: ReturnType<typeof normalizeAgyVerificationChallenge>;
+          usageQuota?: AgyUsageQuotaSnapshot | null;
         }>;
 
       const previousActiveAgentId = String(rt.activeAgentId.value ?? "").trim();

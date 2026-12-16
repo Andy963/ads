@@ -1,6 +1,6 @@
 import type { Ref } from "vue";
 
-import type { AgyVerificationChallenge } from "../api/types";
+import type { AgyUsageQuotaSnapshot, AgyVerificationChallenge } from "../api/types";
 import type { createLiveActivityWindow } from "../lib/live_activity";
 import type { TurnTiming } from "../lib/workDuration";
 import type { TranscriptViewport } from "./transcriptCache";
@@ -117,6 +117,7 @@ export type AgentDescriptor = {
   accountEmail?: string;
   tier?: string;
   verification?: AgyVerificationChallenge | null;
+  usageQuota?: AgyUsageQuotaSnapshot | null;
 };
 
 export type LaneStatusAction = {

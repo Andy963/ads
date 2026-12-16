@@ -156,6 +156,109 @@ describe("ws session state", () => {
       expect(rt.activeAgentId.value).toBe("claude");
       expect(rt.availableAgents.value.map((agent: { id: string }) => agent.id)).toEqual(["codex", "claude"]);
     });
+
+    it("hydrates camelCase and snake_case usageQuota on agents snapshots", () => {
+      const rt = createRuntime();
+      const handler = createHandler(rt);
+
+      handler({
+        type: "agents",
+        activeAgentId: "agy",
+        agents: [
+          {
+            id: "agy",
+            name: "Antigravity",
+            ready: true,
+            usage_quota: {
+              queried_at: 1_795_900_000_000,
+              groups: [
+                {
+                  name: "Gemini Models",
+                  description: "Gemini 4 Hydrogen",
+                  buckets: [
+                    {
+                      id: "gemini-5h",
+                      name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remaining_fraction: 0.63,
+                      remaining_percent: 63,
+                      reset_time: "2026-12-16T12:00:00Z",
+                    },
+                    {
+                      id: "gemini-weekly",
+                      name: "Weekly Limit Remaining",
+                      window: "weekly",
+                      remaining_fraction: 0.86,
+                      remaining_percent: 86,
+                      reset_time: "2026-12-20T12:00:00Z",
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      expect(rt.availableAgents.value[0]?.usageQuota).toEqual({
+        queriedAt: 1_795_900_000_000,
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Gemini 4 Hydrogen",
+            buckets: [
+              {
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                remainingFraction: 0.63,
+                remainingPercent: 63,
+                resetTime: "2026-12-16T12:00:00Z",
+              },
+              {
+                id: "gemini-weekly",
+                name: "Weekly Limit Remaining",
+                window: "weekly",
+                remainingFraction: 0.86,
+                remainingPercent: 86,
+                resetTime: "2026-12-20T12:00:00Z",
+              },
+            ],
+          },
+        ],
+      });
+
+      handler({
+        type: "agents",
+        activeAgentId: "agy",
+        agents: [
+          {
+            id: "agy",
+            name: "Antigravity",
+            ready: true,
+            usageQuota: {
+              queriedAt: 1_795_900_060_000,
+              groups: [
+                {
+                  name: "Claude and GPT models",
+                  buckets: [
+                    {
+                      id: "3p-5h",
+                      name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remainingFraction: 0.42,
+                      remainingPercent: 42,
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      });
+      expect(rt.availableAgents.value[0]?.usageQuota?.queriedAt).toBe(1_795_900_060_000);
+      expect(rt.availableAgents.value[0]?.usageQuota?.groups[0]?.buckets[0]?.remainingPercent).toBe(42);
+    });
   });
 
   describe("in-band chat session switching", () => {

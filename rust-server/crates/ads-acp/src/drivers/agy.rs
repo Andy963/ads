@@ -4276,6 +4276,24 @@ pub fn resolve_agy_usage_quota_reset_at_ms(
     five_hour_min.or(any_min)
 }
 
+/// Returns the earliest upcoming `5h` bucket `reset_time` timestamp (epoch ms, strictly after
+/// `snapshot.queried_at`) across all groups in an `agy /usage` snapshot.
+pub fn earliest_agy_five_hour_reset_ms(snapshot: &AgyUsageQuotaSnapshot) -> Option<i64> {
+    snapshot
+        .groups
+        .iter()
+        .flat_map(|group| group.buckets.iter())
+        .filter(|bucket| bucket.window == "5h")
+        .filter_map(|bucket| {
+            bucket
+                .reset_time
+                .as_deref()
+                .and_then(parse_agy_timestamp_ms)
+        })
+        .filter(|reset_ms| *reset_ms > snapshot.queried_at)
+        .min()
+}
+
 /// Returns `Some(reset_at_ms)` if the matching model group in `/usage` currently reports an
 /// exhausted (`0%`) quota bucket whose official `reset_time` is still in the future.
 pub fn check_agy_usage_quota_blocked_until_ms(
@@ -4464,5 +4482,104 @@ mod quota_tests {
             resolve_agy_usage_quota_reset_at_ms(&weekly_exhausted, Some("gemini-3-pro"), now),
             Some(expected_weekly_reset)
         );
+    }
+
+    #[test]
+    fn finds_earliest_five_hour_reset_across_groups() {
+        let now = parse_agy_timestamp_ms("2026-12-14T00:00:00Z").expect("now");
+        let snapshot = AgyUsageQuotaSnapshot {
+            queried_at: now,
+            groups: vec![
+                AgyUsageQuotaGroup {
+                    name: "Gemini".to_string(),
+                    description: None,
+                    buckets: vec![
+                        AgyUsageQuotaBucket {
+                            id: "weekly".to_string(),
+                            name: "Weekly Limit Remaining".to_string(),
+                            window: "weekly".to_string(),
+                            remaining_fraction: 0.9,
+                            remaining_percent: 90,
+                            reset_time: Some("2026-12-14T00:30:00Z".to_string()),
+                        },
+                        AgyUsageQuotaBucket {
+                            id: "5h".to_string(),
+                            name: "Five Hour Limit Remaining".to_string(),
+                            window: "5h".to_string(),
+                            remaining_fraction: 0.8,
+                            remaining_percent: 80,
+                            reset_time: Some("2026-12-14T04:00:00Z".to_string()),
+                        },
+                    ],
+                },
+                AgyUsageQuotaGroup {
+                    name: "Claude".to_string(),
+                    description: None,
+                    buckets: vec![AgyUsageQuotaBucket {
+                        id: "3p-5h".to_string(),
+                        name: "Five Hour Limit Remaining".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 0.7,
+                        remaining_percent: 70,
+                        reset_time: Some("2026-12-14T02:15:00Z".to_string()),
+                    }],
+                },
+            ],
+        };
+        assert_eq!(
+            earliest_agy_five_hour_reset_ms(&snapshot),
+            parse_agy_timestamp_ms("2026-12-14T02:15:00Z")
+        );
+
+        let mixed_stale = AgyUsageQuotaSnapshot {
+            queried_at: now,
+            groups: vec![
+                AgyUsageQuotaGroup {
+                    name: "StaleGroup".to_string(),
+                    description: None,
+                    buckets: vec![AgyUsageQuotaBucket {
+                        id: "stale-5h".to_string(),
+                        name: "Five Hour Limit Remaining".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 1.0,
+                        remaining_percent: 100,
+                        reset_time: Some("2026-12-13T23:55:00Z".to_string()),
+                    }],
+                },
+                AgyUsageQuotaGroup {
+                    name: "UpcomingGroup".to_string(),
+                    description: None,
+                    buckets: vec![AgyUsageQuotaBucket {
+                        id: "upcoming-5h".to_string(),
+                        name: "Five Hour Limit Remaining".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 0.7,
+                        remaining_percent: 70,
+                        reset_time: Some("2026-12-14T02:15:00Z".to_string()),
+                    }],
+                },
+            ],
+        };
+        assert_eq!(
+            earliest_agy_five_hour_reset_ms(&mixed_stale),
+            parse_agy_timestamp_ms("2026-12-14T02:15:00Z")
+        );
+
+        let weekly_only = AgyUsageQuotaSnapshot {
+            queried_at: now,
+            groups: vec![AgyUsageQuotaGroup {
+                name: "Gemini".to_string(),
+                description: None,
+                buckets: vec![AgyUsageQuotaBucket {
+                    id: "weekly".to_string(),
+                    name: "Weekly".to_string(),
+                    window: "weekly".to_string(),
+                    remaining_fraction: 0.5,
+                    remaining_percent: 50,
+                    reset_time: Some("2026-12-20T00:00:00Z".to_string()),
+                }],
+            }],
+        };
+        assert_eq!(earliest_agy_five_hour_reset_ms(&weekly_only), None);
     }
 }

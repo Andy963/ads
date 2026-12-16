@@ -56,6 +56,11 @@ ADS (`rust-server`) 在启动时直接读取进程环境变量（不会自动解
 | `GEMINI_HOME` | `~/.gemini` | Antigravity Host-default 配置与认证凭据目录根路径 |
 | `ADS_CODEX_ACP_BIN` | `codex-acp` | Codex ACP 适配器二进制路径或别名（例如 `@agentclientprotocol/codex-acp`），通过 ACP stdio 协议接入并复用 `$CODEX_HOME` 持久化凭据 |
 | `ADS_AGY_BIN` | `agy` | Antigravity CLI 二进制路径或别名，通过 `agy acp --stdio` 接入 |
+| `ADS_AGY_USAGE_AUTO_REFRESH_ENABLED` | `true` | 是否在 Antigravity 大回合结束后于后台自动刷新一次只读 `/usage` 配额缓存（设为 `0` / `false` 可关闭） |
+| `ADS_AGY_USAGE_AUTO_REFRESH_MIN_TURN_MS` | `90000` (90秒) | 触发后台自动 `/usage` 刷新的单回合耗时下限（毫秒，`0` 表示不按耗时触发） |
+| `ADS_AGY_USAGE_AUTO_REFRESH_MIN_TOOL_CALLS` | `6` | 触发后台自动 `/usage` 刷新的单回合工具调用数下限（`0` 表示不按工具数触发；发生子代理调用时也会视为大回合） |
+| `ADS_AGY_USAGE_AUTO_REFRESH_COOLDOWN_MS` | `900000` (15分钟) | Antigravity 大回合后台 `/usage` 自动刷新的最小间隔（毫秒）；若当前时间已跨过已记录的 `5h` 重置时间可提前触发一次 |
+| `ADS_AGY_USAGE_AUTO_REFRESH_FAILURE_COOLDOWN_MS` | `1800000` (30分钟) | 后台 `/usage` 自动刷新遇到验证、鉴权或瞬态错误后的静默熔断冷却时长（毫秒），期间不自动重试 |
 | `ADS_ACP_PROBE_TIMEOUT_MS` / `ADS_AGENT_PROBE_TIMEOUT_MS` | `60000` (60秒) | 启动时探测 ACP Agent（`codex` / `agy*`）可用性与模型目录的超时时间（毫秒）；`ADS_ACP_PROBE_TIMEOUT_MS` 优先 |
 | `ADS_ACP_IDLE_TIMEOUT_MS` / `ADS_AGENT_IDLE_TIMEOUT_MS` | `900000` (15分钟) | ACP 活跃 turn 的无活动看门狗超时（毫秒），`0` 表示禁用。任一 ACP 协议帧/stderr 均刷新活跃度，工具执行与权限审批期间自动暂停计时，不会对持续进展的长 turn 做 wall-clock 硬超时；真正静默超时后自动终止并重启卡死子进程 |
 | `ADS_ACP_POST_OUTPUT_IDLE_TIMEOUT_MS` | `120000` (2分钟) | ACP 尾部输出静默兜底超时（毫秒），`0` 表示禁用。仅在已流式输出最终助手正文、且当前无运行中工具、无待审批权限、无活跃原生或后台子代理时生效；可快速回收上游 ACP 在吐完正文后卡死不返回 `session/prompt` 终态的进程，保留已输出正文并释放排队消息 |

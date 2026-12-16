@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -57,10 +57,19 @@ const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_INJECTED_HISTORY_ENTRIES: usize = 16;
 const MAX_INJECTED_HISTORY_CHARS: usize = 12_000;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnSuccessMetrics {
+    pub turn_generation: Option<u64>,
+    pub elapsed_ms: i64,
+    pub tool_call_count: usize,
+    pub subagent_count: usize,
+    pub workspace_root: PathBuf,
+}
+
 pub type TurnGenerationReader = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub type VerificationRequiredCallback =
     Arc<dyn Fn(VerificationRequiredDetails, Option<u64>) + Send + Sync>;
-pub type TurnSucceededCallback = Arc<dyn Fn(Option<u64>) + Send + Sync>;
+pub type TurnSucceededCallback = Arc<dyn Fn(TurnSuccessMetrics) + Send + Sync>;
 pub type QuotaUsageCheckerFuture =
     Pin<Box<dyn Future<Output = Result<AgyUsageQuotaSnapshot, AgyUsageQuotaError>> + Send>>;
 pub type QuotaUsageChecker = Arc<dyn Fn(PathBuf) -> QuotaUsageCheckerFuture + Send + Sync>;
@@ -1796,7 +1805,17 @@ impl AcpPromptRunner {
         if supervised.turn.quota_exhausted.is_none()
             && let Some(callback) = self.config.on_turn_succeeded.as_ref()
         {
-            callback(turn_generation);
+            let tool_call_count = count_turn_tool_calls(&supervised.turn.events);
+            let elapsed_ms = now_unix_millis()
+                .max(turn_started_at)
+                .saturating_sub(turn_started_at);
+            callback(TurnSuccessMetrics {
+                turn_generation,
+                elapsed_ms,
+                tool_call_count,
+                subagent_count: supervised.turn.subagent_count,
+                workspace_root: PathBuf::from(&entry.workspace_root),
+            });
         }
 
         Ok(Ok((supervised, emitted_assistant_items)))
@@ -2673,4 +2692,80 @@ fn hash_task_id(task_id: &str) -> i64 {
         hash = hash.wrapping_mul(16_777_619);
     }
     i64::from(hash)
+}
+
+fn count_turn_tool_calls(events: &[AcpStreamEvent]) -> usize {
+    let mut tool_ids: HashSet<&str> = HashSet::new();
+    let mut anonymous_tools: usize = 0;
+
+    for event in events {
+        if let AcpStreamEvent::ToolCall {
+            tool_call,
+            is_update,
+            ..
+        } = event
+        {
+            let id = tool_call.tool_call_id.trim();
+            if !id.is_empty() {
+                tool_ids.insert(id);
+            } else if !is_update {
+                anonymous_tools = anonymous_tools.saturating_add(1);
+            }
+        }
+    }
+
+    tool_ids.len().saturating_add(anonymous_tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ToolCallInfo;
+
+    fn make_tool_call(id: &str) -> ToolCallInfo {
+        ToolCallInfo {
+            tool_call_id: id.to_string(),
+            title: None,
+            kind: None,
+            status: None,
+            content: Vec::new(),
+            locations: Vec::new(),
+            raw_input: None,
+            raw_output: None,
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn count_turn_tool_calls_deduplicates_updates_by_id() {
+        let events = vec![
+            AcpStreamEvent::ToolCall {
+                tool_call: make_tool_call("call-1"),
+                is_update: false,
+                ts: 1,
+            },
+            AcpStreamEvent::ToolCall {
+                tool_call: make_tool_call("call-1"),
+                is_update: true,
+                ts: 2,
+            },
+            AcpStreamEvent::ToolCall {
+                tool_call: make_tool_call("call-2"),
+                is_update: false,
+                ts: 3,
+            },
+            AcpStreamEvent::ToolCall {
+                tool_call: make_tool_call(""),
+                is_update: false,
+                ts: 4,
+            },
+            AcpStreamEvent::ToolCall {
+                tool_call: make_tool_call(""),
+                is_update: true,
+                ts: 5,
+            },
+        ];
+
+        assert_eq!(count_turn_tool_calls(&events), 3);
+    }
 }
