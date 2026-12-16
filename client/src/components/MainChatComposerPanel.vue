@@ -9,6 +9,7 @@ import type { LaneStatusAction } from "../app/controllerTypes";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { isValidAgyVerificationUrl, openExternalAuthUrl } from "../lib/agyVerification";
 import { buildComposerQuotaBorderStyle, resolveComposerQuotaBars } from "../lib/agyUsageQuota";
+import { supportsAgentModel } from "../lib/model_agent";
 import { resolveComposerImagePreview } from "./mainChat/attachmentPreview";
 import type { IncomingImage, QueuedPrompt } from "./mainChat/types";
 import { useMainChatComposer } from "./mainChat/useComposer";
@@ -491,10 +492,22 @@ function attachFromActionMenu(): void {
 const modelSelectorsRef = ref<InstanceType<typeof MainChatModelSelectors> | null>(null);
 
 const activeModelOption = computed(() => {
-  const list = Array.isArray(props.models) ? props.models : [];
+  const allModels = Array.isArray(props.models) ? props.models : [];
+  const activeAgent = String(props.activeAgentId ?? "").trim();
+  const compatible = activeAgent
+    ? allModels.filter((m) => supportsAgentModel({ agentId: activeAgent, model: m }))
+    : allModels;
   const target = String(props.modelId ?? "").trim();
-  if (!target) return null;
-  return list.find((m) => m.id === target || m.modelId === target) ?? null;
+  if (target) {
+    const exact = compatible.find((m) => m.id === target);
+    if (exact) return exact;
+    const legacy = compatible.find((m) => m.modelId === target);
+    if (legacy) return legacy;
+  }
+  if (activeAgent && compatible.length > 0) {
+    return compatible.find((m) => m.isDefault) ?? compatible[0] ?? null;
+  }
+  return null;
 });
 
 const composerQuotaBars = computed(() =>

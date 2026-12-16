@@ -218,4 +218,51 @@ describe("MainChatComposerPanel Antigravity quota top/bottom border bars", () =>
     });
     expect(normalized?.groups[0]?.buckets[0]?.remainingPercent).toBe(44);
   });
+
+  it("filters composer quota model matching by active agent compatibility", async () => {
+    const fixedNow = Date.UTC(2026, 11, 16, 8, 0, 0);
+    vi.useFakeTimers();
+    vi.setSystemTime(fixedNow);
+
+    const quota = makeSnapshot(fixedNow);
+    const models: ModelConfig[] = [
+      ...makeModels(),
+      {
+        id: "m-codex-claude",
+        modelId: "claude-sonnet-4",
+        displayName: "Codex Claude Mirror",
+        provider: "codex",
+        isEnabled: true,
+        isDefault: false,
+      },
+      {
+        id: "m-native-gpt",
+        modelId: "gpt-5.4",
+        displayName: "GPT-5.4",
+        provider: "OpenAI",
+        isEnabled: true,
+        isDefault: false,
+      },
+    ];
+
+    // Transient switch to agy while modelId still holds a native model resolves to agy's compatible default.
+    const wrapper = mount(MainChatComposerPanel, {
+      props: {
+        queuedPrompts: [],
+        pendingImages: [],
+        connected: true,
+        busy: false,
+        agents: [{ id: "agy", name: "Antigravity", ready: true, usageQuota: quota }],
+        activeAgentId: "agy",
+        models,
+        modelId: "m-native-gpt",
+      },
+    });
+    await nextTick();
+
+    const inputWrap = wrapper.get('[data-testid="composer-input-wrap"]');
+    expect(inputWrap.attributes("data-quota-group")).toBe("Gemini Models");
+
+    wrapper.unmount();
+  });
 });

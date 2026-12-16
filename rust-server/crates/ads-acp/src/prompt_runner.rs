@@ -1805,8 +1805,7 @@ impl AcpPromptRunner {
         if supervised.turn.quota_exhausted.is_none()
             && let Some(callback) = self.config.on_turn_succeeded.as_ref()
         {
-            let (tool_call_count, subagent_count) =
-                collect_turn_activity_counts(&supervised.turn.events);
+            let tool_call_count = count_turn_tool_calls(&supervised.turn.events);
             let elapsed_ms = now_unix_millis()
                 .max(turn_started_at)
                 .saturating_sub(turn_started_at);
@@ -1814,7 +1813,7 @@ impl AcpPromptRunner {
                 turn_generation,
                 elapsed_ms,
                 tool_call_count,
-                subagent_count,
+                subagent_count: supervised.turn.subagent_count,
                 workspace_root: PathBuf::from(&entry.workspace_root),
             });
         }
@@ -2695,54 +2694,27 @@ fn hash_task_id(task_id: &str) -> i64 {
     i64::from(hash)
 }
 
-fn collect_turn_activity_counts(events: &[AcpStreamEvent]) -> (usize, usize) {
+fn count_turn_tool_calls(events: &[AcpStreamEvent]) -> usize {
     let mut tool_ids: HashSet<&str> = HashSet::new();
     let mut anonymous_tools: usize = 0;
-    let mut subagent_ids: HashSet<&str> = HashSet::new();
-    let mut anonymous_subagents: usize = 0;
 
     for event in events {
-        match event {
-            AcpStreamEvent::ToolCall {
-                tool_call,
-                is_update,
-                ..
-            } => {
-                let id = tool_call.tool_call_id.trim();
-                if !id.is_empty() {
-                    tool_ids.insert(id);
-                } else if !is_update {
-                    anonymous_tools = anonymous_tools.saturating_add(1);
-                }
+        if let AcpStreamEvent::ToolCall {
+            tool_call,
+            is_update,
+            ..
+        } = event
+        {
+            let id = tool_call.tool_call_id.trim();
+            if !id.is_empty() {
+                tool_ids.insert(id);
+            } else if !is_update {
+                anonymous_tools = anonymous_tools.saturating_add(1);
             }
-            AcpStreamEvent::RawUpdate { payload, .. } => {
-                let Some(kind) = payload.get("sessionUpdate").and_then(Value::as_str) else {
-                    continue;
-                };
-                if !kind.starts_with("subagent_") {
-                    continue;
-                }
-                let subagent_id = payload
-                    .get("subagentId")
-                    .or_else(|| payload.get("childSessionId"))
-                    .or_else(|| payload.get("id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty());
-                if let Some(id) = subagent_id {
-                    subagent_ids.insert(id);
-                } else if kind == "subagent_spawned" {
-                    anonymous_subagents = anonymous_subagents.saturating_add(1);
-                }
-            }
-            _ => {}
         }
     }
 
-    (
-        tool_ids.len().saturating_add(anonymous_tools),
-        subagent_ids.len().saturating_add(anonymous_subagents),
-    )
+    tool_ids.len().saturating_add(anonymous_tools)
 }
 
 #[cfg(test)]
@@ -2765,7 +2737,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_turn_activity_counts_deduplicates_tool_and_subagent_updates() {
+    fn count_turn_tool_calls_deduplicates_updates_by_id() {
         let events = vec![
             AcpStreamEvent::ToolCall {
                 tool_call: make_tool_call("call-1"),
@@ -2792,42 +2764,8 @@ mod tests {
                 is_update: true,
                 ts: 5,
             },
-            AcpStreamEvent::RawUpdate {
-                payload: json!({
-                    "sessionUpdate": "subagent_spawned",
-                    "subagentId": "sub-1",
-                }),
-                ts: 6,
-            },
-            AcpStreamEvent::RawUpdate {
-                payload: json!({
-                    "sessionUpdate": "subagent_state_update",
-                    "subagentId": "sub-1",
-                }),
-                ts: 7,
-            },
-            AcpStreamEvent::RawUpdate {
-                payload: json!({
-                    "sessionUpdate": "subagent_spawned",
-                    "childSessionId": "sub-2",
-                }),
-                ts: 8,
-            },
-            AcpStreamEvent::RawUpdate {
-                payload: json!({
-                    "sessionUpdate": "subagent_spawned",
-                }),
-                ts: 9,
-            },
-            AcpStreamEvent::RawUpdate {
-                payload: json!({
-                    "sessionUpdate": "other_update",
-                    "id": "ignored",
-                }),
-                ts: 10,
-            },
         ];
 
-        assert_eq!(collect_turn_activity_counts(&events), (3, 3));
+        assert_eq!(count_turn_tool_calls(&events), 3);
     }
 }

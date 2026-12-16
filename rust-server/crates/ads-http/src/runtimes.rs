@@ -1715,6 +1715,11 @@ impl RuntimeRegistry {
             .expect("agy state read lock")
             .generation;
         let _usage_guard = self.usage_query_lock.lock().await;
+        if self.agy_generation() != captured_generation {
+            return Err(AgyUsageQuotaError::Failed(
+                "Antigravity account state changed while waiting to query usage.".to_string(),
+            ));
+        }
         let driver_cfg_before = self.agy_driver_config.clone();
         let disk_email_before =
             tokio::task::spawn_blocking(move || read_agy_profile_email(&driver_cfg_before))
@@ -1788,16 +1793,20 @@ impl RuntimeRegistry {
     ) {
         struct InFlightResetGuard {
             registry: Arc<RuntimeRegistry>,
+            captured_generation: u64,
         }
         impl Drop for InFlightResetGuard {
             fn drop(&mut self) {
-                if let Ok(mut state) = self.registry.agy_state.write() {
+                if let Ok(mut state) = self.registry.agy_state.write()
+                    && state.generation == self.captured_generation
+                {
                     state.auto_usage_refresh.in_flight = false;
                 }
             }
         }
         let _in_flight_guard = InFlightResetGuard {
             registry: Arc::clone(&self),
+            captured_generation,
         };
 
         let Ok(_usage_guard) = self.usage_query_lock.try_lock() else {

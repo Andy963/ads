@@ -737,6 +737,10 @@ impl AcpEventBridge {
         &self.events
     }
 
+    pub fn subagent_count(&self) -> usize {
+        self.subagents.len()
+    }
+
     pub fn into_parts(self) -> (String, String, Option<UsageUpdateInfo>, Vec<AcpStreamEvent>) {
         (
             self.response_text,
@@ -4719,5 +4723,87 @@ mod tests {
             .expect("card steps array");
         assert_eq!(card_steps.len(), MAX_ACP_SUBAGENT_CARD_STEPS);
         assert_eq!(last_card["subagent"]["stepCount"], json!(80));
+    }
+
+    #[test]
+    fn subagent_count_tracks_parsed_tool_call_and_native_subagent_updates() {
+        let mut bridge = AcpEventBridge::new("msg-subagent-count", None)
+            .with_parent_session_id("root-sess")
+            .with_runtime_id("agy");
+
+        // Regular non-subagent tool call must keep subagent_count at 0.
+        let bash_call = SessionUpdate::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tool-bash-1",
+            "title": "Run tests",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "cargo test" }
+        }))
+        .expect("parse bash tool_call");
+        bridge.handle_update(bash_call);
+        assert_eq!(bridge.subagent_count(), 0);
+
+        // Antigravity invoke_subagent tool calls + updates deduplicate by toolCallId.
+        let invoke_call = SessionUpdate::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-invoke-1",
+            "title": "invoke_subagent",
+            "kind": "invoke_subagent",
+            "status": "in_progress",
+            "rawInput": {
+                "Role": "PR Reviewer",
+                "TypeName": "research",
+                "Prompt": "Inspect diff"
+            }
+        }))
+        .expect("parse invoke_subagent tool_call");
+        bridge.handle_update(invoke_call);
+        let invoke_update = SessionUpdate::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-invoke-1",
+            "status": "completed",
+            "rawOutput": { "summary": "Done" }
+        }))
+        .expect("parse invoke_subagent tool_call_update");
+        bridge.handle_update(invoke_update);
+        assert_eq!(bridge.subagent_count(), 1);
+
+        // Native/v1 parsed subagent_spawned + subagent_state_update increment once per child session.
+        let spawned = SessionUpdate::from_value(json!({
+            "sessionUpdate": "subagent_spawned",
+            "subagentSessionId": "child-v1-1",
+            "name": "Auth Auditor",
+            "task": "Check auth"
+        }))
+        .expect("parse subagent_spawned");
+        bridge.handle_update(spawned);
+        let state_update = SessionUpdate::from_value(json!({
+            "sessionUpdate": "subagent_state_update",
+            "subagentSessionId": "child-v1-1",
+            "state": "completed"
+        }))
+        .expect("parse subagent_state_update");
+        bridge.handle_update(state_update);
+        assert_eq!(bridge.subagent_count(), 2);
+
+        // Parsed subagent_update for another child increments to 3 and deduplicates repeats.
+        let native_update_1 = SessionUpdate::from_value(json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-native-2",
+            "title": "Planner",
+            "description": "research"
+        }))
+        .expect("parse subagent_update 1");
+        let native_update_2 = SessionUpdate::from_value(json!({
+            "sessionUpdate": "subagent_update",
+            "sessionId": "child-native-2",
+            "title": "Planner",
+            "description": "research"
+        }))
+        .expect("parse subagent_update 2");
+        bridge.handle_update(native_update_1);
+        bridge.handle_update(native_update_2);
+        assert_eq!(bridge.subagent_count(), 3);
     }
 }

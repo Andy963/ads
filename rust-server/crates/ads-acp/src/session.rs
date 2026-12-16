@@ -967,6 +967,7 @@ pub struct AcpTurnResult {
     pub usage: Option<UsageUpdateInfo>,
     pub response_usage: Option<Value>,
     pub events: Vec<AcpStreamEvent>,
+    pub subagent_count: usize,
     pub alignment: ConfigAlignmentReport,
     pub config_options: Vec<ConfigOption>,
     pub available_commands: Vec<AvailableCommand>,
@@ -1932,7 +1933,7 @@ impl AcpSession {
             }
         };
 
-        let (response_text, thought_text, usage, events) = {
+        let (subagent_count, (response_text, thought_text, usage, events)) = {
             let mut guard = bridge.lock().expect("turn bridge lock");
             let is_cancelled =
                 matches!(response.stop_reason, crate::protocol::StopReason::Cancelled);
@@ -1949,8 +1950,12 @@ impl AcpSession {
             // `SubagentSyncRegistry` may have already marked them `completed` in SQLite, and
             // `ads-http::ws::finalize_parent_turn_running_subagents` handles still-running ones.
             guard.finalize_unfinished_subagents_with(fallback_status, fallback_reason, false);
+            let subagent_count = guard.subagent_count();
             let dummy = AcpEventBridge::new("", None);
-            std::mem::replace(&mut *guard, dummy).into_parts()
+            (
+                subagent_count,
+                std::mem::replace(&mut *guard, dummy).into_parts(),
+            )
         };
 
         if !matches!(response.stop_reason, crate::protocol::StopReason::Cancelled)
@@ -1977,6 +1982,7 @@ impl AcpSession {
             usage,
             response_usage: response.usage,
             events,
+            subagent_count,
             alignment,
             config_options,
             available_commands,
