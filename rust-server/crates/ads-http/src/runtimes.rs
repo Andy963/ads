@@ -1321,7 +1321,7 @@ impl RuntimeRegistry {
         // Re-authenticating may bind a different Google account: advance generation before
         // recycling live ACP subprocesses so in-flight turns from the previous account cannot
         // re-stamp stale verification state, then drop cached quota before probing.
-        {
+        let new_generation = {
             let _mutation = self.mutation_lock.lock().await;
             let new_generation = self.alloc_generation();
             {
@@ -1336,9 +1336,74 @@ impl RuntimeRegistry {
             tokio::task::spawn_blocking(move || delete_default_agy_usage_quota(&db))
                 .await
                 .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
-        }
+            new_generation
+        };
 
-        self.refresh_agy_account(AGY_DEFAULT_ACCOUNT_ID).await
+        let view = self.refresh_agy_account(AGY_DEFAULT_ACCOUNT_ID).await?;
+        if view.ready && self.agy_generation() == new_generation {
+            self.best_effort_refresh_agy_usage_after_login(
+                new_generation,
+                view.account_email.as_deref(),
+            )
+            .await;
+            return Ok(self.default_account_view().await);
+        }
+        Ok(view)
+    }
+
+    async fn best_effort_refresh_agy_usage_after_login(
+        &self,
+        expected_generation: u64,
+        expected_email: Option<&str>,
+    ) {
+        // Use a non-blocking lock so login completion never stalls or deadlocks behind
+        // a stale pre-login `/usage` subprocess that will be rejected on generation mismatch.
+        let Ok(_usage_guard) = self.usage_query_lock.try_lock() else {
+            return;
+        };
+        if self.agy_generation() != expected_generation {
+            return;
+        }
+        let driver_cfg_before = self.agy_driver_config.clone();
+        let Ok(disk_email_before) =
+            tokio::task::spawn_blocking(move || read_agy_profile_email(&driver_cfg_before)).await
+        else {
+            return;
+        };
+        if emails_differ(expected_email, disk_email_before.as_deref()) {
+            return;
+        }
+        match query_agy_usage_quota(&self.agy_driver_config, &self.default_workspace_root).await {
+            Ok(snapshot) => {
+                if self
+                    .store_agy_usage_snapshot_if_current(
+                        expected_generation,
+                        disk_email_before,
+                        snapshot,
+                    )
+                    .await
+                {
+                    self.broadcast_agents_snapshot();
+                }
+            }
+            Err(AgyUsageQuotaError::VerificationRequired(challenge)) => {
+                let mut should_broadcast = false;
+                {
+                    let _mutation = self.mutation_lock.lock().await;
+                    let mut state = self.agy_state.write().expect("agy state write lock");
+                    if state.generation == expected_generation {
+                        state.verification = Some(challenge);
+                        should_broadcast = true;
+                    }
+                }
+                if should_broadcast {
+                    self.broadcast_agents_snapshot();
+                }
+            }
+            Err(error) => {
+                eprintln!("[ads-http] post-login agy /usage refresh skipped: {error}");
+            }
+        }
     }
 
     pub async fn cancel_agy_account_login(
