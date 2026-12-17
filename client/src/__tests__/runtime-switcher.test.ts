@@ -288,6 +288,32 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
           };
         }
         if (url === "/api/runtimes/agy/accounts/default/login/complete") {
+          const postLoginQuota = {
+            queriedAt: 1_764_500_000_000,
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  {
+                    id: "gemini-5h",
+                    name: "Five Hour Limit Remaining",
+                    window: "5h" as const,
+                    remainingFraction: 0.6331,
+                    remainingPercent: 63,
+                    resetTime: "2026-11-30T03:58:31Z",
+                  },
+                  {
+                    id: "gemini-weekly",
+                    name: "Weekly Limit Remaining",
+                    window: "weekly" as const,
+                    remainingFraction: 0.8612,
+                    remainingPercent: 86,
+                    resetTime: "2026-12-06T11:09:12Z",
+                  },
+                ],
+              },
+            ],
+          };
           accounts[0].ready = true;
           accounts[0].status = "ready";
           accounts[0].accountEmail = "work@example.com";
@@ -297,10 +323,12 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
           accounts[0].modelCount = 2;
           accounts[0].loginPending = false;
           accounts[0].authorizationUrl = null;
+          accounts[0].usageQuota = postLoginQuota;
           snapshot.agents[1].ready = true;
           snapshot.agents[1].accountEmail = "work@example.com";
           snapshot.agents[1].tier = "Pro";
           snapshot.agents[1].error = null;
+          snapshot.agents[1].usageQuota = postLoginQuota;
           return structuredClone(accounts[0]);
         }
         if (url === "/api/runtimes/agy/accounts/default/logout") {
@@ -313,10 +341,12 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
           accounts[0].modelCount = 0;
           accounts[0].loginPending = false;
           accounts[0].authorizationUrl = null;
+          accounts[0].usageQuota = null;
           snapshot.agents[1].ready = false;
           snapshot.agents[1].accountEmail = null;
           snapshot.agents[1].tier = null;
           snapshot.agents[1].error = accounts[0].error;
+          snapshot.agents[1].usageQuota = null;
           return structuredClone(accounts[0]);
         }
         if (url === "/api/runtimes/refresh") {
@@ -397,6 +427,8 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(readyCard.text()).toContain("Ready · 2 models");
     expect(readyCard.get('[data-testid="agy-account-email-default"]').text()).toBe("work@example.com");
     expect(readyCard.get('[data-testid="agy-account-tier-default"]').text()).toBe("Pro");
+    expect(readyCard.get('[data-testid="agy-usage-quota-default"]').text()).toContain("63%");
+    expect(readyCard.get('[data-testid="agy-usage-quota-default"]').text()).toContain("86%");
     expect(readyCard.findAll(".agyActionBtn")).toHaveLength(0);
 
     // Overflow sheet contains Query usage, Refresh models, Re-authenticate, Sign out (and NO Set as default / Delete).
@@ -419,6 +451,7 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     );
     expect(restoredWrapper.find('[data-testid="agy-account-email-default"]').exists()).toBe(false);
     expect(restoredWrapper.find('[data-testid="agy-account-tier-default"]').exists()).toBe(false);
+    expect(restoredWrapper.find('[data-testid="agy-usage-quota-default"]').exists()).toBe(false);
     expect(restoredWrapper.find('[data-testid="agy-login-start-default"]').exists()).toBe(true);
 
     // Sheet avoids duplicate data-testid when inline Sign in button is present.

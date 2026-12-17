@@ -2066,6 +2066,12 @@ if "-p" in args and "/usage" in args:
     if mode == "api_key_exit2":
         print("GEMINI_API_KEY does not support /usage", file=sys.stderr)
         sys.exit(2)
+    if mode == "verification_required":
+        print("Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.", file=sys.stderr)
+        print("", file=sys.stderr)
+        print("Please verify your account in your browser to continue:", file=sys.stderr)
+        print("https://accounts.google.com/v3/signin/continue?plt=loginUsagePlt&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini", file=sys.stderr)
+        sys.exit(1)
     pct_5h = 0.6331 if mode == "ok" else 0.4211
     pct_weekly = 0.8612 if mode == "ok" else 0.7501
     reset_5h = "2026-11-30T03:58:31Z"
@@ -2544,6 +2550,254 @@ async fn agy_usage_quota_routes_are_on_demand_cached_and_invalidated_on_logout_a
 
     registry.shutdown_all().await;
     restarted_registry.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_login_complete_immediately_queries_usage_quota_best_effort() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
+    let host_gemini_dir = dir.path().join("host-gemini");
+    fs::create_dir_all(&host_gemini_dir).expect("host gemini dir");
+
+    let usage_counter = dir.path().join("usage-counter.txt");
+    let usage_mode = dir.path().join("usage-mode.txt");
+    let mock_agy = write_mock_agy_usage_script(dir.path(), &usage_counter, &usage_mode);
+
+    let read_usage_calls = || -> usize {
+        fs::read_to_string(&usage_counter)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+    };
+    let count_quota_rows = || -> i64 {
+        let conn = db.connect().expect("conn");
+        conn.query_row(
+            "SELECT COUNT(*) FROM kv_state WHERE namespace = ?1 AND key = ?2",
+            rusqlite::params![AGY_USAGE_QUOTA_NAMESPACE, AGY_DEFAULT_ACCOUNT_ID],
+            |row| row.get(0),
+        )
+        .expect("count quota rows")
+    };
+
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    reg_cfg.preferred_default_agent_id = NATIVE_AGENT_ID.to_string();
+    reg_cfg.codex_acp_binary = dir
+        .path()
+        .join("missing-codex")
+        .to_string_lossy()
+        .to_string();
+    reg_cfg.agy_binary = mock_agy.to_string_lossy().to_string();
+    reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir.clone());
+    reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+    let registry = RuntimeRegistry::new(reg_cfg);
+
+    let mut origins = HashSet::new();
+    origins.insert("http://localhost".to_string());
+    let app = build_router(
+        Arc::clone(&auth),
+        RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![workspace.clone()],
+            origins,
+            Arc::clone(&workspace_db),
+            workspace.clone(),
+        )
+        .with_workspace_state_dir(state_dir.clone())
+        .with_runtime_registry(Arc::clone(&registry)),
+    );
+    let cookie = login_cookie(&app).await;
+
+    registry.probe_all().await;
+    assert_eq!(read_usage_calls(), 0);
+
+    // Connect a WebSocket client before login to verify live `agents` broadcast with `usageQuota`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let app_for_server = app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_for_server).await;
+    });
+    let ws_req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "ws://{addr}/ws?session=proj-login-usage&chat_session_id=main"
+        ))
+        .header(header::HOST, addr.to_string())
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "ads-session.proj-login-usage, ads-chat.main",
+        )
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, "http://localhost")
+        .body(())
+        .expect("ws req");
+    let (mut ws, _) = connect_async(ws_req).await.expect("ws connect");
+    let initial_agents = recv_frame_of_type(&mut ws, "agents").await;
+    let initial_agy = initial_agents["agents"]
+        .as_array()
+        .expect("initial agents array")
+        .iter()
+        .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
+        .expect("initial agy descriptor");
+    assert_eq!(initial_agy["ready"], json!(false));
+    assert!(initial_agy.get("usageQuota").is_none());
+
+    // 1. Successful OAuth login immediately queries /usage, populates response/API/kv_state,
+    // and broadcasts usageQuota over WebSocket.
+    fs::write(&usage_mode, "ok").expect("set ok mode");
+    let (status, _) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, completed) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+    assert_eq!(completed["ready"], json!(true));
+    assert_eq!(completed["accountEmail"], json!("host.reauth@example.com"));
+    assert_eq!(read_usage_calls(), 1);
+    assert_eq!(
+        completed["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(63)
+    );
+    assert_eq!(
+        completed["usageQuota"]["groups"][0]["buckets"][1]["remainingPercent"],
+        json!(86)
+    );
+    assert_eq!(count_quota_rows(), 1);
+
+    let (rt_status, runtimes_body) =
+        authed_request(&app, "GET", "/api/runtimes", &cookie, None).await;
+    assert_eq!(rt_status, StatusCode::OK);
+    let agy_desc = runtimes_body["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|agent| agent["id"] == AGY_DEFAULT_AGENT_ID)
+        .expect("agy descriptor");
+    assert_eq!(
+        agy_desc["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(63)
+    );
+
+    let mut saw_ws_quota = false;
+    for _ in 0..4 {
+        let frame = recv_frame_of_type(&mut ws, "agents").await;
+        if let Some(agy) = frame["agents"].as_array().and_then(|list| {
+            list.iter()
+                .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
+        }) && agy["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"] == json!(63)
+        {
+            saw_ws_quota = true;
+            break;
+        }
+    }
+    assert!(
+        saw_ws_quota,
+        "WebSocket agents broadcast must deliver post-login usageQuota"
+    );
+
+    // 2. When post-login /usage fails, login still succeeds as ready and old quota stays cleared.
+    fs::write(&usage_mode, "api_key_exit2").expect("set failing mode");
+    let (status, _) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, completed_usage_err) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed_usage_err}");
+    assert_eq!(completed_usage_err["ready"], json!(true));
+    assert!(completed_usage_err.get("usageQuota").is_none());
+    assert_eq!(read_usage_calls(), 2);
+    assert_eq!(count_quota_rows(), 0);
+
+    // 3. When post-login /usage reports VerificationRequired, login still succeeds and surfaces verification.
+    fs::write(&usage_mode, "verification_required").expect("set verification mode");
+    let (status, _) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, completed_verify) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "ok-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{completed_verify}");
+    assert_eq!(completed_verify["ready"], json!(true));
+    assert!(completed_verify.get("usageQuota").is_none());
+    assert_eq!(
+        completed_verify["verification"]["url"],
+        json!(
+            "https://accounts.google.com/v3/signin/continue?plt=loginUsagePlt&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini"
+        )
+    );
+    assert_eq!(read_usage_calls(), 3);
+
+    server.abort();
+    registry.shutdown_all().await;
 }
 
 #[cfg(unix)]
