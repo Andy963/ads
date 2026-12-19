@@ -1564,11 +1564,12 @@ onBeforeUnmount(() => {
 .inputWrap {
   --composer-radius: var(--radius);
   --composer-border-width: 1px;
+  --composer-border-color: var(--border);
   width: 100%;
   box-sizing: border-box;
   position: relative;
   border-radius: var(--composer-radius);
-  border: var(--composer-border-width) solid var(--border);
+  border: var(--composer-border-width) solid var(--composer-border-color);
   background: var(--surface);
   box-shadow: none;
   display: flex;
@@ -1577,31 +1578,43 @@ onBeforeUnmount(() => {
 }
 
 .inputWrap:focus-within {
-  border-color: var(--accent);
+  --composer-border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 .inputWrap--quota {
+  border-color: transparent;
   background-color: var(--surface);
   background-image:
+    linear-gradient(var(--surface), var(--surface)),
     linear-gradient(
       to right,
       var(--quota-5h-color, transparent) 0%,
       var(--quota-5h-color, transparent) var(--quota-5h-pct, 0%),
-      var(--quota-5h-track, transparent) var(--quota-5h-pct, 0%),
-      var(--quota-5h-track, transparent) 100%
+      transparent var(--quota-5h-pct, 0%),
+      transparent 100%
     ),
     linear-gradient(
       to right,
       var(--quota-weekly-color, transparent) 0%,
       var(--quota-weekly-color, transparent) var(--quota-weekly-pct, 0%),
-      var(--quota-weekly-track, transparent) var(--quota-weekly-pct, 0%),
-      var(--quota-weekly-track, transparent) 100%
-    );
-  background-size: 100% 2.5px, 100% 2.5px;
-  background-position: left top, left bottom;
-  background-repeat: no-repeat, no-repeat;
-  background-clip: padding-box, padding-box;
+      transparent var(--quota-weekly-pct, 0%),
+      transparent 100%
+    ),
+    linear-gradient(var(--composer-border-color), var(--composer-border-color));
+  background-size:
+    100% 100%,
+    max(0px, 100% - 2 * var(--composer-radius)) calc(var(--composer-border-width) + 1px),
+    max(0px, 100% - 2 * var(--composer-radius)) calc(var(--composer-border-width) + 1px),
+    100% 100%;
+  background-position: left top, center top, center bottom, left top;
+  background-repeat: no-repeat, no-repeat, no-repeat, no-repeat;
+  background-origin: padding-box, border-box, border-box, border-box;
+  background-clip: padding-box, border-box, border-box, border-box;
+}
+
+.inputWrap--quota:focus-within {
+  border-color: transparent;
 }
 
 .hiddenFileInput {

@@ -1,10 +1,16 @@
+import fs from "node:fs";
+import path from "node:path";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mount } from "@vue/test-utils";
 import { nextTick } from "vue";
 
 import MainChatComposerPanel from "../components/MainChatComposerPanel.vue";
 import type { AgyUsageQuotaSnapshot, ModelConfig } from "../api/types";
-import { normalizeAgyUsageQuotaSnapshot } from "../lib/agyUsageQuota";
+import {
+  buildComposerQuotaBorderStyle,
+  normalizeAgyUsageQuotaSnapshot,
+} from "../lib/agyUsageQuota";
 
 function makeModels(): ModelConfig[] {
   return [
@@ -137,6 +143,8 @@ describe("MainChatComposerPanel Antigravity quota top/bottom border bars", () =>
     expect(wrapEl.style.getPropertyValue("--quota-5h-color")).toBe("#34c759");
     expect(wrapEl.style.getPropertyValue("--quota-weekly-pct")).toBe("35%");
     expect(wrapEl.style.getPropertyValue("--quota-weekly-color")).toBe("#ff9f0a");
+    expect(wrapEl.style.getPropertyValue("--quota-5h-track")).toBe("");
+    expect(wrapEl.style.getPropertyValue("--quota-weekly-track")).toBe("");
     expect(inputWrap.attributes("title")).toContain("Gemini Models");
     expect(inputWrap.attributes("title")).toContain("5h 72%");
     expect(inputWrap.attributes("title")).toContain("Weekly 35%");
@@ -264,5 +272,45 @@ describe("MainChatComposerPanel Antigravity quota top/bottom border bars", () =>
     expect(inputWrap.attributes("data-quota-group")).toBe("Gemini Models");
 
     wrapper.unmount();
+  });
+
+  it("renders quota progress directly on the original 1px border without track overlays", () => {
+    const style = buildComposerQuotaBorderStyle({
+      groupName: "Gemini Models",
+      queriedAt: 1_795_900_000_000,
+      fiveHour: { percent: 72, resetTime: null, resetTimeMs: null, stale: false, tone: "healthy" },
+      weekly: { percent: 35, resetTime: null, resetTimeMs: null, stale: false, tone: "medium" },
+      hasActiveFutureReset: false,
+      tooltip: "Gemini Models",
+    });
+    expect(style).toEqual({
+      "--quota-5h-pct": "72%",
+      "--quota-5h-color": "#34c759",
+      "--quota-weekly-pct": "35%",
+      "--quota-weekly-color": "#ff9f0a",
+    });
+    expect(style).not.toHaveProperty("--quota-5h-track");
+    expect(style).not.toHaveProperty("--quota-weekly-track");
+
+    const source = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/MainChatComposerPanel.vue"),
+      "utf8",
+    );
+    const quotaRule = source.match(/\.inputWrap--quota\s*\{([\s\S]*?)\}/)?.[1] ?? "";
+    expect(quotaRule).toContain("border-color: transparent;");
+    expect(quotaRule).toContain("background-origin: padding-box, border-box, border-box, border-box;");
+    expect(quotaRule).toContain("background-clip: padding-box, border-box, border-box, border-box;");
+    expect(quotaRule).toContain("max(0px, 100% - 2 * var(--composer-radius))");
+    expect(quotaRule).toContain("calc(var(--composer-border-width) + 1px)");
+    expect(quotaRule).not.toContain("2.5px");
+    expect(quotaRule).not.toContain("--quota-5h-track");
+    expect(quotaRule).not.toContain("--quota-weekly-track");
+
+    const quotaFocusRule = source.match(/\.inputWrap--quota:focus-within\s*\{([\s\S]*?)\}/)?.[1] ?? "";
+    expect(quotaFocusRule).toContain("border-color: transparent;");
+
+    const focusRule = source.match(/\.inputWrap:focus-within\s*\{([\s\S]*?)\}/)?.[1] ?? "";
+    expect(focusRule).toContain("--composer-border-color: var(--accent);");
+    expect(focusRule).not.toMatch(/(?:^|[\s;])border-color\s*:/);
   });
 });
