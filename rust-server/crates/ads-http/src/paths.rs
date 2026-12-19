@@ -1,5 +1,6 @@
+use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathValidationFailure {
@@ -166,25 +167,75 @@ fn is_system_temp_root(dir: &Path) -> bool {
 }
 
 fn validate_allowed(path: &Path, allowed_dirs: &[PathBuf]) -> bool {
-    let absolute = resolve_path(path);
-    let real = if absolute.exists() {
-        realpath_or_original(&absolute)
-    } else {
-        absolute
-    };
+    let real = resolve_for_allow_check(&resolve_path(path));
 
     for allowed_dir in allowed_dirs {
-        let allowed_absolute = resolve_path(allowed_dir);
-        let allowed_real = if allowed_absolute.exists() {
-            realpath_or_original(&allowed_absolute)
-        } else {
-            allowed_absolute
-        };
+        let allowed_real = resolve_for_allow_check(&resolve_path(allowed_dir));
         if real == allowed_real || real.starts_with(&allowed_real) {
             return true;
         }
     }
     false
+}
+
+fn resolve_for_allow_check(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    let mut suffix: Vec<OsString> = Vec::new();
+    while !current.exists() {
+        let Some(last) = current.components().next_back() else {
+            break;
+        };
+        match last {
+            Component::Normal(name) => {
+                suffix.push(name.to_os_string());
+                if !current.pop() {
+                    break;
+                }
+            }
+            Component::ParentDir => {
+                suffix.push(last.as_os_str().to_os_string());
+                if !current.pop() {
+                    break;
+                }
+            }
+            Component::CurDir => {
+                if !current.pop() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let mut resolved = if current.exists() {
+        realpath_or_original(&current)
+    } else {
+        current
+    };
+    for segment in suffix.into_iter().rev() {
+        resolved.push(segment);
+    }
+    normalize_lexical(&resolved)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn resolve_path(path: &Path) -> PathBuf {

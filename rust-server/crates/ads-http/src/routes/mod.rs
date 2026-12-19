@@ -5,6 +5,7 @@ mod health;
 pub mod issues;
 mod models;
 mod notes;
+mod paths;
 mod projects;
 mod providers;
 pub mod pull_requests;
@@ -214,6 +215,8 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         .route("/api/web-push/config", get(web_push::config))
         .route("/api/web-push/subscription", post(web_push::subscribe))
         .route("/api/web-push/unsubscribe", post(web_push::unsubscribe))
+        .route("/api/paths/subdirs", get(paths::subdirs))
+        .route("/api/paths/validate", get(paths::validate))
         .route("/api/projects", get(projects::list).post(projects::create))
         .route("/api/projects/reorder", post(projects::reorder))
         .route("/api/projects/active", patch(projects::set_active))
