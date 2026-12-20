@@ -1530,3 +1530,286 @@ async fn ws_cwd_and_http_auth_writes_survive_concurrent_sqlite_contention() {
     drop(ws);
     server.abort();
 }
+
+#[tokio::test]
+async fn websocket_windowed_history_bootstrap_and_history_page_rpc() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(directory.path().join("workspaces.db")).expect("workspaces"));
+    let origin = "http://localhost:5173";
+    let origins = [origin.to_string()].into_iter().collect::<HashSet<_>>();
+    let config = RouterConfig::new(
+        CookieSecureMode::Never,
+        vec![workspace.clone()],
+        origins,
+        workspace_db,
+        workspace,
+    )
+    .with_workspace_state_dir(directory.path().join("state"));
+    let app = build_router(auth, config);
+
+    // Seed 50 turns (100 entries > default bootstrap limit 40) on the default acopilot lane.
+    {
+        let conn = db.connect().expect("seed conn");
+        let store = ads_state::HistoryStore::new(
+            "web-acopilot",
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        let history_key = "user-1::proj-page::acopilot";
+        for turn in 1..=50 {
+            store
+                .add(
+                    &conn,
+                    history_key,
+                    ads_contract::ws::HistoryEntry {
+                        role: "user".to_string(),
+                        text: format!("prompt {turn}"),
+                        ts: 1_000 + turn * 2,
+                        kind: Some(format!("client_message_id:turn-{turn}")),
+                    },
+                )
+                .expect("user entry");
+            store
+                .add(
+                    &conn,
+                    history_key,
+                    ads_contract::ws::HistoryEntry {
+                        role: "ai".to_string(),
+                        text: format!("reply {turn}"),
+                        ts: 1_001 + turn * 2,
+                        kind: None,
+                    },
+                )
+                .expect("ai entry");
+        }
+    }
+
+    let cookie = login_cookie(&app, origin).await;
+    let (url, server) = spawn_router(app).await;
+    let request = websocket_request_with_protocol(
+        &url,
+        Some(&cookie),
+        Some(origin),
+        "ads-v1, ads-session.proj-page, ads-chat.acopilot",
+    );
+    let (mut ws, _) = connect_async(request).await.expect("ws connect");
+
+    let mut history_frame: Option<Value> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "history" {
+                history_frame = Some(parsed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("bootstrap history timeout");
+
+    let history = history_frame.expect("history frame");
+    let initial_items = history["items"].as_array().expect("items");
+    assert_eq!(history["hasMore"], json!(true));
+    assert!(
+        initial_items.len() >= 40 && initial_items.len() < 100,
+        "expected windowed bootstrap < 100 items, got {}",
+        initial_items.len()
+    );
+    assert_eq!(
+        initial_items.last().and_then(|v| v["text"].as_str()),
+        Some("reply 50")
+    );
+    let before_id = history["beforeId"].as_i64().expect("beforeId");
+    assert_eq!(Some(before_id), initial_items[0]["id"].as_i64());
+
+    // Fetch an older page over WS.
+    ws.send(Message::Text(
+        json!({
+            "type": "history_page",
+            "payload": {
+                "beforeId": before_id,
+                "limit": 20,
+                "requestId": "hp-test-1"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send history_page");
+
+    let mut page_frame: Option<Value> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "history_page_result" {
+                page_frame = Some(parsed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("history_page_result timeout");
+
+    let page = page_frame.expect("page frame");
+    assert_eq!(page["requestId"], json!("hp-test-1"));
+    assert_eq!(page["laneGeneration"], json!(1));
+    assert!(page.get("seq").is_none());
+    assert_eq!(page["hasMore"], json!(true));
+    let page_items = page["items"].as_array().expect("page items");
+    assert!(page_items.len() >= 20 && page_items.len() <= 30);
+    assert!(
+        page_items
+            .iter()
+            .all(|item| item["id"].as_i64().unwrap_or(i64::MAX) < before_id)
+    );
+    assert_eq!(page["beforeId"], page_items[0]["id"]);
+
+    // Invalid beforeId returns a structured error payload instead of disconnecting.
+    ws.send(Message::Text(
+        json!({
+            "type": "history_page",
+            "payload": {
+                "beforeId": 0,
+                "requestId": "hp-bad"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send invalid history_page");
+
+    let mut error_frame: Option<Value> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "history_page_result" && parsed["requestId"] == "hp-bad" {
+                error_frame = Some(parsed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("invalid history_page_result timeout");
+    let err = error_frame.expect("error frame");
+    assert_eq!(err["items"], json!([]));
+    assert!(err["error"].as_str().is_some());
+
+    // Malformed non-integer `beforeId` still echoes the caller's `requestId`.
+    ws.send(Message::Text(
+        json!({
+            "type": "history_page",
+            "payload": {
+                "beforeId": "not-an-integer",
+                "limit": 10,
+                "requestId": "hp-malformed"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send malformed history_page");
+
+    let mut malformed_error: Option<Value> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "history_page_result" && parsed["requestId"] == "hp-malformed" {
+                malformed_error = Some(parsed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("malformed history_page_result timeout");
+    let malformed = malformed_error.expect("malformed error frame");
+    assert_eq!(malformed["items"], json!([]));
+    assert!(malformed["error"].as_str().is_some());
+
+    drop(ws);
+
+    // Multiplexed connection (`ads-chat.main, ads-chat.acopilot`) routes `history_page` and tags `lane`/`chatSessionId`.
+    let mux_request = websocket_request_with_protocol(
+        &url,
+        Some(&cookie),
+        Some(origin),
+        "ads-v1, ads-session.proj-page, ads-chat.main, ads-chat.acopilot",
+    );
+    let (mut mux_ws, _) = connect_async(mux_request).await.expect("mux ws connect");
+    let mut mux_before_id: Option<i64> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = mux_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "history" && parsed["lane"] == "acopilot" {
+                mux_before_id = parsed["beforeId"].as_i64();
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mux acopilot history timeout");
+    let mux_before = mux_before_id.expect("mux beforeId");
+
+    mux_ws
+        .send(Message::Text(
+            json!({
+                "type": "history_page",
+                "lane": "acopilot",
+                "chatSessionId": "acopilot",
+                "payload": {
+                    "beforeId": mux_before,
+                    "limit": 10,
+                    "requestId": "hp-mux-1"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send mux history_page");
+
+    let mut mux_page: Option<Value> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = mux_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "history_page_result" && parsed["requestId"] == "hp-mux-1" {
+                mux_page = Some(parsed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mux history_page_result timeout");
+    let mux_page = mux_page.expect("mux page");
+    assert_eq!(mux_page["lane"], json!("acopilot"));
+    assert_eq!(mux_page["chatSessionId"], json!("acopilot"));
+    assert!(mux_page["items"].as_array().is_some_and(|a| !a.is_empty()));
+
+    drop(mux_ws);
+    server.abort();
+}

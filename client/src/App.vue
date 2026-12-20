@@ -87,6 +87,7 @@ const {
   apiAuthorized,
   resumeTaskThread,
   listResumableSessions,
+  loadOlderAcopilotHistory,
   resumeAcopilotThread,
   clearActiveChat,
   clearAcopilotChat,
@@ -2278,6 +2279,8 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 :connection-phase-message="acopilotConnectionPhase?.message ?? null"
                 :operational-error="acopilotOperationalError"
                 :thread-warning="acopilotThreadWarning"
+                :has-older-history="activeAcopilotRuntime.hasOlderHistory?.value ?? false"
+                :loading-older-history="activeAcopilotRuntime.loadingOlderHistory?.value ?? false"
                 @send="sendAcopilotPrompt"
                 @send-immediate="sendAcopilotPromptImmediate"
                 @retry-message="retryAcopilotMessage($event)"
@@ -2295,6 +2298,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 @set-model="handleActiveLaneSetModel"
                 @set-reasoning-effort="handleActiveLaneSetReasoningEffort"
                 @open-subagent="openSubagentThread"
+                @load-older-history="loadOlderAcopilotHistory()"
               />
             </section>
 

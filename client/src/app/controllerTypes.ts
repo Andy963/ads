@@ -367,6 +367,14 @@ export type ProjectRuntime = {
   resumableSessionsHidden: Ref<ResumableSessionsHidden | null>;
   /** Continuation token for the next page, or null when the list is exhausted. */
   resumableSessionsNextCursor: Ref<string | null>;
+  /** True when the server holds older history entries before the loaded window. */
+  hasOlderHistory?: Ref<boolean>;
+  /** True while an on-demand `history_page` request is in flight. */
+  loadingOlderHistory?: Ref<boolean>;
+  /** Oldest SQLite row id currently loaded; used as `beforeId` for the next page. */
+  olderHistoryBeforeId?: number | null;
+  /** Correlation id for the active in-flight `history_page` request. */
+  olderHistoryRequestId?: string | null;
   ignoreNextHistory: boolean;
   /** Generation captured before a local history reset requested a bootstrap fence. */
   ignoreNextHistoryGeneration?: number;

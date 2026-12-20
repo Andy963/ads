@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use ads_contract::ws::HistoryEntry;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -5,6 +7,19 @@ use crate::{StateResult, write_transaction};
 
 pub const DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION: usize = 200;
 pub const DEFAULT_HISTORY_MAX_TEXT_LENGTH: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedHistoryEntry {
+    pub id: i64,
+    pub entry: HistoryEntry,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryWindow {
+    pub entries: Vec<IndexedHistoryEntry>,
+    pub has_more: bool,
+    pub oldest_id: Option<i64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryAddOutcome {
@@ -38,21 +53,197 @@ impl HistoryStore {
     }
 
     pub fn get(&self, connection: &Connection, session_id: &str) -> StateResult<Vec<HistoryEntry>> {
-        let session_id = session_id.trim();
-        if session_id.is_empty() {
+        let Some(active_key) = self.resolve_active_key(connection, session_id)? else {
             return Ok(Vec::new());
-        }
-        let entries = self.get_by_key(connection, session_id)?;
-        if !entries.is_empty() {
-            return Ok(entries);
-        }
-        for retired_key in retired_lane_history_keys(session_id) {
-            let entries = self.get_by_key(connection, &retired_key)?;
-            if !entries.is_empty() {
-                return Ok(entries);
+        };
+        self.get_by_key(connection, &active_key)
+    }
+
+    pub fn has_entries(&self, connection: &Connection, session_id: &str) -> StateResult<bool> {
+        Ok(self.resolve_active_key(connection, session_id)?.is_some())
+    }
+
+    /// Reads only `(role, kind)` metadata without loading `text` blobs so warm
+    /// WebSocket resumes can reconcile completed client message IDs cheaply.
+    pub fn list_completed_client_message_ids(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> StateResult<Vec<String>> {
+        let Some(active_key) = self.resolve_active_key(connection, session_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut statement = connection.prepare(
+            "SELECT role, kind
+             FROM history_entries
+             WHERE namespace = ?1 AND session_id = ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = statement.query_map(params![&self.namespace, &active_key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut completed = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = String::new();
+        for row in rows {
+            let (role, kind) = row?;
+            if role == "user" {
+                current = history_client_message_id(kind.as_deref());
+                continue;
+            }
+            if current.is_empty() {
+                continue;
+            }
+            if (role == "ai" && !is_intermediate_assistant_history_kind(kind.as_deref()))
+                || (role == "status" && kind.as_deref() == Some("error"))
+            {
+                if seen.insert(current.clone()) {
+                    completed.push(current.clone());
+                }
+                current.clear();
             }
         }
-        Ok(Vec::new())
+        Ok(completed)
+    }
+
+    /// Reads a bounded page of entries strictly older than `before_id` (or the
+    /// newest entries when `before_id` is `None`), returned in ascending `id` order.
+    pub fn get_window(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> StateResult<HistoryWindow> {
+        if limit == 0 {
+            return Ok(HistoryWindow::default());
+        }
+        if let Some(cursor) = before_id
+            && cursor <= 1
+        {
+            return Ok(HistoryWindow::default());
+        }
+        let Some(active_key) = self.resolve_active_key(connection, session_id)? else {
+            return Ok(HistoryWindow::default());
+        };
+        let fetch_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
+        let mut rows = if let Some(cursor) = before_id {
+            let mut statement = connection.prepare(
+                "SELECT id, role, text, ts, kind
+                 FROM history_entries
+                 WHERE namespace = ?1 AND session_id = ?2 AND id < ?3
+                 ORDER BY id DESC
+                 LIMIT ?4",
+            )?;
+            let mapped = statement.query_map(
+                params![&self.namespace, &active_key, cursor, fetch_limit],
+                |row| {
+                    Ok(IndexedHistoryEntry {
+                        id: row.get(0)?,
+                        entry: HistoryEntry {
+                            role: row.get(1)?,
+                            text: row.get(2)?,
+                            ts: row.get(3)?,
+                            kind: row.get(4)?,
+                        },
+                    })
+                },
+            )?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut statement = connection.prepare(
+                "SELECT id, role, text, ts, kind
+                 FROM history_entries
+                 WHERE namespace = ?1 AND session_id = ?2
+                 ORDER BY id DESC
+                 LIMIT ?3",
+            )?;
+            let mapped =
+                statement.query_map(params![&self.namespace, &active_key, fetch_limit], |row| {
+                    Ok(IndexedHistoryEntry {
+                        id: row.get(0)?,
+                        entry: HistoryEntry {
+                            role: row.get(1)?,
+                            text: row.get(2)?,
+                            ts: row.get(3)?,
+                            kind: row.get(4)?,
+                        },
+                    })
+                })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let has_more = rows.len() > limit;
+        if has_more {
+            rows.truncate(limit);
+        }
+        rows.reverse();
+        let oldest_id = rows.first().map(|item| item.id);
+        Ok(HistoryWindow {
+            entries: rows,
+            has_more,
+            oldest_id,
+        })
+    }
+
+    pub fn latest_cd_entry_id(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> StateResult<Option<i64>> {
+        let Some(active_key) = self.resolve_active_key(connection, session_id)? else {
+            return Ok(None);
+        };
+        let mut statement = connection.prepare(
+            "SELECT id, text
+             FROM history_entries
+             WHERE namespace = ?1
+               AND session_id = ?2
+               AND role = 'user'
+               AND lower(ltrim(text)) LIKE '/cd%'
+             ORDER BY id DESC",
+        )?;
+        let rows = statement.query_map(params![&self.namespace, &active_key], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, text) = row?;
+            if is_cd_command_text(&text) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn resolve_active_key(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> StateResult<Option<String>> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Ok(None);
+        }
+        if self.has_key_entries(connection, session_id)? {
+            return Ok(Some(session_id.to_string()));
+        }
+        for retired_key in retired_lane_history_keys(session_id) {
+            if self.has_key_entries(connection, &retired_key)? {
+                return Ok(Some(retired_key));
+            }
+        }
+        Ok(None)
+    }
+
+    fn has_key_entries(&self, connection: &Connection, session_id: &str) -> StateResult<bool> {
+        let exists: Option<i64> = connection
+            .query_row(
+                "SELECT 1 FROM history_entries WHERE namespace = ?1 AND session_id = ?2 LIMIT 1",
+                params![&self.namespace, session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
     }
 
     pub fn add(
@@ -779,6 +970,20 @@ pub fn history_client_message_id(kind: Option<&str>) -> String {
     tail.split(';').next().unwrap_or("").trim().to_string()
 }
 
+fn is_cd_command_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/cd"))
+    {
+        return false;
+    }
+    match trimmed.as_bytes().get(3) {
+        None => true,
+        Some(byte) => !(byte.is_ascii_alphanumeric() || *byte == b'_'),
+    }
+}
+
 fn truncate_utf16(text: &str, max_units: usize) -> String {
     if text.encode_utf16().count() <= max_units {
         return text.to_string();
@@ -1059,5 +1264,208 @@ mod tests {
         assert_eq!(legacy.turn_started_at, None);
         assert_eq!(legacy.turn_completed_at, None);
         assert_eq!(legacy.turn_outcome, None);
+    }
+
+    #[test]
+    fn window_pagination_completed_ids_and_latest_cd_support_retired_keys() {
+        let connection = Connection::open_in_memory().expect("in-memory db");
+        connection
+            .execute_batch(
+                "CREATE TABLE history_entries (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   namespace TEXT NOT NULL,
+                   session_id TEXT NOT NULL,
+                   role TEXT NOT NULL,
+                   text TEXT NOT NULL,
+                   ts INTEGER NOT NULL,
+                   kind TEXT
+                 );
+                 CREATE INDEX idx_history_entries_session
+                   ON history_entries(namespace, session_id, id);",
+            )
+            .expect("schema");
+
+        let store = HistoryStore::new("web-acopilot", 200, 4_096);
+        let key = "user-1::proj-1::acopilot";
+        assert!(!store.has_entries(&connection, key).expect("empty probe"));
+        assert!(
+            store
+                .list_completed_client_message_ids(&connection, key)
+                .expect("empty completed")
+                .is_empty()
+        );
+        assert_eq!(
+            store.latest_cd_entry_id(&connection, key).expect("no cd"),
+            None
+        );
+
+        let entries = vec![
+            HistoryEntry {
+                role: "user".to_string(),
+                text: "/cd /tmp/one".to_string(),
+                ts: 1,
+                kind: None,
+            },
+            HistoryEntry {
+                role: "user".to_string(),
+                text: "turn 1".to_string(),
+                ts: 2,
+                kind: Some("client_message_id:cm-1".to_string()),
+            },
+            HistoryEntry {
+                role: "ai".to_string(),
+                text: "phase 1".to_string(),
+                ts: 3,
+                kind: Some("assistant_phase:cm-1".to_string()),
+            },
+            HistoryEntry {
+                role: "ai".to_string(),
+                text: "answer 1".to_string(),
+                ts: 4,
+                kind: None,
+            },
+            HistoryEntry {
+                role: "user".to_string(),
+                text: "/cd /tmp/two".to_string(),
+                ts: 5,
+                kind: None,
+            },
+            HistoryEntry {
+                role: "user".to_string(),
+                text: "/cdn should not match".to_string(),
+                ts: 6,
+                kind: None,
+            },
+            HistoryEntry {
+                role: "user".to_string(),
+                text: "turn 2".to_string(),
+                ts: 7,
+                kind: Some("client_message_id:cm-2".to_string()),
+            },
+            HistoryEntry {
+                role: "status".to_string(),
+                text: "failed".to_string(),
+                ts: 8,
+                kind: Some("error".to_string()),
+            },
+            HistoryEntry {
+                role: "user".to_string(),
+                text: "turn 3 in flight".to_string(),
+                ts: 9,
+                kind: Some("client_message_id:cm-3".to_string()),
+            },
+        ];
+        for entry in entries {
+            store.add(&connection, key, entry).expect("insert");
+        }
+
+        assert!(store.has_entries(&connection, key).expect("has entries"));
+        assert_eq!(
+            store
+                .list_completed_client_message_ids(&connection, key)
+                .expect("completed ids"),
+            vec!["cm-1".to_string(), "cm-2".to_string()]
+        );
+
+        // Page backwards in chunks of 4: [6..=9], [2..=5], [1]
+        let page1 = store.get_window(&connection, key, None, 4).expect("page 1");
+        assert!(page1.has_more);
+        assert_eq!(page1.entries.len(), 4);
+        assert_eq!(page1.oldest_id, Some(page1.entries[0].id));
+        assert_eq!(page1.entries[0].entry.text, "/cdn should not match");
+        assert_eq!(page1.entries[3].entry.text, "turn 3 in flight");
+
+        let page2 = store
+            .get_window(&connection, key, page1.oldest_id, 4)
+            .expect("page 2");
+        assert!(page2.has_more);
+        assert_eq!(page2.entries.len(), 4);
+        assert_eq!(page2.entries[0].entry.text, "turn 1");
+        assert_eq!(page2.entries[3].entry.text, "/cd /tmp/two");
+        assert_eq!(
+            store
+                .latest_cd_entry_id(&connection, key)
+                .expect("latest cd"),
+            Some(page2.entries[3].id)
+        );
+
+        let page3 = store
+            .get_window(&connection, key, page2.oldest_id, 4)
+            .expect("page 3");
+        assert!(!page3.has_more);
+        assert_eq!(page3.entries.len(), 1);
+        assert_eq!(page3.entries[0].entry.text, "/cd /tmp/one");
+
+        let empty = store
+            .get_window(&connection, key, Some(1), 4)
+            .expect("before 1");
+        assert!(empty.entries.is_empty());
+        assert!(!empty.has_more);
+        assert_eq!(empty.oldest_id, None);
+
+        // Retired lane key fallback (`::advisor` -> `::acopilot`) works for all window & probe helpers.
+        let retired_key = "user-1::proj-retired::advisor";
+        let canonical_key = "user-1::proj-retired::acopilot";
+        store
+            .add(
+                &connection,
+                retired_key,
+                HistoryEntry {
+                    role: "user".to_string(),
+                    text: "/cd /tmp/retired".to_string(),
+                    ts: 100,
+                    kind: None,
+                },
+            )
+            .expect("retired cd");
+        store
+            .add(
+                &connection,
+                retired_key,
+                HistoryEntry {
+                    role: "user".to_string(),
+                    text: "legacy question".to_string(),
+                    ts: 101,
+                    kind: Some("client_message_id:legacy-1".to_string()),
+                },
+            )
+            .expect("retired user");
+        store
+            .add(
+                &connection,
+                retired_key,
+                HistoryEntry {
+                    role: "ai".to_string(),
+                    text: "legacy answer".to_string(),
+                    ts: 102,
+                    kind: None,
+                },
+            )
+            .expect("retired ai");
+
+        assert!(
+            store
+                .has_entries(&connection, canonical_key)
+                .expect("retired has_entries")
+        );
+        assert_eq!(
+            store
+                .list_completed_client_message_ids(&connection, canonical_key)
+                .expect("retired completed"),
+            vec!["legacy-1".to_string()]
+        );
+        assert!(
+            store
+                .latest_cd_entry_id(&connection, canonical_key)
+                .expect("retired cd id")
+                .is_some()
+        );
+        let retired_page = store
+            .get_window(&connection, canonical_key, None, 2)
+            .expect("retired window");
+        assert!(retired_page.has_more);
+        assert_eq!(retired_page.entries.len(), 2);
+        assert_eq!(retired_page.entries[0].entry.text, "legacy question");
+        assert_eq!(retired_page.entries[1].entry.text, "legacy answer");
     }
 }

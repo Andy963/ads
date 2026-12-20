@@ -82,7 +82,7 @@ function userMessageAttachments(content: string): Array<{ alt: string; url: stri
   return attachments;
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   messages: ChatMessage[];
   serverClockOffsetMs?: number;
   copiedMessageId: string | null;
@@ -98,7 +98,14 @@ const props = defineProps<{
   initialAnchorId?: string;
   autoScroll?: boolean;
   subagentView?: boolean;
-}>();
+  hasOlderHistory?: boolean;
+  loadingOlderHistory?: boolean;
+  canLoadOlderHistory?: boolean;
+  canAutoLoadEarlier?: boolean;
+}>(), {
+  canLoadOlderHistory: true,
+  canAutoLoadEarlier: true,
+});
 
 const emit = defineEmits<{
   (e: "copyMessage", message: RenderMessage): void;
@@ -106,7 +113,8 @@ const emit = defineEmits<{
   (e: "retryAgentHandoff", messageId: string): void;
   (e: "openSubagent", subagent: SubagentCardData): void;
   (e: "toggleLiveStepExpanded"): void;
-  (e: "beforeHistoryPrepend"): void;
+  (e: "beforeHistoryPrepend", options?: { userInitiated?: boolean }): void;
+  (e: "loadOlderHistory"): void;
 }>();
 
 const openCommandTrees = ref<Set<string>>(new Set());
@@ -133,9 +141,15 @@ const messageListEl = ref<HTMLElement | null>(null);
 const INITIAL_MESSAGE_WINDOW = 30;
 const EARLIER_MESSAGE_PAGE_SIZE = 20;
 const CHAT_TOP_THRESHOLD_PX = 240;
+const MAX_EMPTY_REMOTE_CONTINUATIONS = 3;
 
 const loadedStart = ref(0);
 const loadingEarlierMessages = ref(false);
+let pendingRemotePrepend = false;
+let preRemoteRawMessageCount = 0;
+let preRemoteFirstMessageId: string | null = null;
+let emptyRemoteContinuationCount = 0;
+let isUnmounted = false;
 let messageScrollRoot: HTMLElement | null = null;
 let earlierMessagesObserver: IntersectionObserver | null = null;
 
@@ -421,7 +435,7 @@ const loadedMessages = computed<RenderMessage[]>(() =>
   renderMessages.value.slice(loadedStart.value),
 );
 
-const hasEarlierMessages = computed(() => loadedStart.value > 0);
+const hasEarlierMessages = computed(() => loadedStart.value > 0 || Boolean(props.hasOlderHistory));
 
 const executeDisplayByMessageId = computed(() => {
   const map = new Map<string, ExecuteRowDisplay>();
@@ -439,22 +453,71 @@ function isNearTop(): boolean {
   return root.scrollTop <= CHAT_TOP_THRESHOLD_PX;
 }
 
-async function loadEarlierMessages(): Promise<void> {
-  if (loadingEarlierMessages.value || !hasEarlierMessages.value) return;
-  loadingEarlierMessages.value = true;
-  emit("beforeHistoryPrepend");
-  // MainChat releases its streaming turn anchor here. Give WebKit one frame
-  // to re-enable native scroll anchoring before inserting older rows.
+function canAutoLoadEarlierMessages(): boolean {
+  if (props.autoScroll || !props.canAutoLoadEarlier) return false;
+  if (loadedStart.value > 0) return !loadingEarlierMessages.value;
+  return Boolean(
+    props.canLoadOlderHistory &&
+    props.hasOlderHistory &&
+    !props.loadingOlderHistory &&
+    !pendingRemotePrepend,
+  );
+}
+
+async function loadEarlierMessages(options?: { userInitiated?: boolean }): Promise<void> {
+  if (isUnmounted || loadingEarlierMessages.value || !hasEarlierMessages.value) return;
+  const userInitiated = options?.userInitiated === true;
+  if (loadedStart.value > 0) {
+    loadingEarlierMessages.value = true;
+    emit("beforeHistoryPrepend", { userInitiated });
+    // MainChat releases its streaming turn anchor here. Give WebKit one frame
+    // to re-enable native scroll anchoring before inserting older rows.
+    await new Promise<void>((resolve) => {
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => resolve());
+      else resolve();
+    });
+    if (isUnmounted) {
+      loadingEarlierMessages.value = false;
+      return;
+    }
+    loadedStart.value = Math.max(0, loadedStart.value - EARLIER_MESSAGE_PAGE_SIZE);
+    try {
+      await nextTick();
+    } finally {
+      loadingEarlierMessages.value = false;
+    }
+    return;
+  }
+  if (!props.canLoadOlderHistory || !props.hasOlderHistory || props.loadingOlderHistory || pendingRemotePrepend) return;
+  pendingRemotePrepend = true;
+  preRemoteRawMessageCount = props.messages.length;
+  preRemoteFirstMessageId = props.messages[0]?.id ?? null;
+  emit("beforeHistoryPrepend", { userInitiated });
   await new Promise<void>((resolve) => {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => resolve());
     else resolve();
   });
-  loadedStart.value = Math.max(0, loadedStart.value - EARLIER_MESSAGE_PAGE_SIZE);
-  try {
-    await nextTick();
-  } finally {
-    loadingEarlierMessages.value = false;
+  if (isUnmounted || !props.canLoadOlderHistory || !props.hasOlderHistory || props.loadingOlderHistory) {
+    pendingRemotePrepend = false;
+    return;
   }
+  emit("loadOlderHistory");
+  await nextTick();
+  if (!props.loadingOlderHistory) {
+    pendingRemotePrepend = false;
+  }
+}
+
+async function onLoadOlderClick(): Promise<void> {
+  emptyRemoteContinuationCount = 0;
+  await loadEarlierMessages({ userInitiated: true });
+}
+
+function handleMessageScrollRootScroll(): void {
+  const root = messageScrollRoot;
+  if (!root || root.scrollTop > 0) return;
+  if (!canAutoLoadEarlierMessages()) return;
+  void loadEarlierMessages();
 }
 
 function observeEarlierMessagesSentinel(): void {
@@ -466,7 +529,9 @@ function observeEarlierMessagesSentinel(): void {
 
   earlierMessagesObserver = new IntersectionObserver(
     (entries) => {
-      if (entries.some((entry) => entry.isIntersecting) && isNearTop()) void loadEarlierMessages();
+      if (entries.some((entry) => entry.isIntersecting) && isNearTop() && canAutoLoadEarlierMessages()) {
+        void loadEarlierMessages();
+      }
     },
     { root: messageScrollRoot, rootMargin: `${CHAT_TOP_THRESHOLD_PX}px 0px 0px 0px` },
   );
@@ -478,6 +543,7 @@ watch(
   (next, previous) => {
     if (next.length === 0) {
       loadedStart.value = 0;
+      emptyRemoteContinuationCount = 0;
       return;
     }
 
@@ -497,6 +563,12 @@ watch(
     // Tail appends, backfills, and live-row removal must retain every surviving loaded row.
     const loadedIds = new Set(previous.slice(loadedStart.value).map((message) => message.id));
     const firstSurvivingIndex = next.findIndex((message) => loadedIds.has(message.id));
+    if (pendingRemotePrepend && firstSurvivingIndex > 0) {
+      pendingRemotePrepend = false;
+      emptyRemoteContinuationCount = 0;
+      loadedStart.value = Math.max(0, firstSurvivingIndex - EARLIER_MESSAGE_PAGE_SIZE);
+      return;
+    }
     // A reload can hydrate a short cached prefix with the complete transcript.
     // Keep only the newest page in that case; otherwise the old prefix keeps
     // the history sentinel in view and eagerly expands every earlier page.
@@ -509,6 +581,41 @@ watch(
       : Math.max(0, next.length - INITIAL_MESSAGE_WINDOW);
   },
   { immediate: true },
+);
+
+watch(
+  () => props.loadingOlderHistory,
+  (loading, wasLoading) => {
+    if (!wasLoading || loading) return;
+    const headPrependedRaw =
+      props.messages.length > preRemoteRawMessageCount &&
+      (props.messages[0]?.id ?? null) !== preRemoteFirstMessageId;
+    if (
+      !isUnmounted &&
+      pendingRemotePrepend &&
+      loadedStart.value === 0 &&
+      props.canLoadOlderHistory &&
+      props.hasOlderHistory &&
+      headPrependedRaw &&
+      emptyRemoteContinuationCount < MAX_EMPTY_REMOTE_CONTINUATIONS
+    ) {
+      // The previous server page returned only rows filtered out by renderMessages
+      // (e.g. superseded execute/status entries). Continue fetching automatically
+      // up to a strict cap so scrolling does not stall at the top.
+      emptyRemoteContinuationCount += 1;
+      preRemoteRawMessageCount = props.messages.length;
+      preRemoteFirstMessageId = props.messages[0]?.id ?? null;
+      emit("loadOlderHistory");
+      void nextTick().then(() => {
+        if (!props.loadingOlderHistory) {
+          pendingRemotePrepend = false;
+        }
+      });
+      return;
+    }
+    pendingRemotePrepend = false;
+  },
+  { flush: "post" },
 );
 
 // Reobserve only when the sentinel mounts or disappears. Rearming it after every
@@ -572,6 +679,7 @@ function turnDurationLabel(message: RenderMessage): string {
 
 onMounted(() => {
   messageScrollRoot = (messageListEl.value?.closest(".chat") as HTMLElement | null) ?? messageListEl.value?.parentElement ?? null;
+  messageScrollRoot?.addEventListener("scroll", handleMessageScrollRootScroll, { passive: true });
   observeEarlierMessagesSentinel();
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", handleWorkDurationVisibilityChange);
@@ -579,12 +687,14 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
   stopWorkDurationTimer();
   if (typeof document !== "undefined") {
     document.removeEventListener("visibilitychange", handleWorkDurationVisibilityChange);
   }
   earlierMessagesObserver?.disconnect();
   earlierMessagesObserver = null;
+  messageScrollRoot?.removeEventListener("scroll", handleMessageScrollRootScroll);
   messageScrollRoot = null;
 });
 
@@ -978,8 +1088,21 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
       v-if="hasEarlierMessages"
       class="messageHistorySentinel"
       data-testid="load-earlier-sentinel"
-      aria-hidden="true"
-    ></div>
+    >
+      <span v-if="loadingOlderHistory" class="messageHistoryLoading" data-testid="load-earlier-loading">
+        加载更早消息…
+      </span>
+      <button
+        v-else
+        type="button"
+        class="messageHistoryAction"
+        data-testid="load-earlier-button"
+        :disabled="loadedStart === 0 && !canLoadOlderHistory"
+        @click="void onLoadOlderClick()"
+      >
+        加载更早消息
+      </button>
+    </div>
     <template v-for="(m, messageIndex) in loadedMessages" :key="m.id">
       <div
         v-if="!isTurnFailureCard(m)"
@@ -1579,6 +1702,42 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   text-align: center;
   color: var(--muted-2);
   font-size: 14px;
+}
+
+.messageHistorySentinel {
+  min-height: 1px;
+  display: flex;
+  justify-content: center;
+}
+
+.messageHistoryLoading {
+  padding: 6px 12px 12px;
+  font-size: 12px;
+  color: var(--muted-2);
+  user-select: none;
+}
+
+.messageHistoryAction {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 4px 12px;
+  margin: 4px 0 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.messageHistoryAction:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--border-strong, var(--border));
+}
+
+.messageHistoryAction:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* Loaded rows need real geometry for native prepend anchoring in WebKit.

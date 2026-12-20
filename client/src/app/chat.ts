@@ -788,6 +788,10 @@ export function createChatActions(ctx: AppContext) {
     rt.pendingImages.value = [];
     rt.turnInFlight = false;
     rt.turnHasPatch = false;
+    if (rt.hasOlderHistory) rt.hasOlderHistory.value = false;
+    if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
+    rt.olderHistoryBeforeId = null;
+    rt.olderHistoryRequestId = null;
     clearStepLive(rt);
 
     const normalizedNotice = notice.trim();

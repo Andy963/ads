@@ -10,14 +10,15 @@ use ads_contract::ws::HistoryEntry;
 use ads_runtime::LaneTurn;
 use ads_state::{
     AppendSyncEvent, CancelPromptInput, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
-    DEFAULT_HISTORY_MAX_TEXT_LENGTH, EnqueuePromptInput, HistoryStore, PromotePromptInput,
-    PromptQueueCancelReason, PromptQueueEntry, PromptQueueLane, PromptQueuePromoteReason,
-    PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS, ReconcilePromptIdentitiesInput,
-    SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, StateDb, StateError, SyncEventStore, UpdateWebProject,
-    UpsertSubagentSession, WEB_SUBAGENT_NAMESPACE, bump_lane_generation,
-    delete_subagent_sessions_for_parent, finalize_running_subagent_sessions_for_parent_turn,
-    get_lane_generation, get_subagent_session, get_web_project, history_client_message_id,
-    initialize_model_services, is_subagent_chat_session_id, lane_history_keys, logical_history_key,
+    DEFAULT_HISTORY_MAX_TEXT_LENGTH, EnqueuePromptInput, HistoryStore, IndexedHistoryEntry,
+    PromotePromptInput, PromptQueueCancelReason, PromptQueueEntry, PromptQueueLane,
+    PromptQueuePromoteReason, PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS,
+    ReconcilePromptIdentitiesInput, SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, StateDb, StateError,
+    SyncEventStore, UpdateWebProject, UpsertSubagentSession, WEB_SUBAGENT_NAMESPACE,
+    bump_lane_generation, delete_subagent_sessions_for_parent,
+    finalize_running_subagent_sessions_for_parent_turn, get_lane_generation, get_subagent_session,
+    get_web_project, history_client_message_id, initialize_model_services,
+    is_subagent_chat_session_id, lane_history_keys, logical_history_key,
     resolve_conversation_model, subagent_chat_session_id, update_web_project,
     upsert_subagent_session_checked,
 };
@@ -27,6 +28,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -137,27 +139,41 @@ pub struct WebSocketMetricsSnapshot {
     pub slow_client_disconnects: u64,
 }
 
+const DEFAULT_HISTORY_BOOTSTRAP_LIMIT: usize = 40;
+const DEFAULT_HISTORY_PAGE_LIMIT: usize = 40;
+const MAX_HISTORY_PAGE_LIMIT: usize = 100;
+const MAX_TURN_ALIGNMENT_LOOKBACK: usize = 10;
+
 #[derive(Debug, Clone, Copy)]
 struct HistoryConfig {
     max_entries_per_session: usize,
     max_text_length: usize,
+    bootstrap_limit: usize,
 }
 
 impl HistoryConfig {
     fn from_env() -> Self {
         let max_entries = env_value("ADS_HISTORY_MAX_ENTRIES_PER_SESSION");
         let max_text_length = env_value("ADS_HISTORY_MAX_TEXT_LENGTH");
+        let bootstrap_limit = env_value("ADS_HISTORY_BOOTSTRAP_LIMIT");
+        let max_entries_per_session = normalize_env_integer(
+            max_entries.as_deref(),
+            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION as f64,
+            1.0,
+        ) as usize;
+        let resolved_bootstrap_limit = normalize_env_integer(
+            bootstrap_limit.as_deref(),
+            DEFAULT_HISTORY_BOOTSTRAP_LIMIT as f64,
+            1.0,
+        ) as usize;
         Self {
-            max_entries_per_session: normalize_env_integer(
-                max_entries.as_deref(),
-                DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION as f64,
-                1.0,
-            ) as usize,
+            max_entries_per_session,
             max_text_length: normalize_env_integer(
                 max_text_length.as_deref(),
                 DEFAULT_HISTORY_MAX_TEXT_LENGTH as f64,
                 1.0,
             ) as usize,
+            bootstrap_limit: resolved_bootstrap_limit.min(max_entries_per_session),
         }
     }
 }
@@ -1791,13 +1807,13 @@ fn load_bootstrap_for_lane(
         history_config.max_entries_per_session,
         history_config.max_text_length,
     );
-    // Read latest_seq, history, and resume replay inside one SQLite read
+    // Read latest_seq, history existence, resume replay, and (only on snapshot
+    // fallback) the newest sanitized history window inside one SQLite read
     // transaction so welcome.latestSeq, history, replay, and BootstrapDeliveryGuard
     // share the exact same snapshot boundary.
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
     let mut latest_seq = store.get_latest_seq(&tx, &lane.namespace, &lane.history_key)?;
-    let history_entries = history_store.get(&tx, &lane.history_key)?;
-    let has_history = !history_entries.is_empty();
+    let has_history = history_store.has_entries(&tx, &lane.history_key)?;
 
     let mut resumed = false;
     let mut replay = Vec::new();
@@ -1835,18 +1851,36 @@ fn load_bootstrap_for_lane(
             }
         }
     }
-    tx.commit()?;
-
+    let completed_client_message_ids = if has_history {
+        history_store.list_completed_client_message_ids(&tx, &lane.history_key)?
+    } else {
+        Vec::new()
+    };
     let history_payload = if !resumed && has_history {
-        Some(build_history_bootstrap_payload_for_namespace(
-            &lane.namespace,
-            &history_entries,
-            lane.generation,
-        ))
+        if is_subagent_lane {
+            let history_entries = history_store.get(&tx, &lane.history_key)?;
+            Some(build_subagent_history_bootstrap_payload(
+                &history_entries,
+                lane.generation,
+            ))
+        } else {
+            let page = load_sanitized_history_window(
+                &tx,
+                &history_store,
+                &lane.history_key,
+                None,
+                history_config.bootstrap_limit,
+            )?;
+            Some(build_windowed_history_bootstrap_payload(
+                &page,
+                lane.generation,
+            ))
+        }
     } else {
         None
     };
-    let completed_client_message_ids = collect_completed_client_message_ids(&history_entries);
+    tx.commit()?;
+
     let bootstrap_history = history_payload.is_some();
     let history_mode = if resumed { "resume" } else { "snapshot" };
 
@@ -4220,6 +4254,7 @@ async fn handle_text_frame(
                 }
             }
         }
+        "history_page" => handle_history_page(socket, connection, frame.get("payload")).await,
         "session_list" => handle_session_list(socket, connection, frame.get("payload")).await,
         "task_resume" => handle_task_resume(socket, connection, frame.get("payload")).await,
         "prompt" => {
@@ -6655,6 +6690,134 @@ async fn handle_session_list(
     .await
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryPageQuery {
+    #[serde(alias = "before_id")]
+    before_id: Option<i64>,
+    limit: Option<usize>,
+    #[serde(alias = "request_id")]
+    request_id: Option<String>,
+}
+
+async fn handle_history_page(
+    socket: &mut LaneSocket<'_>,
+    connection: &mut ConnectionContext<'_>,
+    payload: Option<&Value>,
+) -> bool {
+    refresh_lane_generation(connection).await;
+    let payload_request_id = payload
+        .and_then(|value| value.get("requestId"))
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let query: HistoryPageQuery = payload
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    let request_id = query
+        .request_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or(payload_request_id);
+    let generation = connection.lane.generation;
+
+    let Some(before_id) = query.before_id.filter(|value| *value > 0) else {
+        return send_json(
+            socket,
+            json!({
+                "type": "history_page_result",
+                "requestId": request_id,
+                "laneGeneration": generation,
+                "items": [],
+                "hasMore": false,
+                "beforeId": Value::Null,
+                "error": "beforeId must be a positive integer",
+            }),
+        )
+        .await;
+    };
+
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_HISTORY_PAGE_LIMIT)
+        .clamp(1, MAX_HISTORY_PAGE_LIMIT);
+    let db = connection.state.auth.db().clone();
+    let namespace = connection.lane.namespace.clone();
+    let history_key = connection.lane.history_key.clone();
+    let history_config = connection.history_config;
+
+    let loaded =
+        tokio::task::spawn_blocking(move || -> Result<SanitizedHistoryPage, StateError> {
+            ads_state::retry_on_busy("ws.history_page", || {
+                let mut conn = db.connect()?;
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+                let history_store = HistoryStore::new(
+                    &namespace,
+                    history_config.max_entries_per_session,
+                    history_config.max_text_length,
+                );
+                let page = load_sanitized_history_window(
+                    &tx,
+                    &history_store,
+                    &history_key,
+                    Some(before_id),
+                    limit,
+                )?;
+                tx.commit()?;
+                Ok(page)
+            })
+        })
+        .await;
+
+    match loaded {
+        Ok(Ok(page)) => {
+            send_json(
+                socket,
+                json!({
+                    "type": "history_page_result",
+                    "requestId": request_id,
+                    "laneGeneration": generation,
+                    "items": page.items,
+                    "hasMore": page.has_more,
+                    "beforeId": page.before_id,
+                }),
+            )
+            .await
+        }
+        Ok(Err(error)) => {
+            send_json(
+                socket,
+                json!({
+                    "type": "history_page_result",
+                    "requestId": request_id,
+                    "laneGeneration": generation,
+                    "items": [],
+                    "hasMore": false,
+                    "beforeId": Value::Null,
+                    "error": format!("Failed to load history page: {error}"),
+                }),
+            )
+            .await
+        }
+        Err(error) => {
+            send_json(
+                socket,
+                json!({
+                    "type": "history_page_result",
+                    "requestId": request_id,
+                    "laneGeneration": generation,
+                    "items": [],
+                    "hasMore": false,
+                    "beforeId": Value::Null,
+                    "error": format!("History page worker failed: {error}"),
+                }),
+            )
+            .await
+        }
+    }
+}
+
 async fn handle_task_resume(
     socket: &mut LaneSocket<'_>,
     connection: &mut ConnectionContext<'_>,
@@ -7313,51 +7476,165 @@ fn strip_git_status_prefix(line: &str) -> String {
     }
 }
 
-fn build_history_bootstrap_payload_for_namespace(
-    namespace: &str,
-    entries: &[HistoryEntry],
-    generation: i64,
-) -> Value {
-    let items = if namespace == SUBAGENT_NAMESPACE {
-        entries.to_vec()
-    } else {
-        history_bootstrap_entries(entries)
-    };
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct WireHistoryEntry {
+    id: i64,
+    role: String,
+    text: String,
+    ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SanitizedHistoryPage {
+    items: Vec<WireHistoryEntry>,
+    has_more: bool,
+    before_id: Option<i64>,
+}
+
+fn build_subagent_history_bootstrap_payload(entries: &[HistoryEntry], generation: i64) -> Value {
     json!({
         "type": "history",
-        "items": items,
+        "items": entries,
         "laneGeneration": generation,
     })
 }
 
+fn build_windowed_history_bootstrap_payload(page: &SanitizedHistoryPage, generation: i64) -> Value {
+    json!({
+        "type": "history",
+        "items": page.items,
+        "laneGeneration": generation,
+        "hasMore": page.has_more,
+        "beforeId": page.before_id,
+    })
+}
+
+fn is_user_turn_boundary(entry: &WireHistoryEntry) -> bool {
+    entry.role == "user"
+        && ads_state::parse_prompt_execution_metadata(entry.kind.as_deref())
+            .origin
+            .as_deref()
+            != Some("system")
+}
+
+fn sanitize_single_history_entry(entry: HistoryEntry) -> Option<HistoryEntry> {
+    let kind = normalized_kind(&entry);
+    if kind == "thought"
+        || kind == "plan"
+        || kind == "reasoning"
+        || kind == "commentary"
+        || kind == "assistant_commentary"
+        || kind.starts_with("plan:")
+        || kind.starts_with("reasoning:")
+        || kind.starts_with("commentary:")
+        || kind.starts_with("assistant_commentary:")
+        || entry.role == "thought"
+        || entry.role == "reasoning"
+        || entry.role == "commentary"
+    {
+        return None;
+    }
+    let text = strip_command_history_output(&entry.text, entry.kind.as_deref());
+    let text = if entry.role == "ai" {
+        strip_leading_translation(&text)
+    } else {
+        text
+    };
+    Some(HistoryEntry { text, ..entry })
+}
+
+fn load_sanitized_history_window(
+    connection: &rusqlite::Connection,
+    history_store: &HistoryStore,
+    session_id: &str,
+    before_id: Option<i64>,
+    limit: usize,
+) -> Result<SanitizedHistoryPage, StateError> {
+    if limit == 0 {
+        return Ok(SanitizedHistoryPage::default());
+    }
+    let latest_cd_id = history_store.latest_cd_entry_id(connection, session_id)?;
+    let mut cursor = before_id;
+    let mut raw_has_more = true;
+    let mut skipping_trailing_status = before_id.is_none();
+    let mut collected_desc: Vec<WireHistoryEntry> = Vec::new();
+    let mut has_older_visible = false;
+
+    while raw_has_more {
+        let target_satisfied = collected_desc.len() >= limit
+            && (collected_desc.last().is_some_and(is_user_turn_boundary)
+                || collected_desc.len() >= limit.saturating_add(MAX_TURN_ALIGNMENT_LOOKBACK));
+        let batch_size = if target_satisfied {
+            16
+        } else if collected_desc.len() < limit {
+            (limit - collected_desc.len()).saturating_mul(2).max(16)
+        } else {
+            MAX_TURN_ALIGNMENT_LOOKBACK.max(16)
+        };
+        let window = history_store.get_window(connection, session_id, cursor, batch_size)?;
+        raw_has_more = window.has_more;
+        if window.entries.is_empty() {
+            break;
+        }
+        cursor = window.oldest_id;
+
+        for IndexedHistoryEntry { id, entry } in window.entries.into_iter().rev() {
+            if skipping_trailing_status {
+                if entry.text.trim().is_empty()
+                    || (entry.role == "status"
+                        && entry.kind.as_deref() == Some("status")
+                        && !is_replayable_builtin_status(&entry))
+                {
+                    continue;
+                }
+                skipping_trailing_status = false;
+            }
+            if entry.role == "user" && is_cd_command(&entry.text) && Some(id) != latest_cd_id {
+                continue;
+            }
+            let Some(sanitized) = sanitize_single_history_entry(entry) else {
+                continue;
+            };
+            let wire = WireHistoryEntry {
+                id,
+                role: sanitized.role,
+                text: sanitized.text,
+                ts: sanitized.ts,
+                kind: sanitized.kind,
+            };
+            let satisfied = collected_desc.len() >= limit
+                && (collected_desc.last().is_some_and(is_user_turn_boundary)
+                    || collected_desc.len() >= limit.saturating_add(MAX_TURN_ALIGNMENT_LOOKBACK));
+            if satisfied {
+                has_older_visible = true;
+                raw_has_more = false;
+                break;
+            }
+            collected_desc.push(wire);
+        }
+    }
+
+    collected_desc.reverse();
+    let next_before_id = if has_older_visible {
+        collected_desc.first().map(|item| item.id)
+    } else {
+        None
+    };
+    Ok(SanitizedHistoryPage {
+        items: collected_desc,
+        has_more: has_older_visible,
+        before_id: next_before_id,
+    })
+}
+
+#[cfg(test)]
 fn history_bootstrap_entries(entries: &[HistoryEntry]) -> Vec<HistoryEntry> {
     let trimmed = trim_trailing_fresh_status_notices(entries);
     let mut sanitized = trimmed
         .into_iter()
-        .filter(|entry| {
-            let kind = normalized_kind(entry);
-            kind != "thought"
-                && kind != "plan"
-                && kind != "reasoning"
-                && kind != "commentary"
-                && kind != "assistant_commentary"
-                && !kind.starts_with("plan:")
-                && !kind.starts_with("reasoning:")
-                && !kind.starts_with("commentary:")
-                && !kind.starts_with("assistant_commentary:")
-                && entry.role != "thought"
-                && entry.role != "reasoning"
-                && entry.role != "commentary"
-        })
-        .map(|mut entry| {
-            let text = strip_command_history_output(&entry.text, entry.kind.as_deref());
-            entry.text = if entry.role == "ai" {
-                strip_leading_translation(&text)
-            } else {
-                text
-            };
-            entry
-        })
+        .filter_map(sanitize_single_history_entry)
         .collect::<Vec<_>>();
 
     let last_cd = sanitized
@@ -7376,6 +7653,7 @@ fn history_bootstrap_entries(entries: &[HistoryEntry]) -> Vec<HistoryEntry> {
     sanitized
 }
 
+#[cfg(test)]
 fn trim_trailing_fresh_status_notices(entries: &[HistoryEntry]) -> Vec<HistoryEntry> {
     let mut end = entries.len();
     while end > 0 {
@@ -7463,6 +7741,7 @@ fn is_cd_command(text: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn collect_completed_client_message_ids(entries: &[HistoryEntry]) -> Vec<String> {
     let mut completed = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -7810,6 +8089,7 @@ mod tests {
             HistoryConfig {
                 max_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
                 max_text_length: DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+                bootstrap_limit: DEFAULT_HISTORY_BOOTSTRAP_LIMIT,
             },
             Path::new("/tmp"),
             Some((1, 1)),
@@ -9029,6 +9309,7 @@ mod tests {
             HistoryConfig {
                 max_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
                 max_text_length: DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+                bootstrap_limit: DEFAULT_HISTORY_BOOTSTRAP_LIMIT,
             },
             dir.path(),
             Some((1, 1)),
@@ -9083,5 +9364,218 @@ mod tests {
         let fallback = sanitize_subagent_card_for_history(&oversized);
         assert_eq!(fallback["steps"], json!([]));
         assert_eq!(fallback["stepCount"], json!(95));
+    }
+
+    #[test]
+    fn windowed_bootstrap_aligns_turn_boundary_paginates_without_gaps_and_preserves_resume() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let mut connection = db.connect().expect("connection");
+        let lane = LaneBinding {
+            auth_user_id: "user-1".to_string(),
+            session_id: "proj-1".to_string(),
+            chat_session_id: "acopilot".to_string(),
+            namespace: "web-acopilot".to_string(),
+            logical_history_key: "user-1::proj-1::acopilot".to_string(),
+            history_key: "user-1::proj-1::acopilot".to_string(),
+            generation: 1,
+        };
+        let history_store = HistoryStore::new(
+            &lane.namespace,
+            DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+
+        // Oldest rows are legacy filtered thoughts that must not cause a phantom `hasMore: true`.
+        for idx in 0..4 {
+            history_store
+                .add(
+                    &connection,
+                    &lane.history_key,
+                    HistoryEntry {
+                        role: "status".to_string(),
+                        text: format!("legacy thought {idx}"),
+                        ts: idx + 1,
+                        kind: Some("thought".to_string()),
+                    },
+                )
+                .expect("thought");
+        }
+        history_store
+            .add(
+                &connection,
+                &lane.history_key,
+                HistoryEntry {
+                    role: "user".to_string(),
+                    text: "/cd /tmp/old".to_string(),
+                    ts: 10,
+                    kind: None,
+                },
+            )
+            .expect("old cd");
+
+        // Insert 25 turns (50 visible rows) with explicit client_message_id metadata.
+        for turn in 1..=25 {
+            history_store
+                .add(
+                    &connection,
+                    &lane.history_key,
+                    HistoryEntry {
+                        role: "user".to_string(),
+                        text: format!("question {turn}"),
+                        ts: 100 + turn * 2,
+                        kind: Some(format!("client_message_id:cm-{turn}")),
+                    },
+                )
+                .expect("user");
+            history_store
+                .add(
+                    &connection,
+                    &lane.history_key,
+                    HistoryEntry {
+                        role: "ai".to_string(),
+                        text: format!("answer {turn}"),
+                        ts: 101 + turn * 2,
+                        kind: None,
+                    },
+                )
+                .expect("ai");
+        }
+        history_store
+            .add(
+                &connection,
+                &lane.history_key,
+                HistoryEntry {
+                    role: "user".to_string(),
+                    text: "/cd /tmp/latest".to_string(),
+                    ts: 900,
+                    kind: None,
+                },
+            )
+            .expect("latest cd");
+        history_store
+            .add(
+                &connection,
+                &lane.history_key,
+                HistoryEntry {
+                    role: "status".to_string(),
+                    text: "transient tail status".to_string(),
+                    ts: 901,
+                    kind: Some("status".to_string()),
+                },
+            )
+            .expect("trailing status");
+
+        let sync_store = SyncEventStore::default();
+        let last_seq = sync_store
+            .append(
+                &mut connection,
+                AppendSyncEvent {
+                    namespace: &lane.namespace,
+                    lane_key: &lane.history_key,
+                    event_type: "result",
+                    event_id: None,
+                    revision: None,
+                    payload: &json!({ "type": "result", "ok": true, "output": "answer 25" }),
+                    ts: Some(1_000),
+                    run_id: None,
+                },
+            )
+            .expect("sync event")
+            .expect("seq");
+
+        let config = HistoryConfig {
+            max_entries_per_session: DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            max_text_length: DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+            bootstrap_limit: 9,
+        };
+        let bootstrap = load_bootstrap_for_lane(
+            &mut connection,
+            None,
+            &lane,
+            config,
+            dir.path(),
+            None,
+            BootstrapWorkspaceMode::PathOnly,
+        )
+        .expect("snapshot bootstrap");
+        assert_eq!(bootstrap.history_mode, "snapshot");
+        assert_eq!(bootstrap.latest_seq, last_seq);
+        assert_eq!(bootstrap.completed_client_message_ids.len(), 25);
+
+        let payload = bootstrap.history_payload.expect("history payload");
+        assert_eq!(payload["hasMore"], json!(true));
+        let first_items = payload["items"].as_array().expect("items");
+        // Requested 9 entries; trailing status is stripped and /cd + 4 turns = 9 items,
+        // or aligns one step back to start cleanly on a user turn boundary.
+        assert_eq!(first_items[0]["role"], json!("user"));
+        assert_eq!(
+            first_items.last().and_then(|item| item["text"].as_str()),
+            Some("/cd /tmp/latest")
+        );
+        let mut cursor = payload["beforeId"].as_i64();
+        assert_eq!(cursor, first_items[0]["id"].as_i64());
+
+        // Paginate backward until exhausted and confirm exact 1:1 parity with full history_bootstrap_entries.
+        let mut pages: Vec<Vec<WireHistoryEntry>> = vec![
+            first_items
+                .iter()
+                .map(|item| WireHistoryEntry {
+                    id: item["id"].as_i64().expect("id"),
+                    role: item["role"].as_str().expect("role").to_string(),
+                    text: item["text"].as_str().expect("text").to_string(),
+                    ts: item["ts"].as_i64().expect("ts"),
+                    kind: item
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                })
+                .collect(),
+        ];
+        while let Some(before) = cursor {
+            let page = load_sanitized_history_window(
+                &connection,
+                &history_store,
+                &lane.history_key,
+                Some(before),
+                10,
+            )
+            .expect("older page");
+            assert!(!page.items.is_empty());
+            assert!(page.items.iter().all(|item| item.id < before));
+            cursor = if page.has_more { page.before_id } else { None };
+            pages.push(page.items);
+        }
+
+        pages.reverse();
+        let stitched: Vec<(String, String)> = pages
+            .into_iter()
+            .flatten()
+            .map(|item| (item.role, item.text))
+            .collect();
+        let full_raw = history_store
+            .get(&connection, &lane.history_key)
+            .expect("full raw");
+        let expected: Vec<(String, String)> = history_bootstrap_entries(&full_raw)
+            .into_iter()
+            .map(|item| (item.role, item.text))
+            .collect();
+        assert_eq!(stitched, expected);
+
+        // Warm afterSeq resume skips snapshot history while keeping completed client message IDs intact.
+        let resumed = load_bootstrap_for_lane(
+            &mut connection,
+            None,
+            &lane,
+            config,
+            dir.path(),
+            Some((last_seq, 1)),
+            BootstrapWorkspaceMode::PathOnly,
+        )
+        .expect("resume bootstrap");
+        assert_eq!(resumed.history_mode, "resume");
+        assert!(resumed.history_payload.is_none());
+        assert_eq!(resumed.completed_client_message_ids.len(), 25);
+        assert_eq!(resumed.latest_seq, last_seq);
     }
 }

@@ -516,6 +516,46 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      }
    };
 
+  const loadOlderHistoryForRuntime = (rt: ProjectRuntime, limit = 40): boolean => {
+    if (
+      !rt.connected.value ||
+      !rt.ws ||
+      rt.syncInProgress ||
+      !rt.transcriptAuthoritative.value ||
+      rt.awaitingBootstrapHistory
+    ) {
+      return false;
+    }
+    if (!rt.hasOlderHistory?.value) return false;
+    if (rt.loadingOlderHistory?.value) return false;
+    const beforeId = rt.olderHistoryBeforeId;
+    if (typeof beforeId !== "number" || !Number.isSafeInteger(beforeId) || beforeId <= 0) {
+      return false;
+    }
+    const ws = rt.ws as { send?: (type: string, payload?: unknown) => boolean };
+    if (typeof ws.send !== "function") return false;
+    const requestId = ctx.randomId("hp");
+    rt.olderHistoryRequestId = requestId;
+    if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = true;
+    const sent = ws.send("history_page", { beforeId, limit, requestId });
+    if (!sent) {
+      rt.olderHistoryRequestId = null;
+      if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
+      return false;
+    }
+    return true;
+  };
+
+  const loadOlderAcopilotHistory = (projectId: string = activeProjectId.value): boolean => {
+    const pid = normalizeProjectId(projectId);
+    return loadOlderHistoryForRuntime(getAcopilotRuntime(pid));
+  };
+
+  const loadOlderMainHistory = (projectId: string = activeProjectId.value): boolean => {
+    const pid = normalizeProjectId(projectId);
+    return loadOlderHistoryForRuntime(getRuntime(pid));
+  };
+
   const resumeAcopilotThread = async (
     projectId: string = activeProjectId.value,
     options?: { sessionId?: string },
@@ -608,6 +648,8 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
     startNewAcopilotSession,
     resumeTaskThread,
     listResumableSessions,
+    loadOlderAcopilotHistory,
+    loadOlderMainHistory,
     resumeAcopilotThread,
     addPendingImages,
     clearPendingImages,
