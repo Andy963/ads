@@ -2675,10 +2675,8 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       return;
     }
 
-    const parsePositiveHistoryId = (value: unknown): number | null => {
-      const parsed = Number(value);
-      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-    };
+    const parsePositiveHistoryId = (value: unknown): number | null =>
+      typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 
     const convertHistoryItemsToChatItems = (
       items: unknown[],
@@ -2882,9 +2880,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       }
       const msgRequestId = typeof rec.requestId === "string" && rec.requestId.trim() ? rec.requestId.trim() : null;
       const expectedRequestId = rt.olderHistoryRequestId ?? null;
-      if (expectedRequestId !== null) {
-        if (msgRequestId !== expectedRequestId) return;
-      } else if (msgRequestId !== null) {
+      if (expectedRequestId === null || msgRequestId !== expectedRequestId) {
         return;
       }
       rt.olderHistoryRequestId = null;
@@ -2898,7 +2894,12 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       const { messages: olderMessages } = convertHistoryItemsToChatItems(items, { activeTailUserIndex: -1 });
       const existing = rt.messages.value;
       const existingIds = new Set(existing.map((message) => message.id));
-      const olderUnique = olderMessages.filter((message) => !existingIds.has(message.id));
+      const olderUnique: ChatItem[] = [];
+      for (const message of olderMessages) {
+        if (existingIds.has(message.id)) continue;
+        existingIds.add(message.id);
+        olderUnique.push(message);
+      }
       if (olderUnique.length > 0) {
         rt.messages.value = [...olderUnique, ...existing];
       }

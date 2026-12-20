@@ -1402,5 +1402,70 @@ mod tests {
         assert!(empty.entries.is_empty());
         assert!(!empty.has_more);
         assert_eq!(empty.oldest_id, None);
+
+        // Retired lane key fallback (`::advisor` -> `::acopilot`) works for all window & probe helpers.
+        let retired_key = "user-1::proj-retired::advisor";
+        let canonical_key = "user-1::proj-retired::acopilot";
+        store
+            .add(
+                &connection,
+                retired_key,
+                HistoryEntry {
+                    role: "user".to_string(),
+                    text: "/cd /tmp/retired".to_string(),
+                    ts: 100,
+                    kind: None,
+                },
+            )
+            .expect("retired cd");
+        store
+            .add(
+                &connection,
+                retired_key,
+                HistoryEntry {
+                    role: "user".to_string(),
+                    text: "legacy question".to_string(),
+                    ts: 101,
+                    kind: Some("client_message_id:legacy-1".to_string()),
+                },
+            )
+            .expect("retired user");
+        store
+            .add(
+                &connection,
+                retired_key,
+                HistoryEntry {
+                    role: "ai".to_string(),
+                    text: "legacy answer".to_string(),
+                    ts: 102,
+                    kind: None,
+                },
+            )
+            .expect("retired ai");
+
+        assert!(
+            store
+                .has_entries(&connection, canonical_key)
+                .expect("retired has_entries")
+        );
+        assert_eq!(
+            store
+                .list_completed_client_message_ids(&connection, canonical_key)
+                .expect("retired completed"),
+            vec!["legacy-1".to_string()]
+        );
+        assert!(
+            store
+                .latest_cd_entry_id(&connection, canonical_key)
+                .expect("retired cd id")
+                .is_some()
+        );
+        let retired_page = store
+            .get_window(&connection, canonical_key, None, 2)
+            .expect("retired window");
+        assert!(retired_page.has_more);
+        assert_eq!(retired_page.entries.len(), 2);
+        assert_eq!(retired_page.entries[0].entry.text, "legacy question");
+        assert_eq!(retired_page.entries[1].entry.text, "legacy answer");
     }
 }

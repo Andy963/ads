@@ -140,9 +140,15 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
     rt.connectionWatchdogTimer = null;
   };
 
+  const clearOlderHistoryLoadInFlight = (rt: ProjectRuntime): void => {
+    if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
+    rt.olderHistoryRequestId = null;
+  };
+
   const closeRuntimeConnection = (rt: ProjectRuntime): void => {
     clearReconnectTimer(rt);
     clearConnectionWatchdog(rt);
+    clearOlderHistoryLoadInFlight(rt);
     rt.syncGeneration += 1;
     setLaneSyncInProgress(rt, false);
     rt.connectionError.value = null;
@@ -441,6 +447,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
 
     clearReconnectTimer(rt);
     clearConnectionWatchdog(rt);
+    clearOlderHistoryLoadInFlight(rt);
     rt.connected.value = false;
     rt.transcriptAuthoritative.value = false;
 
@@ -839,8 +846,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
         rt.transcriptAuthoritative.value = false;
       }
       rt.transcriptReady = false;
-      if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
-      rt.olderHistoryRequestId = null;
+      clearOlderHistoryLoadInFlight(rt);
       if (!options?.preserveViewport) {
         if (rt.hasOlderHistory) rt.hasOlderHistory.value = false;
         rt.olderHistoryBeforeId = null;
@@ -1265,8 +1271,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       rt.needsChatSync = true;
       rt.connected.value = false;
       rt.transcriptAuthoritative.value = false;
-      if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
-      rt.olderHistoryRequestId = null;
+      clearOlderHistoryLoadInFlight(rt);
       clearConnectionWatchdog(rt);
       rt.queuedPrompts.value = rt.queuedPrompts.value.map((prompt) =>
         prompt.deliveryStatus === "awaiting_ack" || prompt.deliveryStatus === "queued"
@@ -1316,6 +1321,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
     wsInstance.onOpen = () => {
       if (rt.ws !== wsInstance) return;
       clearBootstrapHistoryWatchdog();
+      clearOlderHistoryLoadInFlight(rt);
       rt.connected.value = true;
       rt.transcriptAuthoritative.value = false;
       rt.wsError.value = null;
@@ -1469,11 +1475,11 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
           deferBootstrapHistory(rec);
           return;
         }
-        if (rec.type === "history_page_result" && !(Number.isFinite(seq) && seq > 0)) {
-        handleMessage(msg);
-        return;
-      }
-      if (rec.type === "agents" && !(Number.isFinite(seq) && seq > 0)) {
+          if (rec.type === "history_page_result" && !(Number.isFinite(seq) && seq > 0)) {
+          handleMessage(msg);
+          return;
+        }
+        if (rec.type === "agents" && !(Number.isFinite(seq) && seq > 0)) {
           // Agent availability is transient current-state data from the bootstrap
           // or agent-switch notification. It must not be queued behind sync catch-up,
           // otherwise selector UI (agent/model/reasoning) disappears during catch-up.

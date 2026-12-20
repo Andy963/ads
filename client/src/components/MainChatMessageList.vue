@@ -136,10 +136,13 @@ const messageListEl = ref<HTMLElement | null>(null);
 const INITIAL_MESSAGE_WINDOW = 30;
 const EARLIER_MESSAGE_PAGE_SIZE = 20;
 const CHAT_TOP_THRESHOLD_PX = 240;
+const MAX_EMPTY_REMOTE_CONTINUATIONS = 3;
 
 const loadedStart = ref(0);
 const loadingEarlierMessages = ref(false);
 let pendingRemotePrepend = false;
+let preRemoteRawMessageCount = 0;
+let emptyRemoteContinuationCount = 0;
 let messageScrollRoot: HTMLElement | null = null;
 let earlierMessagesObserver: IntersectionObserver | null = null;
 
@@ -464,6 +467,7 @@ async function loadEarlierMessages(): Promise<void> {
   }
   if (!props.hasOlderHistory || props.loadingOlderHistory || pendingRemotePrepend) return;
   pendingRemotePrepend = true;
+  preRemoteRawMessageCount = props.messages.length;
   emit("beforeHistoryPrepend");
   await new Promise<void>((resolve) => {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => resolve());
@@ -478,6 +482,20 @@ async function loadEarlierMessages(): Promise<void> {
   if (!props.loadingOlderHistory) {
     pendingRemotePrepend = false;
   }
+}
+
+async function onLoadOlderClick(): Promise<void> {
+  emptyRemoteContinuationCount = 0;
+  await loadEarlierMessages();
+}
+
+function handleMessageScrollRootScroll(): void {
+  const root = messageScrollRoot;
+  if (!root || root.scrollTop > 0) return;
+  if (loadedStart.value !== 0 || !props.hasOlderHistory || props.loadingOlderHistory || pendingRemotePrepend) {
+    return;
+  }
+  void loadEarlierMessages();
 }
 
 function observeEarlierMessagesSentinel(): void {
@@ -501,6 +519,7 @@ watch(
   (next, previous) => {
     if (next.length === 0) {
       loadedStart.value = 0;
+      emptyRemoteContinuationCount = 0;
       return;
     }
 
@@ -522,6 +541,7 @@ watch(
     const firstSurvivingIndex = next.findIndex((message) => loadedIds.has(message.id));
     if (pendingRemotePrepend && firstSurvivingIndex > 0) {
       pendingRemotePrepend = false;
+      emptyRemoteContinuationCount = 0;
       loadedStart.value = Math.max(0, firstSurvivingIndex - EARLIER_MESSAGE_PAGE_SIZE);
       return;
     }
@@ -542,9 +562,28 @@ watch(
 watch(
   () => props.loadingOlderHistory,
   (loading, wasLoading) => {
-    if (wasLoading && !loading) {
-      pendingRemotePrepend = false;
+    if (!wasLoading || loading) return;
+    if (
+      pendingRemotePrepend &&
+      loadedStart.value === 0 &&
+      props.hasOlderHistory &&
+      props.messages.length > preRemoteRawMessageCount &&
+      emptyRemoteContinuationCount < MAX_EMPTY_REMOTE_CONTINUATIONS
+    ) {
+      // The previous server page returned only rows filtered out by renderMessages
+      // (e.g. superseded execute/status entries). Continue fetching automatically
+      // up to a strict cap so scrolling does not stall at the top.
+      emptyRemoteContinuationCount += 1;
+      preRemoteRawMessageCount = props.messages.length;
+      emit("loadOlderHistory");
+      void nextTick().then(() => {
+        if (!props.loadingOlderHistory) {
+          pendingRemotePrepend = false;
+        }
+      });
+      return;
     }
+    pendingRemotePrepend = false;
   },
   { flush: "post" },
 );
@@ -610,6 +649,7 @@ function turnDurationLabel(message: RenderMessage): string {
 
 onMounted(() => {
   messageScrollRoot = (messageListEl.value?.closest(".chat") as HTMLElement | null) ?? messageListEl.value?.parentElement ?? null;
+  messageScrollRoot?.addEventListener("scroll", handleMessageScrollRootScroll, { passive: true });
   observeEarlierMessagesSentinel();
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", handleWorkDurationVisibilityChange);
@@ -623,6 +663,7 @@ onBeforeUnmount(() => {
   }
   earlierMessagesObserver?.disconnect();
   earlierMessagesObserver = null;
+  messageScrollRoot?.removeEventListener("scroll", handleMessageScrollRootScroll);
   messageScrollRoot = null;
 });
 
@@ -1016,11 +1057,20 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
       v-if="hasEarlierMessages"
       class="messageHistorySentinel"
       data-testid="load-earlier-sentinel"
-      :aria-hidden="loadingOlderHistory ? undefined : 'true'"
+      :aria-hidden="loadingOlderHistory || (loadedStart === 0 && hasOlderHistory) ? undefined : 'true'"
     >
       <span v-if="loadingOlderHistory" class="messageHistoryLoading" data-testid="load-earlier-loading">
         加载更早消息…
       </span>
+      <button
+        v-else-if="loadedStart === 0 && hasOlderHistory"
+        type="button"
+        class="messageHistoryAction"
+        data-testid="load-earlier-button"
+        @click="void onLoadOlderClick()"
+      >
+        加载更早消息
+      </button>
     </div>
     <template v-for="(m, messageIndex) in loadedMessages" :key="m.id">
       <div
@@ -1634,6 +1684,24 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   font-size: 12px;
   color: var(--muted-2);
   user-select: none;
+}
+
+.messageHistoryAction {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 4px 12px;
+  margin: 4px 0 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.messageHistoryAction:hover {
+  color: var(--text);
+  border-color: var(--border-strong, var(--border));
 }
 
 /* Loaded rows need real geometry for native prepend anchoring in WebKit.

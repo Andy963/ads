@@ -517,7 +517,15 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
    };
 
   const loadOlderHistoryForRuntime = (rt: ProjectRuntime, limit = 40): boolean => {
-    if (!rt.connected.value || !rt.ws || rt.syncInProgress) return false;
+    if (
+      !rt.connected.value ||
+      !rt.ws ||
+      rt.syncInProgress ||
+      !rt.transcriptAuthoritative.value ||
+      rt.awaitingBootstrapHistory
+    ) {
+      return false;
+    }
     if (!rt.hasOlderHistory?.value) return false;
     if (rt.loadingOlderHistory?.value) return false;
     const beforeId = rt.olderHistoryBeforeId;

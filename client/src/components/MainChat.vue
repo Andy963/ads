@@ -271,6 +271,7 @@ let readingLockSeq = 0;
 let readingLockPendingId = "";
 let followEpoch = 0;
 let observedMessageCount = props.messages.length;
+let observedTailMessageId = props.messages.at(-1)?.id ?? "";
 let readingLockOverflowAnchorHost: HTMLElement | null = null;
 let readingLockOverflowAnchorPreviousValue = "";
 
@@ -463,6 +464,12 @@ function pauseChatAutoScroll(): void {
   cancelBottomSettlement();
   autoScroll.value = false;
   updateScrollToBottomVisibility();
+}
+
+function onBeforeHistoryPrepend(): void {
+  markViewportUserControlled();
+  wasAnchoredBeforeDisconnect = false;
+  pauseChatAutoScroll();
 }
 
 function onChatScrollIntent(): void {
@@ -904,17 +911,27 @@ onMounted(() => {
 watch([lastUserMessageId, streamingAnswerId, () => props.messages.length], ([id, answerId, currentMessageCount], previous) => {
   const [previousId, previousAnswerId] = previous;
   const tail = props.messages.at(-1);
+  const currentTailId = tail?.id ?? "";
   const messageDelta = currentMessageCount - observedMessageCount;
+  const isHeadPrepend =
+    observedMessageCount > 0 &&
+    messageDelta > 0 &&
+    Boolean(observedTailMessageId) &&
+    currentTailId === observedTailMessageId;
   const isNewUserTurn = Boolean(id && id !== previousId);
   const hasLiveTurnSignal =
     props.busy ||
     Boolean(tail?.streaming) ||
     Boolean(liveStreamingAnswerId.value) ||
     Boolean(activeTurnUserId.value && activeTurnUserId.value === id);
-  const isInitialTranscriptHydration = messageDelta > 2 && !hasLiveTurnSignal;
+  const isInitialTranscriptHydration = messageDelta > 2 && !hasLiveTurnSignal && !isHeadPrepend;
   const authoritativeBootstrapPending = Boolean(props.transcriptAuthoritative) &&
     (!observedTranscriptAuthoritative || props.transcriptAuthoritativeSeq !== observedTranscriptAuthoritativeSeq);
   observedMessageCount = currentMessageCount;
+  observedTailMessageId = currentTailId;
+  if (isHeadPrepend && props.transcriptAuthoritative) {
+    lastAuthoritativeTranscriptSignature = transcriptSignature(props.messages);
+  }
   if (userTookViewportControl && !autoScroll.value) return;
   if (isInitialTranscriptHydration) {
     activeTurnUserId.value = "";
@@ -1015,6 +1032,7 @@ watch(
     chatPhysicalScrollIntent = false;
     activeTurnUserId.value = "";
     observedMessageCount = props.messages.length;
+    observedTailMessageId = props.messages.at(-1)?.id ?? "";
     initialTailMessageId = props.messages.at(-1)?.id ?? "";
     initialTailContent = String(props.messages.at(-1)?.content ?? "");
     initialTailStreaming = Boolean(props.messages.at(-1)?.streaming);
@@ -1251,7 +1269,7 @@ onBeforeUnmount(() => {
           @retry-message="emit('retryMessage', $event)"
           @open-subagent="emit('openSubagent', $event)"
           @toggle-live-step-expanded="toggleLiveStepExpanded"
-          @before-history-prepend="pauseChatAutoScroll"
+          @before-history-prepend="onBeforeHistoryPrepend"
           @load-older-history="emit('loadOlderHistory')"
         />
       </div>

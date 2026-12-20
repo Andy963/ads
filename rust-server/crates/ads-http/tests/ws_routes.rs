@@ -1720,5 +1720,64 @@ async fn websocket_windowed_history_bootstrap_and_history_page_rpc() {
     assert!(err["error"].as_str().is_some());
 
     drop(ws);
+
+    // Multiplexed connection (`ads-chat.main, ads-chat.acopilot`) routes `history_page` and tags `lane`/`chatSessionId`.
+    let mux_request = websocket_request_with_protocol(
+        &url,
+        Some(&cookie),
+        Some(origin),
+        "ads-v1, ads-session.proj-page, ads-chat.main, ads-chat.acopilot",
+    );
+    let (mut mux_ws, _) = connect_async(mux_request).await.expect("mux ws connect");
+    let mut mux_before_id: Option<i64> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = mux_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "history" && parsed["lane"] == "acopilot" {
+                mux_before_id = parsed["beforeId"].as_i64();
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mux acopilot history timeout");
+    let mux_before = mux_before_id.expect("mux beforeId");
+
+    mux_ws
+        .send(Message::Text(
+            json!({
+                "type": "history_page",
+                "lane": "acopilot",
+                "chatSessionId": "acopilot",
+                "payload": {
+                    "beforeId": mux_before,
+                    "limit": 10,
+                    "requestId": "hp-mux-1"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send mux history_page");
+
+    let mut mux_page: Option<Value> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = mux_ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "history_page_result" && parsed["requestId"] == "hp-mux-1" {
+                mux_page = Some(parsed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mux history_page_result timeout");
+    let mux_page = mux_page.expect("mux page");
+    assert_eq!(mux_page["lane"], json!("acopilot"));
+    assert_eq!(mux_page["chatSessionId"], json!("acopilot"));
+    assert!(mux_page["items"].as_array().is_some_and(|a| !a.is_empty()));
+
+    drop(mux_ws);
     server.abort();
 }

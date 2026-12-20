@@ -6743,46 +6743,24 @@ async fn handle_history_page(
 
     let loaded =
         tokio::task::spawn_blocking(move || -> Result<SanitizedHistoryPage, StateError> {
-            let mut conn = db.connect()?;
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-            let history_store = HistoryStore::new(
-                &namespace,
-                history_config.max_entries_per_session,
-                history_config.max_text_length,
-            );
-            let page = if namespace == SUBAGENT_NAMESPACE {
-                let window = history_store.get_window(&tx, &history_key, Some(before_id), limit)?;
-                let before_cursor = if window.has_more {
-                    window.oldest_id
-                } else {
-                    None
-                };
-                SanitizedHistoryPage {
-                    items: window
-                        .entries
-                        .into_iter()
-                        .map(|IndexedHistoryEntry { id, entry }| WireHistoryEntry {
-                            id,
-                            role: entry.role,
-                            text: entry.text,
-                            ts: entry.ts,
-                            kind: entry.kind,
-                        })
-                        .collect(),
-                    has_more: window.has_more,
-                    before_id: before_cursor,
-                }
-            } else {
-                load_sanitized_history_window(
+            ads_state::retry_on_busy("ws.history_page", || {
+                let mut conn = db.connect()?;
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+                let history_store = HistoryStore::new(
+                    &namespace,
+                    history_config.max_entries_per_session,
+                    history_config.max_text_length,
+                );
+                let page = load_sanitized_history_window(
                     &tx,
                     &history_store,
                     &history_key,
                     Some(before_id),
                     limit,
-                )?
-            };
-            tx.commit()?;
-            Ok(page)
+                )?;
+                tx.commit()?;
+                Ok(page)
+            })
         })
         .await;
 
