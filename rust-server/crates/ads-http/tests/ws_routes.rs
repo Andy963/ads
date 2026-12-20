@@ -1719,6 +1719,38 @@ async fn websocket_windowed_history_bootstrap_and_history_page_rpc() {
     assert_eq!(err["items"], json!([]));
     assert!(err["error"].as_str().is_some());
 
+    // Malformed non-integer `beforeId` still echoes the caller's `requestId`.
+    ws.send(Message::Text(
+        json!({
+            "type": "history_page",
+            "payload": {
+                "beforeId": "not-an-integer",
+                "limit": 10,
+                "requestId": "hp-malformed"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send malformed history_page");
+
+    let mut malformed_error: Option<Value> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "history_page_result" && parsed["requestId"] == "hp-malformed" {
+                malformed_error = Some(parsed);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("malformed history_page_result timeout");
+    let malformed = malformed_error.expect("malformed error frame");
+    assert_eq!(malformed["items"], json!([]));
+    assert!(malformed["error"].as_str().is_some());
+
     drop(ws);
 
     // Multiplexed connection (`ads-chat.main, ads-chat.acopilot`) routes `history_page` and tags `lane`/`chatSessionId`.

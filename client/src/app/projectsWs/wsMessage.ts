@@ -2871,11 +2871,15 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
 
     if (type === "history_page_result") {
       const rec = msg as Record<string, unknown>;
-      const msgGenerationRaw = Number(rec.laneGeneration);
-      const msgGeneration = Number.isFinite(msgGenerationRaw) && msgGenerationRaw >= 1
-        ? Math.floor(msgGenerationRaw)
-        : null;
-      if (msgGeneration !== null && typeof rt.laneGeneration === "number" && msgGeneration !== rt.laneGeneration) {
+      const hasMsgGeneration = rec.laneGeneration !== undefined && rec.laneGeneration !== null;
+      const msgGeneration =
+        typeof rec.laneGeneration === "number" && Number.isSafeInteger(rec.laneGeneration) && rec.laneGeneration >= 1
+          ? rec.laneGeneration
+          : null;
+      if (
+        typeof rt.laneGeneration === "number" &&
+        ((hasMsgGeneration && msgGeneration === null) || (msgGeneration !== null && msgGeneration !== rt.laneGeneration))
+      ) {
         return;
       }
       const msgRequestId = typeof rec.requestId === "string" && rec.requestId.trim() ? rec.requestId.trim() : null;

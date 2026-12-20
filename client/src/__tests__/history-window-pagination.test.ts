@@ -14,6 +14,15 @@ import { createTranscriptCache, readCachedTranscript, transcriptCacheKey } from 
 import type { ChatItem, ProjectRuntime } from "../app/controllerTypes";
 import type { ChatMessage } from "../components/mainChat/types";
 
+const TEST_MOUNT_OPTIONS = {
+  global: {
+    stubs: {
+      MarkdownContent: true,
+      ChatFilePreviewModal: true,
+    },
+  },
+};
+
 function makeHandler(rt: ProjectRuntime) {
   let seq = 0;
   const applyResumeHistory = (
@@ -175,6 +184,17 @@ describe("windowed history bootstrap and on-demand pagination", () => {
     expect(restoredRt.loadingOlderHistory?.value).toBe(true);
     expect(restoredRt.messages.value).toHaveLength(2);
 
+    restoredHandler({
+      type: "history_page_result",
+      requestId: "hp-1",
+      laneGeneration: true,
+      hasMore: false,
+      beforeId: null,
+      items: [{ id: 50, role: "user", text: "Boolean generation", ts: 500 }],
+    });
+    expect(restoredRt.loadingOlderHistory?.value).toBe(true);
+    expect(restoredRt.messages.value).toHaveLength(2);
+
     // 4. Error response stops loading while keeping cursor for retry.
     restoredHandler({
       type: "history_page_result",
@@ -273,7 +293,7 @@ describe("windowed history bootstrap and on-demand pagination", () => {
           @load-older-history="onLoadOlderHistory"
         />
       `,
-    });
+    }, TEST_MOUNT_OPTIONS);
 
     const listWrapper = wrapper.getComponent(MainChatMessageList);
     expect(wrapper.findAll(".msg")).toHaveLength(30);
@@ -358,7 +378,7 @@ describe("windowed history bootstrap and on-demand pagination", () => {
           @load-older-history="onLoadOlder"
         />
       `,
-    });
+    }, TEST_MOUNT_OPTIONS);
 
     await nextTick();
     const host = wrapper.get(".chat").element as HTMLElement;
@@ -433,7 +453,7 @@ describe("windowed history bootstrap and on-demand pagination", () => {
           @load-older-history="loadCalls"
         />
       `,
-    });
+    }, TEST_MOUNT_OPTIONS);
 
     // Click top button -> first remote page returns only hidden thought/plan items (0 visible rows).
     await wrapper.get('[data-testid="load-earlier-button"]').trigger("click");
@@ -452,7 +472,11 @@ describe("windowed history bootstrap and on-demand pagination", () => {
     expect(loadCalls).toHaveBeenCalledTimes(2);
     expect(loadingOlderRef.value).toBe(true);
 
-    // Retryable error leaves messages unchanged -> stops auto-continuation and exposes button for retry.
+    // Retryable error alongside a live tail append must not trigger an extra retry.
+    messagesRef.value = [
+      ...messagesRef.value,
+      { id: "h-a-r12", role: "assistant", kind: "text", content: "live tail", ts: 12 },
+    ];
     loadingOlderRef.value = false;
     await nextTick();
     await nextTick();
@@ -566,7 +590,7 @@ describe("windowed history bootstrap and on-demand pagination", () => {
           @load-older-history="loadOlder"
         />
       `,
-    });
+    }, TEST_MOUNT_OPTIONS);
 
     await nextTick();
     const host = wrapper.get(".chat").element as HTMLElement;
@@ -655,7 +679,7 @@ describe("windowed history bootstrap and on-demand pagination", () => {
           @load-older-history="loadOlder"
         />
       `,
-    });
+    }, TEST_MOUNT_OPTIONS);
 
     await nextTick();
     const host = wrapper.get(".chat").element as HTMLElement;
@@ -746,7 +770,7 @@ describe("windowed history bootstrap and on-demand pagination", () => {
           @load-older-history="loadCalls"
         />
       `,
-    });
+    }, TEST_MOUNT_OPTIONS);
 
     await nextTick();
     const host = wrapper.get(".chat").element as HTMLElement;
@@ -855,5 +879,215 @@ describe("windowed history bootstrap and on-demand pagination", () => {
     expect(rt.resumeReplacePending).toBe(false);
     expect(rt.hasOlderHistory?.value).toBe(true);
     expect(rt.olderHistoryBeforeId).toBe(42);
+  });
+
+  it("does not auto-prepend or poison authoritative alignment on a restored cached viewport with loadedStart > 0", async () => {
+    let observerCallback: IntersectionObserverCallback = () => {};
+    class Observer {
+      constructor(cb: IntersectionObserverCallback) {
+        observerCallback = cb;
+      }
+      observe = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+
+    const cached = Array.from({ length: 65 }, (_, index) => ({
+      id: `m-${index}`,
+      role: index === 0 ? ("user" as const) : ("assistant" as const),
+      kind: "text" as const,
+      content: `cached line ${index}`,
+      ts: index + 1,
+    }));
+    const messagesRef = ref<ChatMessage[]>(cached);
+    const authoritativeRef = ref(false);
+    const authoritativeSeqRef = ref(0);
+    const loadOlder = vi.fn();
+
+    const wrapper = mount({
+      components: { MainChat },
+      setup() {
+        return {
+          messagesRef,
+          authoritativeRef,
+          authoritativeSeqRef,
+          loadOlder,
+          viewport: {
+            following: false,
+            firstLoadedId: "m-35",
+            anchorId: "missing-anchor",
+            anchorOffset: 0,
+            scrollTop: 180,
+            userControlled: true,
+            tailMessageId: "m-64",
+          },
+        };
+      },
+      template: `
+        <MainChat
+          :messages="messagesRef"
+          :viewport="viewport"
+          :queued-prompts="[]"
+          :pending-images="[]"
+          :connected="true"
+          :busy="false"
+          :transcript-scope-key="'same-session'"
+          :transcript-authoritative="authoritativeRef"
+          :transcript-authoritative-seq="authoritativeSeqRef"
+          :has-older-history="true"
+          :loading-older-history="false"
+          @load-older-history="loadOlder"
+        />
+      `,
+    }, TEST_MOUNT_OPTIONS);
+
+    const host = wrapper.get(".chat").element as HTMLElement;
+    let currentScrollHeight = 900;
+    let currentScrollTop = 180;
+    Object.defineProperty(host, "scrollHeight", { configurable: true, get: () => currentScrollHeight });
+    Object.defineProperty(host, "clientHeight", { configurable: true, get: () => 300 });
+    Object.defineProperty(host, "scrollTop", {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: (value: number) => {
+        currentScrollTop = value;
+      },
+    });
+
+    await nextTick();
+    await nextTick();
+
+    // Observer intersects near top of the restored cached viewport (scrollTop=180 <= 240, loadedStart=35).
+    const listWrapper = wrapper.getComponent(MainChatMessageList);
+    observerCallback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    await nextTick();
+    await nextTick();
+
+    expect(loadOlder).not.toHaveBeenCalled();
+    expect(listWrapper.emitted("beforeHistoryPrepend")).toBeUndefined();
+    expect(wrapper.get(".messageList").attributes("data-loaded-start")).toBe("35");
+
+    // Authoritative catch-up delivers an updated tail -> MainChat must still align to bottom.
+    authoritativeRef.value = true;
+    authoritativeSeqRef.value = 1;
+    await nextTick();
+    await nextTick();
+    expect(currentScrollTop).toBe(180);
+
+    currentScrollHeight = 1200;
+    messagesRef.value = cached.map((message, index) =>
+      index === cached.length - 1 ? { ...message, content: "updated authoritative tail" } : message,
+    );
+    authoritativeSeqRef.value = 2;
+    await nextTick();
+    await nextTick();
+    await nextTick();
+    expect(currentScrollTop).toBe(1200);
+
+    wrapper.unmount();
+  });
+
+  it("does not break an active streaming reading lock or auto-fetch older history until explicit user scroll", async () => {
+    let observerCallback: IntersectionObserverCallback = () => {};
+    class Observer {
+      constructor(cb: IntersectionObserverCallback) {
+        observerCallback = cb;
+      }
+      observe = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+
+    const initial: ChatMessage[] = [
+      { id: "h-u-r10", role: "user", kind: "text", content: "earlier q", ts: 10 },
+      { id: "h-a-r11", role: "assistant", kind: "text", content: "earlier a", ts: 11 },
+    ];
+    const messagesRef = ref<ChatMessage[]>(initial);
+    const busyRef = ref(false);
+    const loadingOlderRef = ref(false);
+    const loadOlder = vi.fn(() => {
+      loadingOlderRef.value = true;
+    });
+
+    const wrapper = mount({
+      components: { MainChat },
+      setup() {
+        return { messagesRef, busyRef, loadingOlderRef, loadOlder };
+      },
+      template: `
+        <MainChat
+          :messages="messagesRef"
+          :queued-prompts="[]"
+          :pending-images="[]"
+          :connected="true"
+          :busy="busyRef"
+          :transcript-scope-key="'scope-reading-lock'"
+          :transcript-authoritative="true"
+          :transcript-authoritative-seq="1"
+          :has-older-history="true"
+          :loading-older-history="loadingOlderRef"
+          @load-older-history="loadOlder"
+        />
+      `,
+    }, TEST_MOUNT_OPTIONS);
+
+    const host = wrapper.get(".chat").element as HTMLElement;
+    let currentScrollTop = 0;
+    Object.defineProperty(host, "scrollHeight", { configurable: true, get: () => 500 });
+    Object.defineProperty(host, "clientHeight", { configurable: true, get: () => 500 });
+    Object.defineProperty(host, "scrollTop", {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: (value: number) => {
+        currentScrollTop = value;
+      },
+    });
+    await nextTick();
+
+    // Start a streaming final answer to engage MainChat's reading lock (autoScroll=false, overflow-anchor=none).
+    busyRef.value = true;
+    messagesRef.value = [
+      ...initial,
+      { id: "u-live", role: "user", kind: "text", content: "new prompt", ts: 12 },
+      { id: "a-live", role: "assistant", kind: "text", content: "streaming final answer", ts: 13, streaming: true },
+    ];
+    await nextTick();
+    await nextTick();
+    await nextTick();
+    await nextTick();
+
+    expect(host.style.getPropertyValue("overflow-anchor")).toBe("none");
+
+    // Layout shrinks / scrollTop clamps to 0 during streaming -> observer & scroll must not release lock or fetch.
+    const listWrapper = wrapper.getComponent(MainChatMessageList);
+    currentScrollTop = 0;
+    observerCallback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    host.dispatchEvent(new Event("scroll"));
+    await nextTick();
+    await nextTick();
+
+    expect(loadOlder).not.toHaveBeenCalled();
+    expect(listWrapper.emitted("beforeHistoryPrepend")).toBeUndefined();
+    expect(host.style.getPropertyValue("overflow-anchor")).toBe("none");
+
+    // Explicit physical scroll-up releases reading lock and enables automatic top-sentinel pagination.
+    host.dispatchEvent(new WheelEvent("wheel", { deltaY: -120 }));
+    await nextTick();
+    expect(host.style.getPropertyValue("overflow-anchor")).toBe("auto");
+
+    observerCallback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    await nextTick();
+    await nextTick();
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+
+    wrapper.unmount();
   });
 });

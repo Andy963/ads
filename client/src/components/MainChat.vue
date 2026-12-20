@@ -164,7 +164,7 @@ let initialViewportRestored = false;
 let viewportTailGuardActive = Boolean(restorableViewport.value);
 let wasAnchoredBeforeDisconnect = !restorableViewport.value;
 let viewportUserControlled = Boolean(restorableViewport.value?.userControlled);
-let userTookViewportControl = false;
+const userTookViewportControl = ref(false);
 let observedTranscriptAuthoritative = Boolean(props.transcriptAuthoritative);
 let observedTranscriptAuthoritativeSeq = props.transcriptAuthoritativeSeq;
 let lastAuthoritativeTailId = restorableViewport.value?.tailMessageId ?? initialTailMessageId;
@@ -266,6 +266,7 @@ let chatContentLayoutTransitionFrame: number | null = null;
 // releases the reading lock — layout reflow from burst streaming must not hand
 // control back.
 let readingLockEl: HTMLElement | null = null;
+const readingLockActive = ref(false);
 let readingLockAligning = false;
 let readingLockSeq = 0;
 let readingLockPendingId = "";
@@ -351,6 +352,7 @@ function releaseReadingLock(): void {
     readingLockOverflowAnchorPreviousValue = "";
   }
   readingLockEl = null;
+  readingLockActive.value = false;
 }
 
 function disableNativeScrollAnchoring(host: HTMLElement): void {
@@ -398,6 +400,7 @@ function tryLockAnswerRow(row: HTMLElement, smooth: boolean): boolean {
   settlingBottom = false;
   disableNativeScrollAnchoring(host);
   readingLockEl = row;
+  readingLockActive.value = true;
   readingLockPendingId = "";
   autoScroll.value = false;
   const targetTop = alignAnswerToViewportTop(row, smooth);
@@ -407,7 +410,7 @@ function tryLockAnswerRow(row: HTMLElement, smooth: boolean): boolean {
 
 function markViewportUserControlled(): void {
   viewportUserControlled = true;
-  userTookViewportControl = true;
+  userTookViewportControl.value = true;
   initialViewportActive = false;
   viewportTailGuardActive = false;
 }
@@ -445,7 +448,7 @@ function scrollChatToBottom(explicit = false): void {
   settlingBottom = explicit;
   autoScroll.value = true;
   viewportUserControlled = false;
-  if (explicit) userTookViewportControl = false;
+  if (explicit) userTookViewportControl.value = false;
   viewportTailGuardActive = false;
   showScrollToBottom.value = false;
   const host = listRef.value;
@@ -467,9 +470,14 @@ function pauseChatAutoScroll(): void {
 }
 
 const canLoadOlderHistory = computed(() => props.connected && Boolean(props.transcriptAuthoritative));
+const canAutoLoadEarlier = computed(
+  () => !autoScroll.value && !readingLockActive.value && userTookViewportControl.value,
+);
 
-function onBeforeHistoryPrepend(): void {
-  markViewportUserControlled();
+function onBeforeHistoryPrepend(options?: { userInitiated?: boolean }): void {
+  if (options?.userInitiated) {
+    markViewportUserControlled();
+  }
   wasAnchoredBeforeDisconnect = false;
   pauseChatAutoScroll();
 }
@@ -934,10 +942,10 @@ watch([lastUserMessageId, streamingAnswerId, () => props.messages.length], ([id,
   if (isHeadPrepend && props.transcriptAuthoritative) {
     lastAuthoritativeTranscriptSignature = transcriptSignature(props.messages);
   }
-  if (userTookViewportControl && !autoScroll.value) return;
+  if (userTookViewportControl.value && !autoScroll.value) return;
   if (isInitialTranscriptHydration) {
     activeTurnUserId.value = "";
-    if (!userTookViewportControl && (wasAnchoredBeforeDisconnect || autoScroll.value)) {
+    if (!userTookViewportControl.value && (wasAnchoredBeforeDisconnect || autoScroll.value)) {
       autoScroll.value = true;
       showScrollToBottom.value = false;
       scheduleChatScrollToBottom();
@@ -1043,7 +1051,7 @@ watch(
     initialViewportRestored = false;
     viewportTailGuardActive = Boolean(nextViewport);
     viewportUserControlled = Boolean(nextViewport?.userControlled);
-    userTookViewportControl = false;
+    userTookViewportControl.value = false;
     wasAnchoredBeforeDisconnect = !nextViewport;
     observedTranscriptAuthoritative = Boolean(props.transcriptAuthoritative);
     observedTranscriptAuthoritativeSeq = props.transcriptAuthoritativeSeq;
@@ -1067,7 +1075,7 @@ watch(
     const sequenceChanged = authoritativeSeq !== observedTranscriptAuthoritativeSeq;
     observedTranscriptAuthoritative = authoritative;
     observedTranscriptAuthoritativeSeq = authoritativeSeq;
-    if (!authoritative || (!becameAuthoritative && !sequenceChanged) || userTookViewportControl) return;
+    if (!authoritative || (!becameAuthoritative && !sequenceChanged) || userTookViewportControl.value) return;
 
     const currentTailId = props.messages.at(-1)?.id ?? "";
     const currentTranscriptSignature = transcriptSignature(props.messages);
@@ -1108,7 +1116,7 @@ watch(
     if (!connected && wasConnected) {
       wasAnchoredBeforeDisconnect = autoScroll.value || (!streamingAnswerId.value && isViewportInFinalTurn());
     } else if (connected && !wasConnected) {
-      if (!userTookViewportControl && wasAnchoredBeforeDisconnect && !streamingAnswerId.value && !readingLockEl) {
+      if (!userTookViewportControl.value && wasAnchoredBeforeDisconnect && !streamingAnswerId.value && !readingLockEl) {
         autoScroll.value = true;
         showScrollToBottom.value = false;
         scheduleChatScrollToBottom();
@@ -1120,7 +1128,7 @@ watch(
 watch(
   () => props.transcriptAlignSeq,
   (seq) => {
-    if (seq && !userTookViewportControl && !readingLockEl && !readingLockAligning && !streamingAnswerId.value) {
+    if (seq && !userTookViewportControl.value && !readingLockEl && !readingLockAligning && !streamingAnswerId.value) {
       scrollChatToBottom(true);
     }
   },
@@ -1268,11 +1276,12 @@ onBeforeUnmount(() => {
           :has-older-history="props.hasOlderHistory"
           :loading-older-history="props.loadingOlderHistory"
           :can-load-older-history="canLoadOlderHistory"
+          :can-auto-load-earlier="canAutoLoadEarlier"
           @copy-message="onCopyMessage($event)"
           @retry-message="emit('retryMessage', $event)"
           @open-subagent="emit('openSubagent', $event)"
           @toggle-live-step-expanded="toggleLiveStepExpanded"
-          @before-history-prepend="onBeforeHistoryPrepend"
+          @before-history-prepend="onBeforeHistoryPrepend($event)"
           @load-older-history="emit('loadOlderHistory')"
         />
       </div>

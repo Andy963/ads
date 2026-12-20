@@ -6706,6 +6706,11 @@ async fn handle_history_page(
     payload: Option<&Value>,
 ) -> bool {
     refresh_lane_generation(connection).await;
+    let payload_request_id = payload
+        .and_then(|value| value.get("requestId"))
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     let query: HistoryPageQuery = payload
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok())
@@ -6713,7 +6718,8 @@ async fn handle_history_page(
     let request_id = query
         .request_id
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .or(payload_request_id);
     let generation = connection.lane.generation;
 
     let Some(before_id) = query.before_id.filter(|value| *value > 0) else {

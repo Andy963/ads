@@ -101,8 +101,10 @@ const props = withDefaults(defineProps<{
   hasOlderHistory?: boolean;
   loadingOlderHistory?: boolean;
   canLoadOlderHistory?: boolean;
+  canAutoLoadEarlier?: boolean;
 }>(), {
   canLoadOlderHistory: true,
+  canAutoLoadEarlier: true,
 });
 
 const emit = defineEmits<{
@@ -111,7 +113,7 @@ const emit = defineEmits<{
   (e: "retryAgentHandoff", messageId: string): void;
   (e: "openSubagent", subagent: SubagentCardData): void;
   (e: "toggleLiveStepExpanded"): void;
-  (e: "beforeHistoryPrepend"): void;
+  (e: "beforeHistoryPrepend", options?: { userInitiated?: boolean }): void;
   (e: "loadOlderHistory"): void;
 }>();
 
@@ -145,7 +147,9 @@ const loadedStart = ref(0);
 const loadingEarlierMessages = ref(false);
 let pendingRemotePrepend = false;
 let preRemoteRawMessageCount = 0;
+let preRemoteFirstMessageId: string | null = null;
 let emptyRemoteContinuationCount = 0;
+let isUnmounted = false;
 let messageScrollRoot: HTMLElement | null = null;
 let earlierMessagesObserver: IntersectionObserver | null = null;
 
@@ -450,7 +454,7 @@ function isNearTop(): boolean {
 }
 
 function canAutoLoadEarlierMessages(): boolean {
-  if (props.autoScroll) return false;
+  if (props.autoScroll || !props.canAutoLoadEarlier) return false;
   if (loadedStart.value > 0) return !loadingEarlierMessages.value;
   return Boolean(
     props.canLoadOlderHistory &&
@@ -460,17 +464,22 @@ function canAutoLoadEarlierMessages(): boolean {
   );
 }
 
-async function loadEarlierMessages(): Promise<void> {
-  if (loadingEarlierMessages.value || !hasEarlierMessages.value) return;
+async function loadEarlierMessages(options?: { userInitiated?: boolean }): Promise<void> {
+  if (isUnmounted || loadingEarlierMessages.value || !hasEarlierMessages.value) return;
+  const userInitiated = options?.userInitiated === true;
   if (loadedStart.value > 0) {
     loadingEarlierMessages.value = true;
-    emit("beforeHistoryPrepend");
+    emit("beforeHistoryPrepend", { userInitiated });
     // MainChat releases its streaming turn anchor here. Give WebKit one frame
     // to re-enable native scroll anchoring before inserting older rows.
     await new Promise<void>((resolve) => {
       if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => resolve());
       else resolve();
     });
+    if (isUnmounted) {
+      loadingEarlierMessages.value = false;
+      return;
+    }
     loadedStart.value = Math.max(0, loadedStart.value - EARLIER_MESSAGE_PAGE_SIZE);
     try {
       await nextTick();
@@ -482,12 +491,13 @@ async function loadEarlierMessages(): Promise<void> {
   if (!props.canLoadOlderHistory || !props.hasOlderHistory || props.loadingOlderHistory || pendingRemotePrepend) return;
   pendingRemotePrepend = true;
   preRemoteRawMessageCount = props.messages.length;
-  emit("beforeHistoryPrepend");
+  preRemoteFirstMessageId = props.messages[0]?.id ?? null;
+  emit("beforeHistoryPrepend", { userInitiated });
   await new Promise<void>((resolve) => {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => resolve());
     else resolve();
   });
-  if (!props.canLoadOlderHistory || !props.hasOlderHistory || props.loadingOlderHistory) {
+  if (isUnmounted || !props.canLoadOlderHistory || !props.hasOlderHistory || props.loadingOlderHistory) {
     pendingRemotePrepend = false;
     return;
   }
@@ -500,7 +510,7 @@ async function loadEarlierMessages(): Promise<void> {
 
 async function onLoadOlderClick(): Promise<void> {
   emptyRemoteContinuationCount = 0;
-  await loadEarlierMessages();
+  await loadEarlierMessages({ userInitiated: true });
 }
 
 function handleMessageScrollRootScroll(): void {
@@ -577,12 +587,16 @@ watch(
   () => props.loadingOlderHistory,
   (loading, wasLoading) => {
     if (!wasLoading || loading) return;
+    const headPrependedRaw =
+      props.messages.length > preRemoteRawMessageCount &&
+      (props.messages[0]?.id ?? null) !== preRemoteFirstMessageId;
     if (
+      !isUnmounted &&
       pendingRemotePrepend &&
       loadedStart.value === 0 &&
       props.canLoadOlderHistory &&
       props.hasOlderHistory &&
-      props.messages.length > preRemoteRawMessageCount &&
+      headPrependedRaw &&
       emptyRemoteContinuationCount < MAX_EMPTY_REMOTE_CONTINUATIONS
     ) {
       // The previous server page returned only rows filtered out by renderMessages
@@ -590,6 +604,7 @@ watch(
       // up to a strict cap so scrolling does not stall at the top.
       emptyRemoteContinuationCount += 1;
       preRemoteRawMessageCount = props.messages.length;
+      preRemoteFirstMessageId = props.messages[0]?.id ?? null;
       emit("loadOlderHistory");
       void nextTick().then(() => {
         if (!props.loadingOlderHistory) {
@@ -672,6 +687,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
   stopWorkDurationTimer();
   if (typeof document !== "undefined") {
     document.removeEventListener("visibilitychange", handleWorkDurationVisibilityChange);
