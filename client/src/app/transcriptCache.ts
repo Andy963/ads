@@ -41,6 +41,8 @@ type CachedTranscript = {
   cursor: number;
   generation: number;
   complete: boolean;
+  hasOlderHistory?: boolean;
+  olderHistoryBeforeId?: number | null;
   viewport: TranscriptViewport | null;
   savedAt: number;
 };
@@ -127,6 +129,10 @@ export function readCachedTranscript(key: string): CachedTranscript | null {
       !Number.isSafeInteger(parsed.generation) || Number(parsed.generation) < 1 ||
       typeof parsed.savedAt !== "number" || !Number.isFinite(parsed.savedAt) ||
       typeof parsed.complete !== "boolean" || !Array.isArray(parsed.messages) ||
+      (parsed.hasOlderHistory !== undefined && typeof parsed.hasOlderHistory !== "boolean") ||
+      (parsed.olderHistoryBeforeId !== undefined &&
+        parsed.olderHistoryBeforeId !== null &&
+        (!Number.isSafeInteger(parsed.olderHistoryBeforeId) || Number(parsed.olderHistoryBeforeId) <= 0)) ||
       !parsed.messages.every(validMessage) ||
       new Set(parsed.messages.map((message) => message.id)).size !== parsed.messages.length ||
       (parsed.viewport !== null && !validViewport(parsed.viewport))) return null;
@@ -203,6 +209,10 @@ export function createTranscriptCache() {
       rt.transcriptReady = false;
       rt.transcriptRestored = false;
       rt.transcriptCursor = 0;
+      if (rt.hasOlderHistory) rt.hasOlderHistory.value = false;
+      if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
+      rt.olderHistoryBeforeId = null;
+      rt.olderHistoryRequestId = null;
     }
     rt.projectSessionId = scope.sessionId;
     rt.chatSessionId = scope.chatSessionId;
@@ -231,6 +241,20 @@ export function createTranscriptCache() {
       rt.transcriptRestored = true;
       rt.laneGeneration = cached.generation;
       rt.laneGenerationScope = `${scope.sessionId}::${scope.chatSessionId}`;
+      const cachedBeforeId =
+        typeof cached.olderHistoryBeforeId === "number" &&
+        Number.isSafeInteger(cached.olderHistoryBeforeId) &&
+        cached.olderHistoryBeforeId > 0
+          ? cached.olderHistoryBeforeId
+          : null;
+      if (rt.hasOlderHistory) {
+        rt.hasOlderHistory.value = Boolean(cached.hasOlderHistory && cachedBeforeId !== null);
+      }
+      if (rt.loadingOlderHistory) {
+        rt.loadingOlderHistory.value = false;
+      }
+      rt.olderHistoryBeforeId = cached.hasOlderHistory ? cachedBeforeId : null;
+      rt.olderHistoryRequestId = null;
     }
 
     let disposed = false;
@@ -254,6 +278,11 @@ export function createTranscriptCache() {
         generation: rt.laneGeneration,
         complete: rt.transcriptReady && !rt.busy.value && !rt.turnInFlight && !rt.syncInProgress &&
           !rt.awaitingBootstrapHistory && !rt.messages.value.some((message) => message.streaming),
+        hasOlderHistory: Boolean(rt.hasOlderHistory?.value && rt.olderHistoryBeforeId),
+        olderHistoryBeforeId:
+          rt.hasOlderHistory?.value && typeof rt.olderHistoryBeforeId === "number" && rt.olderHistoryBeforeId > 0
+            ? rt.olderHistoryBeforeId
+            : null,
         viewport: rt.transcriptViewport.value,
         savedAt: Date.now(),
       });
@@ -276,6 +305,10 @@ export function createTranscriptCache() {
       rt.transcriptReady = false;
       rt.transcriptRestored = false;
       rt.transcriptViewport.value = null;
+      if (rt.hasOlderHistory) rt.hasOlderHistory.value = false;
+      if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
+      rt.olderHistoryBeforeId = null;
+      rt.olderHistoryRequestId = null;
       if (!options?.preserveAuthoritative) {
         rt.transcriptAuthoritative.value = false;
       }

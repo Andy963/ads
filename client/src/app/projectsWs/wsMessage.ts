@@ -2675,92 +2675,30 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       return;
     }
 
-    if (type === "history") {
-      const resumeReplacePending = rt.resumeReplacePending;
-      const items = Array.isArray(msg.items) ? (msg.items as unknown[]) : [];
-      const terminalHistoryTail = hasTerminalHistoryTail(items);
-      const completedClientMessageIds = collectCompletedClientMessageIdsFromHistoryItems(items);
-      reconcilePendingPromptsByClientMessageIds(completedClientMessageIds, true);
-      reconcilePendingPromptsFromBootstrapHistory(items);
-      if (!resumeReplacePending && rt.ignoreNextHistory) {
-        const historyGenerationRaw = Number((msg as Record<string, unknown>).laneGeneration);
-        const historyGeneration = Number.isFinite(historyGenerationRaw) && historyGenerationRaw >= 1
-          ? Math.floor(historyGenerationRaw)
-          : null;
-        const ignoredGenerationRaw = Number(rt.ignoreNextHistoryGeneration);
-        const ignoredGeneration = Number.isFinite(ignoredGenerationRaw) && ignoredGenerationRaw >= 1
-          ? Math.floor(ignoredGenerationRaw)
-          : null;
-        const isObsoleteGeneration =
-          historyGeneration !== null && ignoredGeneration !== null && historyGeneration <= ignoredGeneration;
-        const shouldDropHistory = items.length === 0 || isObsoleteGeneration;
-        rt.ignoreNextHistory = false;
-        rt.ignoreNextHistoryGeneration = undefined;
-        if (shouldDropHistory) {
-          dropReconnectBusyMessage();
-          if (!rt.busy.value && !rt.turnInFlight) {
-            rt.inputLocked.value = false;
-            if (rt.laneStatus.value?.kind === "progress") {
-              rt.laneStatus.value = null;
-            }
-            void flushQueuedPrompts(rt);
-          }
-          return;
-        }
-      }
-      const historyThreadId = String((msg as { threadId?: unknown }).threadId ?? "").trim();
-      const historyContextMode = String((msg as { contextMode?: unknown }).contextMode ?? "").trim();
-      const isAuthoritativeHistory = Boolean((msg as Record<string, unknown>).authoritative);
-      const restoreNotice = showsContextRestoreNotices ? contextModeNotice(historyContextMode) : "";
-      const restoredContextStatus: LaneStatus | null =
-        restoreNotice && (!resumeReplacePending || (isAuthoritativeHistory && historyContextMode === "thread_resumed"))
-          ? {
-              kind: "info",
-              message:
-                items.length === 0 && isAuthoritativeHistory && historyContextMode === "thread_resumed"
-                  ? "已切换至目标会话（本地暂无可回填的聊天记录）。"
-                  : restoreNotice,
-            }
-          : null;
+    const parsePositiveHistoryId = (value: unknown): number | null => {
+      const parsed = Number(value);
+      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+    };
+
+    const convertHistoryItemsToChatItems = (
+      items: unknown[],
+      options: { activeTailUserIndex: number },
+    ): {
+      messages: ChatItem[];
+      restoredHistoryStatus: LaneStatus | null;
+      replayedExecuteActivity: boolean;
+    } => {
       let restoredHistoryStatus: LaneStatus | null = null;
       let replayedExecuteActivity = false;
-      if (historyThreadId) {
-        rt.activeThreadId.value = historyThreadId;
-        if (historyContextMode === "thread_resumed" || historyContextMode === "history_injection") {
-          rt.threadWarning.value = null;
-        } else {
-          clearThreadWarningIfCurrent(historyThreadId);
-        }
-      }
-      rt.recentCommands.value = [];
-      rt.seenCommandIds.clear();
-      let activeTailUserIndex = -1;
-      if (rt.busy.value || rt.turnInFlight) {
-        for (let idx = items.length - 1; idx >= 0; idx -= 1) {
-          const entry = items[idx] as { role?: unknown; kind?: unknown; text?: unknown };
-          const role = String(entry?.role ?? "");
-          const kind = String(entry?.kind ?? "");
-          const text = normalizeWireText(entry?.text).trim();
-          if (!text) continue;
-          if (
-            ((role === "ai" || role === "assistant") && !isIntermediateAssistantHistoryKind(kind)) ||
-            (role === "status" && kind === "error")
-          ) {
-            break;
-          }
-          if (role === "user" && !isSystemOriginHistoryKind(kind)) {
-            activeTailUserIndex = idx;
-            break;
-          }
-        }
-      }
       const next: ChatItem[] = [];
       for (let idx = 0; idx < items.length; idx++) {
-        const entry = items[idx] as { role?: unknown; text?: unknown; kind?: unknown; ts?: unknown };
-      const role = String(entry.role ?? "");
-        const text = normalizeWireText(entry.text);
-        const kind = String(entry.kind ?? "");
-        const rawTs = entry.ts;
+        const entry = items[idx] as { id?: unknown; role?: unknown; text?: unknown; kind?: unknown; ts?: unknown };
+        const rowId = parsePositiveHistoryId(entry?.id);
+        const idSuffix = rowId !== null ? `r${rowId}` : String(idx);
+        const role = String(entry?.role ?? "");
+        const text = normalizeWireText(entry?.text);
+        const kind = String(entry?.kind ?? "");
+        const rawTs = entry?.ts;
         const ts = typeof rawTs === "number" && Number.isFinite(rawTs) && rawTs > 0 ? Math.floor(rawTs) : null;
         const trimmed = text.trim();
         if (!trimmed) continue;
@@ -2771,7 +2709,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           const files = parseFileChangeHistory(historyText);
           if (files.length > 0) {
             next.push({
-              id: `h-p-${idx}`,
+              id: `h-p-${idSuffix}`,
               role: "system",
               kind: "patch",
               content: "",
@@ -2783,7 +2721,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         }
         if ((kind === "action_step" || kind.startsWith("action_step:")) && role === "status") {
           const stepIdentity = kind.startsWith("action_step:") ? kind.slice("action_step:".length).trim() : "";
-          const stepId = stepIdentity ? `action-step:${stepIdentity}` : `h-action-step-${idx}`;
+          const stepId = stepIdentity ? `action-step:${stepIdentity}` : `h-action-step-${idSuffix}`;
           if (stepIdentity && next.some((m) => m.id === stepId)) {
             continue;
           }
@@ -2804,7 +2742,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         }
         if ((kind === "pr_delivery" || kind.startsWith("pr_delivery:")) && role === "status") {
           const deliveryJobId = kind.startsWith("pr_delivery:") ? kind.slice("pr_delivery:".length).trim() : "";
-          const cardId = deliveryJobId ? `${deliveryJobId}:delivery` : `h-delivery-${idx}`;
+          const cardId = deliveryJobId ? `${deliveryJobId}:delivery` : `h-delivery-${idSuffix}`;
           if (deliveryJobId && next.some((m) => m.id === cardId || (m.role === "system" && m.id === `${deliveryJobId}:delivery`))) {
             continue;
           }
@@ -2831,7 +2769,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           const command = commandLine.startsWith("$ ") ? commandLine.slice(2).trim() : commandLine;
           next.push(
             buildExecuteMessage({
-              id: `h-x-${idx}`,
+              id: `h-x-${idSuffix}`,
               command,
               output: lines.slice(1).join("\n"),
               ts: ts ?? undefined,
@@ -2851,7 +2789,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
             message: "New session active: clean context (previous history is not included).",
           };
           next.push({
-            id: `h-div-${idx}`,
+            id: `h-div-${idSuffix}`,
             role: "system",
             kind: "divider",
             content: historyText || "Previous messages above are retained for review only and are NOT injected into model prompt context.",
@@ -2882,7 +2820,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         if (role === "user") {
           if (isSystemOriginHistoryKind(kind)) continue;
           const clientMessageId = parseClientMessageIdFromHistoryKind(kind);
-          const allowRunning = idx === activeTailUserIndex;
+          const allowRunning = idx === options.activeTailUserIndex;
           const parsedTiming = parseTurnTimingFromHistoryKind(kind, { allowRunning });
           const pendingTiming = clientMessageId ? pendingTurnTimingByMessageId.get(clientMessageId) : undefined;
           const turnTiming =
@@ -2904,7 +2842,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           restoredHistoryStatus = null;
           const execution = parseExecutionFromHistoryKind(kind);
           next.push({
-            id: clientMessageId.includes("-") ? clientMessageId : `h-u-${idx}`,
+            id: clientMessageId.includes("-") ? clientMessageId : `h-u-${idSuffix}`,
             role: "user",
             kind: "text",
             content: historyText,
@@ -2926,11 +2864,141 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
               assistantCompleted: true,
             });
           } else {
-            next.push({ id: `h-a-${idx}`, role: "assistant", kind: "text", assistantAggregate: true, content: historyText, ts: ts ?? undefined });
+            next.push({ id: `h-a-${idSuffix}`, role: "assistant", kind: "text", assistantAggregate: true, content: historyText, ts: ts ?? undefined });
           }
         }
       }
-      const isAuthoritative = Boolean((msg as Record<string, unknown>).authoritative);
+      return { messages: next, restoredHistoryStatus, replayedExecuteActivity };
+    };
+
+    if (type === "history_page_result") {
+      const rec = msg as Record<string, unknown>;
+      const msgGenerationRaw = Number(rec.laneGeneration);
+      const msgGeneration = Number.isFinite(msgGenerationRaw) && msgGenerationRaw >= 1
+        ? Math.floor(msgGenerationRaw)
+        : null;
+      if (msgGeneration !== null && typeof rt.laneGeneration === "number" && msgGeneration !== rt.laneGeneration) {
+        return;
+      }
+      const msgRequestId = typeof rec.requestId === "string" && rec.requestId.trim() ? rec.requestId.trim() : null;
+      const expectedRequestId = rt.olderHistoryRequestId ?? null;
+      if (expectedRequestId !== null) {
+        if (msgRequestId !== expectedRequestId) return;
+      } else if (msgRequestId !== null) {
+        return;
+      }
+      rt.olderHistoryRequestId = null;
+
+      if (typeof rec.error === "string" && rec.error.trim()) {
+        if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
+        return;
+      }
+
+      const items = Array.isArray(rec.items) ? (rec.items as unknown[]) : [];
+      const { messages: olderMessages } = convertHistoryItemsToChatItems(items, { activeTailUserIndex: -1 });
+      const existing = rt.messages.value;
+      const existingIds = new Set(existing.map((message) => message.id));
+      const olderUnique = olderMessages.filter((message) => !existingIds.has(message.id));
+      if (olderUnique.length > 0) {
+        rt.messages.value = [...olderUnique, ...existing];
+      }
+      const nextBeforeId = parsePositiveHistoryId(rec.beforeId);
+      const hasMore = rec.hasMore === true && nextBeforeId !== null;
+      if (rt.hasOlderHistory) rt.hasOlderHistory.value = hasMore;
+      rt.olderHistoryBeforeId = hasMore ? nextBeforeId : null;
+      if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
+      rt.transcriptCache?.schedule();
+      return;
+    }
+
+    if (type === "history") {
+      const rec = msg as Record<string, unknown>;
+      const resumeReplacePending = rt.resumeReplacePending;
+      const items = Array.isArray(msg.items) ? (msg.items as unknown[]) : [];
+      const terminalHistoryTail = hasTerminalHistoryTail(items);
+      const completedClientMessageIds = collectCompletedClientMessageIdsFromHistoryItems(items);
+      reconcilePendingPromptsByClientMessageIds(completedClientMessageIds, true);
+      reconcilePendingPromptsFromBootstrapHistory(items);
+      if (!resumeReplacePending && rt.ignoreNextHistory) {
+        const historyGenerationRaw = Number(rec.laneGeneration);
+        const historyGeneration = Number.isFinite(historyGenerationRaw) && historyGenerationRaw >= 1
+          ? Math.floor(historyGenerationRaw)
+          : null;
+        const ignoredGenerationRaw = Number(rt.ignoreNextHistoryGeneration);
+        const ignoredGeneration = Number.isFinite(ignoredGenerationRaw) && ignoredGenerationRaw >= 1
+          ? Math.floor(ignoredGenerationRaw)
+          : null;
+        const isObsoleteGeneration =
+          historyGeneration !== null && ignoredGeneration !== null && historyGeneration <= ignoredGeneration;
+        const shouldDropHistory = items.length === 0 || isObsoleteGeneration;
+        rt.ignoreNextHistory = false;
+        rt.ignoreNextHistoryGeneration = undefined;
+        if (shouldDropHistory) {
+          dropReconnectBusyMessage();
+          if (!rt.busy.value && !rt.turnInFlight) {
+            rt.inputLocked.value = false;
+            if (rt.laneStatus.value?.kind === "progress") {
+              rt.laneStatus.value = null;
+            }
+            void flushQueuedPrompts(rt);
+          }
+          return;
+        }
+      }
+      const historyBeforeId = parsePositiveHistoryId(rec.beforeId);
+      const historyHasMore = rec.hasMore === true && historyBeforeId !== null;
+      if (rt.hasOlderHistory) rt.hasOlderHistory.value = historyHasMore;
+      if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
+      rt.olderHistoryBeforeId = historyHasMore ? historyBeforeId : null;
+      rt.olderHistoryRequestId = null;
+
+      const historyThreadId = String((msg as { threadId?: unknown }).threadId ?? "").trim();
+      const historyContextMode = String((msg as { contextMode?: unknown }).contextMode ?? "").trim();
+      const isAuthoritativeHistory = Boolean(rec.authoritative);
+      const restoreNotice = showsContextRestoreNotices ? contextModeNotice(historyContextMode) : "";
+      const restoredContextStatus: LaneStatus | null =
+        restoreNotice && (!resumeReplacePending || (isAuthoritativeHistory && historyContextMode === "thread_resumed"))
+          ? {
+              kind: "info",
+              message:
+                items.length === 0 && isAuthoritativeHistory && historyContextMode === "thread_resumed"
+                  ? "已切换至目标会话（本地暂无可回填的聊天记录）。"
+                  : restoreNotice,
+            }
+          : null;
+      if (historyThreadId) {
+        rt.activeThreadId.value = historyThreadId;
+        if (historyContextMode === "thread_resumed" || historyContextMode === "history_injection") {
+          rt.threadWarning.value = null;
+        } else {
+          clearThreadWarningIfCurrent(historyThreadId);
+        }
+      }
+      rt.recentCommands.value = [];
+      rt.seenCommandIds.clear();
+      let activeTailUserIndex = -1;
+      if (rt.busy.value || rt.turnInFlight) {
+        for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+          const entry = items[idx] as { role?: unknown; kind?: unknown; text?: unknown };
+          const role = String(entry?.role ?? "");
+          const kind = String(entry?.kind ?? "");
+          const text = normalizeWireText(entry?.text).trim();
+          if (!text) continue;
+          if (
+            ((role === "ai" || role === "assistant") && !isIntermediateAssistantHistoryKind(kind)) ||
+            (role === "status" && kind === "error")
+          ) {
+            break;
+          }
+          if (role === "user" && !isSystemOriginHistoryKind(kind)) {
+            activeTailUserIndex = idx;
+            break;
+          }
+        }
+      }
+      const { messages: next, restoredHistoryStatus, replayedExecuteActivity } =
+        convertHistoryItemsToChatItems(items, { activeTailUserIndex });
+      const isAuthoritative = Boolean(rec.authoritative);
       if (!isAuthoritative) {
         dropReconnectBusyMessage();
         applyResumeHistory(next, rt);

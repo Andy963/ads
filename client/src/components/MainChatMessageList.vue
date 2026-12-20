@@ -98,6 +98,8 @@ const props = defineProps<{
   initialAnchorId?: string;
   autoScroll?: boolean;
   subagentView?: boolean;
+  hasOlderHistory?: boolean;
+  loadingOlderHistory?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -107,6 +109,7 @@ const emit = defineEmits<{
   (e: "openSubagent", subagent: SubagentCardData): void;
   (e: "toggleLiveStepExpanded"): void;
   (e: "beforeHistoryPrepend"): void;
+  (e: "loadOlderHistory"): void;
 }>();
 
 const openCommandTrees = ref<Set<string>>(new Set());
@@ -136,6 +139,7 @@ const CHAT_TOP_THRESHOLD_PX = 240;
 
 const loadedStart = ref(0);
 const loadingEarlierMessages = ref(false);
+let pendingRemotePrepend = false;
 let messageScrollRoot: HTMLElement | null = null;
 let earlierMessagesObserver: IntersectionObserver | null = null;
 
@@ -421,7 +425,7 @@ const loadedMessages = computed<RenderMessage[]>(() =>
   renderMessages.value.slice(loadedStart.value),
 );
 
-const hasEarlierMessages = computed(() => loadedStart.value > 0);
+const hasEarlierMessages = computed(() => loadedStart.value > 0 || Boolean(props.hasOlderHistory));
 
 const executeDisplayByMessageId = computed(() => {
   const map = new Map<string, ExecuteRowDisplay>();
@@ -441,19 +445,38 @@ function isNearTop(): boolean {
 
 async function loadEarlierMessages(): Promise<void> {
   if (loadingEarlierMessages.value || !hasEarlierMessages.value) return;
-  loadingEarlierMessages.value = true;
+  if (loadedStart.value > 0) {
+    loadingEarlierMessages.value = true;
+    emit("beforeHistoryPrepend");
+    // MainChat releases its streaming turn anchor here. Give WebKit one frame
+    // to re-enable native scroll anchoring before inserting older rows.
+    await new Promise<void>((resolve) => {
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => resolve());
+      else resolve();
+    });
+    loadedStart.value = Math.max(0, loadedStart.value - EARLIER_MESSAGE_PAGE_SIZE);
+    try {
+      await nextTick();
+    } finally {
+      loadingEarlierMessages.value = false;
+    }
+    return;
+  }
+  if (!props.hasOlderHistory || props.loadingOlderHistory || pendingRemotePrepend) return;
+  pendingRemotePrepend = true;
   emit("beforeHistoryPrepend");
-  // MainChat releases its streaming turn anchor here. Give WebKit one frame
-  // to re-enable native scroll anchoring before inserting older rows.
   await new Promise<void>((resolve) => {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => resolve());
     else resolve();
   });
-  loadedStart.value = Math.max(0, loadedStart.value - EARLIER_MESSAGE_PAGE_SIZE);
-  try {
-    await nextTick();
-  } finally {
-    loadingEarlierMessages.value = false;
+  if (!props.hasOlderHistory || props.loadingOlderHistory) {
+    pendingRemotePrepend = false;
+    return;
+  }
+  emit("loadOlderHistory");
+  await nextTick();
+  if (!props.loadingOlderHistory) {
+    pendingRemotePrepend = false;
   }
 }
 
@@ -497,6 +520,11 @@ watch(
     // Tail appends, backfills, and live-row removal must retain every surviving loaded row.
     const loadedIds = new Set(previous.slice(loadedStart.value).map((message) => message.id));
     const firstSurvivingIndex = next.findIndex((message) => loadedIds.has(message.id));
+    if (pendingRemotePrepend && firstSurvivingIndex > 0) {
+      pendingRemotePrepend = false;
+      loadedStart.value = Math.max(0, firstSurvivingIndex - EARLIER_MESSAGE_PAGE_SIZE);
+      return;
+    }
     // A reload can hydrate a short cached prefix with the complete transcript.
     // Keep only the newest page in that case; otherwise the old prefix keeps
     // the history sentinel in view and eagerly expands every earlier page.
@@ -509,6 +537,16 @@ watch(
       : Math.max(0, next.length - INITIAL_MESSAGE_WINDOW);
   },
   { immediate: true },
+);
+
+watch(
+  () => props.loadingOlderHistory,
+  (loading, wasLoading) => {
+    if (wasLoading && !loading) {
+      pendingRemotePrepend = false;
+    }
+  },
+  { flush: "post" },
 );
 
 // Reobserve only when the sentinel mounts or disappears. Rearming it after every
@@ -978,8 +1016,12 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
       v-if="hasEarlierMessages"
       class="messageHistorySentinel"
       data-testid="load-earlier-sentinel"
-      aria-hidden="true"
-    ></div>
+      :aria-hidden="loadingOlderHistory ? undefined : 'true'"
+    >
+      <span v-if="loadingOlderHistory" class="messageHistoryLoading" data-testid="load-earlier-loading">
+        加载更早消息…
+      </span>
+    </div>
     <template v-for="(m, messageIndex) in loadedMessages" :key="m.id">
       <div
         v-if="!isTurnFailureCard(m)"
@@ -1579,6 +1621,19 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   text-align: center;
   color: var(--muted-2);
   font-size: 14px;
+}
+
+.messageHistorySentinel {
+  min-height: 1px;
+  display: flex;
+  justify-content: center;
+}
+
+.messageHistoryLoading {
+  padding: 6px 12px 12px;
+  font-size: 12px;
+  color: var(--muted-2);
+  user-select: none;
 }
 
 /* Loaded rows need real geometry for native prepend anchoring in WebKit.

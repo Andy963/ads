@@ -55,6 +55,8 @@ const props = withDefaults(defineProps<{
   connectionPhase?: "connecting" | "syncing" | "reconnecting" | "error" | null;
   connectionPhaseMessage?: string | null;
   operationalError?: string | null;
+  hasOlderHistory?: boolean;
+  loadingOlderHistory?: boolean;
 }>(), { voiceInputActive: true, serverClockOffsetMs: 0, transcriptAlignSeq: 0, transcriptAuthoritativeSeq: 0, transcriptResetSeq: 0 });
 
 const emit = defineEmits<{
@@ -76,6 +78,7 @@ const emit = defineEmits<{
   (e: "setModel", modelId: string): void;
   (e: "setReasoningEffort", effort: string): void;
   (e: "openSubagent", subagent: SubagentCardData): void;
+  (e: "loadOlderHistory"): void;
 }>();
 
 const listRef = ref<HTMLElement | null>(null);
@@ -1242,11 +1245,14 @@ onBeforeUnmount(() => {
           :live-step-collapsed-trivial-outline="liveStepCollapsedTrivialOutline"
           :workspace-root="workspaceRoot"
           :subagent-view="props.subagentView"
+          :has-older-history="props.hasOlderHistory"
+          :loading-older-history="props.loadingOlderHistory"
           @copy-message="onCopyMessage($event)"
           @retry-message="emit('retryMessage', $event)"
           @open-subagent="emit('openSubagent', $event)"
           @toggle-live-step-expanded="toggleLiveStepExpanded"
           @before-history-prepend="pauseChatAutoScroll"
+          @load-older-history="emit('loadOlderHistory')"
         />
       </div>
       <button v-if="showScrollToBottom" class="scrollToBottom" type="button" aria-label="Scroll to bottom" title="Scroll to bottom"
