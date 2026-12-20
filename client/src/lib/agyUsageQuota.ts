@@ -35,8 +35,6 @@ const TONE_COLORS: Record<ComposerQuotaTone, string> = {
   stale: "rgba(148, 163, 184, 0.5)",
 };
 
-const ACTIVE_TRACK_COLOR = "rgba(148, 163, 184, 0.16)";
-
 export function isAgyAgentId(agentId?: string | null): boolean {
   const normalized = String(agentId ?? "").trim().toLowerCase();
   return normalized === "agy" || normalized.startsWith("agy:");
@@ -305,9 +303,7 @@ export function buildComposerQuotaBorderStyle(
   return {
     "--quota-5h-pct": state.fiveHour ? `${state.fiveHour.percent}%` : "0%",
     "--quota-5h-color": state.fiveHour ? TONE_COLORS[state.fiveHour.tone] : "transparent",
-    "--quota-5h-track": state.fiveHour ? ACTIVE_TRACK_COLOR : "transparent",
     "--quota-weekly-pct": state.weekly ? `${state.weekly.percent}%` : "0%",
     "--quota-weekly-color": state.weekly ? TONE_COLORS[state.weekly.tone] : "transparent",
-    "--quota-weekly-track": state.weekly ? ACTIVE_TRACK_COLOR : "transparent",
   };
 }
