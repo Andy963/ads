@@ -2946,13 +2946,6 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           return;
         }
       }
-      const historyBeforeId = parsePositiveHistoryId(rec.beforeId);
-      const historyHasMore = rec.hasMore === true && historyBeforeId !== null;
-      if (rt.hasOlderHistory) rt.hasOlderHistory.value = historyHasMore;
-      if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
-      rt.olderHistoryBeforeId = historyHasMore ? historyBeforeId : null;
-      rt.olderHistoryRequestId = null;
-
       const historyThreadId = String((msg as { threadId?: unknown }).threadId ?? "").trim();
       const historyContextMode = String((msg as { contextMode?: unknown }).contextMode ?? "").trim();
       const isAuthoritativeHistory = Boolean(rec.authoritative);
@@ -3006,6 +2999,12 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       } else {
         applyResumeHistory(next, rt, { authoritative: true });
       }
+      const historyBeforeId = parsePositiveHistoryId(rec.beforeId);
+      const historyHasMore = rec.hasMore === true && historyBeforeId !== null;
+      if (rt.hasOlderHistory) rt.hasOlderHistory.value = historyHasMore;
+      if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
+      rt.olderHistoryBeforeId = historyHasMore ? historyBeforeId : null;
+      rt.olderHistoryRequestId = null;
       const canTreatHistoryAsTerminal = terminalHistoryTail && !rt.busy.value && !rt.turnInFlight;
       if (canTreatHistoryAsTerminal) {
         terminalFenceActive = true;

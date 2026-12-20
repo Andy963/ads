@@ -511,4 +511,349 @@ describe("windowed history bootstrap and on-demand pagination", () => {
     expect(rt.loadingOlderHistory?.value).toBe(false);
     expect(rt.olderHistoryRequestId).toBeNull();
   });
+
+  it("does not auto-fetch on short cold-open window while following bottom, and allows explicit button load", async () => {
+    let observerCallback: IntersectionObserverCallback = () => {};
+    class Observer {
+      constructor(cb: IntersectionObserverCallback) {
+        observerCallback = cb;
+      }
+      observe = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+
+    const makeMessages = (start: number, count: number): ChatMessage[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const idNum = start + idx;
+        return {
+          id: `h-a-r${idNum}`,
+          role: idx % 2 === 0 ? "user" : "assistant",
+          kind: "text",
+          content: `short msg ${idNum}`,
+          ts: idNum,
+        };
+      });
+
+    const messagesRef = ref<ChatMessage[]>(makeMessages(101, 8));
+    const hasOlderRef = ref(true);
+    const loadingOlderRef = ref(false);
+    const loadOlder = vi.fn(() => {
+      loadingOlderRef.value = true;
+    });
+
+    const wrapper = mount({
+      components: { MainChat },
+      setup() {
+        return { messagesRef, hasOlderRef, loadingOlderRef, loadOlder };
+      },
+      template: `
+        <MainChat
+          :messages="messagesRef"
+          :queued-prompts="[]"
+          :pending-images="[]"
+          :connected="true"
+          :busy="false"
+          :transcript-scope-key="'scope-short'"
+          :transcript-authoritative="true"
+          :transcript-authoritative-seq="1"
+          :has-older-history="hasOlderRef"
+          :loading-older-history="loadingOlderRef"
+          @load-older-history="loadOlder"
+        />
+      `,
+    });
+
+    await nextTick();
+    const host = wrapper.get(".chat").element as HTMLElement;
+    const writeScrollTop = vi.fn();
+    Object.defineProperty(host, "scrollHeight", { configurable: true, get: () => 400 });
+    Object.defineProperty(host, "clientHeight", { configurable: true, get: () => 600 });
+    Object.defineProperty(host, "scrollTop", { configurable: true, get: () => 0, set: writeScrollTop });
+
+    // Sentinel intersects immediately on short cold open while autoScroll is true.
+    observerCallback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    host.dispatchEvent(new Event("scroll"));
+    await nextTick();
+    await nextTick();
+
+    expect(loadOlder).not.toHaveBeenCalled();
+
+    // Auto-scroll must remain intact so new incoming messages continue scrolling to bottom.
+    writeScrollTop.mockClear();
+    messagesRef.value = [...messagesRef.value, ...makeMessages(109, 1)];
+    await nextTick();
+    await nextTick();
+    await nextTick();
+    expect(writeScrollTop).toHaveBeenCalled();
+
+    // Explicit click on the button still loads older history.
+    const btn = wrapper.get('[data-testid="load-earlier-button"]');
+    expect(btn.attributes("disabled")).toBeUndefined();
+    await btn.trigger("click");
+    await nextTick();
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+
+    wrapper.unmount();
+  });
+
+  it("blocks remote pagination before authoritative bootstrap without poisoning viewport alignment", async () => {
+    let observerCallback: IntersectionObserverCallback = () => {};
+    class Observer {
+      constructor(cb: IntersectionObserverCallback) {
+        observerCallback = cb;
+      }
+      observe = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("IntersectionObserver", Observer);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+
+    const makeMessages = (start: number, count: number): ChatMessage[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const idNum = start + idx;
+        return {
+          id: `h-a-r${idNum}`,
+          role: idx % 2 === 0 ? "user" : "assistant",
+          kind: "text",
+          content: `cached msg ${idNum}`,
+          ts: idNum,
+        };
+      });
+
+    const cached = makeMessages(50, 10);
+    const messagesRef = ref<ChatMessage[]>(cached);
+    const connectedRef = ref(false);
+    const authoritativeRef = ref(false);
+    const authoritativeSeqRef = ref(0);
+    const loadOlder = vi.fn();
+
+    const wrapper = mount({
+      components: { MainChat },
+      setup() {
+        return { messagesRef, connectedRef, authoritativeRef, authoritativeSeqRef, loadOlder };
+      },
+      template: `
+        <MainChat
+          :messages="messagesRef"
+          :queued-prompts="[]"
+          :pending-images="[]"
+          :connected="connectedRef"
+          :busy="false"
+          :transcript-scope-key="'scope-cache'"
+          :transcript-authoritative="authoritativeRef"
+          :transcript-authoritative-seq="authoritativeSeqRef"
+          :has-older-history="true"
+          :loading-older-history="false"
+          @load-older-history="loadOlder"
+        />
+      `,
+    });
+
+    await nextTick();
+    const host = wrapper.get(".chat").element as HTMLElement;
+    let currentScrollHeight = 400;
+    let currentScrollTop = 0;
+    const writeScrollTop = vi.fn((value: number) => {
+      currentScrollTop = value;
+    });
+    Object.defineProperty(host, "scrollHeight", { configurable: true, get: () => currentScrollHeight });
+    Object.defineProperty(host, "clientHeight", { configurable: true, get: () => 600 });
+    Object.defineProperty(host, "scrollTop", {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: writeScrollTop,
+    });
+
+    // Trigger observer intersection, direct loadEarlierMessages(), and disabled button click before authoritative bootstrap.
+    observerCallback([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    host.dispatchEvent(new Event("scroll"));
+    const listWrapper = wrapper.getComponent(MainChatMessageList);
+    await (listWrapper.vm as unknown as { loadEarlierMessages: () => Promise<void> }).loadEarlierMessages();
+    const btn = wrapper.get('[data-testid="load-earlier-button"]');
+    expect(btn.attributes("disabled")).toBeDefined();
+    await btn.trigger("click");
+    await nextTick();
+    expect(loadOlder).not.toHaveBeenCalled();
+    expect(listWrapper.emitted("beforeHistoryPrepend")).toBeUndefined();
+
+    // Authoritative bootstrap arrives with newer messages -> MainChat must still align to bottom.
+    writeScrollTop.mockClear();
+    currentScrollHeight = 1200;
+    messagesRef.value = [...cached, ...makeMessages(60, 4)];
+    connectedRef.value = true;
+    authoritativeRef.value = true;
+    authoritativeSeqRef.value = 1;
+    await nextTick();
+    await nextTick();
+    await nextTick();
+    expect(writeScrollTop).toHaveBeenCalledWith(1200);
+    expect(wrapper.get('[data-testid="load-earlier-button"]').attributes("disabled")).toBeUndefined();
+
+    wrapper.unmount();
+  });
+
+  it("supports consecutive loads at scrollTop=0 across a 40-item remote page with local buffering", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 0;
+    });
+
+    const makeMessages = (start: number, count: number): ChatMessage[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const idNum = start + idx;
+        return {
+          id: `h-a-r${idNum}`,
+          role: idx % 2 === 0 ? "user" : "assistant",
+          kind: "text",
+          content: `paged msg ${idNum}`,
+          ts: idNum,
+        };
+      });
+
+    const initial = makeMessages(101, 20);
+    const messagesRef = ref<ChatMessage[]>(initial);
+    const hasOlderRef = ref(true);
+    const loadingOlderRef = ref(false);
+    const loadCalls = vi.fn(() => {
+      loadingOlderRef.value = true;
+    });
+
+    const wrapper = mount({
+      components: { MainChat },
+      setup() {
+        return { messagesRef, hasOlderRef, loadingOlderRef, loadCalls };
+      },
+      template: `
+        <MainChat
+          :messages="messagesRef"
+          :queued-prompts="[]"
+          :pending-images="[]"
+          :connected="true"
+          :busy="false"
+          :transcript-scope-key="'scope-consecutive'"
+          :transcript-authoritative="true"
+          :transcript-authoritative-seq="1"
+          :has-older-history="hasOlderRef"
+          :loading-older-history="loadingOlderRef"
+          @load-older-history="loadCalls"
+        />
+      `,
+    });
+
+    await nextTick();
+    const host = wrapper.get(".chat").element as HTMLElement;
+    Object.defineProperty(host, "scrollHeight", { configurable: true, get: () => 1800 });
+    Object.defineProperty(host, "clientHeight", { configurable: true, get: () => 600 });
+    Object.defineProperty(host, "scrollTop", { configurable: true, get: () => 0, set: () => {} });
+
+    // Click #1: triggers remote page #1 (40 older items, with more pages still on server).
+    await wrapper.get('[data-testid="load-earlier-button"]').trigger("click");
+    await nextTick();
+    expect(loadCalls).toHaveBeenCalledTimes(1);
+
+    const page1 = makeMessages(61, 40);
+    messagesRef.value = [...page1, ...initial];
+    hasOlderRef.value = true;
+    loadingOlderRef.value = false;
+    await nextTick();
+    await nextTick();
+
+    // 20 older rows revealed immediately (40 total), 20 buffered locally (loadedStart === 20).
+    expect(wrapper.findAll(".msg")).toHaveLength(40);
+    expect(wrapper.get(".messageList").attributes("data-loaded-start")).toBe("20");
+    // Button must remain visible and clickable at scrollTop=0 while local buffered rows exist.
+    expect(wrapper.find('[data-testid="load-earlier-button"]').exists()).toBe(true);
+
+    // Click #2: expands the remaining 20 locally buffered rows without an extra remote call.
+    await wrapper.get('[data-testid="load-earlier-button"]').trigger("click");
+    await nextTick();
+    await nextTick();
+    expect(loadCalls).toHaveBeenCalledTimes(1);
+    expect(wrapper.findAll(".msg")).toHaveLength(60);
+    expect(wrapper.get(".messageList").attributes("data-loaded-start")).toBe("0");
+    expect(wrapper.find('[data-testid="load-earlier-button"]').exists()).toBe(true);
+
+    // Click #3: triggers remote page #2 (final 10 items, hasMore=false).
+    await wrapper.get('[data-testid="load-earlier-button"]').trigger("click");
+    await nextTick();
+    expect(loadCalls).toHaveBeenCalledTimes(2);
+
+    const page2 = makeMessages(51, 10);
+    messagesRef.value = [...page2, ...page1, ...initial];
+    hasOlderRef.value = false;
+    loadingOlderRef.value = false;
+    await nextTick();
+    await nextTick();
+
+    expect(wrapper.findAll(".msg")).toHaveLength(70);
+    expect(wrapper.get(".messageList").attributes("data-loaded-start")).toBe("0");
+    expect(wrapper.find('[data-testid="load-earlier-sentinel"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it("preserves pagination metadata on non-authoritative history when resumeReplacePending triggers resetConversation", () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = ctx.getAcopilotRuntime("default");
+    rt.resumeReplacePending = true;
+
+    const handler = createWsMessageHandler({
+      projects: ctx.projects,
+      pid: "default",
+      rt,
+      preferenceLane: "acopilot",
+      wsInstance: { send: vi.fn() },
+      maxTurnCommands: 64,
+      randomId: ctx.randomId,
+      updateProject: vi.fn(),
+      applyResumeHistory: chat.applyResumeHistory,
+      cancelPendingResume: chat.cancelPendingResume,
+      clearPendingPrompt: vi.fn(),
+      markPromptConsumed: vi.fn(),
+      markPromptCancelled: vi.fn(),
+      markPromptRetired: vi.fn(),
+      applyPromptReconciliation: vi.fn(),
+      dismissPromptByClientMessageId: vi.fn(),
+      removeQueuedPrompt: vi.fn(),
+      clearStepLive: chat.clearStepLive,
+      commandKeyForWsEvent: () => null,
+      finalizeAssistant: chat.finalizeAssistant,
+      finalizeCommandBlock: chat.finalizeCommandBlock,
+      flushQueuedPrompts: vi.fn(),
+      enqueuePrompt: vi.fn(),
+      ingestCommand: vi.fn(),
+      ingestCommandActivity: vi.fn(),
+      ingestExploredActivity: vi.fn(),
+      pushMessageBeforeLive: chat.pushMessageBeforeLive,
+      threadReset: chat.threadReset,
+      upsertExecuteBlock: chat.upsertExecuteBlock,
+      upsertLiveActivity: chat.upsertLiveActivity,
+      upsertStreamingDelta: chat.upsertStreamingDelta,
+    });
+
+    handler({
+      type: "history",
+      authoritative: false,
+      laneGeneration: 1,
+      hasMore: true,
+      beforeId: 42,
+      items: [
+        { id: 42, role: "user", text: "Resumed prompt", ts: 420 },
+        { id: 43, role: "ai", text: "Resumed reply", ts: 430 },
+      ],
+    });
+
+    expect(rt.resumeReplacePending).toBe(false);
+    expect(rt.hasOlderHistory?.value).toBe(true);
+    expect(rt.olderHistoryBeforeId).toBe(42);
+  });
 });

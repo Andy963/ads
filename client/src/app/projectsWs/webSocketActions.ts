@@ -1475,7 +1475,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
           deferBootstrapHistory(rec);
           return;
         }
-          if (rec.type === "history_page_result" && !(Number.isFinite(seq) && seq > 0)) {
+        if (rec.type === "history_page_result" && !(Number.isFinite(seq) && seq > 0)) {
           handleMessage(msg);
           return;
         }

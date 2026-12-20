@@ -466,6 +466,8 @@ function pauseChatAutoScroll(): void {
   updateScrollToBottomVisibility();
 }
 
+const canLoadOlderHistory = computed(() => props.connected && Boolean(props.transcriptAuthoritative));
+
 function onBeforeHistoryPrepend(): void {
   markViewportUserControlled();
   wasAnchoredBeforeDisconnect = false;
@@ -1265,6 +1267,7 @@ onBeforeUnmount(() => {
           :subagent-view="props.subagentView"
           :has-older-history="props.hasOlderHistory"
           :loading-older-history="props.loadingOlderHistory"
+          :can-load-older-history="canLoadOlderHistory"
           @copy-message="onCopyMessage($event)"
           @retry-message="emit('retryMessage', $event)"
           @open-subagent="emit('openSubagent', $event)"

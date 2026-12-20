@@ -82,7 +82,7 @@ function userMessageAttachments(content: string): Array<{ alt: string; url: stri
   return attachments;
 }
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   messages: ChatMessage[];
   serverClockOffsetMs?: number;
   copiedMessageId: string | null;
@@ -100,7 +100,10 @@ const props = defineProps<{
   subagentView?: boolean;
   hasOlderHistory?: boolean;
   loadingOlderHistory?: boolean;
-}>();
+  canLoadOlderHistory?: boolean;
+}>(), {
+  canLoadOlderHistory: true,
+});
 
 const emit = defineEmits<{
   (e: "copyMessage", message: RenderMessage): void;
@@ -446,6 +449,17 @@ function isNearTop(): boolean {
   return root.scrollTop <= CHAT_TOP_THRESHOLD_PX;
 }
 
+function canAutoLoadEarlierMessages(): boolean {
+  if (props.autoScroll) return false;
+  if (loadedStart.value > 0) return !loadingEarlierMessages.value;
+  return Boolean(
+    props.canLoadOlderHistory &&
+    props.hasOlderHistory &&
+    !props.loadingOlderHistory &&
+    !pendingRemotePrepend,
+  );
+}
+
 async function loadEarlierMessages(): Promise<void> {
   if (loadingEarlierMessages.value || !hasEarlierMessages.value) return;
   if (loadedStart.value > 0) {
@@ -465,7 +479,7 @@ async function loadEarlierMessages(): Promise<void> {
     }
     return;
   }
-  if (!props.hasOlderHistory || props.loadingOlderHistory || pendingRemotePrepend) return;
+  if (!props.canLoadOlderHistory || !props.hasOlderHistory || props.loadingOlderHistory || pendingRemotePrepend) return;
   pendingRemotePrepend = true;
   preRemoteRawMessageCount = props.messages.length;
   emit("beforeHistoryPrepend");
@@ -473,7 +487,7 @@ async function loadEarlierMessages(): Promise<void> {
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => resolve());
     else resolve();
   });
-  if (!props.hasOlderHistory || props.loadingOlderHistory) {
+  if (!props.canLoadOlderHistory || !props.hasOlderHistory || props.loadingOlderHistory) {
     pendingRemotePrepend = false;
     return;
   }
@@ -492,9 +506,7 @@ async function onLoadOlderClick(): Promise<void> {
 function handleMessageScrollRootScroll(): void {
   const root = messageScrollRoot;
   if (!root || root.scrollTop > 0) return;
-  if (loadedStart.value !== 0 || !props.hasOlderHistory || props.loadingOlderHistory || pendingRemotePrepend) {
-    return;
-  }
+  if (!canAutoLoadEarlierMessages()) return;
   void loadEarlierMessages();
 }
 
@@ -507,7 +519,9 @@ function observeEarlierMessagesSentinel(): void {
 
   earlierMessagesObserver = new IntersectionObserver(
     (entries) => {
-      if (entries.some((entry) => entry.isIntersecting) && isNearTop()) void loadEarlierMessages();
+      if (entries.some((entry) => entry.isIntersecting) && isNearTop() && canAutoLoadEarlierMessages()) {
+        void loadEarlierMessages();
+      }
     },
     { root: messageScrollRoot, rootMargin: `${CHAT_TOP_THRESHOLD_PX}px 0px 0px 0px` },
   );
@@ -566,6 +580,7 @@ watch(
     if (
       pendingRemotePrepend &&
       loadedStart.value === 0 &&
+      props.canLoadOlderHistory &&
       props.hasOlderHistory &&
       props.messages.length > preRemoteRawMessageCount &&
       emptyRemoteContinuationCount < MAX_EMPTY_REMOTE_CONTINUATIONS
@@ -1057,16 +1072,16 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
       v-if="hasEarlierMessages"
       class="messageHistorySentinel"
       data-testid="load-earlier-sentinel"
-      :aria-hidden="loadingOlderHistory || (loadedStart === 0 && hasOlderHistory) ? undefined : 'true'"
     >
       <span v-if="loadingOlderHistory" class="messageHistoryLoading" data-testid="load-earlier-loading">
         加载更早消息…
       </span>
       <button
-        v-else-if="loadedStart === 0 && hasOlderHistory"
+        v-else
         type="button"
         class="messageHistoryAction"
         data-testid="load-earlier-button"
+        :disabled="loadedStart === 0 && !canLoadOlderHistory"
         @click="void onLoadOlderClick()"
       >
         加载更早消息
@@ -1699,9 +1714,14 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   cursor: pointer;
 }
 
-.messageHistoryAction:hover {
+.messageHistoryAction:hover:not(:disabled) {
   color: var(--text);
   border-color: var(--border-strong, var(--border));
+}
+
+.messageHistoryAction:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /* Loaded rows need real geometry for native prepend anchoring in WebKit.

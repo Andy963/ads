@@ -126,7 +126,7 @@ impl HistoryStore {
         let Some(active_key) = self.resolve_active_key(connection, session_id)? else {
             return Ok(HistoryWindow::default());
         };
-        let fetch_limit = (limit as i64).saturating_add(1);
+        let fetch_limit = i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1);
         let mut rows = if let Some(cursor) = before_id {
             let mut statement = connection.prepare(
                 "SELECT id, role, text, ts, kind
