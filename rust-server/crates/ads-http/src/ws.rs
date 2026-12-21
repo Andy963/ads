@@ -1743,9 +1743,50 @@ async fn serve(
             Incoming::Overflow(Ok(())) => {}
             Incoming::Overflow(Err(_)) => break,
             Incoming::Message(Some(Ok(Message::Close(_)))) | Incoming::Message(None) => break,
-            Incoming::Message(Some(Err(_))) => break,
+            Incoming::Message(Some(Err(error))) => {
+                eprintln!(
+                    "{}",
+                    format_ws_receive_error_log(&physical_id, &lanes, &error.to_string())
+                );
+                break;
+            }
         }
     }
+}
+
+fn format_ws_receive_error_log(
+    physical_id: &str,
+    lanes: &[LaneRuntime<'_>],
+    raw_error: &str,
+) -> String {
+    let lane_labels: Vec<String> = lanes
+        .iter()
+        .map(|lane| {
+            format!(
+                "{}:{}",
+                lane.connection.lane.namespace, lane.connection.lane.chat_session_id
+            )
+        })
+        .collect();
+    let sanitized_error: String = raw_error
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(240)
+        .collect();
+    let sanitized_error = sanitized_error
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "[ads-ws] receive error closing socket connection_id={} lanes=[{}] error={}",
+        physical_id,
+        lane_labels.join(","),
+        if sanitized_error.is_empty() {
+            "unknown"
+        } else {
+            &sanitized_error
+        }
+    )
 }
 
 enum Incoming {
@@ -9577,5 +9618,16 @@ mod tests {
         assert!(resumed.history_payload.is_none());
         assert_eq!(resumed.completed_client_message_ids.len(), 25);
         assert_eq!(resumed.latest_seq, last_seq);
+    }
+
+    #[test]
+    fn format_ws_receive_error_log_sanitizes_control_chars_and_bounds_length() {
+        let noisy = format!("frame error:\n\t{}\r\nend", "x".repeat(400));
+        let formatted = format_ws_receive_error_log("conn-123", &[], &noisy);
+        assert!(formatted.starts_with("[ads-ws] receive error closing socket connection_id=conn-123 lanes=[] error=frame error:"));
+        assert!(!formatted.contains('\n'));
+        assert!(!formatted.contains('\r'));
+        assert!(!formatted.contains('\t'));
+        assert!(formatted.len() < 360);
     }
 }

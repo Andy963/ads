@@ -31,6 +31,16 @@ type UploadedImageAttachment = {
   sizeBytes: number;
 };
 
+const PROMPT_ACK_TIMEOUT_MS = 10_000;
+
+const isServerAttachmentRawUrl = (url: string): boolean => {
+  const trimmed = String(url ?? "").trim();
+  if (!trimmed.startsWith("/api/attachments/")) return false;
+  const pathOnly = trimmed.split(/[?#]/, 1)[0] ?? "";
+  const rest = pathOnly.slice("/api/attachments/".length);
+  return rest.endsWith("/raw") && rest.length > "/raw".length && !rest.slice(0, -"/raw".length).includes("/");
+};
+
 const normalizeExplicitRetryModel = (value: unknown): string => {
   const model = String(value ?? "").trim();
   return model && model.toLowerCase() !== "auto" ? model : "";
@@ -136,13 +146,93 @@ export function createChatActions(ctx: AppContext) {
   const outboxBindings = new Map<ProjectRuntime, OutboxBinding>();
   const outboxGenerations = new WeakMap<ProjectRuntime, number>();
   const sendingQueuedPromptIds = new WeakMap<ProjectRuntime, Set<string>>();
+  const pendingAckTimers = new Map<ProjectRuntime, { clientMessageId: string; timer: ReturnType<typeof setTimeout> }>();
   let outboxDisposed = false;
   /** Set while a sibling tab's snapshot is being applied, so we don't echo it back. */
   let applyingRemoteOutbox = false;
 
+  const clearPendingAckTimer = (rt: ProjectRuntime, expectedClientMessageId?: string): void => {
+    const existing = pendingAckTimers.get(rt);
+    if (!existing) return;
+    const expected = String(expectedClientMessageId ?? "").trim();
+    if (expected && existing.clientMessageId !== expected) return;
+    clearTimeout(existing.timer);
+    pendingAckTimers.delete(rt);
+  };
+
+  const setUserMessageDeliveryState = (
+    rt: ProjectRuntime,
+    clientMessageId: string,
+    deliveryState: ChatItem["deliveryState"],
+  ): void => {
+    const id = String(clientMessageId ?? "").trim();
+    if (!id) return;
+    const existing = rt.messages.value;
+    const index = existing.findIndex((item) => item.role === "user" && item.id === id);
+    if (index < 0) return;
+    const current = existing[index]!;
+    if (current.deliveryState === deliveryState) return;
+    const next = existing.slice();
+    const updated: ChatItem = { ...current };
+    if (deliveryState === undefined) {
+      delete updated.deliveryState;
+    } else {
+      updated.deliveryState = deliveryState;
+    }
+    next[index] = updated;
+    setMessages(next, rt);
+  };
+
+  const markUnacknowledgedUserMessagesUnconfirmed = (rt: ProjectRuntime): void => {
+    clearPendingAckTimer(rt);
+    const existing = rt.messages.value;
+    let changed = false;
+    const next = existing.map((item) => {
+      if (item.role === "user" && item.deliveryState === "sending") {
+        changed = true;
+        return { ...item, deliveryState: "unconfirmed" as const };
+      }
+      return item;
+    });
+    if (changed) setMessages(next, rt);
+  };
+
+  const armPendingAckTimer = (
+    rt: ProjectRuntime,
+    clientMessageId: string,
+    isCurrentScope: () => boolean,
+  ): void => {
+    const id = String(clientMessageId ?? "").trim();
+    if (!id) return;
+    clearPendingAckTimer(rt);
+    const timer = setTimeout(() => {
+      const current = pendingAckTimers.get(rt);
+      if (!current || current.clientMessageId !== id) return;
+      pendingAckTimers.delete(rt);
+      if (!isCurrentScope() || rt.pendingAckClientMessageId !== id) return;
+      const target = rt.messages.value.find((item) => item.role === "user" && item.id === id);
+      if (target && target.deliveryState !== "sending") return;
+      setUserMessageDeliveryState(rt, id, "unconfirmed");
+      if (hasEmptyAssistantPlaceholder(rt)) {
+        dropEmptyAssistantPlaceholder(rt);
+        rt.busy.value = false;
+        rt.turnInFlight = false;
+        rt.inputLocked.value = false;
+      }
+      rt.laneStatus.value = {
+        kind: "error",
+        message: "消息未收到服务端确认，正在检查连接，可点击重试。",
+      };
+      (rt.ws as { probe?: () => void } | null)?.probe?.();
+    }, PROMPT_ACK_TIMEOUT_MS);
+    pendingAckTimers.set(rt, { clientMessageId: id, timer });
+  };
+
   const disposeOutboxBindings = (): void => {
     for (const binding of outboxBindings.values()) binding.stop();
     outboxBindings.clear();
+    for (const entry of pendingAckTimers.values()) clearTimeout(entry.timer);
+    pendingAckTimers.clear();
     outbox.close();
   };
   if (ctx.accountGeneration) watch(ctx.accountGeneration, disposeOutboxBindings, { flush: "sync" });
@@ -453,8 +543,9 @@ export function createChatActions(ctx: AppContext) {
   };
 
   const clearPendingPrompt = (rt: ProjectRuntime, clientMessageId?: string): PersistedPrompt | null => {
-    if (!rt.projectSessionId) return null;
     const id = String(clientMessageId ?? "").trim();
+    clearPendingAckTimer(rt, id || undefined);
+    if (!rt.projectSessionId) return null;
     const current = readOutboxFor(rt);
     if (!id) {
       persistOutbox(rt, null, []);
@@ -493,6 +584,7 @@ export function createChatActions(ctx: AppContext) {
       rt.queuedPrompts.value = rt.queuedPrompts.value.filter((q) => !pendingIds.has(String(q.clientMessageId ?? "").trim()));
     }
     rt.pendingAckClientMessageId = null;
+    clearPendingAckTimer(rt);
     clearPendingPrompt(rt);
   };
 
@@ -588,6 +680,15 @@ export function createChatActions(ctx: AppContext) {
     }
     const pendingAckId = String(rt.pendingAckClientMessageId ?? "").trim();
     if (pendingAckId) clientMessageIds.add(pendingAckId);
+    for (const message of rt.messages.value) {
+      if (
+        message.role === "user" &&
+        (message.deliveryState === "sending" || message.deliveryState === "unconfirmed")
+      ) {
+        const id = String(message.id ?? "").trim();
+        if (id) clientMessageIds.add(id);
+      }
+    }
     const terminal = new Set([
       ...(snapshot.consumed ?? []),
       ...(snapshot.cancelled ?? []),
@@ -670,18 +771,30 @@ export function createChatActions(ctx: AppContext) {
       }
       if (identity.disposition === "consumed") {
         preservePromptMessage(rt, id, current);
+        clearPendingAckTimer(rt, id);
+        setUserMessageDeliveryState(rt, id, undefined);
         (rt.consumedPromptIds ??= new Set()).add(id);
         rt.cancelledPromptIds?.delete(id);
         rt.retiredPromptIds?.delete(id);
         terminalIds.add(id);
+      } else if (identity.disposition === "pending") {
+        clearPendingAckTimer(rt, id);
+        setUserMessageDeliveryState(rt, id, undefined);
       } else if (identity.disposition === "cancelled") {
+        clearPendingAckTimer(rt, id);
+        setUserMessageDeliveryState(rt, id, undefined);
         if (!rt.consumedPromptIds?.has(id)) (rt.cancelledPromptIds ??= new Set()).add(id);
         terminalIds.add(id);
       } else if (identity.disposition === "obsolete") {
+        clearPendingAckTimer(rt, id);
+        setUserMessageDeliveryState(rt, id, undefined);
         if (!rt.consumedPromptIds?.has(id) && !rt.cancelledPromptIds?.has(id)) {
           (rt.retiredPromptIds ??= new Set()).add(id);
         }
         terminalIds.add(id);
+      } else if (identity.disposition === "unknown") {
+        clearPendingAckTimer(rt, id);
+        setUserMessageDeliveryState(rt, id, "unconfirmed");
       }
       if (terminalIds.has(id)) rt.dismissedPromptIds?.delete(id);
     }
@@ -788,6 +901,7 @@ export function createChatActions(ctx: AppContext) {
     rt.pendingImages.value = [];
     rt.turnInFlight = false;
     rt.turnHasPatch = false;
+    clearPendingAckTimer(rt);
     if (rt.hasOlderHistory) rt.hasOlderHistory.value = false;
     if (rt.loadingOlderHistory) rt.loadingOlderHistory.value = false;
     rt.olderHistoryBeforeId = null;
@@ -1227,6 +1341,80 @@ export function createChatActions(ctx: AppContext) {
 
   const retryPrompt = (message: ChatItem, rt?: ProjectRuntime): void => {
     const state = runtimeOrActive(rt);
+    if (message.role === "user" && message.deliveryState === "unconfirmed") {
+      const existingQueueItem = state.queuedPrompts.value.find(
+        (prompt) => prompt.clientMessageId === message.id,
+      );
+      if (existingQueueItem) {
+        if (existingQueueItem.deliveryStatus === "failed") {
+          retryQueuedPrompt(existingQueueItem.id, state);
+          return;
+        }
+        if (existingQueueItem.deliveryStatus === "offline") {
+          state.queuedPrompts.value = state.queuedPrompts.value.map((entry) =>
+            entry.id === existingQueueItem.id
+              ? { ...entry, deliveryStatus: state.connected.value ? "awaiting_ack" : "offline" }
+              : entry,
+          );
+          if (state.connected.value) {
+            setUserMessageDeliveryState(state, message.id, "sending");
+            state.laneStatus.value = { kind: "progress", message: "Retry sent. Waiting for the response…" };
+          } else {
+            state.laneStatus.value = { kind: "progress", message: "Retry queued. Waiting for the connection…" };
+          }
+          void flushQueuedPrompts(state);
+          return;
+        }
+        state.laneStatus.value = { kind: "info", message: "该消息正在执行或排队中，无需重复重试。" };
+        return;
+      }
+      const text = String(message.content ?? "").trim();
+      if (!text) {
+        state.laneStatus.value = { kind: "error", message: "无法重试：找不到该轮对应的原始消息，请重新发送。" };
+        return;
+      }
+      ensureOutboxBinding(state);
+      if (state.cancelledPromptIds?.has(message.id) || state.retiredPromptIds?.has(message.id)) {
+        state.laneStatus.value = { kind: "error", message: "This message was cancelled or belongs to an obsolete session. Send a new message to continue." };
+        return;
+      }
+      state.ignoreNextHistory = false;
+      state.ignoreNextHistoryGeneration = undefined;
+      state.consumedPromptIds?.delete(message.id);
+      state.dismissedPromptIds?.delete(message.id);
+      const execution = message.execution ?? {};
+      const agentId = String(execution.agentId ?? "").trim() || String(state.activeAgentId.value ?? "").trim();
+      const model = normalizeExplicitRetryModel(state.modelId.value)
+        || normalizeExplicitRetryModel(execution.model);
+      const modelReasoningEffort = String(state.modelReasoningEffort.value ?? "").trim()
+        || String(execution.modelReasoningEffort ?? "").trim();
+      state.queuedPrompts.value = [
+        ...state.queuedPrompts.value,
+        {
+          id: randomId("q"),
+          clientMessageId: message.id,
+          text,
+          images: [],
+          createdAt: message.ts ?? Date.now(),
+          ...(agentId ? { agentId } : {}),
+          ...(model ? { model } : {}),
+          ...(modelReasoningEffort ? { modelReasoningEffort } : {}),
+          replayIncomplete: true,
+          deliveryStatus: state.connected.value ? "awaiting_ack" : "offline",
+        },
+      ];
+      if (state.connected.value) {
+        setUserMessageDeliveryState(state, message.id, "sending");
+      }
+      state.laneStatus.value = {
+        kind: "progress",
+        message: state.connected.value && state.ws
+          ? "Retry queued. Waiting to send…"
+          : "Retry queued. Waiting for the connection…",
+      };
+      void flushQueuedPrompts(state);
+      return;
+    }
     if (message.kind !== "error") return;
     const existing = state.messages.value;
     const cardIndex = existing.findIndex((item) => item.id === message.id);
@@ -1364,18 +1552,35 @@ export function createChatActions(ctx: AppContext) {
     try {
       let display = next.preparedPayload?.text ?? "";
       let promptText = next.preparedPayload?.text ?? next.text;
+      let uploadedAttachmentsComplete = false;
+      let allCanonicalServerAttachments = false;
 
       if (next.images.length > 0 && !next.preparedPayload) {
         try {
           const attachments = await uploadPromptImages({
             workspaceRoot: state.workspacePath.value, images: next.images, isCurrent: isCurrentScope,
           });
-          if (attachments.length > 0) {
-            promptText = formatPromptTextWithAttachments(next.text, attachments);
-            display = promptText;
+          if (!isCurrentScope()) return;
+          if (attachments.length !== next.images.length) {
+            throw new Error(`图片上传不完整（成功 ${attachments.length}/${next.images.length}）`);
           }
-        } catch {
-          // ignore: fall back to the legacy placeholder below
+          promptText = formatPromptTextWithAttachments(next.text, attachments);
+          display = promptText;
+          uploadedAttachmentsComplete = true;
+          allCanonicalServerAttachments = attachments.every((att) => isServerAttachmentRawUrl(att.url));
+        } catch (error) {
+          if (!isCurrentScope()) return;
+          const reason = error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : "图片上传失败，请重试";
+          const uploadErrorMessage = reason.startsWith("图片上传") ? reason : `图片上传失败：${reason}`;
+          state.laneStatus.value = { kind: "error", message: uploadErrorMessage };
+          state.queuedPrompts.value = state.queuedPrompts.value.map((prompt) =>
+            prompt.clientMessageId === next.clientMessageId
+              ? { ...prompt, deliveryStatus: "failed", queueError: uploadErrorMessage }
+              : prompt,
+          );
+          return;
         }
       }
 
@@ -1403,11 +1608,12 @@ export function createChatActions(ctx: AppContext) {
       const queuedAgentId = String(next.agentId ?? "").trim();
       const activeAgentId = String(state.activeAgentId.value ?? "").trim();
       const agentId = next.preparedPayload?.agentId ?? (queuedAgentId || activeAgentId);
+      const shouldIncludeInlineImages = next.images.length > 0 && !allCanonicalServerAttachments;
       const defaultPayload: PreparedPromptPayload = {
         text: promptText, model_reasoning_effort: effort, agentId,
         ...(model ? { model } : {}),
         ...(next.origin === "system" ? { origin: "system" as const } : {}),
-        ...(next.images.length > 0 ? { images: next.images.map(image => ({ ...image })) } : {}),
+        ...(shouldIncludeInlineImages ? { images: next.images.map(image => ({ ...image })) } : {}),
       };
       const preparedPayload = next.retryOriginal
         ? withRetryModel(next.preparedPayload ?? defaultPayload, model)
@@ -1415,7 +1621,14 @@ export function createChatActions(ctx: AppContext) {
       // Freeze the first wire payload before handing it to WebSocket. A failed
       // send must not re-upload images or pick up changed model controls.
       state.queuedPrompts.value = state.queuedPrompts.value.map(prompt => prompt.clientMessageId === next.clientMessageId
-        ? { ...prompt, preparedPayload, agentId, model, modelReasoningEffort: effort }
+        ? {
+            ...prompt,
+            ...(allCanonicalServerAttachments ? { text: promptText, images: [] } : {}),
+            preparedPayload,
+            agentId,
+            model,
+            modelReasoningEffort: effort,
+          }
         : prompt);
       const execution = {
         ...(agentId ? { agentId } : {}),
@@ -1423,11 +1636,23 @@ export function createChatActions(ctx: AppContext) {
         ...(effort ? { modelReasoningEffort: effort } : {}),
       };
       const alreadyInMessages = state.messages.value.some((m) => m.id === next.clientMessageId);
-      if (next.origin !== "system" && !runtimeWasBusy && !alreadyInMessages) {
-        pushMessageBeforeLive(
-          { id: next.clientMessageId, role: "user", kind: "text", content: display, execution, ts: next.createdAt ?? Date.now() },
-          state,
-        );
+      if (next.origin !== "system" && !runtimeWasBusy) {
+        if (!alreadyInMessages) {
+          pushMessageBeforeLive(
+            {
+              id: next.clientMessageId,
+              role: "user",
+              kind: "text",
+              content: display,
+              deliveryState: "sending",
+              execution,
+              ts: next.createdAt ?? Date.now(),
+            },
+            state,
+          );
+        } else {
+          setUserMessageDeliveryState(state, next.clientMessageId, "sending");
+        }
       }
       if (!runtimeWasBusy) {
         pushMessageBeforeLive({ role: "assistant", kind: "text", content: "", streaming: true, ts: Date.now() }, state);
@@ -1450,7 +1675,21 @@ export function createChatActions(ctx: AppContext) {
       if (!sendAccepted) {
         throw new Error("WebSocket prompt send was not accepted");
       }
-      saveSentPrompt(state, { ...next, text: promptText, agentId, model, modelReasoningEffort: effort });
+      const persistedImages =
+        next.images.length === 0 || uploadedAttachmentsComplete || !preparedPayload.images?.length
+          ? []
+          : next.images;
+      saveSentPrompt(state, {
+        ...next,
+        text: promptText,
+        images: persistedImages,
+        agentId,
+        model,
+        modelReasoningEffort: effort,
+      });
+      if (next.origin !== "system" && state.pendingAckClientMessageId === next.clientMessageId) {
+        armPendingAckTimer(state, next.clientMessageId, isCurrentScope);
+      }
       if (!options?.preserveErrorStatus || state.laneStatus.value?.kind !== "error") {
         state.laneStatus.value = null;
       }
@@ -1468,6 +1707,8 @@ export function createChatActions(ctx: AppContext) {
       });
     } catch {
       if (!isCurrentScope()) return;
+      clearPendingAckTimer(state, next.clientMessageId);
+      setUserMessageDeliveryState(state, next.clientMessageId, "unconfirmed");
       dropEmptyAssistantPlaceholder(state);
       state.busy.value = false;
       state.turnInFlight = false;
@@ -1553,6 +1794,9 @@ export function createChatActions(ctx: AppContext) {
     savePendingPrompt,
     clearPendingPrompt,
     clearPendingPromptReplayState,
+    clearPendingAckTimer,
+    setUserMessageDeliveryState,
+    markUnacknowledgedUserMessagesUnconfirmed,
     markPromptConsumed,
     markPromptCancelled,
     markPromptRetired,

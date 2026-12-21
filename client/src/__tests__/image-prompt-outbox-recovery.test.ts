@@ -1,0 +1,382 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mount } from "@vue/test-utils";
+import { ref } from "vue";
+
+import MainChatMessageList from "../components/MainChatMessageList.vue";
+import { createChatActions } from "../app/chat";
+import { createAppContext, type ProjectRuntime } from "../app/controller";
+import { createOutboxStore, outboxStorageKey } from "../app/outbox";
+import { createWsMessageHandler } from "../app/projectsWs/wsMessage";
+import { createTranscriptCache, transcriptCacheKey } from "../app/transcriptCache";
+import { mergeHistoryFromServer } from "../lib/chat_sync";
+
+function makeRuntime(ctx: ReturnType<typeof createAppContext>): ProjectRuntime {
+  const rt = ctx.getAcopilotRuntime("p-1");
+  rt.projectSessionId = "sess-1";
+  rt.chatSessionId = "acopilot";
+  rt.workspacePath.value = "/home/andy/repos/study_copilot";
+  rt.connected.value = true;
+  rt.awaitingBootstrapHistory = false;
+  rt.syncInProgress = false;
+  rt.promptReconciliationPending = false;
+  rt.laneGeneration = 35;
+  return rt;
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 12; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe("issue-911: image prompt outbox recovery and bubble delivery status", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("persists uploaded attachment prompts to outbox without base64, omits redundant WS images, and clears sending state on ack", async () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    const probe = vi.fn();
+    rt.ws = { sendPrompt, probe, send: vi.fn().mockReturnValue(true) } as never;
+
+    const attachmentUrl = "/api/attachments/att-1/raw?workspace=%2Fhome%2Fandy%2Frepos%2Fstudy_copilot";
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, blob: async () => new Blob(["png-bytes"], { type: "image/png" }) })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({
+          id: "att-1",
+          url: attachmentUrl,
+          sha256: "a".repeat(64),
+          width: 100,
+          height: 100,
+          contentType: "image/png",
+          sizeBytes: 9,
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    chat.enqueuePrompt(
+      "Two serious issues",
+      [{ name: "IMG_7437.png", mime: "image/png", data: "data:image/png;base64,cG5nLWJ5dGVz" }],
+      rt,
+    );
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    const [sentPayload, clientMessageId] = sendPrompt.mock.calls[0] as [Record<string, unknown>, string];
+    expect(sentPayload.text).toBe(`Two serious issues\n\n![attachment 1](${attachmentUrl})`);
+    expect(sentPayload.images).toBeUndefined();
+
+    // Durable outbox must record sentAwaitingAck with attachment URL text and zero raw base64.
+    const key = outboxStorageKey("sess-1", "acopilot");
+    const rawStored = localStorage.getItem(key) ?? "";
+    expect(rawStored).not.toContain("data:image/");
+    const snapshot = createOutboxStore().read(key);
+    expect(snapshot.sent).toHaveLength(1);
+    expect(snapshot.sent[0]).toMatchObject({
+      clientMessageId,
+      text: `Two serious issues\n\n![attachment 1](${attachmentUrl})`,
+      sentAwaitingAck: true,
+    });
+
+    // Optimistic user bubble starts in "sending" state until server ACK arrives.
+    const userBubble = rt.messages.value.find((m) => m.role === "user" && m.id === clientMessageId);
+    expect(userBubble?.deliveryState).toBe("sending");
+
+    const handler = createWsMessageHandler({
+      projects: ref([]),
+      pid: "p-1",
+      rt,
+      wsInstance: { send: vi.fn() },
+      maxTurnCommands: 20,
+      randomId: ctx.randomId,
+      updateProject: vi.fn(),
+      applyResumeHistory: chat.applyResumeHistory,
+      cancelPendingResume: chat.cancelPendingResume,
+      clearPendingPrompt: chat.clearPendingPrompt,
+      clearPendingAckTimer: chat.clearPendingAckTimer,
+      setUserMessageDeliveryState: chat.setUserMessageDeliveryState,
+      markPromptConsumed: chat.markPromptConsumed,
+      markPromptCancelled: chat.markPromptCancelled,
+      markPromptRetired: chat.markPromptRetired,
+      applyPromptReconciliation: chat.applyPromptReconciliation,
+      dismissPromptByClientMessageId: chat.dismissPromptByClientMessageId,
+      removeQueuedPrompt: chat.removeQueuedPrompt,
+      clearStepLive: chat.clearStepLive,
+      commandKeyForWsEvent: chat.commandKeyForWsEvent,
+      finalizeAssistant: chat.finalizeAssistant,
+      finalizeCommandBlock: chat.finalizeCommandBlock,
+      flushQueuedPrompts: chat.flushQueuedPrompts,
+      enqueuePrompt: chat.enqueuePrompt,
+      ingestCommand: chat.ingestCommand,
+      ingestCommandActivity: chat.ingestCommandActivity,
+      ingestExploredActivity: chat.ingestExploredActivity,
+      pushMessageBeforeLive: chat.pushMessageBeforeLive,
+      threadReset: chat.threadReset,
+      upsertExecuteBlock: chat.upsertExecuteBlock,
+      upsertLiveActivity: chat.upsertLiveActivity,
+      upsertStreamingDelta: chat.upsertStreamingDelta,
+      replaceStreamingText: chat.replaceStreamingText,
+    });
+
+    handler({ type: "ack", client_message_id: clientMessageId, queue_status: "running" });
+    const ackedBubble = rt.messages.value.find((m) => m.role === "user" && m.id === clientMessageId);
+    expect(ackedBubble?.deliveryState).toBeUndefined();
+    expect(createOutboxStore().read(key).sent).toHaveLength(0);
+  });
+
+  it("marks dropped unacked attachment prompt unconfirmed on timeout and replays it via prompt_reconcile", async () => {
+    vi.useFakeTimers();
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    const send = vi.fn().mockReturnValue(true);
+    const probe = vi.fn();
+    rt.ws = { sendPrompt, send, probe } as never;
+
+    const attachmentUrl = "/api/attachments/att-2/raw?workspace=%2Fhome%2Fandy%2Frepos%2Fstudy_copilot";
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, blob: async () => new Blob(["png-2"], { type: "image/png" }) })
+      .mockResolvedValueOnce({
+        ok: true,
+        text: async () => JSON.stringify({
+          id: "att-2",
+          url: attachmentUrl,
+          sha256: "b".repeat(64),
+          width: 100,
+          height: 100,
+          contentType: "image/png",
+          sizeBytes: 5,
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    chat.enqueuePrompt(
+      "Dropped frame prompt",
+      [{ name: "IMG_7441.png", mime: "image/png", data: "data:image/png;base64,cG5nLTI=" }],
+      rt,
+    );
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    const clientMessageId = sendPrompt.mock.calls[0]![1] as string;
+
+    // Simulate mobile half-open socket: sendPrompt returned true, no ACK arrives within 10s.
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    const unconfirmedBubble = rt.messages.value.find((m) => m.role === "user" && m.id === clientMessageId);
+    expect(unconfirmedBubble?.deliveryState).toBe("unconfirmed");
+    expect(rt.busy.value).toBe(false);
+    expect(rt.laneStatus.value?.kind).toBe("error");
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    // Reconnect reconciles the persisted attachment prompt and replays it when server reports unknown.
+    chat.reconcilePromptOutbox(rt, { send });
+    expect(send).toHaveBeenCalledWith("prompt_reconcile", {
+      clientMessageIds: [clientMessageId],
+      cancelClientMessageIds: [],
+    });
+
+    chat.applyPromptReconciliation(rt, [{ clientMessageId, disposition: "unknown" }]);
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2); // Must NOT re-upload images on replay.
+    const [replayedPayload, replayedId] = sendPrompt.mock.calls[1] as [Record<string, unknown>, string];
+    expect(replayedId).toBe(clientMessageId);
+    expect(replayedPayload.text).toBe(`Dropped frame prompt\n\n![attachment 1](${attachmentUrl})`);
+    expect(replayedPayload.replay_incomplete).toBe(true);
+    expect(replayedPayload.images).toBeUndefined();
+    const replayingBubble = rt.messages.value.find((m) => m.role === "user" && m.id === clientMessageId);
+    expect(replayingBubble?.deliveryState).toBe("sending");
+  });
+
+  it("surfaces failed image upload without persisting base64 or silently dropping the prompt", async () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    rt.ws = { sendPrompt } as never;
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, blob: async () => new Blob(["png"], { type: "image/png" }) })
+      .mockResolvedValueOnce({ ok: false, status: 500, text: async () => JSON.stringify({ error: "Disk full" }) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    chat.enqueuePrompt(
+      "Upload will fail",
+      [{ name: "fail.png", mime: "image/png", data: "data:image/png;base64,cG5n" }],
+      rt,
+    );
+    await flushMicrotasks();
+
+    expect(sendPrompt).not.toHaveBeenCalled();
+    expect(rt.messages.value.some((m) => m.role === "user")).toBe(false);
+    expect(rt.queuedPrompts.value).toHaveLength(1);
+    expect(rt.queuedPrompts.value[0]).toMatchObject({
+      text: "Upload will fail",
+      deliveryStatus: "failed",
+    });
+    expect(rt.queuedPrompts.value[0]?.queueError).toContain("Disk full");
+    expect(rt.laneStatus.value).toMatchObject({ kind: "error" });
+
+    // Base64 blob must never be written to localStorage.
+    const key = outboxStorageKey("sess-1", "acopilot");
+    const rawStored = localStorage.getItem(key) ?? "";
+    expect(rawStored).not.toContain("data:image/");
+  });
+
+  it("downgrades stale sending state in transcriptCache, clears on server history merge, and renders badge + retry in MainChatMessageList", async () => {
+    const cache = createTranscriptCache();
+    cache.setOwner("user-1");
+    const ctx = createAppContext();
+    const rt = makeRuntime(ctx);
+    const scope = {
+      projectId: "p-1",
+      sessionId: "sess-1",
+      chatSessionId: "acopilot",
+      workspace: "/home/andy/repos/study_copilot",
+      lane: "acopilot" as const,
+    };
+    const key = transcriptCacheKey("user-1", scope);
+    localStorage.setItem(key, JSON.stringify({
+      version: 1,
+      key,
+      messages: [
+        {
+          id: "u-dropped",
+          role: "user",
+          kind: "text",
+          content: "Unacked message",
+          deliveryState: "sending",
+          ts: 1_700_000_000_000,
+        },
+      ],
+      cursor: 10,
+      generation: 35,
+      complete: true,
+      viewport: null,
+      savedAt: Date.now(),
+    }));
+
+    cache.attach(rt, scope);
+    expect(rt.messages.value[0]?.deliveryState).toBe("unconfirmed");
+
+    // Non-authoritative history merge clears deliveryState once server includes the turn.
+    const mergedWithServer = mergeHistoryFromServer(
+      rt.messages.value,
+      [{ id: "u-dropped", role: "user", kind: "text", content: "Unacked message", ts: 1_700_000_000_000 }],
+      "live-step",
+    );
+    expect(mergedWithServer[0]?.deliveryState).toBeUndefined();
+
+    // Non-authoritative history merge without the turn keeps unconfirmed visible.
+    const mergedWithoutServer = mergeHistoryFromServer(
+      rt.messages.value,
+      [{ id: "u-earlier", role: "user", kind: "text", content: "Earlier", ts: 1_699_999_999_000 }],
+      "live-step",
+    );
+    const preserved = mergedWithoutServer.find((m) => m.id === "u-dropped");
+    expect(preserved?.deliveryState).toBe("unconfirmed");
+
+    // MainChatMessageList renders delivery badge + retry action and emits retryMessage.
+    const wrapper = mount(MainChatMessageList, {
+      props: {
+        messages: [
+          {
+            id: "u-sending",
+            role: "user",
+            kind: "text",
+            content: "Sending now",
+            deliveryState: "sending",
+            ts: 1_700_000_000_000,
+          },
+          {
+            id: "u-unconfirmed",
+            role: "user",
+            kind: "text",
+            content: "Not delivered",
+            deliveryState: "unconfirmed",
+            ts: 1_700_000_001_000,
+          },
+          {
+            id: "u-ok",
+            role: "user",
+            kind: "text",
+            content: "Delivered",
+            ts: 1_700_000_002_000,
+          },
+        ],
+        copiedMessageId: null,
+        formatMessageTs: () => "15:33",
+        liveStepExpanded: false,
+        liveStepHasOverflow: false,
+        liveStepCanToggleExpanded: false,
+        liveStepOutlineItems: [],
+        liveStepOutlineHiddenCount: 0,
+        liveStepCollapsedTrivialOutline: false,
+      },
+    });
+
+    const sendingRow = wrapper.get('.msg[data-id="u-sending"]');
+    expect(sendingRow.get('[data-testid="msg-delivery-status"]').text()).toBe("发送中…");
+    expect(sendingRow.find('[data-testid="inline-turn-retry"]').exists()).toBe(false);
+
+    const unconfirmedRow = wrapper.get('.msg[data-id="u-unconfirmed"]');
+    expect(unconfirmedRow.get('[data-testid="msg-delivery-status"]').text()).toBe("未送达");
+    await unconfirmedRow.get('[data-testid="inline-turn-retry"]').trigger("click");
+    const emitted = wrapper.emitted("retryMessage");
+    expect(emitted).toHaveLength(1);
+    expect((emitted![0]![0] as { id: string }).id).toBe("u-unconfirmed");
+
+    const deliveredRow = wrapper.get('.msg[data-id="u-ok"]');
+    expect(deliveredRow.find('[data-testid="msg-delivery-status"]').exists()).toBe(false);
+    expect(deliveredRow.find('[data-testid="inline-turn-retry"]').exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it("re-sends an unconfirmed user bubble via retryPrompt and clears status upon ack", async () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    rt.ws = { sendPrompt, send: vi.fn().mockReturnValue(true) } as never;
+
+    const attachmentUrl = "/api/attachments/att-retry/raw?workspace=%2Fhome%2Fandy%2Frepos%2Fstudy_copilot";
+    const unconfirmedBubble = {
+      id: "cmid-unconfirmed-1",
+      role: "user" as const,
+      kind: "text" as const,
+      content: `Need fix\n\n![attachment 1](${attachmentUrl})`,
+      deliveryState: "unconfirmed" as const,
+      ts: 1_700_000_005_000,
+    };
+    rt.messages.value = [unconfirmedBubble];
+
+    chat.retryPrompt(unconfirmedBubble, rt);
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    const [payload, clientMessageId] = sendPrompt.mock.calls[0] as [Record<string, unknown>, string];
+    expect(clientMessageId).toBe("cmid-unconfirmed-1");
+    expect(payload.text).toBe(`Need fix\n\n![attachment 1](${attachmentUrl})`);
+    expect(payload.replay_incomplete).toBe(true);
+    expect(payload.retry_original).toBeUndefined();
+    expect(rt.messages.value[0]?.deliveryState).toBe("sending");
+
+    chat.setUserMessageDeliveryState(rt, "cmid-unconfirmed-1", undefined);
+    expect(rt.messages.value[0]?.deliveryState).toBeUndefined();
+  });
+});

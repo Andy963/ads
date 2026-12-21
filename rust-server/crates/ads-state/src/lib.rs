@@ -51,7 +51,11 @@ pub use agent_message_store::{
     REVIEW_VERDICT_COMMENT_MARKER, REVIEW_VERDICT_HANDOFF_KIND, ReviewVerdictCommentLocator,
     ReviewVerdictHandoff, ReviewVerdictStatus, ensure_agent_message_tables,
 };
-pub use attachment_store::{AttachmentStore, CreateImageAttachment};
+pub use attachment_store::{
+    AttachmentStore, CreateImageAttachment, PromptAttachmentReference,
+    ResolvedWorkspaceImageAttachment, extract_prompt_attachment_references,
+    resolve_workspace_image_attachments_from_text,
+};
 pub use auth_store::{
     NewWebSession, ResetAdminRecord, WebSession, WebUser, WebUserCredential, count_users,
     create_session, find_primary_active_user, find_user_by_id, find_user_credential_by_username,

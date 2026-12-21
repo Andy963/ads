@@ -570,6 +570,11 @@ export class AdsWebSocket {
     return this.ws?.readyState === 0;
   }
 
+  /** Actively verifies transport liveness when a sent prompt receives no ACK. */
+  probe(): void {
+    this.transport?.probe();
+  }
+
   notifyOpen(): void { this.onOpen?.(); }
 
   notifyError(): void { this.onError?.(); }

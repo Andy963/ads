@@ -1050,7 +1050,13 @@ function getTurnFailureForUser(message: RenderMessage): RenderMessage | null {
 
 function retryUserTurn(message: RenderMessage): void {
   const failure = getTurnFailureForUser(message);
-  if (failure) emit("retryMessage", failure);
+  if (failure) {
+    emit("retryMessage", failure);
+    return;
+  }
+  if (message.role === "user" && message.deliveryState === "unconfirmed") {
+    emit("retryMessage", message);
+  }
 }
 
 const ASSISTANT_BUBBLE_TINTS = ["purple", "blue", "green", "amber", "pink"] as const;
@@ -1110,6 +1116,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
         :data-id="m.id"
         :data-role="m.role"
         :data-kind="m.kind"
+        :data-delivery-state="m.deliveryState || undefined"
         :data-tint="getAssistantTint(m)"
       >
         <div v-if="subagentView && m.kind === 'thought'" class="subagentThoughtCard" data-testid="subagent-thought-block">
@@ -1614,13 +1621,23 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
           </div>
           <div v-if="shouldShowMsgActions(m)" class="msgActions">
           <span v-if="m.ts" class="msgTime">{{ formatMessageTs(m.ts) }}</span>
+          <span
+            v-if="m.role === 'user' && m.deliveryState === 'sending'"
+            class="msgDeliveryBadge msgDeliveryBadge--sending"
+            data-testid="msg-delivery-status"
+          >发送中…</span>
+          <span
+            v-else-if="m.role === 'user' && m.deliveryState === 'unconfirmed'"
+            class="msgDeliveryBadge msgDeliveryBadge--unconfirmed"
+            data-testid="msg-delivery-status"
+          >未送达</span>
           <button
-            v-if="m.role === 'user' && getTurnFailureForUser(m)"
+            v-if="m.role === 'user' && (getTurnFailureForUser(m) || m.deliveryState === 'unconfirmed')"
             class="turnFailureRetryBtn"
             type="button"
             data-testid="inline-turn-retry"
-            aria-label="Retry message"
-            title="Retry"
+            :aria-label="m.deliveryState === 'unconfirmed' ? '重新发送' : 'Retry message'"
+            :title="m.deliveryState === 'unconfirmed' ? '重新发送' : 'Retry'"
             @click="retryUserTurn(m)"
           >
             <svg
@@ -2606,6 +2623,31 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
   justify-content: flex-start;
   margin-top: 2px;
   gap: 6px;
+}
+
+.msg[data-role="user"][data-delivery-state="unconfirmed"] .msgActions,
+.msg[data-role="user"][data-delivery-state="sending"] .msgActions {
+  opacity: 1;
+}
+
+.msgDeliveryBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.msgDeliveryBadge--sending {
+  color: var(--muted);
+  background: var(--surface-translucent);
+}
+
+.msgDeliveryBadge--unconfirmed {
+  color: var(--danger-text);
+  background: var(--danger-bg-muted);
 }
 
 .msg[data-role="user"] .msgCopyBtn {

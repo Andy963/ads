@@ -508,6 +508,8 @@ export type WsMessageHandlerArgs = {
   applyResumeHistory: ChatActions["applyResumeHistory"];
   cancelPendingResume: ChatActions["cancelPendingResume"];
   clearPendingPrompt: ChatActions["clearPendingPrompt"];
+  clearPendingAckTimer?: ChatActions["clearPendingAckTimer"];
+  setUserMessageDeliveryState?: ChatActions["setUserMessageDeliveryState"];
   markPromptConsumed: ChatActions["markPromptConsumed"];
   markPromptCancelled: ChatActions["markPromptCancelled"];
   markPromptRetired: ChatActions["markPromptRetired"];
@@ -545,6 +547,8 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     applyResumeHistory,
     cancelPendingResume,
     clearPendingPrompt,
+    clearPendingAckTimer,
+    setUserMessageDeliveryState,
     markPromptConsumed,
     markPromptCancelled,
     markPromptRetired,
@@ -1863,8 +1867,27 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       return;
     }
 
+    const clearUserBubbleDeliveryState = (clientMessageId: string): void => {
+      const id = String(clientMessageId ?? "").trim();
+      if (!id) return;
+      clearPendingAckTimer?.(rt, id);
+      if (setUserMessageDeliveryState) {
+        setUserMessageDeliveryState(rt, id, undefined);
+        return;
+      }
+      const existing = rt.messages.value;
+      const index = existing.findIndex((item) => item.role === "user" && item.id === id);
+      if (index < 0 || existing[index]?.deliveryState === undefined) return;
+      const next = existing.slice();
+      const updated = { ...existing[index]! };
+      delete updated.deliveryState;
+      next[index] = updated;
+      rt.messages.value = next;
+    };
+
     if (type === "ack") {
       const id = String(msg.client_message_id ?? "").trim();
+      if (id) clearUserBubbleDeliveryState(id);
       const rawStatus = String(msg.queue_status ?? "queued");
       const rawError = String(msg.error ?? "");
       // Read the acknowledged prompt before any terminal mark: consumption
@@ -2091,6 +2114,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         const record = raw as Record<string, unknown>;
         const clientMessageId = String(record.clientMessageId ?? "").trim();
         if (!clientMessageId) continue;
+        clearUserBubbleDeliveryState(clientMessageId);
         const status = String(record.status ?? "queued") as "queued" | "running" | "failed" | "completed";
         const lastError = String(record.lastError ?? "");
         const entryGeneration = Number(record.laneGeneration);
@@ -3055,6 +3079,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       if (role === "user") {
         markTurnActive(rec);
         const clientMessageId = String(rec.clientMessageId ?? rec.client_message_id ?? rec.jobId ?? "").trim();
+        if (clientMessageId) clearUserBubbleDeliveryState(clientMessageId);
         const lastUser = [...existing].reverse().find((m) => m.role === "user");
         const alreadyHas = clientMessageId
           ? existing.some((m) => m.id === clientMessageId)
@@ -3134,6 +3159,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       markTurnActive(msg as Record<string, unknown>);
       const clientMessageId = String(msg.clientMessageId ?? msg.client_message_id ?? "").trim();
       if (clientMessageId) {
+        clearUserBubbleDeliveryState(clientMessageId);
         rt.queuedPrompts.value = rt.queuedPrompts.value.filter(
           (prompt) => !prompt.serverQueueTracked || prompt.clientMessageId !== clientMessageId,
         );

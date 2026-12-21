@@ -81,6 +81,9 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
     upsertLiveActivity,
     clearPendingPrompt,
     clearPendingPromptReplayState,
+    clearPendingAckTimer,
+    setUserMessageDeliveryState,
+    markUnacknowledgedUserMessagesUnconfirmed,
     markPromptConsumed,
     markPromptCancelled,
     markPromptRetired,
@@ -1283,6 +1286,7 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       finishBootstrapHistoryWait();
       clearStepLive(rt);
       applyStreamingDisconnectCleanup(rt);
+      markUnacknowledgedUserMessagesUnconfirmed(rt);
       // Reset per-stream delta tracking on disconnect: alignAndBackfillHistory
       // may remove the disconnect-marked streaming tail on reconnect, and stale
       // pre-disconnect streamEndOffsets must not reject the bootstrap delta_snapshot
@@ -1401,6 +1405,8 @@ export function createWebSocketActions(ctx: AppContext & ChatActions, deps: WsDe
       applyResumeHistory,
       cancelPendingResume,
       clearPendingPrompt,
+      clearPendingAckTimer,
+      setUserMessageDeliveryState,
       markPromptConsumed,
       markPromptCancelled,
       markPromptRetired,

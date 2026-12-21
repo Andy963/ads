@@ -112,7 +112,24 @@ impl NativePromptRunner {
     ) -> NativeResult<PromptQueueRunOutcome> {
         let payload = entry.payload.clone();
         let text = prompt_text(&payload);
-        let images = decode_images(&payload)?;
+        let state_dir_for_images = self
+            .options
+            .db
+            .path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let workspace_root_for_images = std::path::PathBuf::from(&entry.workspace_root);
+        let payload_for_images = payload.clone();
+        let images = tokio::task::spawn_blocking(move || {
+            decode_images(
+                &payload_for_images,
+                &workspace_root_for_images,
+                &state_dir_for_images,
+            )
+        })
+        .await
+        .map_err(|error| NativeError::Image(format!("Image decode worker failed: {error}")))??;
         if text.is_none()
             && images.is_empty()
             && payload.get("retry_original") != Some(&Value::Bool(true))
@@ -2028,14 +2045,47 @@ fn build_history_text(text: &str, image_count: usize) -> String {
     lines.join("\n")
 }
 
-fn decode_images(payload: &serde_json::Map<String, Value>) -> NativeResult<Vec<NativeContentPart>> {
-    let Some(images) = payload.get("images") else {
-        return Ok(Vec::new());
+fn decode_images(
+    payload: &serde_json::Map<String, Value>,
+    workspace_root: &Path,
+    state_dir: &Path,
+) -> NativeResult<Vec<NativeContentPart>> {
+    let explicit_images = match payload.get("images") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(images)) if images.is_empty() => None,
+        Some(Value::Array(images)) => Some(images),
+        Some(_) => return Err(NativeError::Image("images must be an array".to_string())),
     };
-    let images = match images {
-        Value::Null => return Ok(Vec::new()),
-        Value::Array(images) => images,
-        _ => return Err(NativeError::Image("images must be an array".to_string())),
+    let Some(images) = explicit_images else {
+        let text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let attachments = ads_state::resolve_workspace_image_attachments_from_text(
+            state_dir,
+            workspace_root,
+            text,
+            DEFAULT_MAX_IMAGE_BYTES,
+            DEFAULT_MAX_REQUEST_IMAGE_BYTES,
+        )
+        .map_err(NativeError::Image)?;
+        let mut result = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            let media_type = detect_media_type(&attachment.bytes).ok_or_else(|| {
+                NativeError::Image(
+                    "unsupported or invalid image; use PNG, JPEG, WebP, or GIF.".to_string(),
+                )
+            })?;
+            result.push(NativeContentPart::ImageUrl {
+                image_url: NativeImageUrl {
+                    url: format!(
+                        "data:{media_type};base64,{}",
+                        STANDARD.encode(attachment.bytes)
+                    ),
+                },
+            });
+        }
+        return Ok(result);
     };
     let mut total = 0usize;
     let mut result = Vec::with_capacity(images.len());
@@ -2355,5 +2405,86 @@ mod tests {
         .expect_err("cancelled retry must abort immediately");
         assert!(matches!(error, NativeError::Cancelled));
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn decode_images_resolves_workspace_attachment_urls_when_images_omitted() {
+        use ads_state::{
+            AttachmentStore, CreateImageAttachment, WorkspaceDb, derive_workspace_state_id,
+            workspace_state_path_in,
+        };
+
+        const PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D', b'A', b'T', 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        let ws_a = dir.path().join("ws-a");
+        let ws_b = dir.path().join("ws-b");
+        std::fs::create_dir_all(&ws_a).expect("ws_a");
+        std::fs::create_dir_all(&ws_b).expect("ws_b");
+
+        let db = WorkspaceDb::open(state_dir.join("workspaces.db")).expect("workspaces db");
+        let sha256 = "b".repeat(64);
+        let storage_key = format!("attachments/{}/{sha256}.png", &sha256[..2]);
+        let path_a = workspace_state_path_in(&state_dir, &ws_a, &storage_key);
+        std::fs::create_dir_all(path_a.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path_a, PNG).expect("write png");
+        let att_a = AttachmentStore::new(
+            &db.connect().expect("conn"),
+            &derive_workspace_state_id(&ws_a),
+        )
+        .create_or_get_image_attachment(CreateImageAttachment {
+            task_id: None,
+            filename: Some("a.png".to_string()),
+            content_type: "image/png".to_string(),
+            size_bytes: PNG.len() as i64,
+            width: 1,
+            height: 1,
+            sha256,
+            storage_key,
+            now: Some(1_700_000_000_000),
+        })
+        .expect("create attachment");
+
+        let mut payload = Map::new();
+        payload.insert(
+            "text".to_string(),
+            json!(format!(
+                "Inspect\n\n![attachment 1](/api/attachments/{}/raw)",
+                att_a.id
+            )),
+        );
+        let parts = decode_images(&payload, &ws_a, &state_dir).expect("resolve image part");
+        assert_eq!(parts.len(), 1);
+        match &parts[0] {
+            NativeContentPart::ImageUrl { image_url } => {
+                assert_eq!(
+                    image_url.url,
+                    format!("data:image/png;base64,{}", STANDARD.encode(PNG))
+                );
+            }
+            other => panic!("expected image_url part, got {other:?}"),
+        }
+
+        // Cross-workspace lookup must fail cleanly.
+        let cross_err = decode_images(&payload, &ws_b, &state_dir)
+            .expect_err("cross-workspace attachment must fail");
+        assert!(matches!(cross_err, NativeError::Image(_)));
+
+        // Missing attachment ID must fail cleanly.
+        let mut missing = Map::new();
+        missing.insert(
+            "text".to_string(),
+            json!("![attachment 1](/api/attachments/missing-id/raw)"),
+        );
+        let missing_err =
+            decode_images(&missing, &ws_a, &state_dir).expect_err("missing attachment must fail");
+        assert!(matches!(missing_err, NativeError::Image(_)));
     }
 }

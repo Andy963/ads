@@ -682,28 +682,41 @@ impl AcpPromptRunner {
         let payload = entry.payload.clone();
         let text = prompt_text(&payload);
         let state_dir = self.db.path().parent().unwrap_or_else(|| Path::new("."));
-        let images =
-            match decode_image_blocks(&payload, Path::new(&entry.workspace_root), state_dir) {
-                Ok(images) => images,
-                Err(message) => {
-                    emit_error_event(
-                        &context,
-                        &entry.client_message_id,
-                        &message,
-                        "acp_invalid_input",
-                        false,
-                        false,
-                        false,
-                        "failed",
-                        turn_started_at,
-                        now_unix_millis(),
-                        None,
-                        None,
-                        None,
-                    );
-                    return Ok(PromptQueueRunOutcome::failure(message));
-                }
-            };
+        let state_dir_for_images = state_dir.to_path_buf();
+        let workspace_root_for_images = PathBuf::from(&entry.workspace_root);
+        let payload_for_images = payload.clone();
+        let decoded_images = tokio::task::spawn_blocking(move || {
+            decode_image_blocks(
+                &payload_for_images,
+                &workspace_root_for_images,
+                &state_dir_for_images,
+            )
+        })
+        .await
+        .map_err(|error| {
+            StateError::InvalidInput(format!("Image decode worker failed: {error}"))
+        })?;
+        let images = match decoded_images {
+            Ok(images) => images,
+            Err(message) => {
+                emit_error_event(
+                    &context,
+                    &entry.client_message_id,
+                    &message,
+                    "acp_invalid_input",
+                    false,
+                    false,
+                    false,
+                    "failed",
+                    turn_started_at,
+                    now_unix_millis(),
+                    None,
+                    None,
+                    None,
+                );
+                return Ok(PromptQueueRunOutcome::failure(message));
+            }
+        };
 
         if text.is_none()
             && images.is_empty()
@@ -2447,13 +2460,34 @@ fn decode_image_blocks(
     workspace_root: &Path,
     state_dir: &Path,
 ) -> Result<Vec<ContentBlock>, String> {
-    let Some(images) = payload.get("images") else {
-        return Ok(Vec::new());
+    let explicit_images = match payload.get("images") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) if items.is_empty() => None,
+        Some(Value::Array(items)) => Some(items),
+        Some(_) => return Err("images must be an array".to_string()),
     };
-    let images = match images {
-        Value::Null => return Ok(Vec::new()),
-        Value::Array(items) => items,
-        _ => return Err("images must be an array".to_string()),
+    let Some(images) = explicit_images else {
+        let text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let attachments = ads_state::resolve_workspace_image_attachments_from_text(
+            state_dir,
+            workspace_root,
+            text,
+            DEFAULT_MAX_IMAGE_BYTES,
+            DEFAULT_MAX_REQUEST_IMAGE_BYTES,
+        )?;
+        return Ok(attachments
+            .into_iter()
+            .map(|attachment| ContentBlock::Image {
+                data: STANDARD.encode(&attachment.bytes),
+                mime_type: attachment.mime_type,
+                uri: url::Url::from_file_path(&attachment.file_path)
+                    .ok()
+                    .map(|url| url.to_string()),
+            })
+            .collect());
     };
 
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
@@ -2767,5 +2801,95 @@ mod tests {
         ];
 
         assert_eq!(count_turn_tool_calls(&events), 3);
+    }
+
+    #[test]
+    fn decode_image_blocks_resolves_workspace_attachment_urls_when_images_omitted() {
+        use ads_state::{
+            AttachmentStore, CreateImageAttachment, WorkspaceDb, derive_workspace_state_id,
+            workspace_state_path_in,
+        };
+
+        const PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D', b'A', b'T', 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        let ws_a = dir.path().join("ws-a");
+        let ws_b = dir.path().join("ws-b");
+        fs::create_dir_all(&ws_a).expect("ws_a");
+        fs::create_dir_all(&ws_b).expect("ws_b");
+
+        let db = WorkspaceDb::open(state_dir.join("workspaces.db")).expect("workspaces db");
+        let sha256 = "a".repeat(64);
+        let storage_key = format!("attachments/{}/{sha256}.png", &sha256[..2]);
+        let path_a = workspace_state_path_in(&state_dir, &ws_a, &storage_key);
+        fs::create_dir_all(path_a.parent().expect("parent")).expect("mkdir");
+        fs::write(&path_a, PNG).expect("write png");
+        let att_a = AttachmentStore::new(
+            &db.connect().expect("conn"),
+            &derive_workspace_state_id(&ws_a),
+        )
+        .create_or_get_image_attachment(CreateImageAttachment {
+            task_id: None,
+            filename: Some("a.png".to_string()),
+            content_type: "image/png".to_string(),
+            size_bytes: PNG.len() as i64,
+            width: 1,
+            height: 1,
+            sha256,
+            storage_key,
+            now: Some(1_700_000_000_000),
+        })
+        .expect("create attachment");
+
+        let mut payload = Map::new();
+        payload.insert(
+            "text".to_string(),
+            json!(format!(
+                "Inspect\n\n![attachment 1](/api/attachments/{}/raw)",
+                att_a.id
+            )),
+        );
+        let blocks = decode_image_blocks(&payload, &ws_a, &state_dir).expect("resolve image block");
+        assert_eq!(blocks.len(), 1);
+        match &blocks[0] {
+            ContentBlock::Image {
+                data,
+                mime_type,
+                uri,
+            } => {
+                assert_eq!(mime_type, "image/png");
+                assert_eq!(data, &STANDARD.encode(PNG));
+                assert!(uri.as_deref().is_some_and(|u| u.starts_with("file://")));
+            }
+            other => panic!("expected image block, got {other:?}"),
+        }
+
+        // Cross-workspace lookup must fail cleanly.
+        let cross_err = decode_image_blocks(&payload, &ws_b, &state_dir)
+            .expect_err("cross-workspace attachment must fail");
+        assert!(
+            cross_err.contains("not found"),
+            "unexpected err: {cross_err}"
+        );
+
+        // Missing attachment ID must fail cleanly.
+        let mut missing_payload = Map::new();
+        missing_payload.insert(
+            "text".to_string(),
+            json!("![attachment 1](/api/attachments/missing-id/raw)"),
+        );
+        let missing_err = decode_image_blocks(&missing_payload, &ws_a, &state_dir)
+            .expect_err("missing attachment must fail");
+        assert!(
+            missing_err.contains("not found"),
+            "unexpected err: {missing_err}"
+        );
     }
 }

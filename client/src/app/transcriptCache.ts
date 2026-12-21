@@ -73,6 +73,13 @@ function validMessage(value: unknown): value is ChatItem {
   for (const field of ["streaming", "transient"]) {
     if (value[field] !== undefined && typeof value[field] !== "boolean") return false;
   }
+  if (
+    value.deliveryState !== undefined &&
+    value.deliveryState !== "sending" &&
+    value.deliveryState !== "unconfirmed"
+  ) {
+    return false;
+  }
   for (const field of ["ts", "hiddenLineCount", "commandsTotal", "commandsShown", "commandsLimit", "retryCount"]) {
     if (value[field] !== undefined && (!Number.isSafeInteger(value[field]) || Number(value[field]) < 0)) return false;
   }
@@ -224,10 +231,12 @@ export function createTranscriptCache() {
         .filter((message) => !isEmptyAssistantTextPlaceholder(message))
         .map((message) => {
           const dropRunningTiming = message.turnTiming?.status === "running";
-          if (!message.streaming && !dropRunningTiming) return message;
+          const downgradeSending = message.role === "user" && message.deliveryState === "sending";
+          if (!message.streaming && !dropRunningTiming && !downgradeSending) return message;
           const next = { ...message };
           if (next.streaming) next.streaming = false;
           if (dropRunningTiming) delete next.turnTiming;
+          if (downgradeSending) next.deliveryState = "unconfirmed";
           return next;
         });
       rt.transcriptViewport.value = cached.viewport &&
