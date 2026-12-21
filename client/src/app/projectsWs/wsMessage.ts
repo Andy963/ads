@@ -3700,7 +3700,9 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       const clearedExplicitPrompt = explicitErrorClientMessageId && explicitErrorClientMessageId !== terminalPromptId
         ? clearPendingPrompt(rt, explicitErrorClientMessageId)
         : null;
-      const acknowledged = clearedExplicitPrompt ?? clearedTerminalPrompt;
+      const acknowledged = explicitErrorClientMessageId
+        ? (explicitErrorClientMessageId === terminalPromptId ? clearedTerminalPrompt : clearedExplicitPrompt)
+        : clearedTerminalPrompt;
       const isPreAckRejection = (
         (msg as { rejectedBeforeAck?: unknown; rejected_before_ack?: unknown }).rejectedBeforeAck === true
         || (msg as { rejected_before_ack?: unknown }).rejected_before_ack === true

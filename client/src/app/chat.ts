@@ -1396,16 +1396,25 @@ export function createChatActions(ctx: AppContext) {
       state.ignoreNextHistoryGeneration = undefined;
       state.consumedPromptIds?.delete(message.id);
       state.dismissedPromptIds?.delete(message.id);
+      const retryOriginal = originalSent?.retryOriginal === true;
       const execution = message.execution ?? {};
       const agentId = String(originalSent?.agentId ?? "").trim()
         || String(execution.agentId ?? "").trim()
         || String(state.activeAgentId.value ?? "").trim();
-      const model = String(originalSent?.model ?? "").trim()
-        || String(execution.model ?? "").trim()
-        || String(state.modelId.value ?? "").trim();
-      const modelReasoningEffort = String(originalSent?.modelReasoningEffort ?? "").trim()
-        || String(execution.modelReasoningEffort ?? "").trim()
-        || String(state.modelReasoningEffort.value ?? "").trim();
+      const model = retryOriginal
+        ? (normalizeExplicitRetryModel(state.modelId.value)
+          || normalizeExplicitRetryModel(originalSent?.model)
+          || normalizeExplicitRetryModel(execution.model))
+        : (String(originalSent?.model ?? "").trim()
+          || String(execution.model ?? "").trim()
+          || String(state.modelId.value ?? "").trim());
+      const modelReasoningEffort = retryOriginal
+        ? (String(state.modelReasoningEffort.value ?? "").trim()
+          || String(originalSent?.modelReasoningEffort ?? "").trim()
+          || String(execution.modelReasoningEffort ?? "").trim())
+        : (String(originalSent?.modelReasoningEffort ?? "").trim()
+          || String(execution.modelReasoningEffort ?? "").trim()
+          || String(state.modelReasoningEffort.value ?? "").trim());
       state.queuedPrompts.value = [
         ...state.queuedPrompts.value,
         {
@@ -1418,6 +1427,7 @@ export function createChatActions(ctx: AppContext) {
           ...(model ? { model } : {}),
           ...(modelReasoningEffort ? { modelReasoningEffort } : {}),
           replayIncomplete: true,
+          ...(retryOriginal ? { retryOriginal: true } : {}),
           deliveryStatus: state.connected.value ? "awaiting_ack" : "offline",
         },
       ];

@@ -800,4 +800,67 @@ describe("issue-911: image prompt outbox recovery and bubble delivery status", (
     expect(secondRetryPayload.retry_original).toBe(true);
     expect(secondRetryPayload.model).toBe("claude-sonnet");
   });
+
+  it("preserves retry_original when a failed-turn retry times out to unconfirmed and is retried inline", async () => {
+    vi.useFakeTimers();
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    const probe = vi.fn();
+    rt.ws = { sendPrompt, probe, send: vi.fn().mockReturnValue(true) } as never;
+
+    rt.activeAgentId.value = "agy";
+    rt.modelId.value = "gpt-5.4";
+    rt.modelReasoningEffort.value = "high";
+
+    const userBubble = {
+      id: "cmid-failed-timeout-1",
+      role: "user" as const,
+      kind: "text" as const,
+      content: "Failed turn whose retry times out",
+      execution: { agentId: "agy", model: "gemini-3-pro", modelReasoningEffort: "medium" },
+      ts: 1_700_000_000_000,
+    };
+    const failureCard = {
+      id: "turn-failure:cmid-failed-timeout-1",
+      role: "system" as const,
+      kind: "error" as const,
+      content: "Upstream timeout",
+      ts: 1_700_000_001_000,
+    };
+    rt.messages.value = [userBubble, failureCard];
+
+    chat.retryPrompt(failureCard, rt);
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    const [firstPayload] = sendPrompt.mock.calls[0] as [Record<string, unknown>, string];
+    expect(firstPayload.retry_original).toBe(true);
+    expect(firstPayload.model).toBe("gpt-5.4");
+    expect(rt.messages.value.find((m) => m.id === "cmid-failed-timeout-1")?.deliveryState).toBe("sending");
+
+    // Simulate ACK timeout before server confirms the retry.
+    await vi.advanceTimersByTimeAsync(10_000);
+    const unconfirmed = rt.messages.value.find((m) => m.id === "cmid-failed-timeout-1");
+    expect(unconfirmed?.deliveryState).toBe("unconfirmed");
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    // Clicking inline retry on the timed-out bubble must preserve retry_original: true
+    // and respect updated composer model controls per ADR 0070.
+    rt.modelId.value = "claude-sonnet";
+    chat.retryPrompt(unconfirmed!, rt);
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(2);
+    const [secondPayload, secondId] = sendPrompt.mock.calls[1] as [Record<string, unknown>, string];
+    expect(secondId).toBe("cmid-failed-timeout-1");
+    expect(secondPayload.retry_original).toBe(true);
+    expect(secondPayload.replay_incomplete).toBe(true);
+    expect(secondPayload.model).toBe("claude-sonnet");
+
+    const key = outboxStorageKey("sess-1", "acopilot");
+    const sentEntry = createOutboxStore().read(key).sent.find((e) => e.clientMessageId === "cmid-failed-timeout-1");
+    expect(sentEntry?.retryOriginal).toBe(true);
+  });
 });
