@@ -292,6 +292,7 @@ describe("issue-911: image prompt outbox recovery and bubble delivery status", (
 
     // MainChatMessageList renders delivery badge + retry action and emits retryMessage.
     const wrapper = mount(MainChatMessageList, {
+      global: { stubs: { MarkdownContent: true, ChatFilePreviewModal: true } },
       props: {
         messages: [
           {
@@ -378,5 +379,235 @@ describe("issue-911: image prompt outbox recovery and bubble delivery status", (
 
     chat.setUserMessageDeliveryState(rt, "cmid-unconfirmed-1", undefined);
     expect(rt.messages.value[0]?.deliveryState).toBeUndefined();
+  });
+
+  it("preserves locally failed image-upload prompts across empty prompt_queue_snapshot broadcasts", async () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    rt.ws = { sendPrompt, send: vi.fn().mockReturnValue(true) } as never;
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: true, blob: async () => new Blob(["png"], { type: "image/png" }) })
+      .mockResolvedValueOnce({ ok: false, status: 500, text: async () => JSON.stringify({ error: "Disk full" }) })
+      .mockResolvedValueOnce({ ok: true, blob: async () => new Blob(["png"], { type: "image/png" }) })
+      .mockResolvedValueOnce({ ok: false, status: 503, text: async () => JSON.stringify({ error: "Still unavailable" }) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    chat.enqueuePrompt(
+      "Keep failed upload card",
+      [{ name: "fail.png", mime: "image/png", data: "data:image/png;base64,cG5n" }],
+      rt,
+    );
+    await flushMicrotasks();
+
+    const handler = createWsMessageHandler({
+      projects: ref([]),
+      pid: "p-1",
+      rt,
+      wsInstance: { send: vi.fn() },
+      maxTurnCommands: 20,
+      randomId: ctx.randomId,
+      updateProject: vi.fn(),
+      applyResumeHistory: chat.applyResumeHistory,
+      cancelPendingResume: chat.cancelPendingResume,
+      clearPendingPrompt: chat.clearPendingPrompt,
+      clearPendingAckTimer: chat.clearPendingAckTimer,
+      setUserMessageDeliveryState: chat.setUserMessageDeliveryState,
+      markPromptConsumed: chat.markPromptConsumed,
+      markPromptCancelled: chat.markPromptCancelled,
+      markPromptRetired: chat.markPromptRetired,
+      applyPromptReconciliation: chat.applyPromptReconciliation,
+      dismissPromptByClientMessageId: chat.dismissPromptByClientMessageId,
+      removeQueuedPrompt: chat.removeQueuedPrompt,
+      clearStepLive: chat.clearStepLive,
+      commandKeyForWsEvent: chat.commandKeyForWsEvent,
+      finalizeAssistant: chat.finalizeAssistant,
+      finalizeCommandBlock: chat.finalizeCommandBlock,
+      flushQueuedPrompts: chat.flushQueuedPrompts,
+      enqueuePrompt: chat.enqueuePrompt,
+      ingestCommand: chat.ingestCommand,
+      ingestCommandActivity: chat.ingestCommandActivity,
+      ingestExploredActivity: chat.ingestExploredActivity,
+      pushMessageBeforeLive: chat.pushMessageBeforeLive,
+      threadReset: chat.threadReset,
+      upsertExecuteBlock: chat.upsertExecuteBlock,
+      upsertLiveActivity: chat.upsertLiveActivity,
+      upsertStreamingDelta: chat.upsertStreamingDelta,
+      replaceStreamingText: chat.replaceStreamingText,
+    });
+
+    handler({ type: "prompt_queue_snapshot", entries: [] });
+    expect(rt.queuedPrompts.value).toHaveLength(1);
+    expect(rt.queuedPrompts.value[0]).toMatchObject({
+      text: "Keep failed upload card",
+      deliveryStatus: "failed",
+    });
+    expect(rt.queuedPrompts.value[0]?.queueError).toContain("Disk full");
+
+    // Retrying a failed local upload that fails again must also stay failed across snapshots.
+    chat.retryQueuedPrompt(rt.queuedPrompts.value[0]!.id, rt);
+    await flushMicrotasks();
+    handler({ type: "prompt_queue_snapshot", entries: [] });
+    expect(rt.queuedPrompts.value).toHaveLength(1);
+    expect(rt.queuedPrompts.value[0]).toMatchObject({
+      text: "Keep failed upload card",
+      deliveryStatus: "failed",
+    });
+    expect(rt.queuedPrompts.value[0]?.queueError).toContain("Still unavailable");
+  });
+
+  it("transitions sending bubble to unconfirmed on pre-ACK server error without retry_original card, and clears deliveryState on terminal events", async () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    rt.ws = { sendPrompt, send: vi.fn().mockReturnValue(true) } as never;
+
+    const handler = createWsMessageHandler({
+      projects: ref([]),
+      pid: "p-1",
+      rt,
+      wsInstance: { send: vi.fn() },
+      maxTurnCommands: 20,
+      randomId: ctx.randomId,
+      updateProject: vi.fn(),
+      applyResumeHistory: chat.applyResumeHistory,
+      cancelPendingResume: chat.cancelPendingResume,
+      clearPendingPrompt: chat.clearPendingPrompt,
+      clearPendingAckTimer: chat.clearPendingAckTimer,
+      setUserMessageDeliveryState: chat.setUserMessageDeliveryState,
+      markPromptConsumed: chat.markPromptConsumed,
+      markPromptCancelled: chat.markPromptCancelled,
+      markPromptRetired: chat.markPromptRetired,
+      applyPromptReconciliation: chat.applyPromptReconciliation,
+      dismissPromptByClientMessageId: chat.dismissPromptByClientMessageId,
+      removeQueuedPrompt: chat.removeQueuedPrompt,
+      clearStepLive: chat.clearStepLive,
+      commandKeyForWsEvent: chat.commandKeyForWsEvent,
+      finalizeAssistant: chat.finalizeAssistant,
+      finalizeCommandBlock: chat.finalizeCommandBlock,
+      flushQueuedPrompts: chat.flushQueuedPrompts,
+      enqueuePrompt: chat.enqueuePrompt,
+      ingestCommand: chat.ingestCommand,
+      ingestCommandActivity: chat.ingestCommandActivity,
+      ingestExploredActivity: chat.ingestExploredActivity,
+      pushMessageBeforeLive: chat.pushMessageBeforeLive,
+      threadReset: chat.threadReset,
+      upsertExecuteBlock: chat.upsertExecuteBlock,
+      upsertLiveActivity: chat.upsertLiveActivity,
+      upsertStreamingDelta: chat.upsertStreamingDelta,
+      replaceStreamingText: chat.replaceStreamingText,
+    });
+
+    chat.enqueuePrompt("Pre-ack rejected prompt", [], rt);
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    const clientMessageId = sendPrompt.mock.calls[0]![1] as string;
+    expect(rt.messages.value.find((m) => m.id === clientMessageId)?.deliveryState).toBe("sending");
+
+    // Pre-ACK rejection marks rejectedBeforeAck: true so the bubble becomes unconfirmed
+    // without attaching a retry_original failure card.
+    handler({
+      type: "error",
+      clientMessageId,
+      rejectedBeforeAck: true,
+      message: "Selected agent is currently unavailable",
+    });
+
+    const unconfirmed = rt.messages.value.find((m) => m.id === clientMessageId);
+    expect(unconfirmed?.deliveryState).toBe("unconfirmed");
+    expect(rt.messages.value.some((m) => m.id?.startsWith("turn-failure:"))).toBe(false);
+    expect(rt.laneStatus.value).toMatchObject({ kind: "error" });
+
+    // Inline retry on the unconfirmed bubble re-sends without retry_original.
+    chat.retryPrompt(unconfirmed!, rt);
+    await flushMicrotasks();
+    expect(sendPrompt).toHaveBeenCalledTimes(2);
+    const [retryPayload, retryId] = sendPrompt.mock.calls[1] as [Record<string, unknown>, string];
+    expect(retryId).toBe(clientMessageId);
+    expect(retryPayload.retry_original).toBeUndefined();
+    expect(rt.messages.value.find((m) => m.id === clientMessageId)?.deliveryState).toBe("sending");
+
+    // Non-pre-ACK error clears sending state and attaches turn failure card (even without explicit clientMessageId).
+    handler({ type: "error", message: "Upstream model failed" });
+    expect(rt.messages.value.find((m) => m.id === clientMessageId)?.deliveryState).toBeUndefined();
+    expect(rt.messages.value.some((m) => m.id === `turn-failure:${clientMessageId}`)).toBe(true);
+
+    // prompt_queue_cancelled and result must also clear sending state.
+    rt.messages.value = [
+      { id: "cmid-cancel", role: "user", kind: "text", content: "Cancel me", deliveryState: "sending", ts: 1 },
+      { id: "cmid-result", role: "user", kind: "text", content: "Finish me", deliveryState: "sending", ts: 2 },
+    ];
+    handler({ type: "prompt_queue_cancelled", clientMessageId: "cmid-cancel" });
+    expect(rt.messages.value.find((m) => m.id === "cmid-cancel")?.deliveryState).toBeUndefined();
+    handler({ type: "result", ok: true, clientMessageId: "cmid-result", output: "Done" });
+    expect(rt.messages.value.find((m) => m.id === "cmid-result")?.deliveryState).toBeUndefined();
+  });
+
+  it("preserves original execution identity on unconfirmed retry and updates deliveryState when flushed even if busy", async () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    rt.ws = { sendPrompt, send: vi.fn().mockReturnValue(true) } as never;
+
+    const key = outboxStorageKey("sess-1", "acopilot");
+    createOutboxStore().write(key, {
+      pending: null,
+      sent: [
+        {
+          clientMessageId: "cmid-orig-1",
+          text: "Original prompt text",
+          createdAt: 1_700_000_000_000,
+          agentId: "agy",
+          model: "gemini-3-pro",
+          modelReasoningEffort: "medium",
+          sentAwaitingAck: true,
+        },
+      ],
+      queued: [],
+      dismissed: [],
+    });
+
+    const bubble = {
+      id: "cmid-orig-1",
+      role: "user" as const,
+      kind: "text" as const,
+      content: "Original prompt text",
+      deliveryState: "unconfirmed" as const,
+      execution: { agentId: "agy", model: "gemini-3-pro", modelReasoningEffort: "medium" },
+      ts: 1_700_000_000_000,
+    };
+    rt.messages.value = [bubble];
+
+    // User changes composer controls after timeout and sync is in progress.
+    rt.activeAgentId.value = "codex";
+    rt.modelId.value = "gpt-5.4";
+    rt.modelReasoningEffort.value = "high";
+    rt.syncInProgress = true;
+
+    chat.retryPrompt(bubble, rt);
+    await flushMicrotasks();
+
+    // Must not eagerly switch bubble to "sending" while flushQueuedPrompts is gated.
+    expect(sendPrompt).not.toHaveBeenCalled();
+    expect(rt.messages.value[0]?.deliveryState).toBe("unconfirmed");
+
+    // Once sync finishes, even if runtime is busy, flushing must transition bubble to "sending"
+    // and preserve original outbox execution identity for payload-hash idempotency.
+    rt.syncInProgress = false;
+    rt.busy.value = true;
+    await chat.flushQueuedPrompts(rt);
+
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    const [payload, sentId] = sendPrompt.mock.calls[0] as [Record<string, unknown>, string];
+    expect(sentId).toBe("cmid-orig-1");
+    expect(payload.agentId).toBe("agy");
+    expect(payload.model).toBe("gemini-3-pro");
+    expect(payload.model_reasoning_effort).toBe("medium");
+    expect(rt.messages.value[0]?.deliveryState).toBe("sending");
   });
 });

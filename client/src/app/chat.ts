@@ -1356,24 +1356,27 @@ export function createChatActions(ctx: AppContext) {
               ? { ...entry, deliveryStatus: state.connected.value ? "awaiting_ack" : "offline" }
               : entry,
           );
-          if (state.connected.value) {
-            setUserMessageDeliveryState(state, message.id, "sending");
-            state.laneStatus.value = { kind: "progress", message: "Retry sent. Waiting for the response…" };
-          } else {
-            state.laneStatus.value = { kind: "progress", message: "Retry queued. Waiting for the connection…" };
-          }
+          state.laneStatus.value = {
+            kind: "progress",
+            message: state.connected.value && state.ws
+              ? "Retry queued. Waiting to send…"
+              : "Retry queued. Waiting for the connection…",
+          };
           void flushQueuedPrompts(state);
           return;
         }
         state.laneStatus.value = { kind: "info", message: "该消息正在执行或排队中，无需重复重试。" };
         return;
       }
-      const text = String(message.content ?? "").trim();
+      ensureOutboxBinding(state);
+      const originalSent = readOutboxFor(state).sent.find(
+        (entry) => entry.clientMessageId === message.id,
+      );
+      const text = String(originalSent?.text ?? "").trim() || String(message.content ?? "").trim();
       if (!text) {
         state.laneStatus.value = { kind: "error", message: "无法重试：找不到该轮对应的原始消息，请重新发送。" };
         return;
       }
-      ensureOutboxBinding(state);
       if (state.cancelledPromptIds?.has(message.id) || state.retiredPromptIds?.has(message.id)) {
         state.laneStatus.value = { kind: "error", message: "This message was cancelled or belongs to an obsolete session. Send a new message to continue." };
         return;
@@ -1383,11 +1386,15 @@ export function createChatActions(ctx: AppContext) {
       state.consumedPromptIds?.delete(message.id);
       state.dismissedPromptIds?.delete(message.id);
       const execution = message.execution ?? {};
-      const agentId = String(execution.agentId ?? "").trim() || String(state.activeAgentId.value ?? "").trim();
-      const model = normalizeExplicitRetryModel(state.modelId.value)
-        || normalizeExplicitRetryModel(execution.model);
-      const modelReasoningEffort = String(state.modelReasoningEffort.value ?? "").trim()
-        || String(execution.modelReasoningEffort ?? "").trim();
+      const agentId = String(originalSent?.agentId ?? "").trim()
+        || String(execution.agentId ?? "").trim()
+        || String(state.activeAgentId.value ?? "").trim();
+      const model = String(originalSent?.model ?? "").trim()
+        || String(execution.model ?? "").trim()
+        || String(state.modelId.value ?? "").trim();
+      const modelReasoningEffort = String(originalSent?.modelReasoningEffort ?? "").trim()
+        || String(execution.modelReasoningEffort ?? "").trim()
+        || String(state.modelReasoningEffort.value ?? "").trim();
       state.queuedPrompts.value = [
         ...state.queuedPrompts.value,
         {
@@ -1403,9 +1410,6 @@ export function createChatActions(ctx: AppContext) {
           deliveryStatus: state.connected.value ? "awaiting_ack" : "offline",
         },
       ];
-      if (state.connected.value) {
-        setUserMessageDeliveryState(state, message.id, "sending");
-      }
       state.laneStatus.value = {
         kind: "progress",
         message: state.connected.value && state.ws
@@ -1552,7 +1556,6 @@ export function createChatActions(ctx: AppContext) {
     try {
       let display = next.preparedPayload?.text ?? "";
       let promptText = next.preparedPayload?.text ?? next.text;
-      let uploadedAttachmentsComplete = false;
       let allCanonicalServerAttachments = false;
 
       if (next.images.length > 0 && !next.preparedPayload) {
@@ -1566,7 +1569,6 @@ export function createChatActions(ctx: AppContext) {
           }
           promptText = formatPromptTextWithAttachments(next.text, attachments);
           display = promptText;
-          uploadedAttachmentsComplete = true;
           allCanonicalServerAttachments = attachments.every((att) => isServerAttachmentRawUrl(att.url));
         } catch (error) {
           if (!isCurrentScope()) return;
@@ -1636,8 +1638,8 @@ export function createChatActions(ctx: AppContext) {
         ...(effort ? { modelReasoningEffort: effort } : {}),
       };
       const alreadyInMessages = state.messages.value.some((m) => m.id === next.clientMessageId);
-      if (next.origin !== "system" && !runtimeWasBusy) {
-        if (!alreadyInMessages) {
+      if (next.origin !== "system") {
+        if (!alreadyInMessages && !runtimeWasBusy) {
           pushMessageBeforeLive(
             {
               id: next.clientMessageId,
@@ -1650,7 +1652,7 @@ export function createChatActions(ctx: AppContext) {
             },
             state,
           );
-        } else {
+        } else if (alreadyInMessages) {
           setUserMessageDeliveryState(state, next.clientMessageId, "sending");
         }
       }
@@ -1676,7 +1678,7 @@ export function createChatActions(ctx: AppContext) {
         throw new Error("WebSocket prompt send was not accepted");
       }
       const persistedImages =
-        next.images.length === 0 || uploadedAttachmentsComplete || !preparedPayload.images?.length
+        next.images.length === 0 || allCanonicalServerAttachments || !preparedPayload.images?.length
           ? []
           : next.images;
       saveSentPrompt(state, {

@@ -95,6 +95,8 @@ pub struct AcpPromptRunnerConfig {
     pub quota_resume_buffer_ms: i64,
     pub max_quota_auto_resumes: u32,
     pub max_quota_auto_resume_delay_ms: i64,
+    pub workspace_state_dir: Option<PathBuf>,
+    pub workspaces_db_path: Option<PathBuf>,
 }
 
 impl AcpPromptRunnerConfig {
@@ -120,6 +122,8 @@ impl AcpPromptRunnerConfig {
             quota_resume_buffer_ms: resolve_agy_quota_resume_buffer_ms(),
             max_quota_auto_resumes: resolve_agy_quota_max_auto_resumes(),
             max_quota_auto_resume_delay_ms: AGY_QUOTA_MAX_AUTO_RESUME_DELAY_MS,
+            workspace_state_dir: None,
+            workspaces_db_path: None,
         }
     }
 
@@ -203,6 +207,16 @@ impl AcpPromptRunnerConfig {
 
     pub fn with_max_quota_auto_resume_delay_ms(mut self, max_delay_ms: i64) -> Self {
         self.max_quota_auto_resume_delay_ms = max_delay_ms.max(0);
+        self
+    }
+
+    pub fn with_workspace_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.workspace_state_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_workspaces_db_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.workspaces_db_path = Some(path.into());
         self
     }
 }
@@ -682,14 +696,24 @@ impl AcpPromptRunner {
         let payload = entry.payload.clone();
         let text = prompt_text(&payload);
         let state_dir = self.db.path().parent().unwrap_or_else(|| Path::new("."));
-        let state_dir_for_images = state_dir.to_path_buf();
+        let workspace_state_dir = self
+            .config
+            .workspace_state_dir
+            .clone()
+            .unwrap_or_else(|| state_dir.to_path_buf());
+        let workspaces_db_path = self
+            .config
+            .workspaces_db_path
+            .clone()
+            .unwrap_or_else(|| workspace_state_dir.join("workspaces.db"));
         let workspace_root_for_images = PathBuf::from(&entry.workspace_root);
         let payload_for_images = payload.clone();
         let decoded_images = tokio::task::spawn_blocking(move || {
             decode_image_blocks(
                 &payload_for_images,
                 &workspace_root_for_images,
-                &state_dir_for_images,
+                &workspace_state_dir,
+                &workspaces_db_path,
             )
         })
         .await
@@ -2458,7 +2482,8 @@ fn build_history_text(text: &str, image_count: usize) -> String {
 fn decode_image_blocks(
     payload: &Map<String, Value>,
     workspace_root: &Path,
-    state_dir: &Path,
+    workspace_state_dir: &Path,
+    workspaces_db_path: &Path,
 ) -> Result<Vec<ContentBlock>, String> {
     let explicit_images = match payload.get("images") {
         None | Some(Value::Null) => None,
@@ -2471,8 +2496,9 @@ fn decode_image_blocks(
             .get("text")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let attachments = ads_state::resolve_workspace_image_attachments_from_text(
-            state_dir,
+        let attachments = ads_state::resolve_workspace_image_attachments_from_text_in(
+            workspace_state_dir,
+            workspaces_db_path,
             workspace_root,
             text,
             DEFAULT_MAX_IMAGE_BYTES,
@@ -2494,7 +2520,7 @@ fn decode_image_blocks(
     if let Ok(canon) = fs::canonicalize(workspace_root) {
         allowed_roots.push(canon);
     }
-    if let Ok(canon) = fs::canonicalize(state_dir) {
+    if let Ok(canon) = fs::canonicalize(workspace_state_dir) {
         allowed_roots.push(canon);
     }
 
@@ -2820,12 +2846,13 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let state_dir = dir.path().join("state");
+        let workspaces_db_path = dir.path().join("db").join("custom-workspaces.db");
         let ws_a = dir.path().join("ws-a");
         let ws_b = dir.path().join("ws-b");
         fs::create_dir_all(&ws_a).expect("ws_a");
         fs::create_dir_all(&ws_b).expect("ws_b");
 
-        let db = WorkspaceDb::open(state_dir.join("workspaces.db")).expect("workspaces db");
+        let db = WorkspaceDb::open(&workspaces_db_path).expect("workspaces db");
         let sha256 = "a".repeat(64);
         let storage_key = format!("attachments/{}/{sha256}.png", &sha256[..2]);
         let path_a = workspace_state_path_in(&state_dir, &ws_a, &storage_key);
@@ -2856,7 +2883,8 @@ mod tests {
                 att_a.id
             )),
         );
-        let blocks = decode_image_blocks(&payload, &ws_a, &state_dir).expect("resolve image block");
+        let blocks = decode_image_blocks(&payload, &ws_a, &state_dir, &workspaces_db_path)
+            .expect("resolve image block");
         assert_eq!(blocks.len(), 1);
         match &blocks[0] {
             ContentBlock::Image {
@@ -2872,7 +2900,7 @@ mod tests {
         }
 
         // Cross-workspace lookup must fail cleanly.
-        let cross_err = decode_image_blocks(&payload, &ws_b, &state_dir)
+        let cross_err = decode_image_blocks(&payload, &ws_b, &state_dir, &workspaces_db_path)
             .expect_err("cross-workspace attachment must fail");
         assert!(
             cross_err.contains("not found"),
@@ -2885,8 +2913,9 @@ mod tests {
             "text".to_string(),
             json!("![attachment 1](/api/attachments/missing-id/raw)"),
         );
-        let missing_err = decode_image_blocks(&missing_payload, &ws_a, &state_dir)
-            .expect_err("missing attachment must fail");
+        let missing_err =
+            decode_image_blocks(&missing_payload, &ws_a, &state_dir, &workspaces_db_path)
+                .expect_err("missing attachment must fail");
         assert!(
             missing_err.contains("not found"),
             "unexpected err: {missing_err}"

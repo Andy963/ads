@@ -55,6 +55,7 @@ pub use attachment_store::{
     AttachmentStore, CreateImageAttachment, PromptAttachmentReference,
     ResolvedWorkspaceImageAttachment, extract_prompt_attachment_references,
     resolve_workspace_image_attachments_from_text,
+    resolve_workspace_image_attachments_from_text_in,
 };
 pub use auth_store::{
     NewWebSession, ResetAdminRecord, WebSession, WebUser, WebUserCredential, count_users,

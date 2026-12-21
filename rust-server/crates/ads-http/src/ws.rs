@@ -1754,39 +1754,63 @@ async fn serve(
     }
 }
 
-fn format_ws_receive_error_log(
+fn sanitize_ws_log_field(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(max_chars)
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_ws_receive_error_log_for_labels(
     physical_id: &str,
-    lanes: &[LaneRuntime<'_>],
+    lane_labels: &[(&str, &str)],
     raw_error: &str,
 ) -> String {
-    let lane_labels: Vec<String> = lanes
+    let sanitized_id = sanitize_ws_log_field(physical_id, 80);
+    let formatted_lanes: Vec<String> = lane_labels
         .iter()
-        .map(|lane| {
+        .map(|(namespace, chat_session_id)| {
             format!(
                 "{}:{}",
-                lane.connection.lane.namespace, lane.connection.lane.chat_session_id
+                sanitize_ws_log_field(namespace, 64),
+                sanitize_ws_log_field(chat_session_id, 64)
             )
         })
         .collect();
-    let sanitized_error: String = raw_error
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .take(240)
-        .collect();
-    let sanitized_error = sanitized_error
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let sanitized_error = sanitize_ws_log_field(raw_error, 240);
     format!(
         "[ads-ws] receive error closing socket connection_id={} lanes=[{}] error={}",
-        physical_id,
-        lane_labels.join(","),
+        if sanitized_id.is_empty() {
+            "unknown"
+        } else {
+            &sanitized_id
+        },
+        formatted_lanes.join(","),
         if sanitized_error.is_empty() {
             "unknown"
         } else {
             &sanitized_error
         }
     )
+}
+
+fn format_ws_receive_error_log(
+    physical_id: &str,
+    lanes: &[LaneRuntime<'_>],
+    raw_error: &str,
+) -> String {
+    let labels: Vec<(&str, &str)> = lanes
+        .iter()
+        .map(|lane| {
+            (
+                lane.connection.lane.namespace.as_str(),
+                lane.connection.lane.chat_session_id.as_str(),
+            )
+        })
+        .collect();
+    format_ws_receive_error_log_for_labels(physical_id, &labels, raw_error)
 }
 
 enum Incoming {
@@ -4581,7 +4605,12 @@ async fn handle_prompt_message(
     let Some(service) = connection.state.prompt_queue.as_ref() else {
         return send_json(
             socket,
-            json!({ "type": "error", "message": "Prompt queue is unavailable" }),
+            json!({
+                "type": "error",
+                "clientMessageId": client_message_id,
+                "rejectedBeforeAck": true,
+                "message": "Prompt queue is unavailable",
+            }),
         )
         .await;
     };
@@ -4604,7 +4633,16 @@ async fn handle_prompt_message(
         } else {
             "payload 不能为空"
         };
-        return send_json(socket, json!({ "type": "error", "message": message })).await;
+        return send_json(
+            socket,
+            json!({
+                "type": "error",
+                "clientMessageId": client_message_id,
+                "rejectedBeforeAck": true,
+                "message": message,
+            }),
+        )
+        .await;
     }
 
     if let Some(history_status) = prompt_history_status_for_lane(
@@ -4640,7 +4678,16 @@ async fn handle_prompt_message(
             .map(str::to_string);
         let effective_agent_id = if let Some(explicit) = explicit_agent_id {
             if let Err(message) = registry.is_agent_dispatchable(&explicit) {
-                return send_json(socket, json!({ "type": "error", "message": message })).await;
+                return send_json(
+                    socket,
+                    json!({
+                        "type": "error",
+                        "clientMessageId": client_message_id,
+                        "rejectedBeforeAck": true,
+                        "message": message,
+                    }),
+                )
+                .await;
             }
             registry
                 .resolve_runtime_agent_id(&explicit)
@@ -4655,7 +4702,16 @@ async fn handle_prompt_message(
         } else {
             let fallback = registry.default_active_agent_id();
             if let Err(message) = registry.is_agent_dispatchable(&fallback) {
-                return send_json(socket, json!({ "type": "error", "message": message })).await;
+                return send_json(
+                    socket,
+                    json!({
+                        "type": "error",
+                        "clientMessageId": client_message_id,
+                        "rejectedBeforeAck": true,
+                        "message": message,
+                    }),
+                )
+                .await;
             }
             fallback
         };
@@ -4693,7 +4749,12 @@ async fn handle_prompt_message(
         Err(error) => {
             return send_json(
                 socket,
-                json!({ "type": "error", "message": error.to_string() }),
+                json!({
+                    "type": "error",
+                    "clientMessageId": client_message_id,
+                    "rejectedBeforeAck": true,
+                    "message": error.to_string(),
+                }),
             )
             .await;
         }
@@ -5730,7 +5791,12 @@ async fn handle_promote_prompt(
     let Some(service) = connection.state.prompt_queue.as_ref() else {
         return send_json(
             socket,
-            json!({ "type": "error", "message": "Prompt queue is unavailable" }),
+            json!({
+                "type": "error",
+                "clientMessageId": client_message_id,
+                "rejectedBeforeAck": true,
+                "message": "Prompt queue is unavailable",
+            }),
         )
         .await;
     };
@@ -9623,11 +9689,17 @@ mod tests {
     #[test]
     fn format_ws_receive_error_log_sanitizes_control_chars_and_bounds_length() {
         let noisy = format!("frame error:\n\t{}\r\nend", "x".repeat(400));
-        let formatted = format_ws_receive_error_log("conn-123", &[], &noisy);
-        assert!(formatted.starts_with("[ads-ws] receive error closing socket connection_id=conn-123 lanes=[] error=frame error:"));
+        let formatted = format_ws_receive_error_log_for_labels(
+            "conn-123\nforged",
+            &[("web-acopilot", "acopilot\r\ninjected")],
+            &noisy,
+        );
+        assert!(formatted.starts_with(
+            "[ads-ws] receive error closing socket connection_id=conn-123 forged lanes=[web-acopilot:acopilot injected] error=frame error:"
+        ));
         assert!(!formatted.contains('\n'));
         assert!(!formatted.contains('\r'));
         assert!(!formatted.contains('\t'));
-        assert!(formatted.len() < 360);
+        assert!(formatted.len() < 420);
     }
 }

@@ -59,6 +59,8 @@ pub struct NativePromptRunnerOptions {
     pub retry_backoff_ms: Option<Vec<u64>>,
     pub middleware: Option<MiddlewarePipeline>,
     pub middleware_channel: MiddlewareChannel,
+    pub workspace_state_dir: Option<std::path::PathBuf>,
+    pub workspaces_db_path: Option<std::path::PathBuf>,
 }
 
 impl NativePromptRunnerOptions {
@@ -79,6 +81,8 @@ impl NativePromptRunnerOptions {
             retry_backoff_ms: None,
             middleware: Some(MiddlewarePipeline::core()),
             middleware_channel: MiddlewareChannel::Web,
+            workspace_state_dir: None,
+            workspaces_db_path: None,
         }
     }
 }
@@ -112,20 +116,27 @@ impl NativePromptRunner {
     ) -> NativeResult<PromptQueueRunOutcome> {
         let payload = entry.payload.clone();
         let text = prompt_text(&payload);
-        let state_dir_for_images = self
+        let workspace_state_dir = self.options.workspace_state_dir.clone().unwrap_or_else(|| {
+            self.options
+                .db
+                .path()
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf()
+        });
+        let workspaces_db_path = self
             .options
-            .db
-            .path()
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
+            .workspaces_db_path
+            .clone()
+            .unwrap_or_else(|| workspace_state_dir.join("workspaces.db"));
         let workspace_root_for_images = std::path::PathBuf::from(&entry.workspace_root);
         let payload_for_images = payload.clone();
         let images = tokio::task::spawn_blocking(move || {
             decode_images(
                 &payload_for_images,
                 &workspace_root_for_images,
-                &state_dir_for_images,
+                &workspace_state_dir,
+                &workspaces_db_path,
             )
         })
         .await
@@ -2048,7 +2059,8 @@ fn build_history_text(text: &str, image_count: usize) -> String {
 fn decode_images(
     payload: &serde_json::Map<String, Value>,
     workspace_root: &Path,
-    state_dir: &Path,
+    workspace_state_dir: &Path,
+    workspaces_db_path: &Path,
 ) -> NativeResult<Vec<NativeContentPart>> {
     let explicit_images = match payload.get("images") {
         None | Some(Value::Null) => None,
@@ -2061,8 +2073,9 @@ fn decode_images(
             .get("text")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let attachments = ads_state::resolve_workspace_image_attachments_from_text(
-            state_dir,
+        let attachments = ads_state::resolve_workspace_image_attachments_from_text_in(
+            workspace_state_dir,
+            workspaces_db_path,
             workspace_root,
             text,
             DEFAULT_MAX_IMAGE_BYTES,
@@ -2424,12 +2437,13 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let state_dir = dir.path().join("state");
+        let workspaces_db_path = dir.path().join("db").join("custom-workspaces.db");
         let ws_a = dir.path().join("ws-a");
         let ws_b = dir.path().join("ws-b");
         std::fs::create_dir_all(&ws_a).expect("ws_a");
         std::fs::create_dir_all(&ws_b).expect("ws_b");
 
-        let db = WorkspaceDb::open(state_dir.join("workspaces.db")).expect("workspaces db");
+        let db = WorkspaceDb::open(&workspaces_db_path).expect("workspaces db");
         let sha256 = "b".repeat(64);
         let storage_key = format!("attachments/{}/{sha256}.png", &sha256[..2]);
         let path_a = workspace_state_path_in(&state_dir, &ws_a, &storage_key);
@@ -2460,7 +2474,8 @@ mod tests {
                 att_a.id
             )),
         );
-        let parts = decode_images(&payload, &ws_a, &state_dir).expect("resolve image part");
+        let parts = decode_images(&payload, &ws_a, &state_dir, &workspaces_db_path)
+            .expect("resolve image part");
         assert_eq!(parts.len(), 1);
         match &parts[0] {
             NativeContentPart::ImageUrl { image_url } => {
@@ -2473,7 +2488,7 @@ mod tests {
         }
 
         // Cross-workspace lookup must fail cleanly.
-        let cross_err = decode_images(&payload, &ws_b, &state_dir)
+        let cross_err = decode_images(&payload, &ws_b, &state_dir, &workspaces_db_path)
             .expect_err("cross-workspace attachment must fail");
         assert!(matches!(cross_err, NativeError::Image(_)));
 
@@ -2483,8 +2498,8 @@ mod tests {
             "text".to_string(),
             json!("![attachment 1](/api/attachments/missing-id/raw)"),
         );
-        let missing_err =
-            decode_images(&missing, &ws_a, &state_dir).expect_err("missing attachment must fail");
+        let missing_err = decode_images(&missing, &ws_a, &state_dir, &workspaces_db_path)
+            .expect_err("missing attachment must fail");
         assert!(matches!(missing_err, NativeError::Image(_)));
     }
 }

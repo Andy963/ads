@@ -1,11 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use ads_contract::attachments::{Attachment, AttachmentKind};
-use regex::Regex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use url::form_urlencoded;
 use uuid::Uuid;
@@ -330,47 +328,220 @@ pub struct ResolvedWorkspaceImageAttachment {
     pub file_path: PathBuf,
 }
 
-fn markdown_image_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"!\[[^\]]*\]\(([^)]+)\)").expect("valid markdown image regex"))
+fn strip_inline_code_spans_in_paragraph(paragraph: &str) -> String {
+    let bytes = paragraph.as_bytes();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut positions_by_len: HashMap<usize, VecDeque<usize>> = HashMap::new();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'`' {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx] == b'`' {
+                idx += 1;
+            }
+            let run_len = idx - start;
+            let run_idx = runs.len();
+            runs.push((start, run_len));
+            positions_by_len
+                .entry(run_len)
+                .or_default()
+                .push_back(run_idx);
+        } else {
+            idx += 1;
+        }
+    }
+    if runs.is_empty() {
+        return paragraph.to_string();
+    }
+
+    let mut output = String::with_capacity(paragraph.len());
+    let mut cursor = 0usize;
+    let mut run_idx = 0usize;
+    while run_idx < runs.len() {
+        let (open_start, open_len) = runs[run_idx];
+        output.push_str(&paragraph[cursor..open_start]);
+        let closing = positions_by_len.get_mut(&open_len).and_then(|queue| {
+            while queue.front().is_some_and(|&pos| pos <= run_idx) {
+                queue.pop_front();
+            }
+            queue.front().copied()
+        });
+        if let Some(close_idx) = closing {
+            let (close_start, close_len) = runs[close_idx];
+            let span_end = close_start + close_len;
+            for ch in paragraph[open_start..span_end].chars() {
+                output.push(if ch == '\n' { '\n' } else { ' ' });
+            }
+            cursor = span_end;
+            run_idx = close_idx + 1;
+        } else {
+            let open_end = open_start + open_len;
+            output.push_str(&paragraph[open_start..open_end]);
+            cursor = open_end;
+            run_idx += 1;
+        }
+    }
+    output.push_str(&paragraph[cursor..]);
+    output
 }
 
 fn strip_markdown_code_regions(text: &str) -> String {
     let mut output = String::with_capacity(text.len());
-    let mut in_fence: Option<char> = None;
+    let mut current_paragraph = String::new();
+    let mut in_fence: Option<(char, usize)> = None;
+
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if let Some(fence_char) = in_fence {
-            let closes = trimmed.chars().take_while(|c| *c == fence_char).count() >= 3;
-            if closes {
+        if let Some((fence_char, fence_len)) = in_fence {
+            let run_len = trimmed.chars().take_while(|c| *c == fence_char).count();
+            if run_len >= fence_len && trimmed[run_len..].trim().is_empty() {
                 in_fence = None;
             }
             output.push('\n');
             continue;
         }
-        if trimmed.starts_with("```") {
-            in_fence = Some('`');
-            output.push('\n');
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            in_fence = Some('~');
-            output.push('\n');
-            continue;
-        }
-        let mut in_inline_code = false;
-        for ch in line.chars() {
-            if ch == '`' {
-                in_inline_code = !in_inline_code;
-                output.push(' ');
-            } else if in_inline_code {
-                output.push(' ');
-            } else {
-                output.push(ch);
+
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fence_char = trimmed.as_bytes()[0] as char;
+            let run_len = trimmed.chars().take_while(|c| *c == fence_char).count();
+            let info = &trimmed[run_len..];
+            // Per CommonMark, a backtick fence opening info string cannot contain backticks;
+            // lines like "```cargo test``` failed" are inline code spans, not fenced blocks.
+            let opens_fence = fence_char == '~' || !info.contains('`');
+            if opens_fence {
+                if !current_paragraph.is_empty() {
+                    output.push_str(&strip_inline_code_spans_in_paragraph(&current_paragraph));
+                    current_paragraph.clear();
+                }
+                in_fence = Some((fence_char, run_len));
+                output.push('\n');
+                continue;
             }
         }
+
+        if line.trim().is_empty() {
+            if !current_paragraph.is_empty() {
+                output.push_str(&strip_inline_code_spans_in_paragraph(&current_paragraph));
+                current_paragraph.clear();
+            }
+            output.push_str(line);
+            continue;
+        }
+
+        current_paragraph.push_str(line);
+    }
+
+    if !current_paragraph.is_empty() {
+        output.push_str(&strip_inline_code_spans_in_paragraph(&current_paragraph));
     }
     output
+}
+
+fn extract_markdown_image_targets(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut targets = Vec::new();
+    let mut idx = 0usize;
+    while idx + 3 < bytes.len() {
+        if bytes[idx] != b'!' || bytes[idx + 1] != b'[' {
+            idx += 1;
+            continue;
+        }
+        let mut alt_pos = idx + 2;
+        let mut bracket_depth = 0usize;
+        let mut alt_closed = None;
+        while alt_pos < bytes.len() {
+            match bytes[alt_pos] {
+                b'\\' if alt_pos + 1 < bytes.len() => alt_pos += 2,
+                b'[' => {
+                    bracket_depth += 1;
+                    alt_pos += 1;
+                }
+                b']' => {
+                    if bracket_depth == 0 {
+                        alt_closed = Some(alt_pos);
+                        break;
+                    }
+                    bracket_depth -= 1;
+                    alt_pos += 1;
+                }
+                b'\n' => break,
+                _ => alt_pos += 1,
+            }
+        }
+        let Some(alt_end) = alt_closed else {
+            idx += 2;
+            continue;
+        };
+        if alt_end + 1 >= bytes.len() || bytes[alt_end + 1] != b'(' {
+            idx += 2;
+            continue;
+        }
+
+        let target_start = alt_end + 2;
+        let mut pos = target_start;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        let mut found_close = None;
+        if pos < bytes.len() && bytes[pos] == b'<' {
+            pos += 1;
+            let mut angle_closed = false;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b'\\' if pos + 1 < bytes.len() => pos += 2,
+                    b'>' => {
+                        angle_closed = true;
+                        pos += 1;
+                        break;
+                    }
+                    b'\n' | b'\r' => break,
+                    _ => pos += 1,
+                }
+            }
+            if angle_closed {
+                while pos < bytes.len() {
+                    match bytes[pos] {
+                        b'\\' if pos + 1 < bytes.len() => pos += 2,
+                        b')' => {
+                            found_close = Some(pos);
+                            break;
+                        }
+                        b'\n' => break,
+                        _ => pos += 1,
+                    }
+                }
+            }
+        } else {
+            let mut paren_depth = 0usize;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b'\\' if pos + 1 < bytes.len() => pos += 2,
+                    b'(' => {
+                        paren_depth += 1;
+                        pos += 1;
+                    }
+                    b')' => {
+                        if paren_depth == 0 {
+                            found_close = Some(pos);
+                            break;
+                        }
+                        paren_depth -= 1;
+                        pos += 1;
+                    }
+                    b'\n' => break,
+                    _ => pos += 1,
+                }
+            }
+        }
+
+        if let Some(close_pos) = found_close {
+            targets.push(&text[target_start..close_pos]);
+            idx = close_pos + 1;
+        } else {
+            idx += 2;
+        }
+    }
+    targets
 }
 
 fn decode_percent_strict(raw: &str) -> Option<String> {
@@ -445,10 +616,7 @@ pub fn extract_prompt_attachment_references(
     }
     let stripped = strip_markdown_code_regions(text);
     let mut references = Vec::new();
-    for captures in markdown_image_regex().captures_iter(&stripped) {
-        let Some(target) = captures.get(1).map(|matched| matched.as_str()) else {
-            continue;
-        };
+    for target in extract_markdown_image_targets(&stripped) {
         if let Some(parsed) = parse_attachment_raw_target(target) {
             references.push(parsed?);
         }
@@ -488,9 +656,30 @@ fn detect_attachment_image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Resolves workspace-scoped image attachments referenced via markdown links
-/// (`/api/attachments/<id>/raw[?workspace=...]`) in prompt text.
+/// (`/api/attachments/<id>/raw[?workspace=...]`) in prompt text, using `state_dir/workspaces.db`.
 pub fn resolve_workspace_image_attachments_from_text(
     state_dir: &Path,
+    workspace_root: &Path,
+    text: &str,
+    max_image_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<Vec<ResolvedWorkspaceImageAttachment>, String> {
+    resolve_workspace_image_attachments_from_text_in(
+        state_dir,
+        &state_dir.join("workspaces.db"),
+        workspace_root,
+        text,
+        max_image_bytes,
+        max_total_bytes,
+    )
+}
+
+/// Resolves workspace-scoped image attachments referenced via markdown links
+/// (`/api/attachments/<id>/raw[?workspace=...]`) in prompt text, using explicit
+/// `workspace_state_dir` and `workspaces_db_path`.
+pub fn resolve_workspace_image_attachments_from_text_in(
+    workspace_state_dir: &Path,
+    workspaces_db_path: &Path,
     workspace_root: &Path,
     text: &str,
     max_image_bytes: usize,
@@ -519,7 +708,6 @@ pub fn resolve_workspace_image_attachments_from_text(
         }
     }
 
-    let workspaces_db_path = state_dir.join("workspaces.db");
     if !workspaces_db_path.is_file() {
         return Err(format!(
             "Attachment not found in current workspace: {}",
@@ -527,7 +715,7 @@ pub fn resolve_workspace_image_attachments_from_text(
         ));
     }
 
-    let workspace_state_root = workspace_state_path_in(state_dir, workspace_root, "");
+    let workspace_state_root = workspace_state_path_in(workspace_state_dir, workspace_root, "");
     let canonical_workspace_state_root = fs::canonicalize(&workspace_state_root).map_err(|_| {
         format!(
             "Attachment not found in current workspace: {}",
@@ -539,7 +727,7 @@ pub fn resolve_workspace_image_attachments_from_text(
         "state.attachments.resolve",
         || -> StateResult<Vec<(String, String, String)>> {
             let connection = Connection::open_with_flags(
-                &workspaces_db_path,
+                workspaces_db_path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             connection.busy_timeout(Duration::from_millis(5_000))?;
@@ -614,6 +802,9 @@ pub fn resolve_workspace_image_attachments_from_text(
                 file_len.div_ceil(1024)
             ));
         }
+        if total_bytes.saturating_add(file_len) > max_total_bytes {
+            return Err("Combined attachment images exceed total size limit".to_string());
+        }
         let bytes = fs::read(&canonical_path)
             .map_err(|error| format!("Failed to read attachment {id}: {error}"))?;
         if bytes.is_empty() {
@@ -656,8 +847,13 @@ mod tests {
         b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
     ];
 
-    fn seed_attachment(state_dir: &Path, workspace: &Path, bytes: &[u8]) -> Attachment {
-        let db = WorkspaceDb::open(state_dir.join("workspaces.db")).expect("workspaces db");
+    fn seed_attachment_in(
+        state_dir: &Path,
+        workspaces_db_path: &Path,
+        workspace: &Path,
+        bytes: &[u8],
+    ) -> Attachment {
+        let db = WorkspaceDb::open(workspaces_db_path).expect("workspaces db");
         let sha256 = hex::encode(Sha256::digest(bytes));
         let storage_key = format!("attachments/{}/{sha256}.png", &sha256[..2]);
         let path = workspace_state_path_in(state_dir, workspace, &storage_key);
@@ -680,6 +876,15 @@ mod tests {
             .expect("create attachment")
     }
 
+    fn seed_attachment(state_dir: &Path, workspace: &Path, bytes: &[u8]) -> Attachment {
+        seed_attachment_in(
+            state_dir,
+            &state_dir.join("workspaces.db"),
+            workspace,
+            bytes,
+        )
+    }
+
     #[test]
     fn extract_ignores_fenced_and_inline_code_and_parses_query() {
         let text = "Look at `![inline](/api/attachments/skip-inline/raw)`\n```md\n![fenced](/api/attachments/skip-fenced/raw)\n```\nReal:\n![attachment 1](/api/attachments/att-1/raw?workspace=%2Ftmp%2Fproj)\n![attachment 2](/api/attachments/att-2/raw)";
@@ -697,6 +902,75 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn extract_handles_inline_triple_backticks_nested_fences_and_parenthesized_workspace() {
+        let text = concat!(
+            "```cargo test``` failed\n\n",
+            "````md\n",
+            "```\n",
+            "![nested](/api/attachments/skip-nested/raw)\n",
+            "```\n",
+            "````\n",
+            "`` `![double-inline](/api/attachments/skip-double/raw)` ``\n",
+            "![attachment 1](/api/attachments/att-paren/raw?workspace=%2Ftmp%2Fproject(v2))\n"
+        );
+        let refs = extract_prompt_attachment_references(text).expect("extract");
+        assert_eq!(
+            refs,
+            vec![PromptAttachmentReference {
+                id: "att-paren".to_string(),
+                workspace: Some("/tmp/project(v2)".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_attachments_supports_split_db_path_and_parenthesized_workspace_and_total_limit()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state-dir");
+        let db_dir = dir.path().join("db-dir");
+        let workspaces_db_path = db_dir.join("custom-workspaces.db");
+        let ws = dir.path().join("project(v2)");
+        fs::create_dir_all(&ws).expect("ws");
+
+        let mut png_two = SAMPLE_PNG.to_vec();
+        png_two.extend_from_slice(&[0u8; 32]);
+        let att_one = seed_attachment_in(&state_dir, &workspaces_db_path, &ws, SAMPLE_PNG);
+        let att_two = seed_attachment_in(&state_dir, &workspaces_db_path, &ws, &png_two);
+
+        let encoded_ws = ws.to_string_lossy().replace('/', "%2F");
+        let text = format!(
+            "```cargo test``` failed\n\n![attachment 1](/api/attachments/{}/raw?workspace={})\n![attachment 2](/api/attachments/{}/raw?workspace={})",
+            att_one.id, encoded_ws, att_two.id, encoded_ws
+        );
+
+        let resolved = resolve_workspace_image_attachments_from_text_in(
+            &state_dir,
+            &workspaces_db_path,
+            &ws,
+            &text,
+            25 * 1024 * 1024,
+            50 * 1024 * 1024,
+        )
+        .expect("resolve split db attachments");
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].id, att_one.id);
+        assert_eq!(resolved[1].id, att_two.id);
+
+        // Enforce combined total size cap before reading files past the limit.
+        let err = resolve_workspace_image_attachments_from_text_in(
+            &state_dir,
+            &workspaces_db_path,
+            &ws,
+            &text,
+            25 * 1024 * 1024,
+            SAMPLE_PNG.len() + 10,
+        )
+        .expect_err("combined total size cap must reject");
+        assert!(err.contains("total size limit"), "unexpected error: {err}");
     }
 
     #[test]
