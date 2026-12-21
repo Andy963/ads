@@ -508,6 +508,8 @@ export type WsMessageHandlerArgs = {
   applyResumeHistory: ChatActions["applyResumeHistory"];
   cancelPendingResume: ChatActions["cancelPendingResume"];
   clearPendingPrompt: ChatActions["clearPendingPrompt"];
+  clearPendingAckTimer?: ChatActions["clearPendingAckTimer"];
+  setUserMessageDeliveryState?: ChatActions["setUserMessageDeliveryState"];
   markPromptConsumed: ChatActions["markPromptConsumed"];
   markPromptCancelled: ChatActions["markPromptCancelled"];
   markPromptRetired: ChatActions["markPromptRetired"];
@@ -545,6 +547,8 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     applyResumeHistory,
     cancelPendingResume,
     clearPendingPrompt,
+    clearPendingAckTimer,
+    setUserMessageDeliveryState,
     markPromptConsumed,
     markPromptCancelled,
     markPromptRetired,
@@ -1055,6 +1059,50 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     }
   };
 
+  const clearUserBubbleDeliveryState = (clientMessageId: string): void => {
+    const id = String(clientMessageId ?? "").trim();
+    if (!id) return;
+    clearPendingAckTimer?.(rt, id);
+    if (setUserMessageDeliveryState) {
+      setUserMessageDeliveryState(rt, id, undefined);
+      return;
+    }
+    const existing = rt.messages.value;
+    const index = existing.findIndex((item) => item.role === "user" && item.id === id);
+    if (index < 0 || existing[index]?.deliveryState === undefined) return;
+    const next = existing.slice();
+    const updated = { ...existing[index]! };
+    delete updated.deliveryState;
+    next[index] = updated;
+    rt.messages.value = next;
+  };
+
+  const markUserBubbleUnconfirmed = (
+    clientMessageId: string,
+    options?: { clearExecution?: boolean },
+  ): void => {
+    const id = String(clientMessageId ?? "").trim();
+    if (!id) return;
+    clearPendingAckTimer?.(rt, id);
+    if (setUserMessageDeliveryState) {
+      setUserMessageDeliveryState(rt, id, "unconfirmed", options);
+      return;
+    }
+    const existing = rt.messages.value;
+    const index = existing.findIndex((item) => item.role === "user" && item.id === id);
+    if (index < 0) return;
+    const current = existing[index]!;
+    const shouldClearExecution = options?.clearExecution === true && current.execution !== undefined;
+    if (current.deliveryState === "unconfirmed" && !shouldClearExecution) return;
+    const next = existing.slice();
+    const updated = { ...current, deliveryState: "unconfirmed" as const };
+    if (shouldClearExecution) {
+      delete updated.execution;
+    }
+    next[index] = updated;
+    rt.messages.value = next;
+  };
+
   const reconcilePendingPromptsByClientMessageIds = (clientMessageIds: Set<string>, fromHistory = false): boolean => {
     if (fromHistory) {
       clientMessageIds = new Set([...clientMessageIds].filter((id) =>
@@ -1062,6 +1110,9 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       ));
     }
     if (clientMessageIds.size === 0) return false;
+    for (const clientMessageId of clientMessageIds) {
+      clearUserBubbleDeliveryState(clientMessageId);
+    }
     const before = rt.queuedPrompts.value;
     const after = before.filter(
       (prompt) => !clientMessageIds.has(String(prompt.clientMessageId ?? "").trim()),
@@ -1119,6 +1170,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         for (const clientMessageId of removedIds) {
           markPromptConsumed(rt, clientMessageId);
           clearPendingPrompt(rt, clientMessageId);
+          clearUserBubbleDeliveryState(clientMessageId);
         }
         const pendingAckClientMessageId = String(rt.pendingAckClientMessageId ?? "").trim();
         if (!pendingAckClientMessageId || removedIds.has(pendingAckClientMessageId)) {
@@ -1865,6 +1917,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
 
     if (type === "ack") {
       const id = String(msg.client_message_id ?? "").trim();
+      if (id) clearUserBubbleDeliveryState(id);
       const rawStatus = String(msg.queue_status ?? "queued");
       const rawError = String(msg.error ?? "");
       // Read the acknowledged prompt before any terminal mark: consumption
@@ -2066,6 +2119,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       );
       markPromptCancelled(rt, clientMessageId);
       clearPendingPrompt(rt, clientMessageId);
+      clearUserBubbleDeliveryState(clientMessageId);
       if (rt.pendingAckClientMessageId === clientMessageId) {
         rt.pendingAckClientMessageId = null;
       }
@@ -2091,6 +2145,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         const record = raw as Record<string, unknown>;
         const clientMessageId = String(record.clientMessageId ?? "").trim();
         if (!clientMessageId) continue;
+        clearUserBubbleDeliveryState(clientMessageId);
         const status = String(record.status ?? "queued") as "queued" | "running" | "failed" | "completed";
         const lastError = String(record.lastError ?? "");
         const entryGeneration = Number(record.laneGeneration);
@@ -2319,6 +2374,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         rt.queuedPrompts.value = rt.queuedPrompts.value.map((prompt) =>
           !activeIds.has(prompt.clientMessageId) &&
           !prompt.serverQueueTracked &&
+          prompt.deliveryStatus !== "failed" &&
           (prompt.deliveryStatus === undefined ||
             prompt.deliveryStatus === "awaiting_ack" ||
             prompt.deliveryStatus === "queued" ||
@@ -2330,7 +2386,11 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         const dismissed = rt.dismissedPromptIds ?? new Set<string>();
         const filtered = rt.queuedPrompts.value.filter(
           (prompt) => !dismissed.has(prompt.clientMessageId)
-            && (prompt.deliveryStatus === "offline" || activeIds.has(prompt.clientMessageId)),
+            && (
+              prompt.deliveryStatus === "offline" ||
+              (!prompt.serverQueueTracked && prompt.deliveryStatus === "failed") ||
+              activeIds.has(prompt.clientMessageId)
+            ),
         );
         const serverOrder = new Map<string, number>();
         let orderIdx = 0;
@@ -3055,6 +3115,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       if (role === "user") {
         markTurnActive(rec);
         const clientMessageId = String(rec.clientMessageId ?? rec.client_message_id ?? rec.jobId ?? "").trim();
+        if (clientMessageId) clearUserBubbleDeliveryState(clientMessageId);
         const lastUser = [...existing].reverse().find((m) => m.role === "user");
         const alreadyHas = clientMessageId
           ? existing.some((m) => m.id === clientMessageId)
@@ -3134,6 +3195,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       markTurnActive(msg as Record<string, unknown>);
       const clientMessageId = String(msg.clientMessageId ?? msg.client_message_id ?? "").trim();
       if (clientMessageId) {
+        clearUserBubbleDeliveryState(clientMessageId);
         rt.queuedPrompts.value = rt.queuedPrompts.value.filter(
           (prompt) => !prompt.serverQueueTracked || prompt.clientMessageId !== clientMessageId,
         );
@@ -3468,7 +3530,13 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       resetTurnPatchSummary();
       const terminalPromptId = String(rt.pendingAckClientMessageId ?? "").trim();
       rt.pendingAckClientMessageId = null;
-      if (terminalPromptId) clearPendingPrompt(rt, terminalPromptId);
+      if (terminalPromptId) {
+        clearPendingPrompt(rt, terminalPromptId);
+        clearUserBubbleDeliveryState(terminalPromptId);
+      }
+      if (resultClientMessageId && resultClientMessageId !== terminalPromptId) {
+        clearUserBubbleDeliveryState(resultClientMessageId);
+      }
       const output = normalizeWireText(msg.output);
       if (msg.ok === true && resultKind === "clear_history") {
         rt.ignoreNextHistory = false;
@@ -3621,9 +3689,24 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       rt.turnHasPatch = false;
       clearStreamTracking();
       resetTurnPatchSummary();
+      const explicitErrorClientMessageId = firstWireText(
+        (msg as { clientMessageId?: unknown }).clientMessageId,
+        (msg as { client_message_id?: unknown }).client_message_id,
+      ).trim();
       const terminalPromptId = String(rt.pendingAckClientMessageId ?? "").trim();
+      const preAckTargetId = explicitErrorClientMessageId || terminalPromptId;
       rt.pendingAckClientMessageId = null;
-      if (terminalPromptId) clearPendingPrompt(rt, terminalPromptId);
+      const clearedTerminalPrompt = terminalPromptId ? clearPendingPrompt(rt, terminalPromptId) : null;
+      const clearedExplicitPrompt = explicitErrorClientMessageId && explicitErrorClientMessageId !== terminalPromptId
+        ? clearPendingPrompt(rt, explicitErrorClientMessageId)
+        : null;
+      const acknowledged = explicitErrorClientMessageId
+        ? (explicitErrorClientMessageId === terminalPromptId ? clearedTerminalPrompt : clearedExplicitPrompt)
+        : clearedTerminalPrompt;
+      const isPreAckRejection = (
+        (msg as { rejectedBeforeAck?: unknown; rejected_before_ack?: unknown }).rejectedBeforeAck === true
+        || (msg as { rejected_before_ack?: unknown }).rejected_before_ack === true
+      ) && acknowledged?.retryOriginal !== true;
       clearStepLive(rt);
       finalizeCommandBlock(rt);
       // Ensure the assistant placeholder created when the prompt was sent does not
@@ -3682,11 +3765,23 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         rt.queuedPrompts.value.find((prompt) => prompt.deliveryStatus === "running")?.clientMessageId,
       ).trim();
       const failedTurnId = firstWireText(
-        (msg as { clientMessageId?: unknown }).clientMessageId,
-        (msg as { client_message_id?: unknown }).client_message_id,
+        explicitErrorClientMessageId,
         terminalPromptId,
         runningPromptId,
       ).trim();
+      if (isPreAckRejection && preAckTargetId && !isUserAbort && !isNoActiveTurn) {
+        markUserBubbleUnconfirmed(preAckTargetId, { clearExecution: true });
+      } else {
+        if (explicitErrorClientMessageId) {
+          clearUserBubbleDeliveryState(explicitErrorClientMessageId);
+        }
+        if (terminalPromptId && terminalPromptId !== explicitErrorClientMessageId) {
+          clearUserBubbleDeliveryState(terminalPromptId);
+        }
+        if (failedTurnId && failedTurnId !== explicitErrorClientMessageId && failedTurnId !== terminalPromptId) {
+          clearUserBubbleDeliveryState(failedTurnId);
+        }
+      }
       if (!isNoActiveTurn) {
         const errorOutcome =
           isUserAbort || parseTurnOutcome((msg as { outcome?: unknown }).outcome) === "stopped"
@@ -3700,10 +3795,13 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       }
       // Persist genuine failures on the user turn so the error survives lane
       // status cleanup and page reloads, and so the turn can be retried in
-      // place. Intentional user aborts remain lane status only. The record
-      // content mirrors the history entry persisted by the server (`[code]
-      // hint`) so replay and live events converge on one retry target.
-      if (!isUserAbort && !isNoActiveTurn) {
+      // place. Intentional user aborts remain lane status only. Pre-ACK
+      // rejections have no durable server queue row, so they transition the
+      // user bubble to "unconfirmed" instead of attaching a retry_original
+      // failure card. The record content mirrors the history entry persisted
+      // by the server (`[code] hint`) so replay and live events converge on
+      // one retry target.
+      if (!isUserAbort && !isNoActiveTurn && !isPreAckRejection) {
         const failureCardContent = errorInfo?.code ? `[${errorInfo.code}] ${userMessage}` : userMessage;
         // Without an explicit identity only an in-flight turn can own the
         // failure. Attaching to the newest user message otherwise put retry

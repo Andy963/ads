@@ -239,6 +239,8 @@ function hydrateOverlappingMessageMetadata(local: ChatItem[], localIdx: number, 
     };
     return next;
   }
+  const clearDeliveryState =
+    localItem.role === "user" && serverItem.role === "user" && localItem.deliveryState !== undefined;
   const mergedTiming = mergeTurnTimingFromServer(localItem.turnTiming, serverItem.turnTiming);
   const timingChanged =
     mergedTiming !== localItem.turnTiming &&
@@ -250,13 +252,15 @@ function hydrateOverlappingMessageMetadata(local: ChatItem[], localIdx: number, 
   const executionChanged =
     mergedExecution !== localItem.execution &&
     JSON.stringify(mergedExecution) !== JSON.stringify(localItem.execution);
-  if (!timingChanged && !executionChanged) return local;
+  if (!timingChanged && !executionChanged && !clearDeliveryState) return local;
   const next = local.slice();
-  next[localIdx] = {
+  const updated: ChatItem = {
     ...localItem,
     ...(mergedExecution ? { execution: mergedExecution } : {}),
     ...(mergedTiming ? { turnTiming: mergedTiming } : {}),
   };
+  if (clearDeliveryState) delete updated.deliveryState;
+  next[localIdx] = updated;
   return next;
 }
 

@@ -230,6 +230,7 @@ export type ChatItem = {
   transient?: boolean;
   ts?: number;
   streaming?: boolean;
+  deliveryState?: "sending" | "unconfirmed";
   execution?: ChatExecutionContext;
   turnTiming?: TurnTiming;
   agentHandoff?: {

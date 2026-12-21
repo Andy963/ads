@@ -83,6 +83,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut native_options =
         NativePromptRunnerOptions::new(state_db.clone(), model_resolver.clone());
     native_options.agent_id = NATIVE_AGENT_ID.to_string();
+    native_options.workspace_state_dir = Some(state_dir.clone());
+    native_options.workspaces_db_path = Some(workspaces_db_path.clone());
     let native_runner = Arc::new(NativePromptRunner::new(native_options));
 
     let mut registry_config = RuntimeRegistryConfig::new(
@@ -90,6 +92,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_dir.clone(),
         fallback_allowed_dir.clone(),
     );
+    registry_config.workspaces_db_path = workspaces_db_path.clone();
     registry_config.native_runner = Some(native_runner.clone());
     registry_config.native_scheduler = Some(native_runner);
     let runtime_registry = RuntimeRegistry::new(registry_config);

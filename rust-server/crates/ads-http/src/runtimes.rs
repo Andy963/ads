@@ -183,6 +183,7 @@ struct ActiveAgyLogin {
 pub struct RuntimeRegistryConfig {
     pub db: StateDb,
     pub state_dir: PathBuf,
+    pub workspaces_db_path: PathBuf,
     pub default_workspace_root: PathBuf,
     pub preferred_default_agent_id: String,
     pub native_runner: Option<Arc<dyn PromptQueueRunner>>,
@@ -246,9 +247,11 @@ impl RuntimeRegistryConfig {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| ads_acp::DEFAULT_AGY_BINARY.to_string());
         let probe_timeout = resolve_acp_probe_timeout();
+        let workspaces_db_path = state_dir.join("workspaces.db");
         Self {
             db,
             state_dir,
+            workspaces_db_path,
             default_workspace_root,
             preferred_default_agent_id,
             native_runner: None,
@@ -330,7 +333,12 @@ impl RuntimeRegistry {
             codex_cfg = codex_cfg.with_codex_home(codex_home);
         }
         let codex_initial = initial_codex_probe_state(&codex_cfg);
-        let codex_runner = build_codex_runner(config.db.clone(), codex_cfg.clone());
+        let codex_runner = build_codex_runner(
+            config.db.clone(),
+            codex_cfg.clone(),
+            config.state_dir.clone(),
+            config.workspaces_db_path.clone(),
+        );
 
         let agy_cfg = build_host_agy_driver_config(
             &config.agy_binary,
@@ -349,6 +357,8 @@ impl RuntimeRegistry {
             let agy_runner = build_agy_runner_with_hooks(
                 config.db.clone(),
                 agy_cfg.clone(),
+                config.state_dir.clone(),
+                config.workspaces_db_path.clone(),
                 Some(Arc::new(move || {
                     weak_for_gen
                         .upgrade()
@@ -2442,9 +2452,17 @@ fn initial_codex_probe_state(config: &CodexDriverConfig) -> CodexProbeResult {
     }
 }
 
-fn build_codex_runner(db: StateDb, driver_config: CodexDriverConfig) -> Arc<AcpPromptRunner> {
+fn build_codex_runner(
+    db: StateDb,
+    driver_config: CodexDriverConfig,
+    workspace_state_dir: PathBuf,
+    workspaces_db_path: PathBuf,
+) -> Arc<AcpPromptRunner> {
     let driver: Arc<dyn AcpDriver> = Arc::new(CodexDriver::new(driver_config));
-    let runner_cfg = AcpPromptRunnerConfig::new(driver).with_agent_id(CODEX_AGENT_ID);
+    let runner_cfg = AcpPromptRunnerConfig::new(driver)
+        .with_agent_id(CODEX_AGENT_ID)
+        .with_workspace_state_dir(workspace_state_dir)
+        .with_workspaces_db_path(workspaces_db_path);
     Arc::new(AcpPromptRunner::new(db, runner_cfg))
 }
 
@@ -2579,9 +2597,12 @@ fn should_trigger_background_usage_refresh(
     !attempt_in_cooldown
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_agy_runner_with_hooks(
     db: StateDb,
     driver_config: AgyDriverConfig,
+    workspace_state_dir: PathBuf,
+    workspaces_db_path: PathBuf,
     turn_generation_reader: Option<ads_acp::prompt_runner::TurnGenerationReader>,
     on_verification_required: Option<ads_acp::prompt_runner::VerificationRequiredCallback>,
     on_turn_succeeded: Option<ads_acp::prompt_runner::TurnSucceededCallback>,
@@ -2598,6 +2619,8 @@ fn build_agy_runner_with_hooks(
     let mut runner_cfg = AcpPromptRunnerConfig::new(driver)
         .with_agent_id(AGY_DEFAULT_AGENT_ID)
         .with_account_id(AGY_DEFAULT_ACCOUNT_ID)
+        .with_workspace_state_dir(workspace_state_dir)
+        .with_workspaces_db_path(workspaces_db_path)
         .with_quota_usage_checker(checker);
     if let Some(reader) = turn_generation_reader {
         runner_cfg = runner_cfg.with_turn_generation_reader(reader);

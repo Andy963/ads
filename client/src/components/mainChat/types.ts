@@ -21,6 +21,7 @@ export type ChatMessage = {
   transient?: boolean;
   ts?: number;
   streaming?: boolean;
+  deliveryState?: "sending" | "unconfirmed";
   execution?: {
     agentId?: string;
     model?: string;
