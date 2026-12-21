@@ -1077,19 +1077,29 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     rt.messages.value = next;
   };
 
-  const markUserBubbleUnconfirmed = (clientMessageId: string): void => {
+  const markUserBubbleUnconfirmed = (
+    clientMessageId: string,
+    options?: { clearExecution?: boolean },
+  ): void => {
     const id = String(clientMessageId ?? "").trim();
     if (!id) return;
     clearPendingAckTimer?.(rt, id);
     if (setUserMessageDeliveryState) {
-      setUserMessageDeliveryState(rt, id, "unconfirmed");
+      setUserMessageDeliveryState(rt, id, "unconfirmed", options);
       return;
     }
     const existing = rt.messages.value;
     const index = existing.findIndex((item) => item.role === "user" && item.id === id);
-    if (index < 0 || existing[index]?.deliveryState === "unconfirmed") return;
+    if (index < 0) return;
+    const current = existing[index]!;
+    const shouldClearExecution = options?.clearExecution === true && current.execution !== undefined;
+    if (current.deliveryState === "unconfirmed" && !shouldClearExecution) return;
     const next = existing.slice();
-    next[index] = { ...existing[index]!, deliveryState: "unconfirmed" };
+    const updated = { ...current, deliveryState: "unconfirmed" as const };
+    if (shouldClearExecution) {
+      delete updated.execution;
+    }
+    next[index] = updated;
     rt.messages.value = next;
   };
 
@@ -3685,13 +3695,16 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       ).trim();
       const terminalPromptId = String(rt.pendingAckClientMessageId ?? "").trim();
       const preAckTargetId = explicitErrorClientMessageId || terminalPromptId;
-      const isPreAckRejection = (msg as { rejectedBeforeAck?: unknown; rejected_before_ack?: unknown }).rejectedBeforeAck === true
-        || (msg as { rejected_before_ack?: unknown }).rejected_before_ack === true;
       rt.pendingAckClientMessageId = null;
-      if (terminalPromptId) clearPendingPrompt(rt, terminalPromptId);
-      if (explicitErrorClientMessageId && explicitErrorClientMessageId !== terminalPromptId) {
-        clearPendingPrompt(rt, explicitErrorClientMessageId);
-      }
+      const clearedTerminalPrompt = terminalPromptId ? clearPendingPrompt(rt, terminalPromptId) : null;
+      const clearedExplicitPrompt = explicitErrorClientMessageId && explicitErrorClientMessageId !== terminalPromptId
+        ? clearPendingPrompt(rt, explicitErrorClientMessageId)
+        : null;
+      const acknowledged = clearedExplicitPrompt ?? clearedTerminalPrompt;
+      const isPreAckRejection = (
+        (msg as { rejectedBeforeAck?: unknown; rejected_before_ack?: unknown }).rejectedBeforeAck === true
+        || (msg as { rejected_before_ack?: unknown }).rejected_before_ack === true
+      ) && acknowledged?.retryOriginal !== true;
       clearStepLive(rt);
       finalizeCommandBlock(rt);
       // Ensure the assistant placeholder created when the prompt was sent does not
@@ -3755,7 +3768,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         runningPromptId,
       ).trim();
       if (isPreAckRejection && preAckTargetId && !isUserAbort && !isNoActiveTurn) {
-        markUserBubbleUnconfirmed(preAckTargetId);
+        markUserBubbleUnconfirmed(preAckTargetId, { clearExecution: true });
       } else {
         if (explicitErrorClientMessageId) {
           clearUserBubbleDeliveryState(explicitErrorClientMessageId);

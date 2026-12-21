@@ -164,6 +164,7 @@ export function createChatActions(ctx: AppContext) {
     rt: ProjectRuntime,
     clientMessageId: string,
     deliveryState: ChatItem["deliveryState"],
+    options?: { clearExecution?: boolean; execution?: ChatItem["execution"] },
   ): void => {
     const id = String(clientMessageId ?? "").trim();
     if (!id) return;
@@ -171,13 +172,23 @@ export function createChatActions(ctx: AppContext) {
     const index = existing.findIndex((item) => item.role === "user" && item.id === id);
     if (index < 0) return;
     const current = existing[index]!;
-    if (current.deliveryState === deliveryState) return;
+    const shouldClearExecution = options?.clearExecution === true && current.execution !== undefined;
+    const shouldSetExecution = !shouldClearExecution
+      && options?.execution !== undefined
+      && Object.keys(options.execution).length > 0
+      && current.execution === undefined;
+    if (current.deliveryState === deliveryState && !shouldClearExecution && !shouldSetExecution) return;
     const next = existing.slice();
     const updated: ChatItem = { ...current };
     if (deliveryState === undefined) {
       delete updated.deliveryState;
     } else {
       updated.deliveryState = deliveryState;
+    }
+    if (shouldClearExecution) {
+      delete updated.execution;
+    } else if (shouldSetExecution) {
+      updated.execution = options!.execution;
     }
     next[index] = updated;
     setMessages(next, rt);
@@ -1653,7 +1664,9 @@ export function createChatActions(ctx: AppContext) {
             state,
           );
         } else if (alreadyInMessages) {
-          setUserMessageDeliveryState(state, next.clientMessageId, "sending");
+          setUserMessageDeliveryState(state, next.clientMessageId, "sending", {
+            execution: !next.retryOriginal ? execution : undefined,
+          });
         }
       }
       if (!runtimeWasBusy) {

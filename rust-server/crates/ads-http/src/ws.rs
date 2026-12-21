@@ -4588,6 +4588,27 @@ fn prompt_history_status_for_lane(
     prompt_history_status(&entries, client_message_id)
 }
 
+fn build_prompt_rejection_error_frame(
+    client_message_id: &str,
+    retry_original: bool,
+    message: &str,
+) -> Value {
+    if retry_original {
+        json!({
+            "type": "error",
+            "clientMessageId": client_message_id,
+            "message": message,
+        })
+    } else {
+        json!({
+            "type": "error",
+            "clientMessageId": client_message_id,
+            "rejectedBeforeAck": true,
+            "message": message,
+        })
+    }
+}
+
 async fn handle_prompt_message(
     socket: &mut LaneSocket<'_>,
     connection: &mut ConnectionContext<'_>,
@@ -4602,19 +4623,20 @@ async fn handle_prompt_message(
         )
         .await;
     };
+    let mut queue_payload = normalize_prompt_queue_payload(payload);
+    let replay_incomplete = queue_payload.get("replay_incomplete") == Some(&Value::Bool(true));
+    let retry_original = queue_payload.get("retry_original") == Some(&Value::Bool(true));
     let Some(service) = connection.state.prompt_queue.as_ref() else {
         return send_json(
             socket,
-            json!({
-                "type": "error",
-                "clientMessageId": client_message_id,
-                "rejectedBeforeAck": true,
-                "message": "Prompt queue is unavailable",
-            }),
+            build_prompt_rejection_error_frame(
+                client_message_id,
+                retry_original,
+                "Prompt queue is unavailable",
+            ),
         )
         .await;
     };
-    let mut queue_payload = normalize_prompt_queue_payload(payload);
     let interrupt_mode = queue_payload
         .remove("mode")
         .and_then(|value| {
@@ -4624,8 +4646,6 @@ async fn handle_prompt_message(
         })
         .unwrap_or(false);
     let text = prompt_history_text(&queue_payload);
-    let replay_incomplete = queue_payload.get("replay_incomplete") == Some(&Value::Bool(true));
-    let retry_original = queue_payload.get("retry_original") == Some(&Value::Bool(true));
     let retries_original = retry_original && replay_incomplete;
     if text.is_none() && !retries_original {
         let message = if matches!(payload, Some(Value::String(_))) {
@@ -4635,12 +4655,7 @@ async fn handle_prompt_message(
         };
         return send_json(
             socket,
-            json!({
-                "type": "error",
-                "clientMessageId": client_message_id,
-                "rejectedBeforeAck": true,
-                "message": message,
-            }),
+            build_prompt_rejection_error_frame(client_message_id, retry_original, message),
         )
         .await;
     }
@@ -4680,12 +4695,7 @@ async fn handle_prompt_message(
             if let Err(message) = registry.is_agent_dispatchable(&explicit) {
                 return send_json(
                     socket,
-                    json!({
-                        "type": "error",
-                        "clientMessageId": client_message_id,
-                        "rejectedBeforeAck": true,
-                        "message": message,
-                    }),
+                    build_prompt_rejection_error_frame(client_message_id, retry_original, &message),
                 )
                 .await;
             }
@@ -4704,12 +4714,7 @@ async fn handle_prompt_message(
             if let Err(message) = registry.is_agent_dispatchable(&fallback) {
                 return send_json(
                     socket,
-                    json!({
-                        "type": "error",
-                        "clientMessageId": client_message_id,
-                        "rejectedBeforeAck": true,
-                        "message": message,
-                    }),
+                    build_prompt_rejection_error_frame(client_message_id, retry_original, &message),
                 )
                 .await;
             }
@@ -4749,12 +4754,11 @@ async fn handle_prompt_message(
         Err(error) => {
             return send_json(
                 socket,
-                json!({
-                    "type": "error",
-                    "clientMessageId": client_message_id,
-                    "rejectedBeforeAck": true,
-                    "message": error.to_string(),
-                }),
+                build_prompt_rejection_error_frame(
+                    client_message_id,
+                    retry_original,
+                    &error.to_string(),
+                ),
             )
             .await;
         }
@@ -5791,12 +5795,7 @@ async fn handle_promote_prompt(
     let Some(service) = connection.state.prompt_queue.as_ref() else {
         return send_json(
             socket,
-            json!({
-                "type": "error",
-                "clientMessageId": client_message_id,
-                "rejectedBeforeAck": true,
-                "message": "Prompt queue is unavailable",
-            }),
+            json!({ "type": "error", "message": "Prompt queue is unavailable" }),
         )
         .await;
     };
@@ -9701,5 +9700,20 @@ mod tests {
         assert!(!formatted.contains('\r'));
         assert!(!formatted.contains('\t'));
         assert!(formatted.len() < 420);
+    }
+
+    #[test]
+    fn build_prompt_rejection_error_frame_omits_rejected_before_ack_for_retry_original() {
+        let fresh = build_prompt_rejection_error_frame("cmid-1", false, "Agent unavailable");
+        assert_eq!(fresh["type"], "error");
+        assert_eq!(fresh["clientMessageId"], "cmid-1");
+        assert_eq!(fresh["rejectedBeforeAck"], true);
+        assert_eq!(fresh["message"], "Agent unavailable");
+
+        let retry = build_prompt_rejection_error_frame("cmid-1", true, "Agent unavailable");
+        assert_eq!(retry["type"], "error");
+        assert_eq!(retry["clientMessageId"], "cmid-1");
+        assert!(retry.get("rejectedBeforeAck").is_none());
+        assert_eq!(retry["message"], "Agent unavailable");
     }
 }

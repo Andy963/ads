@@ -610,4 +610,194 @@ describe("issue-911: image prompt outbox recovery and bubble delivery status", (
     expect(payload.model_reasoning_effort).toBe("medium");
     expect(rt.messages.value[0]?.deliveryState).toBe("sending");
   });
+
+  it("clears rejected execution metadata on pre-ACK rejection so switching agent/model recovers via inline retry", async () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    rt.ws = { sendPrompt, send: vi.fn().mockReturnValue(true) } as never;
+
+    rt.activeAgentId.value = "agy";
+    rt.modelId.value = "gemini-3-pro";
+    rt.modelReasoningEffort.value = "medium";
+
+    const handler = createWsMessageHandler({
+      projects: ref([]),
+      pid: "p-1",
+      rt,
+      wsInstance: { send: vi.fn() },
+      maxTurnCommands: 20,
+      randomId: ctx.randomId,
+      updateProject: vi.fn(),
+      applyResumeHistory: chat.applyResumeHistory,
+      cancelPendingResume: chat.cancelPendingResume,
+      clearPendingPrompt: chat.clearPendingPrompt,
+      clearPendingAckTimer: chat.clearPendingAckTimer,
+      setUserMessageDeliveryState: chat.setUserMessageDeliveryState,
+      markPromptConsumed: chat.markPromptConsumed,
+      markPromptCancelled: chat.markPromptCancelled,
+      markPromptRetired: chat.markPromptRetired,
+      applyPromptReconciliation: chat.applyPromptReconciliation,
+      dismissPromptByClientMessageId: chat.dismissPromptByClientMessageId,
+      removeQueuedPrompt: chat.removeQueuedPrompt,
+      clearStepLive: chat.clearStepLive,
+      commandKeyForWsEvent: chat.commandKeyForWsEvent,
+      finalizeAssistant: chat.finalizeAssistant,
+      finalizeCommandBlock: chat.finalizeCommandBlock,
+      flushQueuedPrompts: chat.flushQueuedPrompts,
+      enqueuePrompt: chat.enqueuePrompt,
+      ingestCommand: chat.ingestCommand,
+      ingestCommandActivity: chat.ingestCommandActivity,
+      ingestExploredActivity: chat.ingestExploredActivity,
+      pushMessageBeforeLive: chat.pushMessageBeforeLive,
+      threadReset: chat.threadReset,
+      upsertExecuteBlock: chat.upsertExecuteBlock,
+      upsertLiveActivity: chat.upsertLiveActivity,
+      upsertStreamingDelta: chat.upsertStreamingDelta,
+      replaceStreamingText: chat.replaceStreamingText,
+    });
+
+    chat.enqueuePrompt("Try unavailable agent first", [], rt);
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    const [firstPayload, clientMessageId] = sendPrompt.mock.calls[0] as [Record<string, unknown>, string];
+    expect(firstPayload.agentId).toBe("agy");
+    expect(firstPayload.model).toBe("gemini-3-pro");
+
+    // Server rejects before ACK because the selected agent is unavailable.
+    handler({
+      type: "error",
+      clientMessageId,
+      rejectedBeforeAck: true,
+      message: "Agent agy is unavailable",
+    });
+
+    const unconfirmed = rt.messages.value.find((m) => m.id === clientMessageId);
+    expect(unconfirmed?.deliveryState).toBe("unconfirmed");
+    expect(unconfirmed?.execution).toBeUndefined();
+
+    // User switches to an available agent/model and clicks inline retry.
+    rt.activeAgentId.value = "codex";
+    rt.modelId.value = "gpt-5.4";
+    rt.modelReasoningEffort.value = "high";
+    chat.retryPrompt(unconfirmed!, rt);
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(2);
+    const [retryPayload, retryId] = sendPrompt.mock.calls[1] as [Record<string, unknown>, string];
+    expect(retryId).toBe(clientMessageId);
+    expect(retryPayload.agentId).toBe("codex");
+    expect(retryPayload.model).toBe("gpt-5.4");
+    expect(retryPayload.model_reasoning_effort).toBe("high");
+    expect(retryPayload.retry_original).toBeUndefined();
+    expect(rt.messages.value.find((m) => m.id === clientMessageId)?.execution).toEqual({
+      agentId: "codex",
+      model: "gpt-5.4",
+      modelReasoningEffort: "high",
+    });
+  });
+
+  it("restores turn-failure card instead of marking unconfirmed when a retry_original retry is rejected before ACK", async () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx);
+    const rt = makeRuntime(ctx);
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    rt.ws = { sendPrompt, send: vi.fn().mockReturnValue(true) } as never;
+
+    rt.activeAgentId.value = "agy";
+    rt.modelId.value = "gpt-5.4";
+    rt.modelReasoningEffort.value = "high";
+
+    const handler = createWsMessageHandler({
+      projects: ref([]),
+      pid: "p-1",
+      rt,
+      wsInstance: { send: vi.fn() },
+      maxTurnCommands: 20,
+      randomId: ctx.randomId,
+      updateProject: vi.fn(),
+      applyResumeHistory: chat.applyResumeHistory,
+      cancelPendingResume: chat.cancelPendingResume,
+      clearPendingPrompt: chat.clearPendingPrompt,
+      clearPendingAckTimer: chat.clearPendingAckTimer,
+      setUserMessageDeliveryState: chat.setUserMessageDeliveryState,
+      markPromptConsumed: chat.markPromptConsumed,
+      markPromptCancelled: chat.markPromptCancelled,
+      markPromptRetired: chat.markPromptRetired,
+      applyPromptReconciliation: chat.applyPromptReconciliation,
+      dismissPromptByClientMessageId: chat.dismissPromptByClientMessageId,
+      removeQueuedPrompt: chat.removeQueuedPrompt,
+      clearStepLive: chat.clearStepLive,
+      commandKeyForWsEvent: chat.commandKeyForWsEvent,
+      finalizeAssistant: chat.finalizeAssistant,
+      finalizeCommandBlock: chat.finalizeCommandBlock,
+      flushQueuedPrompts: chat.flushQueuedPrompts,
+      enqueuePrompt: chat.enqueuePrompt,
+      ingestCommand: chat.ingestCommand,
+      ingestCommandActivity: chat.ingestCommandActivity,
+      ingestExploredActivity: chat.ingestExploredActivity,
+      pushMessageBeforeLive: chat.pushMessageBeforeLive,
+      threadReset: chat.threadReset,
+      upsertExecuteBlock: chat.upsertExecuteBlock,
+      upsertLiveActivity: chat.upsertLiveActivity,
+      upsertStreamingDelta: chat.upsertStreamingDelta,
+      replaceStreamingText: chat.replaceStreamingText,
+    });
+
+    const userBubble = {
+      id: "cmid-failed-turn-1",
+      role: "user" as const,
+      kind: "text" as const,
+      content: "Original failed turn",
+      execution: { agentId: "agy", model: "gemini-3-pro", modelReasoningEffort: "medium" },
+      ts: 1_700_000_000_000,
+    };
+    const failureCard = {
+      id: "turn-failure:cmid-failed-turn-1",
+      role: "system" as const,
+      kind: "error" as const,
+      content: "Original upstream failure",
+      ts: 1_700_000_001_000,
+    };
+    rt.messages.value = [userBubble, failureCard];
+
+    // User clicks retry on the turn-failure card -> dispatches retry_original: true with current model.
+    chat.retryPrompt(failureCard, rt);
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(1);
+    const [firstRetryPayload, firstRetryId] = sendPrompt.mock.calls[0] as [Record<string, unknown>, string];
+    expect(firstRetryId).toBe("cmid-failed-turn-1");
+    expect(firstRetryPayload.retry_original).toBe(true);
+    expect(firstRetryPayload.model).toBe("gpt-5.4");
+    expect(rt.messages.value.some((m) => m.id === "turn-failure:cmid-failed-turn-1")).toBe(false);
+
+    // Even if a pre-ACK error arrives with rejectedBeforeAck: true, the client recognizes retryOriginal
+    // from outbox and restores the turn-failure card rather than degrading to an unconfirmed bubble.
+    handler({
+      type: "error",
+      clientMessageId: "cmid-failed-turn-1",
+      rejectedBeforeAck: true,
+      message: "Agent temporarily unavailable",
+    });
+
+    const restoredBubble = rt.messages.value.find((m) => m.id === "cmid-failed-turn-1");
+    expect(restoredBubble?.deliveryState).toBeUndefined();
+    const restoredCard = rt.messages.value.find((m) => m.id === "turn-failure:cmid-failed-turn-1");
+    expect(restoredCard).toBeTruthy();
+    expect(restoredCard?.content).toBe("Agent temporarily unavailable");
+
+    // Subsequent retry from the restored card still dispatches retry_original: true with updated model controls.
+    rt.modelId.value = "claude-sonnet";
+    chat.retryPrompt(restoredCard!, rt);
+    await flushMicrotasks();
+
+    expect(sendPrompt).toHaveBeenCalledTimes(2);
+    const [secondRetryPayload, secondRetryId] = sendPrompt.mock.calls[1] as [Record<string, unknown>, string];
+    expect(secondRetryId).toBe("cmid-failed-turn-1");
+    expect(secondRetryPayload.retry_original).toBe(true);
+    expect(secondRetryPayload.model).toBe("claude-sonnet");
+  });
 });
