@@ -28,7 +28,11 @@ import {
   writeReasoningEffortPreference,
 } from "../../lib/preferencesStore";
 import { splitUnifiedDiffByPath } from "../../lib/patchDiff";
-import { normalizeTurnSemanticOrder } from "../../lib/chat_sync";
+import {
+  isTurnSemanticOrderNormalized,
+  markTurnSemanticOrderNormalized,
+  normalizeTurnSemanticOrder,
+} from "../../lib/chat_sync";
 import {
   isValidAgyVerificationUrl,
   normalizeAgyVerificationChallenge,
@@ -930,10 +934,26 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     const turnId = String(payload.clientMessageId ?? "").trim();
     const itemId = typeof payload.assistantItemId === "string" ? payload.assistantItemId : "";
     if (turnId && itemId) {
-      const current = rt.messages.value.find(message => message.id === assistantMessageId(turnId, itemId));
-      const next = applyAssistantItem(rt.messages.value, turnId,
+      const targetId = assistantMessageId(turnId, itemId);
+      const existingMessages = rt.messages.value;
+      let current: ChatItem | undefined;
+      for (let index = existingMessages.length - 1; index >= 0; index -= 1) {
+        if (existingMessages[index]?.id === targetId) {
+          current = existingMessages[index];
+          break;
+        }
+      }
+      const hadExisting = current !== undefined;
+      const beforeNormalized = isTurnSemanticOrderNormalized(existingMessages);
+      const next = applyAssistantItem(existingMessages, turnId,
         { id: itemId, text: stripStreamingDisconnectNotice(current?.content ?? "") + chunk }, true, eventTs);
-      if (next) { rt.messages.value = next; return; }
+      if (next) {
+        if (hadExisting && beforeNormalized && next.length === existingMessages.length) {
+          markTurnSemanticOrderNormalized(next);
+        }
+        rt.messages.value = next;
+        return;
+      }
     }
     upsertStreamingDelta(
       chunk,
@@ -955,11 +975,25 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     const turnId = String(payload.clientMessageId ?? "").trim();
     const itemId = typeof payload.assistantItemId === "string" ? payload.assistantItemId : "";
 
-    const existingTarget = turnId && itemId
-      ? rt.messages.value.find((message) => message.id === assistantMessageId(turnId, itemId))
-      : [...rt.messages.value]
-          .reverse()
-          .find((message) => message.role === "assistant" && message.kind === "text" && message.streaming);
+    let existingTarget: ChatItem | undefined;
+    const snapshotMessages = rt.messages.value;
+    if (turnId && itemId) {
+      const targetId = assistantMessageId(turnId, itemId);
+      for (let index = snapshotMessages.length - 1; index >= 0; index -= 1) {
+        if (snapshotMessages[index]?.id === targetId) {
+          existingTarget = snapshotMessages[index];
+          break;
+        }
+      }
+    } else {
+      for (let index = snapshotMessages.length - 1; index >= 0; index -= 1) {
+        const message = snapshotMessages[index]!;
+        if (message.role === "assistant" && message.kind === "text" && message.streaming) {
+          existingTarget = message;
+          break;
+        }
+      }
+    }
     let resolvedText = text;
     const snapStart = startOffset ?? 0;
 
@@ -3875,10 +3909,22 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
   };
 
   return (msg: unknown): void => {
+    const beforeRaw = Array.isArray(rt.messages.value) ? toRaw(rt.messages.value) : null;
+    const beforeLen = beforeRaw?.length ?? 0;
+    const beforeNormalized = beforeRaw !== null && isTurnSemanticOrderNormalized(beforeRaw);
     applyMessage(msg);
     const current = Array.isArray(rt.messages.value) ? rt.messages.value : [];
+    const currentRaw = toRaw(current);
+    if (currentRaw === beforeRaw && currentRaw.length === beforeLen) {
+      if (!beforeNormalized || isTurnSemanticOrderNormalized(currentRaw)) {
+        return;
+      }
+    }
+    if (isTurnSemanticOrderNormalized(currentRaw)) {
+      return;
+    }
     const normalized = normalizeTurnSemanticOrder(current);
-    if (normalized.length !== current.length || normalized.some((item, index) => item !== current[index])) {
+    if (normalized !== current) {
       rt.messages.value = normalized;
     }
   };

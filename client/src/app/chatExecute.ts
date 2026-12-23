@@ -1,6 +1,13 @@
 import type { ChatItem, ExecutePreviewState, ProjectRuntime } from "./controller";
 import { isLiveMessageId as isLiveMessageIdDefault } from "./chatLive";
-import { findExecuteInsertIndex, normalizeTurnSemanticOrder } from "../lib/chat_sync";
+import { findExecuteInsertIndex } from "../lib/chat_sync";
+
+function findLastIndexById(items: readonly ChatItem[], id: string): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (items[index]?.id === id) return index;
+  }
+  return -1;
+}
 
 function trimRightLine(line: string): string {
   return String(line ?? "").replace(/\s+$/, "");
@@ -112,7 +119,7 @@ export function createExecuteActions(params: {
       ? Math.floor(options.ts as number)
       : undefined;
 
-    const existing = state.messages.value.slice();
+    const existing = state.messages.value;
     const incomingSequence = Number.isFinite(options.sequence) && (options.sequence as number) >= 0
       ? Math.floor(options.sequence as number)
       : undefined;
@@ -155,8 +162,9 @@ export function createExecuteActions(params: {
       state.latestExecuteTimestamp = eventTs;
     }
 
-    const refreshedExisting = state.messages.value.slice();
-    const existingItem = refreshedExisting.find((m) => m.id === `exec:${normalizedKey}`);
+    const refreshedExisting = state.messages.value;
+    const existingItemIndex = findLastIndexById(refreshedExisting, `exec:${normalizedKey}`);
+    const existingItem = existingItemIndex >= 0 ? refreshedExisting[existingItemIndex] : undefined;
     const startsNewPreview = !state.executePreviewByKey.has(normalizedKey);
     const prevTs = existingItem?.ts;
     const current: ExecutePreviewState =
@@ -296,22 +304,27 @@ export function createExecuteActions(params: {
 
     // Build replacements from the current runtime snapshot so removed blocks
     // are not reintroduced while inserting the replacement.
-    const cleanedExisting = state.messages.value.slice();
-    const existingIdx = cleanedExisting.findIndex((m) => m.id === itemId);
+    const currentMessages = state.messages.value;
+    const existingIdx = findLastIndexById(currentMessages, itemId);
     if (existingIdx >= 0) {
+      const cleanedExisting = currentMessages.slice();
       cleanedExisting[existingIdx] = nextItem;
-      setMessages(normalizeTurnSemanticOrder(cleanedExisting), state);
+      setMessages(cleanedExisting, state);
       return;
     }
 
     // Demarcate phase boundary: pre-command assistant explanations are sealed
     // when a command execution block enters the stream.
-    const sealedExisting = cleanedExisting.map((m) => {
+    let sealedExisting: ChatItem[] = currentMessages;
+    let sealedCopy: ChatItem[] | null = null;
+    for (let index = 0; index < currentMessages.length; index += 1) {
+      const m = currentMessages[index]!;
       if (m.role === "assistant" && m.streaming && String(m.content ?? "").trim() && !isLiveMessageId?.(m.id)) {
-        return { ...m, streaming: false };
+        if (!sealedCopy) sealedCopy = currentMessages.slice();
+        sealedCopy[index] = { ...m, streaming: false };
       }
-      return m;
-    });
+    }
+    if (sealedCopy) sealedExisting = sealedCopy;
 
     const insertAt = findExecuteInsertIndex(sealedExisting);
 
@@ -324,7 +337,7 @@ export function createExecuteActions(params: {
     options?: { removeActiveExecuteBlocks?: boolean; skipMessageUpdate?: boolean },
   ): void => {
     const state = runtimeOrActive(rt);
-    const existing = state.messages.value.slice();
+    const existing = state.messages.value;
     const activeExecuteKeys = new Set(state.executeOrder);
     let lastUserIndex = -1;
     for (let index = existing.length - 1; index >= 0; index -= 1) {
@@ -333,24 +346,29 @@ export function createExecuteActions(params: {
         break;
       }
     }
-    const finalized = existing.flatMap((m) => {
+    const finalized: ChatItem[] = [];
+    let changed = false;
+    for (let index = 0; index < existing.length; index += 1) {
+      const m = existing[index]!;
       if (options?.removeActiveExecuteBlocks === true && m.kind === "execute") {
         const messageKey = String(m.id ?? "").startsWith("exec:")
           ? String(m.id).slice("exec:".length)
           : "";
         if (
           (messageKey && activeExecuteKeys.has(messageKey)) ||
-          (lastUserIndex >= 0 && existing.indexOf(m) > lastUserIndex)
+          (lastUserIndex >= 0 && index > lastUserIndex)
         ) {
-          return [];
+          changed = true;
+          continue;
         }
       }
       if (m.kind === "execute" && m.streaming === true) {
-        return [{ ...m, streaming: false }];
+        finalized.push({ ...m, streaming: false });
+        changed = true;
+        continue;
       }
-      return [m];
-    });
-    const changed = finalized.length !== existing.length || finalized.some((m, index) => m !== existing[index]);
+      finalized.push(m);
+    }
 
     state.recentCommands.value = [];
     state.turnCommands = [];

@@ -3,10 +3,23 @@ import type { ChatItem } from "./controllerTypes";
 type AssistantItem = { id: string; text: string; beforeCommandIds?: string[] };
 
 function turnRange(messages: ChatItem[], turnId: string): [number, number] | null {
-  const start = messages.findIndex(message => message.role === "user" && message.id === turnId);
+  let start = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]!;
+    if (message.role === "user" && message.id === turnId) {
+      start = index;
+      break;
+    }
+  }
   if (start < 0) return null;
-  const next = messages.findIndex((message, index) => index > start && message.role === "user");
-  return [start + 1, next < 0 ? messages.length : next];
+  let end = messages.length;
+  for (let index = start + 1; index < messages.length; index += 1) {
+    if (messages[index]!.role === "user") {
+      end = index;
+      break;
+    }
+  }
+  return [start + 1, end];
 }
 
 export function assistantMessageId(turnId: string, itemId: string): string {
@@ -26,10 +39,15 @@ export function isEmptyAssistantTextPlaceholder(
   );
 }
 
-function pruneTurnEmptyPlaceholders(messages: ChatItem[], turnId: string): ChatItem[] {
-  const range = turnRange(messages, turnId);
-  if (!range) return messages;
-  const [start, end] = range;
+function pruneTurnEmptyPlaceholdersInRange(messages: ChatItem[], start: number, end: number): ChatItem[] {
+  let hasEmpty = false;
+  for (let index = start; index < end; index += 1) {
+    if (isEmptyAssistantTextPlaceholder(messages[index]!)) {
+      hasEmpty = true;
+      break;
+    }
+  }
+  if (!hasEmpty) return messages;
   return messages.filter((message, index) =>
     !(index >= start && index < end && isEmptyAssistantTextPlaceholder(message)));
 }
@@ -43,21 +61,35 @@ export function applyAssistantItem(
   const [start, end] = range;
   // Restored history and terminal aggregates are authoritative, even when empty.
   // Replayed provider items must not overwrite them or resurrect stripped content.
-  if (messages.slice(start, end).some(message =>
-    message.role === "assistant" && message.kind === "text" && message.assistantAggregate === true)) return messages;
   const id = assistantMessageId(turnId, item.id);
-  const existing = messages.findIndex((message, index) => index >= start && index < end && message.id === id);
-  const next = messages.slice();
+  let existing = -1;
+  for (let index = start; index < end; index += 1) {
+    const message = messages[index]!;
+    if (message.role === "assistant" && message.kind === "text" && message.assistantAggregate === true) {
+      return messages;
+    }
+    if (existing < 0 && message.id === id) {
+      existing = index;
+    }
+  }
   if (existing >= 0) {
     // A replayed delta must not reopen an already completed item.
-    if (streaming && next[existing]!.assistantCompleted === true) return next;
+    if (streaming && messages[existing]!.assistantCompleted === true) return messages;
     if (!item.text.trim()) {
-      return pruneTurnEmptyPlaceholders(next.filter((_, index) => index !== existing), turnId);
+      const removed = messages.filter((_, index) => index !== existing);
+      return pruneTurnEmptyPlaceholdersInRange(removed, start, end - 1);
     }
-    next[existing] = { ...next[existing]!, content: item.text, streaming, assistantCompleted: completed || next[existing]!.assistantCompleted };
-    return pruneTurnEmptyPlaceholders(next, turnId);
+    const next = messages.slice();
+    next[existing] = {
+      ...next[existing]!,
+      content: item.text,
+      streaming,
+      assistantCompleted: completed || next[existing]!.assistantCompleted,
+    };
+    return pruneTurnEmptyPlaceholdersInRange(next, start, end);
   }
-  if (!item.text.trim()) return next;
+  if (!item.text.trim()) return messages;
+  const next = messages.slice();
   for (let index = start; index < end; index++) {
     const message = next[index]!;
     if (
@@ -76,7 +108,7 @@ export function applyAssistantItem(
     id, role: "assistant", kind: "text", content: item.text, streaming, ts,
     assistantTurnId: turnId, assistantCompleted: completed,
   });
-  return pruneTurnEmptyPlaceholders(next, turnId);
+  return pruneTurnEmptyPlaceholdersInRange(next, start, end + 1);
 }
 
 /** Reconcile only the result's owning turn, including a restored aggregate. */
