@@ -588,6 +588,16 @@ impl AcpSessionSupervisor {
         let supports_load = init.agent_capabilities.supports_load_session();
 
         if let Some(saved_id) = saved_session_id.filter(|id| !id.trim().is_empty()) {
+            if !supports_resume && !supports_load {
+                if !self.config.fallback_to_new_on_resume_error {
+                    session.shutdown().await;
+                    return Err(AcpError::UnsupportedCapability(
+                        "session/resume or session/load".to_string(),
+                    ));
+                }
+                return self.fallback_to_new(session, &session_ctx).await;
+            }
+
             let attempt_load_first = (request.prefer_load || !supports_resume) && supports_load;
 
             if attempt_load_first {
@@ -605,7 +615,7 @@ impl AcpSessionSupervisor {
                 match session.resume_session(saved_id, &session_ctx).await {
                     Ok(_) => return Ok((session, SessionAttachMode::Resumed, Vec::new())),
                     Err(error) => {
-                        if is_method_not_found(&error) && supports_load {
+                        if is_method_not_found(&error) && supports_load && !session.is_closed() {
                             match session.load_session(saved_id, &session_ctx, None).await {
                                 Ok(loaded) => {
                                     return Ok((
@@ -655,19 +665,33 @@ impl AcpSessionSupervisor {
             session.shutdown().await;
             return Err(error);
         }
-        if error.is_timeout() {
-            // A timed-out `session/resume` or `session/load` may leave the subprocess busy
-            // processing the stale request. Recycle the subprocess cleanly and start a fresh
-            // session so a single slow/poisoned saved session ID never traps the lane in a loop.
+        if error.is_timeout() || session.is_closed() || is_transport_or_closed(&error) {
+            // A timed-out or abruptly closed `session/resume` / `session/load` leaves the
+            // subprocess either busy on a stale request or already terminated. Recycle it once
+            // and open a fresh session so a stale saved session ID never traps or fails the lane.
             return self
                 .respawn_fallback_to_new(session, launch_ctx, session_ctx)
                 .await;
         }
-        if session.is_closed() {
-            session.shutdown().await;
-            return Err(error);
+        match session.new_session(session_ctx).await {
+            Ok(_) => Ok((
+                session,
+                SessionAttachMode::CreatedAfterResumeFallback,
+                Vec::new(),
+            )),
+            Err(new_error)
+                if !new_error.is_auth_required()
+                    && !new_error.is_verification_required()
+                    && (session.is_closed() || is_transport_or_closed(&new_error)) =>
+            {
+                self.respawn_fallback_to_new(session, launch_ctx, session_ctx)
+                    .await
+            }
+            Err(new_error) => {
+                session.shutdown().await;
+                Err(new_error)
+            }
         }
-        self.fallback_to_new(session, session_ctx).await
     }
 
     async fn respawn_fallback_to_new(
@@ -710,4 +734,8 @@ impl AcpSessionSupervisor {
 
 fn is_method_not_found(error: &AcpError) -> bool {
     matches!(error, AcpError::Rpc(details) if details.code == -32601)
+}
+
+fn is_transport_or_closed(error: &AcpError) -> bool {
+    matches!(error, AcpError::Closed { .. } | AcpError::Transport(_))
 }
