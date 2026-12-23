@@ -9,22 +9,20 @@ export function isLiveMessageId(id: string): boolean {
   return (LIVE_MESSAGE_IDS as readonly string[]).includes(id);
 }
 
-export function findFirstLiveIndex(items: ChatItem[]): number {
-  let idx = -1;
-  for (const liveId of LIVE_MESSAGE_IDS) {
-    const at = items.findIndex((m) => m.id === liveId);
-    if (at < 0) continue;
-    idx = idx < 0 ? at : Math.min(idx, at);
+export function findFirstLiveIndex(items: readonly ChatItem[]): number {
+  for (let index = 0; index < items.length; index += 1) {
+    if (isLiveMessageId(items[index]!.id)) {
+      return index;
+    }
   }
-  return idx;
+  return -1;
 }
 
-export function findLastLiveIndex(items: ChatItem[]): number {
-  let idx = -1;
-  for (const liveId of LIVE_MESSAGE_IDS) {
-    const at = items.findIndex((m) => m.id === liveId);
-    if (at < 0) continue;
-    idx = Math.max(idx, at);
+export function findLastLiveIndex(items: readonly ChatItem[]): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (isLiveMessageId(items[index]!.id)) {
+      return index;
+    }
   }
-  return idx;
+  return -1;
 }

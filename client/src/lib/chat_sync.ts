@@ -1,3 +1,4 @@
+import { toRaw } from "vue";
 import type { ChatItem } from "../app/controllerTypes";
 import { isLiveMessageId } from "../app/chatLive";
 
@@ -606,44 +607,101 @@ export function findAssistantInsertIndex(messages: ChatItem[]): number {
   return getCurrentTurnBounds(messages).end;
 }
 
+const normalizedTurnOrderArrays = new WeakSet<readonly ChatItem[]>();
+
+export function isTurnSemanticOrderNormalized(messages: readonly ChatItem[]): boolean {
+  return normalizedTurnOrderArrays.has(toRaw(messages));
+}
+
+export function markTurnSemanticOrderNormalized(messages: readonly ChatItem[]): void {
+  normalizedTurnOrderArrays.add(toRaw(messages));
+}
+
+export function invalidateTurnSemanticOrder(messages: readonly ChatItem[]): void {
+  normalizedTurnOrderArrays.delete(toRaw(messages));
+}
+
 export function normalizeTurnSemanticOrder(messages: ChatItem[]): ChatItem[] {
-  if (!Array.isArray(messages) || messages.length <= 1) {
-    return Array.isArray(messages) ? messages : [];
+  if (!Array.isArray(messages)) {
+    return [];
+  }
+  if (messages.length <= 1) {
+    markTurnSemanticOrderNormalized(messages);
+    return messages;
   }
 
   // A reconnect or a legacy producer can replay the same fixed live id more
   // than once. Keep the newest snapshot so the renderer never receives
   // duplicate Vue keys or two visible process cards.
-  const latestLiveIndex = new Map<string, number>();
+  let latestLiveIndex: Map<string, number> | null = null;
+  let hasDuplicateLive = false;
   for (let index = 0; index < messages.length; index += 1) {
     const id = messages[index]!.id;
-    if (isLiveMessageId(id)) latestLiveIndex.set(id, index);
+    if (!isLiveMessageId(id)) continue;
+    if (!latestLiveIndex) {
+      latestLiveIndex = new Map<string, number>();
+    } else if (latestLiveIndex.has(id)) {
+      hasDuplicateLive = true;
+    }
+    latestLiveIndex.set(id, index);
   }
-  const deduplicated = latestLiveIndex.size === 0
+  const deduplicated = !hasDuplicateLive
     ? messages
-    : messages.filter((item, index) => !isLiveMessageId(item.id) || latestLiveIndex.get(item.id) === index);
+    : messages.filter((item, index) => !isLiveMessageId(item.id) || latestLiveIndex!.get(item.id) === index);
 
-  const result: ChatItem[] = [];
+  let result: ChatItem[] | null = hasDuplicateLive ? [] : null;
+  const appendRange = (start: number, end: number, sortTurn: boolean): void => {
+    if (start >= end) return;
+    const needsSort = sortTurn && !isTurnRangeOrdered(deduplicated, start, end);
+    if (!needsSort) {
+      if (result) {
+        for (let idx = start; idx < end; idx += 1) {
+          result.push(deduplicated[idx]!);
+        }
+      }
+      return;
+    }
+    if (!result) {
+      result = deduplicated.slice(0, start);
+    }
+    const sorted = sortSingleTurn(deduplicated.slice(start, end));
+    for (let idx = 0; idx < sorted.length; idx += 1) {
+      result.push(sorted[idx]!);
+    }
+  };
+
   let turnStart = -1;
-
-  for (let i = 0; i < deduplicated.length; i++) {
+  for (let i = 0; i < deduplicated.length; i += 1) {
     if (deduplicated[i]!.role === "user") {
       if (turnStart >= 0) {
-        result.push(...sortSingleTurn(deduplicated.slice(turnStart, i)));
+        appendRange(turnStart, i, true);
       } else if (i > 0) {
-        result.push(...deduplicated.slice(0, i));
+        appendRange(0, i, false);
       }
       turnStart = i;
     }
   }
 
   if (turnStart >= 0) {
-    result.push(...sortSingleTurn(deduplicated.slice(turnStart)));
+    appendRange(turnStart, deduplicated.length, true);
   } else {
-    result.push(...sortSingleTurn(deduplicated));
+    appendRange(0, deduplicated.length, true);
   }
 
-  return result;
+  const output = result ?? deduplicated;
+  markTurnSemanticOrderNormalized(output);
+  return output;
+}
+
+function isTurnRangeOrdered(items: readonly ChatItem[], start: number, end: number): boolean {
+  if (end - start <= 1) return true;
+  let prevRank = getSemanticCardRank(items[start]!);
+  for (let index = start + 1; index < end; index += 1) {
+    const rank = getSemanticCardRank(items[index]!);
+    if (rank < prevRank) return false;
+    prevRank = rank;
+  }
+  return true;
 }
 
 function sortSingleTurn(turnItems: ChatItem[]): ChatItem[] {

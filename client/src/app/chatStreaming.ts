@@ -4,6 +4,7 @@ import { clearLiveActivityWindow, renderLiveActivityMarkdown } from "../lib/live
 import {
   findAssistantInsertIndex,
   findProcessInsertIndex,
+  invalidateTurnSemanticOrder,
   stripStreamingDisconnectNotice,
 } from "../lib/chat_sync";
 
@@ -106,10 +107,15 @@ export function hasExecutionBlockAfter(
 ): boolean {
   const id = String(messageId ?? "");
   if (!id) return false;
-  const anchorIndex = items.findIndex((message) => message.id === id);
-  if (anchorIndex < 0) return false;
-  for (let index = anchorIndex + 1; index < items.length; index += 1) {
-    if (ANSWER_PHASE_BOUNDARY_KINDS.has(String(items[index]?.kind ?? ""))) return true;
+  let sawExecutionBoundary = false;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index]!;
+    if (item.id === id) {
+      return sawExecutionBoundary;
+    }
+    if (ANSWER_PHASE_BOUNDARY_KINDS.has(String(item.kind ?? ""))) {
+      sawExecutionBoundary = true;
+    }
   }
   return false;
 }
@@ -121,32 +127,12 @@ function stripStreamingOverlap(current: string, incoming: string): string {
   return incoming;
 }
 
-function getRenderedAssistantText(items: ChatItem[], isLiveMessageId: (id: string) => boolean): string {
-  let lastUserIndex = -1;
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    if (items[index]?.role === "user") {
-      lastUserIndex = index;
-      break;
-    }
-  }
-
-  return items
-    .slice(lastUserIndex + 1)
-    .filter((item) => item.role === "assistant" && item.kind === "text" && !isLiveMessageId(item.id))
-    .map((item) => stripStreamingDisconnectNotice(String(item.content ?? "")))
-    .join("");
-}
-
 function getUnrenderedSnapshotText(
-  items: ChatItem[],
+  items: readonly ChatItem[],
   snapshot: string,
   isLiveMessageId: (id: string) => boolean,
 ): { text: string; matched: boolean } {
   const normalizedSnapshot = String(snapshot ?? "").replace(/\r\n/g, "\n");
-  const rendered = getRenderedAssistantText(items, isLiveMessageId).replace(/\r\n/g, "\n");
-  if (rendered && normalizedSnapshot.startsWith(rendered)) {
-    return { text: normalizedSnapshot.slice(rendered.length), matched: true };
-  }
   let lastUserIndex = -1;
   for (let index = items.length - 1; index >= 0; index -= 1) {
     if (items[index]?.role === "user") {
@@ -154,11 +140,20 @@ function getUnrenderedSnapshotText(
       break;
     }
   }
-  const turnAssistantTexts = items
-    .slice(lastUserIndex + 1)
-    .filter((item) => item.role === "assistant" && item.kind === "text" && !isLiveMessageId(item.id))
-    .map((item) => stripStreamingDisconnectNotice(String(item.content ?? "")).replace(/\r\n/g, "\n"))
-    .filter((text) => text.length > 0);
+  const turnAssistantTexts: string[] = [];
+  let rendered = "";
+  for (let index = lastUserIndex + 1; index < items.length; index += 1) {
+    const item = items[index]!;
+    if (item.role !== "assistant" || item.kind !== "text" || isLiveMessageId(item.id)) continue;
+    const normalized = stripStreamingDisconnectNotice(String(item.content ?? "")).replace(/\r\n/g, "\n");
+    rendered += normalized;
+    if (normalized.length > 0) {
+      turnAssistantTexts.push(normalized);
+    }
+  }
+  if (rendered && normalizedSnapshot.startsWith(rendered)) {
+    return { text: normalizedSnapshot.slice(rendered.length), matched: true };
+  }
   if (turnAssistantTexts.some((text) => text === normalizedSnapshot)) {
     return { text: "", matched: true };
   }
@@ -259,18 +254,33 @@ export function createStreamingActions(params: {
     clearLiveActivityTimer(state);
     clearLiveActivityWindow(state.liveActivity);
 
-    const existing = state.messages.value.slice();
-    const next = existing.filter((m) => m.id !== liveActivityId);
-    if (next.length === existing.length) return;
-    setMessages(next, state);
+    const existing = state.messages.value;
+    let hasLiveActivity = false;
+    for (let index = existing.length - 1; index >= 0; index -= 1) {
+      if (existing[index]?.id === liveActivityId) {
+        hasLiveActivity = true;
+        break;
+      }
+    }
+    if (!hasLiveActivity) return;
+    setMessages(existing.filter((m) => m.id !== liveActivityId), state);
   };
 
   const sealStreamingAssistantMessages = (items: ChatItem[]): { next: ChatItem[]; updated: boolean } => {
     let updated = false;
+    for (let index = 0; index < items.length; index += 1) {
+      const m = items[index]!;
+      if (m.role === "assistant" && m.streaming && !isLiveMessageId(m.id)) {
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      return { next: items, updated: false };
+    }
     const next: ChatItem[] = [];
     for (const m of items) {
       if (m.role === "assistant" && m.streaming && !isLiveMessageId(m.id)) {
-        updated = true;
         if (isEmptyAssistantTextPlaceholder(m)) {
           continue;
         }
@@ -279,7 +289,7 @@ export function createStreamingActions(params: {
       }
       next.push(m);
     }
-    return { next, updated };
+    return { next, updated: true };
   };
 
   const upsertStreamingDelta = (
@@ -292,7 +302,7 @@ export function createStreamingActions(params: {
     const chunk = String(delta ?? "");
     if (!chunk) return;
     dropEmptyAssistantPlaceholder(state);
-    const existing = state.messages.value.slice();
+    const existing = state.messages.value;
     const streamIndex = findActiveStreamingAssistantIndex(existing);
     if (streamIndex >= 0) {
       const current = String(existing[streamIndex]!.content ?? "");
@@ -322,14 +332,14 @@ export function createStreamingActions(params: {
     const nextMessages = [...sealedExisting.slice(0, insertAt), nextItem, ...sealedExisting.slice(insertAt)].map(
       (message) => toRaw(message) as ChatItem,
     );
+    invalidateTurnSemanticOrder(rawMessages);
     rawMessages.splice(0, rawMessages.length, ...nextMessages);
     scheduleStreamingFrame(state);
   };
 
   const sealActiveStreamingAssistant = (rt?: ProjectRuntime): void => {
     const state = runtimeOrActive(rt);
-    const existing = state.messages.value.slice();
-    const { next, updated } = sealStreamingAssistantMessages(existing);
+    const { next, updated } = sealStreamingAssistantMessages(state.messages.value);
     if (updated) {
       setMessages(next, state);
     }
@@ -348,21 +358,22 @@ export function createStreamingActions(params: {
     const nextText = String(text ?? "");
     if (!nextText) return;
     dropEmptyAssistantPlaceholder(state);
-    const existing = state.messages.value.slice();
+    const existing = state.messages.value;
     const recovered = getUnrenderedSnapshotText(existing, nextText, isLiveMessageId);
     const streamIndex = findActiveStreamingAssistantIndex(existing);
     if (streamIndex >= 0) {
       const current = String(existing[streamIndex]!.content ?? "");
       const nextContent = recovered.matched ? current + recovered.text : nextText;
       if (current === nextContent) return;
-      existing[streamIndex] = {
+      const next = existing.slice();
+      next[streamIndex] = {
         ...existing[streamIndex]!,
         content: nextContent,
         ...(Number.isFinite(ts) && (ts as number) > 0
           ? { ts: Math.floor(ts as number) }
           : {}),
       };
-      setMessages(existing.slice(), state);
+      setMessages(next, state);
       return;
     }
 
@@ -390,20 +401,26 @@ export function createStreamingActions(params: {
     const chunk = String(delta ?? "");
     if (!chunk) return;
     dropEmptyAssistantPlaceholder(state);
-    const existing = state.messages.value.slice();
-    const thoughtIndex = existing.findIndex(
-      (m) => m.role === "assistant" && m.kind === "thought" && m.streaming,
-    );
+    const existing = state.messages.value;
+    let thoughtIndex = -1;
+    for (let index = existing.length - 1; index >= 0; index -= 1) {
+      const m = existing[index]!;
+      if (m.role === "assistant" && m.kind === "thought" && m.streaming) {
+        thoughtIndex = index;
+        break;
+      }
+    }
 
     if (thoughtIndex >= 0) {
       const current = String(existing[thoughtIndex]!.content ?? "");
       const nextChunk = stripStreamingOverlap(current, chunk);
       if (!nextChunk) return;
-      existing[thoughtIndex] = {
+      const next = existing.slice();
+      next[thoughtIndex] = {
         ...existing[thoughtIndex]!,
         content: current + nextChunk,
       };
-      setMessages(existing.slice(), state);
+      setMessages(next, state);
       return;
     }
 
@@ -424,17 +441,29 @@ export function createStreamingActions(params: {
     dropEmptyAssistantPlaceholder(state);
     const markdown = renderLiveActivityMarkdown(state.liveActivity);
 
-    const existing = state.messages.value.slice();
+    const existing = state.messages.value;
 
     if (!markdown) {
       clearLiveActivityTimer(state);
-      const next = existing.filter((m) => m.id !== liveActivityId);
-      if (next.length === existing.length) return;
-      setMessages(next, state);
+      let hasLiveActivity = false;
+      for (let index = existing.length - 1; index >= 0; index -= 1) {
+        if (existing[index]?.id === liveActivityId) {
+          hasLiveActivity = true;
+          break;
+        }
+      }
+      if (!hasLiveActivity) return;
+      setMessages(existing.filter((m) => m.id !== liveActivityId), state);
       return;
     }
 
-    const idx = existing.findIndex((m) => m.id === liveActivityId);
+    let idx = -1;
+    for (let index = existing.length - 1; index >= 0; index -= 1) {
+      if (existing[index]?.id === liveActivityId) {
+        idx = index;
+        break;
+      }
+    }
     const nextItem: ChatItem = {
       id: liveActivityId,
       role: "assistant",
@@ -461,13 +490,21 @@ export function createStreamingActions(params: {
     clearLiveActivityTimer(state);
     clearLiveActivityWindow(state.liveActivity);
     if (options?.skipMessageUpdate) return;
-    const existing = state.messages.value.slice();
+    const existing = state.messages.value;
     // Keep persisted legacy live-step messages readable. Only transient
     // activity and retired reasoning cards are cleared when a turn seals.
+    let needsPrune = false;
+    for (let index = 0; index < existing.length; index += 1) {
+      const m = existing[index]!;
+      if (m.id === liveActivityId || m.kind === "thought" || m.kind === "plan") {
+        needsPrune = true;
+        break;
+      }
+    }
+    if (!needsPrune) return;
     const next = existing.filter(
       (m) => m.id !== liveActivityId && m.kind !== "thought" && m.kind !== "plan",
     );
-    if (next.length === existing.length && next.every((m, idx) => m === existing[idx])) return;
     setMessages(next, state);
   };
 

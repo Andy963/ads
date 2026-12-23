@@ -832,14 +832,19 @@ export function createChatActions(ctx: AppContext) {
 
   const trimChatItems = (items: ChatItem[]): ChatItem[] => {
     const existing = Array.isArray(items) ? items : [];
-    const liveById = new Map<string, ChatItem>();
-    for (const liveId of LIVE_MESSAGE_IDS) {
-      const msg = existing.find((m) => m.id === liveId) ?? null;
-      if (msg) liveById.set(liveId, msg);
+    let liveById: Map<string, ChatItem> | null = null;
+    for (let i = 0; i < existing.length; i += 1) {
+      const msg = existing[i]!;
+      if (!isLiveMessageId(msg.id)) continue;
+      if (!liveById) liveById = new Map<string, ChatItem>();
+      if (!liveById.has(msg.id)) liveById.set(msg.id, msg);
     }
 
     // Keep the complete conversation in memory. The message list owns the DOM
     // window, so retaining history here does not require mounting every item.
+    if (!liveById) {
+      return existing;
+    }
     const trimmed = existing.filter((m) => !isLiveMessageId(m.id));
     const liveBlock = LIVE_MESSAGE_IDS.map((id) => liveById.get(id)).filter(Boolean) as ChatItem[];
     if (liveBlock.length === 0) {
