@@ -28,6 +28,23 @@ pub enum HistoryAddOutcome {
     Invalid,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptHistoryStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+impl PromptHistoryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryStore {
     namespace: String,
@@ -104,6 +121,69 @@ impl HistoryStore {
             }
         }
         Ok(completed)
+    }
+
+    /// Resolves the turn status for `client_message_id` using indexed metadata
+    /// queries without loading `history_entries.text` blobs.
+    pub fn prompt_status(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+        client_message_id: &str,
+    ) -> StateResult<Option<PromptHistoryStatus>> {
+        let client_message_id = client_message_id.trim();
+        if client_message_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(active_key) = self.resolve_active_key(connection, session_id)? else {
+            return Ok(None);
+        };
+        let prompt_id: Option<i64> = connection
+            .query_row(
+                "SELECT id
+                 FROM history_entries
+                 WHERE namespace = ?1
+                   AND session_id = ?2
+                   AND kind LIKE 'client_message_id:%'
+                   AND substr(
+                         kind,
+                         length('client_message_id:') + 1,
+                         instr(kind || ';', ';') - length('client_message_id:') - 1
+                       ) = ?3
+                   AND role = 'user'
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![&self.namespace, &active_key, client_message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(prompt_id) = prompt_id else {
+            return Ok(None);
+        };
+
+        let mut statement = connection.prepare(
+            "SELECT role, kind
+             FROM history_entries
+             WHERE namespace = ?1 AND session_id = ?2 AND id > ?3
+             ORDER BY id ASC",
+        )?;
+        let rows = statement
+            .query_map(params![&self.namespace, &active_key, prompt_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+        let mut last_terminal = None;
+        for row in rows {
+            let (role, kind) = row?;
+            if role == "user" {
+                break;
+            }
+            if role == "ai" && !is_intermediate_assistant_history_kind(kind.as_deref()) {
+                last_terminal = Some(PromptHistoryStatus::Completed);
+            } else if role == "status" && kind.as_deref() == Some("error") {
+                last_terminal = Some(PromptHistoryStatus::Failed);
+            }
+        }
+        Ok(Some(last_terminal.unwrap_or(PromptHistoryStatus::Running)))
     }
 
     /// Reads a bounded page of entries strictly older than `before_id` (or the

@@ -20,6 +20,7 @@ pub struct DeltaStreamPosition {
     pub start_offset: i64,
     pub end_offset: i64,
     pub snapshot_seq: Option<i64>,
+    pub persisted_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,6 +64,8 @@ struct DeltaState {
 
 #[derive(Debug)]
 pub struct DeltaStreamCoalescer {
+    namespace: String,
+    lane_key: String,
     state: Mutex<DeltaState>,
 }
 
@@ -74,6 +77,8 @@ impl DeltaStreamCoalescer {
             NEXT_STREAM_TOKEN.fetch_add(1, Ordering::Relaxed)
         );
         Self {
+            namespace: namespace.to_string(),
+            lane_key: lane_key.to_string(),
             state: Mutex::new(DeltaState {
                 namespace: namespace.to_string(),
                 lane_key: lane_key.to_string(),
@@ -91,6 +96,14 @@ impl DeltaStreamCoalescer {
                 hydrated: false,
             }),
         }
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn lane_key(&self) -> &str {
+        &self.lane_key
     }
 
     /// Restore an active snapshot left behind by a previous process.
@@ -186,10 +199,12 @@ impl DeltaStreamCoalescer {
     }
 
     /// Flush a pending snapshot once the coalescing window has elapsed.
-    pub fn flush_due(&self, db: &StateDb, now: i64) {
+    pub fn flush_due(&self, db: &StateDb, now: i64) -> Option<i64> {
         let mut state = self.state.lock().expect("delta stream lock");
         if state.pending && now - state.last_flush_at >= DELTA_SNAPSHOT_FLUSH_INTERVAL_MS {
-            flush_locked(&mut state, db, true, now);
+            flush_locked(&mut state, db, true, now)
+        } else {
+            None
         }
     }
 
@@ -205,9 +220,10 @@ impl DeltaStreamCoalescer {
         }
         self.ensure_hydrated(db);
         let mut state = self.state.lock().expect("delta stream lock");
+        let mut persisted_seq = None;
         if let Some(identity) = identity {
             if !state.text.is_empty() && identity_changed(&state.identity, &identity) {
-                seal_phase_locked(&mut state, db);
+                persisted_seq = seal_phase_locked(&mut state, db);
             }
             if identity.client_message_id.is_some() {
                 state.identity.client_message_id = identity.client_message_id;
@@ -225,21 +241,24 @@ impl DeltaStreamCoalescer {
         truncate_front(&mut state.text, DELTA_SNAPSHOT_MAX_CHARS);
         state.pending = true;
         let now = now_millis();
-        if now - state.last_flush_at >= DELTA_SNAPSHOT_FLUSH_INTERVAL_MS {
-            flush_locked(&mut state, db, true, now);
+        if now - state.last_flush_at >= DELTA_SNAPSHOT_FLUSH_INTERVAL_MS
+            && let Some(seq) = flush_locked(&mut state, db, true, now)
+        {
+            persisted_seq = Some(persisted_seq.map_or(seq, |prev| prev.max(seq)));
         }
         Some(DeltaStreamPosition {
             stream_id: state.stream_id.clone(),
             start_offset,
             end_offset: state.total_chars,
             snapshot_seq: state.latest_snapshot_seq,
+            persisted_seq,
         })
     }
 
-    pub fn finish_phase(&self, db: &StateDb) {
+    pub fn finish_phase(&self, db: &StateDb) -> Option<i64> {
         self.ensure_hydrated(db);
         let mut state = self.state.lock().expect("delta stream lock");
-        seal_phase_locked(&mut state, db);
+        seal_phase_locked(&mut state, db)
     }
 
     pub fn finish(&self, db: &StateDb) {
@@ -316,8 +335,8 @@ fn identity_changed(current: &DeltaStreamIdentity, next: &DeltaStreamIdentity) -
     client_changed || item_changed
 }
 
-fn seal_phase_locked(state: &mut DeltaState, db: &StateDb) {
-    flush_locked(state, db, true, now_millis());
+fn seal_phase_locked(state: &mut DeltaState, db: &StateDb) -> Option<i64> {
+    let flushed_seq = flush_locked(state, db, true, now_millis());
     if !state.text.is_empty() {
         mark_inactive_locked(state, db);
     }
@@ -331,11 +350,12 @@ fn seal_phase_locked(state: &mut DeltaState, db: &StateDb) {
     state.pending = false;
     state.phase += 1;
     state.stream_id = stream_event_id(&state.lane_key, &state.token, state.phase);
+    flushed_seq
 }
 
-fn flush_locked(state: &mut DeltaState, db: &StateDb, active: bool, now: i64) {
+fn flush_locked(state: &mut DeltaState, db: &StateDb, active: bool, now: i64) -> Option<i64> {
     if state.text.is_empty() {
-        return;
+        return None;
     }
     state.revision += 1;
     state.pending = false;
@@ -383,9 +403,15 @@ fn flush_locked(state: &mut DeltaState, db: &StateDb, active: bool, now: i64) {
         )
     });
     match result {
-        Ok(Some(seq)) => state.latest_snapshot_seq = Some(seq),
-        Ok(None) => {}
-        Err(error) => eprintln!("[ads-ws] failed to persist delta snapshot: {error}"),
+        Ok(Some(seq)) => {
+            state.latest_snapshot_seq = Some(seq);
+            Some(seq)
+        }
+        Ok(None) => None,
+        Err(error) => {
+            eprintln!("[ads-ws] failed to persist delta snapshot: {error}");
+            None
+        }
     }
 }
 

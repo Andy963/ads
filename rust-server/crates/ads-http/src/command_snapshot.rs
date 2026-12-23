@@ -19,6 +19,7 @@ pub struct CommandSnapshotPosition {
     pub end_offset: i64,
     pub revision: i64,
     pub terminal: bool,
+    pub persisted_seq: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -413,6 +414,7 @@ impl CommandSnapshotCoalescer {
                 end_offset: explicit_end.unwrap_or(entry.end_offset),
                 revision: entry.revision,
                 terminal,
+                persisted_seq: None,
             });
         }
 
@@ -476,6 +478,7 @@ impl CommandSnapshotCoalescer {
             end_offset: explicit_end.unwrap_or(entry.end_offset),
             revision: entry.revision,
             terminal,
+            persisted_seq: seq,
         })
     }
 

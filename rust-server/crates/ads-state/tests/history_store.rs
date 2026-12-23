@@ -1,6 +1,6 @@
 use ads_contract::ws::HistoryEntry;
 use ads_state::{
-    HistoryAddOutcome, HistoryStore, StateDb, history_client_message_id,
+    HistoryAddOutcome, HistoryStore, PromptHistoryStatus, StateDb, history_client_message_id,
     history_key_belongs_to_logical_lane, lane_history_keys,
 };
 
@@ -338,5 +338,207 @@ fn upsert_assistant_phase_preserves_chronological_position_and_terminal_promotio
             ads_state::build_assistant_phase_history_kind("cm-803", "cm-803-assistant-2", true)
                 .as_str()
         )
+    );
+}
+
+#[test]
+fn prompt_status_resolves_turn_states_and_retired_lane_keys() {
+    let (db, _directory) = open_state();
+    let connection = db.connect().expect("connection");
+    let store = HistoryStore::new("web-actions", 200, 64 * 1024);
+
+    assert_eq!(
+        store
+            .prompt_status(&connection, "lane", "cm-missing")
+            .expect("missing"),
+        None
+    );
+    assert_eq!(
+        store
+            .prompt_status(&connection, "lane", "   ")
+            .expect("empty"),
+        None
+    );
+
+    // Turn 1: prompt with metadata suffix, intermediate phase -> running, then terminal -> completed.
+    store
+        .add(
+            &connection,
+            "lane",
+            entry(
+                "user",
+                &"a".repeat(4096),
+                10,
+                Some("client_message_id:cm-1;prompt_meta:agent=agy"),
+            ),
+        )
+        .expect("insert cm-1");
+    assert_eq!(
+        store
+            .prompt_status(&connection, "lane", "cm-1")
+            .expect("running"),
+        Some(PromptHistoryStatus::Running)
+    );
+
+    let phase_kind =
+        ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-1", false);
+    store
+        .add(
+            &connection,
+            "lane",
+            entry("ai", "thinking aloud", 20, Some(phase_kind.as_str())),
+        )
+        .expect("insert intermediate phase");
+    assert_eq!(
+        store
+            .prompt_status(&connection, "lane", "cm-1")
+            .expect("still running"),
+        Some(PromptHistoryStatus::Running)
+    );
+
+    store
+        .add(
+            &connection,
+            "lane",
+            entry("status", "transient failure", 25, Some("error")),
+        )
+        .expect("insert error");
+    assert_eq!(
+        store
+            .prompt_status(&connection, "lane", "cm-1")
+            .expect("failed"),
+        Some(PromptHistoryStatus::Failed)
+    );
+
+    let terminal_kind =
+        ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-2", true);
+    store
+        .add(
+            &connection,
+            "lane",
+            entry("ai", "done", 30, Some(terminal_kind.as_str())),
+        )
+        .expect("insert terminal");
+    assert_eq!(
+        store
+            .prompt_status(&connection, "lane", "cm-1")
+            .expect("completed"),
+        Some(PromptHistoryStatus::Completed)
+    );
+
+    // Turn 2: fails after an AI entry; must NOT bleed back into Turn 1.
+    store
+        .add(
+            &connection,
+            "lane",
+            entry("user", "second prompt", 40, Some("client_message_id:cm-2")),
+        )
+        .expect("insert cm-2");
+    store
+        .add(&connection, "lane", entry("ai", "partial", 45, None))
+        .expect("insert ai");
+    store
+        .add(
+            &connection,
+            "lane",
+            entry("status", "boom", 50, Some("error")),
+        )
+        .expect("insert error");
+
+    assert_eq!(
+        store
+            .prompt_status(&connection, "lane", "cm-1")
+            .expect("cm-1 isolated"),
+        Some(PromptHistoryStatus::Completed)
+    );
+    assert_eq!(
+        store
+            .prompt_status(&connection, "lane", "cm-2")
+            .expect("cm-2 failed"),
+        Some(PromptHistoryStatus::Failed)
+    );
+
+    // Turn 3: still running.
+    store
+        .add(
+            &connection,
+            "lane",
+            entry("user", "third prompt", 60, Some("client_message_id:cm-3")),
+        )
+        .expect("insert cm-3");
+    assert_eq!(
+        store
+            .prompt_status(&connection, "lane", "cm-3")
+            .expect("cm-3 running"),
+        Some(PromptHistoryStatus::Running)
+    );
+
+    // Retired Acopilot lane key fallback.
+    let acopilot_store = HistoryStore::new("web-acopilot", 200, 64 * 1024);
+    acopilot_store
+        .add(
+            &connection,
+            "user::project::advisor:generation:2",
+            entry(
+                "user",
+                "legacy prompt",
+                10,
+                Some("client_message_id:cm-legacy"),
+            ),
+        )
+        .expect("insert legacy user");
+    acopilot_store
+        .add(
+            &connection,
+            "user::project::advisor:generation:2",
+            entry("ai", "legacy answer", 20, None),
+        )
+        .expect("insert legacy ai");
+    assert_eq!(
+        acopilot_store
+            .prompt_status(
+                &connection,
+                "user::project::acopilot:generation:2",
+                "cm-legacy"
+            )
+            .expect("retired fallback"),
+        Some(PromptHistoryStatus::Completed)
+    );
+}
+
+#[test]
+fn prompt_status_uses_client_message_id_index() {
+    let (db, _directory) = open_state();
+    let connection = db.connect().expect("connection");
+    let mut statement = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT id
+             FROM history_entries
+             WHERE namespace = ?1
+               AND session_id = ?2
+               AND kind LIKE 'client_message_id:%'
+               AND substr(
+                     kind,
+                     length('client_message_id:') + 1,
+                     instr(kind || ';', ';') - length('client_message_id:') - 1
+                   ) = ?3
+               AND role = 'user'
+             ORDER BY id DESC
+             LIMIT 1",
+        )
+        .expect("prepare explain");
+    let details: Vec<String> = statement
+        .query_map(["web-actions", "lane", "cm-1"], |row| {
+            row.get::<_, String>(3)
+        })
+        .expect("query explain")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect explain");
+    assert!(
+        details
+            .iter()
+            .any(|line| line.contains("idx_history_entries_client_message_id")),
+        "expected query plan to use idx_history_entries_client_message_id, got: {details:?}"
     );
 }
