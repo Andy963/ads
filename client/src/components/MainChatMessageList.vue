@@ -16,15 +16,16 @@ import {
   unwrapExecuteCommand,
   type DistilledExecuteCommand,
 } from "../lib/executeCommandDisplay";
-import { resolveImageDimensions } from "../lib/attachmentDimensions";
+import {
+  splitUserMessageImages,
+  type UserMessageImageAttachment,
+} from "../lib/attachmentDimensions";
 import { formatTurnTimingLabel } from "../lib/workDuration";
 
 const LIVE_STEP_MESSAGE_ID = "live-step";
-const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^)]+)\)/g;
 
 function userMessageText(content: string): string {
-  if (!content) return "";
-  return content.replace(MARKDOWN_IMAGE_RE, "").trim();
+  return splitUserMessageImages(content).text;
 }
 
 type ExecuteRowDisplay = {
@@ -68,31 +69,8 @@ function executeDisplayFor(message: RenderMessage): ExecuteRowDisplay {
   return executeDisplayByMessageId.value.get(message.id) ?? getExecuteRowDisplay(message);
 }
 
-type UserMessageAttachment = {
-  alt: string;
-  url: string;
-  width?: number;
-  height?: number;
-};
-
-function userMessageAttachments(content: string): UserMessageAttachment[] {
-  if (!content) return [];
-  const attachments: UserMessageAttachment[] = [];
-  const re = new RegExp(MARKDOWN_IMAGE_RE.source, "g");
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(content)) !== null) {
-    const alt = match[1] || "";
-    const rawUrl = match[2] || "";
-    if (rawUrl) {
-      const { cleanUrl, dimensions } = resolveImageDimensions(rawUrl);
-      if (dimensions) {
-        attachments.push({ alt, url: cleanUrl, width: dimensions.width, height: dimensions.height });
-      } else {
-        attachments.push({ alt, url: cleanUrl });
-      }
-    }
-  }
-  return attachments;
+function userMessageAttachments(content: string): UserMessageImageAttachment[] {
+  return splitUserMessageImages(content).attachments;
 }
 
 const props = withDefaults(defineProps<{
@@ -141,7 +119,7 @@ const expandedExecuteIds = ref<Set<string>>(new Set());
 const messageImageViewerOpen = ref(false);
 const messageImageViewerPreviews = ref<Array<{ key: string; src: string; href: string; width?: number; height?: number }>>([]);
 
-function openMessageImageViewer(attachments: UserMessageAttachment[], startIndex = 0): void {
+function openMessageImageViewer(attachments: UserMessageImageAttachment[], startIndex = 0): void {
   messageImageViewerPreviews.value = attachments.map((a, i) => ({
     key: `msg-img-${i}-${a.url}`,
     src: a.url,
@@ -1606,7 +1584,7 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
                     :alt="att.alt || ''"
                     :width="att.width"
                     :height="att.height"
-                    :style="att.width && att.height ? { aspectRatio: `${att.width} / ${att.height}` } : undefined"
+                    :style="att.width && att.height ? { aspectRatio: `auto ${att.width} / ${att.height}` } : undefined"
                     class="msgAttachmentImg"
                   />
                 </button>

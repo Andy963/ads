@@ -16,6 +16,14 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "close"): void;
 }>();
+
+function viewerImageStyle(img: PendingImagePreview): Record<string, string> | undefined {
+  if (!img.width || !img.height) return undefined;
+  return {
+    aspectRatio: `auto ${img.width} / ${img.height}`,
+    width: `min(${img.width}px, var(--viewer-max-w), calc(var(--viewer-max-h) * ${img.width} / ${img.height}))`,
+  };
+}
 </script>
 
 <template>
@@ -43,7 +51,7 @@ const emit = defineEmits<{
                 :src="img.src"
                 :width="img.width"
                 :height="img.height"
-                :style="img.width && img.height ? { aspectRatio: `${img.width} / ${img.height}` } : undefined"
+                :style="viewerImageStyle(img)"
                 alt=""
               />
             </template>
@@ -121,11 +129,14 @@ const emit = defineEmits<{
 }
 
 .attachmentsViewerImg {
+  --viewer-max-w: min(878px, calc(100vw - 46px));
+  --viewer-max-h: min(76vh, calc(var(--ads-visual-viewport-height, 100dvh) - 96px));
   display: block;
   flex: 0 0 auto;
+  width: auto;
   height: auto;
-  max-width: min(878px, calc(100vw - 46px));
-  max-height: min(76vh, calc(var(--ads-visual-viewport-height, 100dvh) - 96px));
+  max-width: var(--viewer-max-w);
+  max-height: var(--viewer-max-h);
   object-fit: contain;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
