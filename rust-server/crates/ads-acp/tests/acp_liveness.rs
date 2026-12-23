@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ads_acp::{
-    ACP_THREAD_NAMESPACE, AcpDriver, AcpPromptRequest, AcpPromptRunner, AcpPromptRunnerConfig,
-    AcpSessionConfig, AcpSessionSupervisor, AcpSupervisorConfig, AcpTransportConfig, AgyDriver,
-    AgyDriverConfig, AutoApprovePermissionHandler, CodexDriver, CodexDriverConfig,
-    GenericAcpDriver, SessionAttachMode, SupervisedSessionRequest,
+    ACP_THREAD_NAMESPACE, AcpDriver, AcpError, AcpLaunchContext, AcpPromptRequest, AcpPromptRunner,
+    AcpPromptRunnerConfig, AcpSession, AcpSessionConfig, AcpSessionContext, AcpSessionSupervisor,
+    AcpSupervisorConfig, AcpTransportConfig, AgyDriver, AgyDriverConfig,
+    AutoApprovePermissionHandler, CodexDriver, CodexDriverConfig, GenericAcpDriver,
+    SessionAttachMode, SupervisedSessionRequest, VerificationRequiredDetails,
 };
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueRunner, PromptRunContext};
 use ads_state::{StateDb, WEB_ACOPILOT_NAMESPACE};
@@ -2709,4 +2710,424 @@ async fn stale_cross_process_summary_overwrite_keeps_bg_subagent_running_and_def
     );
     let _ = stop_tx.send(true);
     let _ = handle.await;
+}
+
+const MOCK_RESUME_CAP_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+state_file = os.environ["MOCK_RESUME_STATE_FILE"]
+mode = os.environ.get("MOCK_RESUME_MODE", "no_caps")
+session_counter = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def record(event):
+    with open(state_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(event) + "\n")
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method:
+        record({"method": method, "pid": os.getpid(), "sessionId": params.get("sessionId")})
+
+    if method == "initialize":
+        if mode == "no_caps":
+            caps = {"loadSession": False}
+        elif mode == "exit_on_load":
+            caps = {"loadSession": True, "sessionCapabilities": {}}
+        else:
+            caps = {"loadSession": True, "sessionCapabilities": {"resume": {}}}
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-resume-cap", "version": "1.0.0"},
+                "agentCapabilities": caps,
+                "authMethods": [],
+            },
+        })
+    elif method == "session/resume":
+        if mode == "exit_on_resume":
+            sys.exit(1)
+        elif mode == "rpc_error_then_exit_on_resume":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": "stale session"},
+            })
+            sys.exit(1)
+        elif mode == "auth_error_on_resume":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32001, "message": "Authentication required"},
+            })
+            sys.exit(1)
+        elif mode == "verify_error_on_resume":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32002, "message": "Verify your account"},
+            })
+            sys.exit(1)
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": "Method not found"},
+            })
+    elif method == "session/load":
+        if mode == "exit_on_load":
+            sys.exit(1)
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": "Method not found"},
+        })
+    elif method == "session/new":
+        session_counter += 1
+        sid = f"fresh-{os.getpid()}-{session_counter}"
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": sid, "configOptions": []},
+        })
+    elif method == "session/prompt":
+        sid = params.get("sessionId", "")
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"OK:{sid}"},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"#;
+
+struct AuthVerifyResumeDriver {
+    inner: GenericAcpDriver,
+}
+
+impl AcpDriver for AuthVerifyResumeDriver {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn launch_spec(
+        &self,
+        context: &AcpLaunchContext,
+    ) -> ads_acp::AcpResult<ads_acp::AcpLaunchSpec> {
+        self.inner.launch_spec(context)
+    }
+
+    fn map_rpc_error(
+        &self,
+        method: &str,
+        code: i64,
+        message: &str,
+        data: Option<Value>,
+    ) -> AcpError {
+        if code == -32001 {
+            return AcpError::authentication_required(method, code, message, data);
+        }
+        if code == -32002 {
+            return AcpError::verification_required(VerificationRequiredDetails {
+                method: method.to_string(),
+                code: Some(code),
+                message: message.to_string(),
+                url: "https://accounts.google.com/verify".to_string(),
+                link_text: Some("Verify".to_string()),
+                learn_more_url: None,
+                detected_at: None,
+            });
+        }
+        self.inner.map_rpc_error(method, code, message, data)
+    }
+}
+
+fn write_resume_cap_mock(dir: &TempDir, name: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    fs::write(&path, MOCK_RESUME_CAP_SCRIPT).expect("write resume cap mock");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod");
+    }
+    path
+}
+
+fn read_jsonl_events(path: &std::path::Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("parse jsonl event"))
+        .collect()
+}
+
+fn fast_supervisor_config(fallback_to_new_on_resume_error: bool) -> AcpSupervisorConfig {
+    AcpSupervisorConfig {
+        session: AcpSessionConfig {
+            transport: AcpTransportConfig {
+                rpc_timeout: Duration::from_secs(5),
+                lifecycle_rpc_timeout: Duration::from_secs(5),
+                graceful_exit_timeout: Duration::from_millis(150),
+                term_exit_timeout: Duration::from_millis(150),
+            },
+            ..AcpSessionConfig::default()
+        },
+        fallback_to_new_on_resume_error,
+        ..AcpSupervisorConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn acp_supervisor_skips_unsupported_resume_and_recovers_on_closed_transport() {
+    let temp = TempDir::new().expect("temp dir");
+    let script = write_resume_cap_mock(&temp, "mock_resume_cap.py");
+
+    let make_driver = |mode: &str, state_file: &std::path::Path| -> Arc<dyn AcpDriver> {
+        Arc::new(AuthVerifyResumeDriver {
+            inner: GenericAcpDriver::new("mock-resume-cap", script.to_string_lossy().to_string())
+                .with_env("MOCK_RESUME_MODE", mode)
+                .with_env(
+                    "MOCK_RESUME_STATE_FILE",
+                    state_file.to_string_lossy().to_string(),
+                ),
+        })
+    };
+
+    // 1. Agent advertising neither `supports_resume` nor `supports_load`:
+    //    with fallback enabled, opens via `session/new` without emitting `session/resume` or `session/load`.
+    let no_caps_log = temp.path().join("no_caps_fallback.jsonl");
+    let no_caps_sup = AcpSessionSupervisor::new(
+        make_driver("no_caps", &no_caps_log),
+        Arc::new(AutoApprovePermissionHandler),
+        fast_supervisor_config(true),
+    );
+    let no_caps_res = no_caps_sup
+        .run_turn(
+            SupervisedSessionRequest::new("lane-no-caps", temp.path())
+                .with_preferred_session_id("saved-session-1"),
+            AcpPromptRequest::text("m1", "hello"),
+        )
+        .await
+        .expect("no-caps fallback should open new session");
+    assert_eq!(
+        no_caps_res.attach_mode,
+        SessionAttachMode::CreatedAfterResumeFallback
+    );
+    assert!(no_caps_res.turn.response_text.starts_with("OK:fresh-"));
+    let no_caps_events = read_jsonl_events(&no_caps_log);
+    let no_caps_methods: Vec<&str> = no_caps_events
+        .iter()
+        .filter_map(|ev| ev["method"].as_str())
+        .collect();
+    assert!(
+        !no_caps_methods.contains(&"session/resume") && !no_caps_methods.contains(&"session/load"),
+        "must not send session/resume or session/load when unsupported: {no_caps_methods:?}"
+    );
+    assert!(no_caps_methods.contains(&"session/new"));
+    no_caps_sup.shutdown_all().await;
+
+    // 2. Same agent with fallback disabled returns UnsupportedCapability without sending resume/load/new.
+    let no_caps_strict_log = temp.path().join("no_caps_strict.jsonl");
+    let no_caps_strict_sup = AcpSessionSupervisor::new(
+        make_driver("no_caps", &no_caps_strict_log),
+        Arc::new(AutoApprovePermissionHandler),
+        fast_supervisor_config(false),
+    );
+    let strict_err = no_caps_strict_sup
+        .run_turn(
+            SupervisedSessionRequest::new("lane-no-caps-strict", temp.path())
+                .with_preferred_session_id("saved-session-2"),
+            AcpPromptRequest::text("m2", "hello"),
+        )
+        .await
+        .expect_err("disabled fallback must fail on unsupported resume/load");
+    assert!(
+        matches!(strict_err, AcpError::UnsupportedCapability(_)),
+        "expected UnsupportedCapability, got {strict_err:?}"
+    );
+    let strict_methods: Vec<String> = read_jsonl_events(&no_caps_strict_log)
+        .into_iter()
+        .filter_map(|ev| ev["method"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(strict_methods, vec!["initialize".to_string()]);
+    no_caps_strict_sup.shutdown_all().await;
+
+    // 3. Direct AcpSession::resume_session also enforces `supports_resume()` without sending RPC.
+    let direct_log = temp.path().join("direct_resume.jsonl");
+    let direct_session = AcpSession::spawn(
+        make_driver("no_caps", &direct_log),
+        &AcpLaunchContext {
+            session_key: "lane-direct".to_string(),
+            workspace_root: temp.path().to_path_buf(),
+            ..Default::default()
+        },
+        Arc::new(AutoApprovePermissionHandler),
+        fast_supervisor_config(true).session,
+    )
+    .await
+    .expect("spawn direct session");
+    direct_session.initialize().await.expect("init direct");
+    let direct_err = direct_session
+        .resume_session(
+            "saved-direct",
+            &AcpSessionContext {
+                session_key: "lane-direct".to_string(),
+                workspace_root: temp.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("direct resume_session must reject unsupported capability");
+    assert!(
+        matches!(direct_err, AcpError::UnsupportedCapability(_)),
+        "expected UnsupportedCapability, got {direct_err:?}"
+    );
+    let direct_methods: Vec<String> = read_jsonl_events(&direct_log)
+        .into_iter()
+        .filter_map(|ev| ev["method"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(direct_methods, vec!["initialize".to_string()]);
+    direct_session.shutdown().await;
+
+    // 4. Subprocess closing transport during `session/resume`, `session/load`, or immediately
+    //    after an RPC error on `session/resume` respawns once and falls back to `session/new`.
+    for mode in [
+        "exit_on_resume",
+        "exit_on_load",
+        "rpc_error_then_exit_on_resume",
+    ] {
+        let log_path = temp.path().join(format!("{mode}.jsonl"));
+        let sup = AcpSessionSupervisor::new(
+            make_driver(mode, &log_path),
+            Arc::new(AutoApprovePermissionHandler),
+            fast_supervisor_config(true),
+        );
+        let attached = sup
+            .run_turn(
+                SupervisedSessionRequest::new(format!("lane-{mode}"), temp.path())
+                    .with_preferred_session_id("stale-crash-session"),
+                AcpPromptRequest::text("m-crash", "hello"),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("mode {mode} must respawn and recover: {err:?}"));
+        assert_eq!(
+            attached.attach_mode,
+            SessionAttachMode::CreatedAfterResumeFallback,
+            "mode {mode} attach mode"
+        );
+        assert!(attached.turn.response_text.starts_with("OK:fresh-"));
+        let events = read_jsonl_events(&log_path);
+        let init_pids: Vec<u64> = events
+            .iter()
+            .filter(|ev| ev["method"] == "initialize")
+            .filter_map(|ev| ev["pid"].as_u64())
+            .collect();
+        assert_eq!(
+            init_pids.len(),
+            2,
+            "mode {mode} must respawn exactly once: {events:?}"
+        );
+        assert_ne!(init_pids[0], init_pids[1]);
+        sup.shutdown_all().await;
+    }
+
+    // 5. With fallback disabled, closed transport on `session/resume` propagates the error
+    //    without respawning or calling `session/new`.
+    let closed_no_fallback_log = temp.path().join("closed_no_fallback.jsonl");
+    let closed_no_fallback_sup = AcpSessionSupervisor::new(
+        make_driver("exit_on_resume", &closed_no_fallback_log),
+        Arc::new(AutoApprovePermissionHandler),
+        fast_supervisor_config(false),
+    );
+    let closed_err = closed_no_fallback_sup
+        .run_turn(
+            SupervisedSessionRequest::new("lane-closed-strict", temp.path())
+                .with_preferred_session_id("stale-crash-strict"),
+            AcpPromptRequest::text("m-strict", "hello"),
+        )
+        .await
+        .expect_err("disabled fallback must propagate closed transport error");
+    assert!(
+        matches!(closed_err, AcpError::Closed { .. } | AcpError::Transport(_)),
+        "expected Closed/Transport error, got {closed_err:?}"
+    );
+    let closed_events = read_jsonl_events(&closed_no_fallback_log);
+    assert_eq!(
+        closed_events
+            .iter()
+            .filter(|ev| ev["method"] == "initialize")
+            .count(),
+        1,
+        "must not respawn when fallback is disabled: {closed_events:?}"
+    );
+    assert!(!closed_events.iter().any(|ev| ev["method"] == "session/new"));
+    closed_no_fallback_sup.shutdown_all().await;
+
+    // 6. Auth and verification errors on `session/resume` propagate without fallback even when
+    //    the subprocess exits immediately after sending the error.
+    for (mode, expect_auth) in [
+        ("auth_error_on_resume", true),
+        ("verify_error_on_resume", false),
+    ] {
+        let log_path = temp.path().join(format!("{mode}.jsonl"));
+        let sup = AcpSessionSupervisor::new(
+            make_driver(mode, &log_path),
+            Arc::new(AutoApprovePermissionHandler),
+            fast_supervisor_config(true),
+        );
+        let err = sup
+            .run_turn(
+                SupervisedSessionRequest::new(format!("lane-{mode}"), temp.path())
+                    .with_preferred_session_id("saved-auth-session"),
+                AcpPromptRequest::text("m-auth", "hello"),
+            )
+            .await
+            .expect_err("auth/verify error must fail without fallback");
+        if expect_auth {
+            assert!(
+                err.is_auth_required(),
+                "expected auth error for {mode}, got {err:?}"
+            );
+        } else {
+            assert!(
+                err.is_verification_required(),
+                "expected verification error for {mode}, got {err:?}"
+            );
+        }
+        let events = read_jsonl_events(&log_path);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|ev| ev["method"] == "initialize")
+                .count(),
+            1,
+            "mode {mode} must not respawn: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|ev| ev["method"] == "session/new"),
+            "mode {mode} must not fall back to session/new: {events:?}"
+        );
+        sup.shutdown_all().await;
+    }
 }

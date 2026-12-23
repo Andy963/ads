@@ -1456,6 +1456,11 @@ impl AcpSession {
         context: &AcpSessionContext,
     ) -> AcpResult<SessionResumeResponse> {
         self.ensure_initialized()?;
+        if !self.agent_capabilities().supports_resume() {
+            return Err(AcpError::UnsupportedCapability(
+                "session/resume".to_string(),
+            ));
+        }
         let session_id = session_id.trim();
         if session_id.is_empty() {
             return Err(AcpError::InvalidState(
