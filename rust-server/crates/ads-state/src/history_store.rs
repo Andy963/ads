@@ -8,6 +8,20 @@ use crate::{StateResult, write_transaction};
 pub const DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION: usize = 200;
 pub const DEFAULT_HISTORY_MAX_TEXT_LENGTH: usize = 64 * 1024;
 
+const PROMPT_STATUS_LOOKUP_SQL: &str = "SELECT id
+                 FROM history_entries
+                 WHERE namespace = ?1
+                   AND session_id = ?2
+                   AND kind LIKE 'client_message_id:%'
+                   AND substr(
+                         kind,
+                         length('client_message_id:') + 1,
+                         instr(kind || ';', ';') - length('client_message_id:') - 1
+                       ) = ?3
+                   AND role = 'user'
+                 ORDER BY id DESC
+                 LIMIT 1";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedHistoryEntry {
     pub id: i64,
@@ -140,19 +154,7 @@ impl HistoryStore {
         };
         let prompt_id: Option<i64> = connection
             .query_row(
-                "SELECT id
-                 FROM history_entries
-                 WHERE namespace = ?1
-                   AND session_id = ?2
-                   AND kind LIKE 'client_message_id:%'
-                   AND substr(
-                         kind,
-                         length('client_message_id:') + 1,
-                         instr(kind || ';', ';') - length('client_message_id:') - 1
-                       ) = ?3
-                   AND role = 'user'
-                 ORDER BY id DESC
-                 LIMIT 1",
+                PROMPT_STATUS_LOOKUP_SQL,
                 params![&self.namespace, &active_key, client_message_id],
                 |row| row.get(0),
             )
@@ -1547,5 +1549,27 @@ mod tests {
         assert_eq!(retired_page.entries.len(), 2);
         assert_eq!(retired_page.entries[0].entry.text, "legacy question");
         assert_eq!(retired_page.entries[1].entry.text, "legacy answer");
+    }
+
+    #[test]
+    fn prompt_status_lookup_uses_client_message_id_index() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = crate::StateDb::open(dir.path().join("state.db")).expect("state db");
+        let connection = db.connect().expect("connection");
+        let explain_sql = format!("EXPLAIN QUERY PLAN {PROMPT_STATUS_LOOKUP_SQL}");
+        let mut statement = connection.prepare(&explain_sql).expect("prepare explain");
+        let details: Vec<String> = statement
+            .query_map(["web-actions", "lane", "cm-1"], |row| {
+                row.get::<_, String>(3)
+            })
+            .expect("query explain")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect explain");
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("idx_history_entries_client_message_id")),
+            "expected query plan to use idx_history_entries_client_message_id, got: {details:?}"
+        );
     }
 }

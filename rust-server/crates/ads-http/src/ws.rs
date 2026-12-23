@@ -594,6 +594,9 @@ impl WebSocketHub {
         if namespace.is_empty() || lane_key.is_empty() {
             return;
         }
+        if namespace == SUBAGENT_NAMESPACE && !self.is_subagent_active(lane_key) {
+            return;
+        }
         let key = format!("{namespace}::{lane_key}");
         let mut seqs = self
             .latest_sync_seqs
@@ -611,6 +614,9 @@ impl WebSocketHub {
         let namespace = namespace.trim();
         let lane_key = lane_key.trim();
         if namespace.is_empty() || lane_key.is_empty() {
+            return;
+        }
+        if namespace == SUBAGENT_NAMESPACE && !self.is_subagent_active(lane_key) {
             return;
         }
         let key = format!("{namespace}::{lane_key}");
@@ -664,6 +670,9 @@ impl WebSocketHub {
         else {
             return 0;
         };
+        if namespace == SUBAGENT_NAMESPACE && !self.is_subagent_active(lane_key) {
+            return db_seq;
+        }
         let mut seqs = self
             .latest_sync_seqs
             .lock()
@@ -678,6 +687,16 @@ impl WebSocketHub {
     #[cfg(test)]
     fn sync_seq_db_lookup_count(&self) -> usize {
         self.sync_seq_db_lookups.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_lane_sync_seq(&self, namespace: &str, lane_key: &str) -> Option<i64> {
+        let key = format!("{}::{}", namespace.trim(), lane_key.trim());
+        self.latest_sync_seqs
+            .lock()
+            .expect("latest sync seq registry lock")
+            .get(&key)
+            .copied()
     }
 
     pub(crate) fn set_subagent_active(&self, child_history_key: &str, active: bool) {
@@ -2123,7 +2142,9 @@ async fn send_bootstrap_frames(
             (None, _) => false,
         }
     };
-    if let Some(lane) = prompt_queue_lane {
+    if let Some(lane) = prompt_queue_lane
+        && !(is_subagent_lane && !in_flight)
+    {
         state
             .ws
             .observe_lane_sync_seq(&lane.namespace, &lane.history_key, bootstrap.latest_seq);
@@ -2584,6 +2605,7 @@ pub(crate) fn emit_lane_turn_event_with(
             .get("metadataOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+    let mut release_subagent_after_broadcast = false;
     if event_type == "delta" {
         attach_delta_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
     } else if event_type == "command"
@@ -2611,7 +2633,7 @@ pub(crate) fn emit_lane_turn_event_with(
                 ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
                     .finish(db);
             }
-            ws.release_subagent_coalescers(&turn.history_key);
+            release_subagent_after_broadcast = true;
         } else {
             ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
                 .finish(db);
@@ -2734,6 +2756,9 @@ pub(crate) fn emit_lane_turn_event_with(
         turn.lane_generation,
         &framed,
     );
+    if release_subagent_after_broadcast {
+        ws.release_subagent_coalescers(&turn.history_key);
+    }
     watcher_target
 }
 
@@ -2887,9 +2912,10 @@ fn finalize_parent_turn_running_subagents(
     };
 
     let mut broadcasts: Vec<PreparedLaneBroadcast> = Vec::with_capacity(finalized.len() * 2);
+    let mut released_child_keys: Vec<String> = Vec::with_capacity(finalized.len());
     for record in finalized {
         ws.set_subagent_active(&record.child_history_key, false);
-        ws.release_subagent_coalescers(&record.child_history_key);
+        released_child_keys.push(record.child_history_key.clone());
         let completed_at = record.completed_at.unwrap_or(now);
         let child_error = json!({
             "type": "error",
@@ -2912,6 +2938,7 @@ fn finalize_parent_turn_running_subagents(
         // `sync_events` and broadcast without duplicating history.
         if let Some(child_broadcast) = persist_subagent_child_event_on_conn(
             &mut connection,
+            ws,
             parent_turn,
             &record.subagent_id,
             &record.child_session_id,
@@ -2962,6 +2989,7 @@ fn finalize_parent_turn_running_subagents(
         let sanitized_card = sanitize_subagent_card_for_history(&parent_card_map);
         broadcasts.push(persist_subagent_parent_snapshot_on_conn(
             &mut connection,
+            ws,
             parent_turn,
             &record.subagent_id,
             record.revision,
@@ -2972,6 +3000,9 @@ fn finalize_parent_turn_running_subagents(
     drop(connection);
     for broadcast in broadcasts {
         broadcast.send(ws);
+    }
+    for child_key in released_child_keys {
+        ws.release_subagent_coalescers(&child_key);
     }
 }
 
@@ -3002,6 +3033,7 @@ impl PreparedLaneBroadcast {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn persist_subagent_child_event_on_conn(
     connection: &mut rusqlite::Connection,
+    ws: &WebSocketHub,
     parent_turn: &LaneTurn,
     subagent_id: &str,
     child_session_id: &str,
@@ -3103,10 +3135,11 @@ pub(crate) fn persist_subagent_child_event_on_conn(
                 .ok()
                 .flatten()
         };
-        if let Some(seq) = seq
-            && let Some(obj) = framed.as_object_mut()
-        {
-            obj.insert("seq".to_string(), json!(seq));
+        if let Some(seq) = seq {
+            ws.record_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key, seq);
+            if let Some(obj) = framed.as_object_mut() {
+                obj.insert("seq".to_string(), json!(seq));
+            }
         }
     }
 
@@ -3126,6 +3159,7 @@ pub(crate) fn persist_subagent_child_event_on_conn(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn persist_subagent_parent_snapshot_on_conn(
     connection: &mut rusqlite::Connection,
+    ws: &WebSocketHub,
     parent_turn: &LaneTurn,
     subagent_id: &str,
     revision: i64,
@@ -3159,10 +3193,11 @@ pub(crate) fn persist_subagent_parent_snapshot_on_conn(
         )
         .ok()
         .flatten();
-    if let Some(seq) = seq
-        && let Some(obj) = framed.as_object_mut()
-    {
-        obj.insert("seq".to_string(), json!(seq));
+    if let Some(seq) = seq {
+        ws.record_lane_sync_seq(&parent_turn.lane_namespace, &parent_turn.history_key, seq);
+        if let Some(obj) = framed.as_object_mut() {
+            obj.insert("seq".to_string(), json!(seq));
+        }
     }
     PreparedLaneBroadcast {
         auth_user_id: parent_turn.auth_user_id.clone(),
@@ -3949,6 +3984,7 @@ fn attach_delta_snapshot(
     );
     let coalescer = ws.delta_coalescer(lane_namespace, history_key);
     let position = coalescer.append_delta(db, &delta, ts, Some(identity));
+    let snapshot_seq = position.as_ref().and_then(|pos| pos.snapshot_seq);
     if let Some(position) = position {
         if let Some(seq) = position.persisted_seq {
             ws.record_lane_sync_seq(lane_namespace, history_key, seq);
@@ -3957,7 +3993,13 @@ fn attach_delta_snapshot(
         record.insert("startOffset".to_string(), json!(position.start_offset));
         record.insert("endOffset".to_string(), json!(position.end_offset));
     }
-    let after_seq = ws.latest_lane_sync_seq(db, lane_namespace, history_key);
+    let mut after_seq = ws.latest_lane_sync_seq(db, lane_namespace, history_key);
+    if let Some(snapshot_seq) = snapshot_seq
+        && snapshot_seq > after_seq
+    {
+        ws.record_lane_sync_seq(lane_namespace, history_key, snapshot_seq);
+        after_seq = snapshot_seq;
+    }
     record.insert("afterSeq".to_string(), json!(after_seq));
 }
 
@@ -10002,8 +10044,67 @@ mod tests {
         assert!(after_cmd_seq > first_after_seq);
         assert_eq!(ws.sync_seq_db_lookup_count(), 0);
 
+        // Ensure a pending un-flushed chunk exists even if earlier DB writes took > 750 ms
+        // under heavy parallel test load, then verify timer flush advances the cached seq.
+        let mut pending_delta = json!({
+            "type": "delta",
+            "delta": " pending-for-timer",
+            "ts": 1_201,
+            "clientMessageId": "cm-1",
+        });
+        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut pending_delta);
+        let seq_before_timer_flush = pending_delta["afterSeq"].as_i64().expect("afterSeq");
+        assert!(seq_before_timer_flush >= after_cmd_seq);
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
+        let future_now = ads_contract::time::now_unix_millis() + 10_000;
+        ws.flush_delta_snapshots(&db, future_now);
+        let db_latest = {
+            let conn = db.connect().expect("conn");
+            SyncEventStore::default()
+                .get_latest_seq(&conn, namespace, history_key)
+                .expect("latest")
+        };
+        assert!(db_latest > seq_before_timer_flush);
+        let mut after_flush_delta = json!({
+            "type": "delta",
+            "delta": " after-flush",
+            "ts": 1_202,
+            "clientMessageId": "cm-1",
+        });
+        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut after_flush_delta);
+        assert_eq!(after_flush_delta["afterSeq"].as_i64(), Some(db_latest));
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
+        // Warm-cache race guard: if a coalescer flush committed a newer `delta_snapshot` seq
+        // before `flush_delta_snapshots` recorded it in `latest_sync_seqs`, the next live delta
+        // must still catch up to `position.snapshot_seq` instead of emitting a stale `afterSeq`.
+        let race_now = ads_contract::time::now_unix_millis() + 20_000;
+        let raced_seq = ws
+            .delta_coalescer(namespace, history_key)
+            .flush_due(&db, race_now)
+            .expect("direct flush_due persists new snapshot seq");
+        assert!(raced_seq > db_latest);
+        assert_eq!(
+            ws.cached_lane_sync_seq(namespace, history_key),
+            Some(db_latest)
+        );
+        let mut after_race_delta = json!({
+            "type": "delta",
+            "delta": " after-race",
+            "ts": 1_203,
+            "clientMessageId": "cm-1",
+        });
+        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut after_race_delta);
+        assert_eq!(after_race_delta["afterSeq"].as_i64(), Some(raced_seq));
+        assert_eq!(
+            ws.cached_lane_sync_seq(namespace, history_key),
+            Some(raced_seq)
+        );
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
         // Broadcasting a persisted frame with a higher `seq` (e.g. subagent sync) also advances cache.
-        let synthetic_seq = after_cmd_seq + 5;
+        let synthetic_seq = raced_seq + 5;
         ws.broadcast_lane_frame(
             "user-1",
             "session-1",
@@ -10015,7 +10116,7 @@ mod tests {
         let mut after_broadcast_delta = json!({
             "type": "delta",
             "delta": " after-subagent",
-            "ts": 1_202,
+            "ts": 1_204,
             "clientMessageId": "cm-1",
         });
         attach_delta_snapshot(&db, &ws, namespace, history_key, &mut after_broadcast_delta);
@@ -10025,36 +10126,17 @@ mod tests {
         );
         assert_eq!(ws.sync_seq_db_lookup_count(), 0);
 
-        // Timer flush advances cached seq when pending delta snapshot flushes.
-        let future_now = ads_contract::time::now_unix_millis() + 10_000;
-        ws.flush_delta_snapshots(&db, future_now);
-        let db_latest = {
-            let conn = db.connect().expect("conn");
-            SyncEventStore::default()
-                .get_latest_seq(&conn, namespace, history_key)
-                .expect("latest")
-        };
-        let mut after_flush_delta = json!({
-            "type": "delta",
-            "delta": " after-flush",
-            "ts": 1_203,
-            "clientMessageId": "cm-1",
-        });
-        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut after_flush_delta);
-        assert!(after_flush_delta["afterSeq"].as_i64().unwrap_or(0) >= db_latest);
-        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
-
         // Cold hub fallback: when a restarted hub sees deltas without a fresh flush, it performs
         // at most one DB `get_latest_seq` lookup and caches it for all subsequent chunks.
         let cold_ws = WebSocketHub::new(WebSocketConfig::default());
         let mut empty_delta_1 = json!({ "type": "delta", "delta": "", "ts": 1_300 });
         attach_delta_snapshot(&db, &cold_ws, namespace, history_key, &mut empty_delta_1);
-        assert_eq!(empty_delta_1["afterSeq"].as_i64(), Some(db_latest));
+        assert_eq!(empty_delta_1["afterSeq"].as_i64(), Some(raced_seq));
         assert_eq!(cold_ws.sync_seq_db_lookup_count(), 1);
 
         let mut empty_delta_2 = json!({ "type": "delta", "delta": "", "ts": 1_301 });
         attach_delta_snapshot(&db, &cold_ws, namespace, history_key, &mut empty_delta_2);
-        assert_eq!(empty_delta_2["afterSeq"].as_i64(), Some(db_latest));
+        assert_eq!(empty_delta_2["afterSeq"].as_i64(), Some(raced_seq));
         assert_eq!(cold_ws.sync_seq_db_lookup_count(), 1);
 
         // Clearing sync lanes evicts stale cache so cleared lanes fall back to DB (`0`).
@@ -10069,5 +10151,128 @@ mod tests {
         attach_delta_snapshot(&db, &cold_ws, namespace, history_key, &mut post_clear_delta);
         assert_eq!(post_clear_delta["afterSeq"].as_i64(), Some(0));
         assert_eq!(cold_ws.sync_seq_db_lookup_count(), 2);
+    }
+
+    #[test]
+    fn subagent_sync_persistence_records_seq_immediately_and_evicts_completed_subagents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let ws = WebSocketHub::new(WebSocketConfig::default());
+        let parent_logical = "user-1::session-1::main";
+        let child_session_id = "subagent:sub-1";
+        let child_history_key = logical_history_key("user-1", "session-1", child_session_id);
+        let parent_turn = LaneTurn {
+            key: ads_runtime::LaneTurnKey::PromptQueue(1),
+            kind: ads_runtime::LaneTurnKind::UserPrompt,
+            client_message_id: "cm-parent".to_string(),
+            auth_user_id: "user-1".to_string(),
+            user_id: 1,
+            session_id: "session-1".to_string(),
+            chat_session_id: "main".to_string(),
+            history_key: parent_logical.to_string(),
+            logical_history_key: parent_logical.to_string(),
+            lane_namespace: ACTIONS_NAMESPACE.to_string(),
+            lane_generation: 1,
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            payload: serde_json::Map::new(),
+            history_display_text: None,
+            created_at: 2_000,
+            started_at: Some(2_000),
+        };
+
+        // Mark subagent active while streaming and persist child + parent rows inside conn helpers
+        // WITHOUT calling `broadcast.send(&ws)` yet.
+        ws.set_subagent_active(&child_history_key, true);
+        let (child_broadcast, parent_broadcast) = {
+            let mut conn = db.connect().expect("conn");
+            let child = persist_subagent_child_event_on_conn(
+                &mut conn,
+                &ws,
+                &parent_turn,
+                "sub-1",
+                child_session_id,
+                json!({ "type": "status", "message": "working", "ts": 2_000 }),
+                None,
+            )
+            .expect("child broadcast");
+            let parent = persist_subagent_parent_snapshot_on_conn(
+                &mut conn,
+                &ws,
+                &parent_turn,
+                "sub-1",
+                1,
+                2_001,
+                json!({ "id": "sub-1", "status": "running" }),
+            );
+            (child, parent)
+        };
+
+        let child_seq = child_broadcast.frame["seq"].as_i64().expect("child seq");
+        let parent_seq = parent_broadcast.frame["seq"].as_i64().expect("parent seq");
+        assert_eq!(
+            ws.cached_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key),
+            Some(child_seq)
+        );
+        assert_eq!(
+            ws.cached_lane_sync_seq(ACTIONS_NAMESPACE, parent_logical),
+            Some(parent_seq)
+        );
+
+        // Live parent delta emitted before `parent_broadcast.send(&ws)` already carries `parent_seq`.
+        let mut parent_delta = json!({
+            "type": "delta",
+            "delta": "parent streaming",
+            "ts": 2_002,
+            "clientMessageId": "cm-parent",
+        });
+        attach_delta_snapshot(
+            &db,
+            &ws,
+            ACTIONS_NAMESPACE,
+            parent_logical,
+            &mut parent_delta,
+        );
+        assert!(parent_delta["afterSeq"].as_i64().unwrap_or(0) >= parent_seq);
+
+        // Terminal subagent turn event via `emit_lane_turn_event_with` must evict the child cache
+        // entry AFTER persisting and broadcasting the terminal frame.
+        let child_turn = LaneTurn {
+            key: ads_runtime::LaneTurnKey::PromptQueue(2),
+            kind: ads_runtime::LaneTurnKind::UserPrompt,
+            client_message_id: "subagent:sub-1".to_string(),
+            auth_user_id: "user-1".to_string(),
+            user_id: 1,
+            session_id: "session-1".to_string(),
+            chat_session_id: child_session_id.to_string(),
+            history_key: child_history_key.clone(),
+            logical_history_key: child_history_key.clone(),
+            lane_namespace: SUBAGENT_NAMESPACE.to_string(),
+            lane_generation: 1,
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            payload: serde_json::Map::new(),
+            history_display_text: None,
+            created_at: 2_000,
+            started_at: Some(2_000),
+        };
+        emit_lane_turn_event_with(
+            &db,
+            &ws,
+            &child_turn,
+            None,
+            json!({ "type": "result", "ok": true, "output": "done" }),
+        );
+        assert_eq!(
+            ws.cached_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key),
+            None
+        );
+
+        // Once inactive, late/terminal broadcasts and historical opens must not re-insert into cache.
+        ws.set_subagent_active(&child_history_key, false);
+        child_broadcast.send(&ws);
+        ws.observe_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key, child_seq + 10);
+        assert_eq!(
+            ws.cached_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key),
+            None
+        );
     }
 }

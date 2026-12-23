@@ -390,7 +390,7 @@ enum SyncTickOutcome {
 async fn settle_timed_out_watcher(
     registry: &Arc<SubagentSyncRegistry>,
     db: &StateDb,
-    ws: &WebSocketHub,
+    ws: &Arc<WebSocketHub>,
     target: &AgyWatcherTarget,
     cancel_rx: Option<&watch::Receiver<bool>>,
     timeout_kind: WatcherTimeoutKind,
@@ -414,7 +414,7 @@ async fn settle_timed_out_watcher(
 
 async fn settle_timed_out_watcher_locked(
     db: &StateDb,
-    ws: &WebSocketHub,
+    ws: &Arc<WebSocketHub>,
     target: &AgyWatcherTarget,
     cancel_rx: Option<&watch::Receiver<bool>>,
     timeout_kind: WatcherTimeoutKind,
@@ -425,6 +425,7 @@ async fn settle_timed_out_watcher_locked(
     }
 
     let db_write = db.clone();
+    let ws_write = Arc::clone(ws);
     let user = target.auth_user_id.clone();
     let sess = target.session_id.clone();
     let child_id = target.child_session_id.clone();
@@ -512,6 +513,7 @@ async fn settle_timed_out_watcher_locked(
 
         if let Some(frame) = persist_subagent_child_event_on_conn(
             &mut conn,
+            &ws_write,
             &parent_turn,
             &saved.subagent_id,
             &saved.child_session_id,
@@ -545,6 +547,7 @@ async fn settle_timed_out_watcher_locked(
         let card = build_public_subagent_card_json(&saved, &[], step_count);
         broadcasts.push(persist_subagent_parent_snapshot_on_conn(
             &mut conn,
+            &ws_write,
             &parent_turn,
             &saved.subagent_id,
             saved.revision,
@@ -562,10 +565,12 @@ async fn settle_timed_out_watcher_locked(
 
     if clear_active {
         ws.set_subagent_active(&target.child_history_key, false);
-        ws.release_subagent_coalescers(&target.child_history_key);
     }
     for broadcast in broadcasts {
         broadcast.send(ws);
+    }
+    if clear_active {
+        ws.release_subagent_coalescers(&target.child_history_key);
     }
 
     outcome
@@ -596,7 +601,7 @@ pub(crate) async fn backfill_subagent_from_disk(
     let mut state = WatcherTickState::default();
     let outcome = sync_child_once_locked(
         db,
-        ws.as_ref(),
+        ws,
         state_dir,
         &record.auth_user_id,
         &record.session_id,
@@ -693,7 +698,7 @@ enum ReadPhaseResult {
 async fn sync_child_once(
     registry: &Arc<SubagentSyncRegistry>,
     db: &StateDb,
-    ws: &WebSocketHub,
+    ws: &Arc<WebSocketHub>,
     state_dir: &Path,
     auth_user_id: &str,
     session_id: &str,
@@ -735,7 +740,7 @@ async fn sync_child_once(
 #[allow(clippy::too_many_arguments)]
 async fn sync_child_once_locked(
     db: &StateDb,
-    ws: &WebSocketHub,
+    ws: &Arc<WebSocketHub>,
     state_dir: &Path,
     auth_user_id: &str,
     session_id: &str,
@@ -960,6 +965,7 @@ async fn sync_child_once_locked(
     // Phase 2 (single blocking SQLite unit): re-verify row existence (zero TOCTOU resurrection),
     // persist child events & update-only session metadata, and collect prepared WS broadcasts.
     let db_write = db.clone();
+    let ws_write = Arc::clone(ws);
     let user = auth_user_id.to_string();
     let sess = session_id.to_string();
     let child_id = child_session_id.to_string();
@@ -1010,6 +1016,7 @@ async fn sync_child_once_locked(
         {
             if let Some(frame) = persist_subagent_child_event_on_conn(
                 &mut conn,
+                &ws_write,
                 &parent_turn,
                 &record.subagent_id,
                 &record.child_session_id,
@@ -1070,6 +1077,7 @@ async fn sync_child_once_locked(
                     };
                     if let Some(frame) = persist_subagent_child_event_on_conn(
                         &mut conn,
+                        &ws_write,
                         &parent_turn,
                         &record.subagent_id,
                         &record.child_session_id,
@@ -1101,6 +1109,7 @@ async fn sync_child_once_locked(
                     };
                     if let Some(frame) = persist_subagent_child_event_on_conn(
                         &mut conn,
+                        &ws_write,
                         &parent_turn,
                         &record.subagent_id,
                         &record.child_session_id,
@@ -1171,6 +1180,7 @@ async fn sync_child_once_locked(
                     let card = build_public_subagent_card_json(&saved, &synced.card_steps, synced.card_step_count);
                     broadcasts.push(persist_subagent_parent_snapshot_on_conn(
                         &mut conn,
+                        &ws_write,
                         &parent_turn,
                         &saved.subagent_id,
                         saved.revision,
@@ -1236,6 +1246,7 @@ async fn sync_child_once_locked(
                         let card = build_public_subagent_card_json(&saved, &synced.card_steps, synced.card_step_count);
                         broadcasts.push(persist_subagent_parent_snapshot_on_conn(
                             &mut conn,
+                            &ws_write,
                             &parent_turn,
                             &saved.subagent_id,
                             saved.revision,
@@ -1302,6 +1313,7 @@ async fn sync_child_once_locked(
                     let card = build_public_subagent_card_json(&saved, &synced.card_steps, synced.card_step_count);
                     broadcasts.push(persist_subagent_parent_snapshot_on_conn(
                         &mut conn,
+                        &ws_write,
                         &parent_turn,
                         &saved.subagent_id,
                         saved.revision,
@@ -1334,16 +1346,21 @@ async fn sync_child_once_locked(
     let (outcome, broadcasts, active_override, next_fingerprint) = write_phase;
     tick_state.last_card_fingerprint = next_fingerprint;
 
+    let mut release_child_key = None;
     if let Some(active) = active_override {
         let child_key = ads_state::logical_history_key(auth_user_id, session_id, child_session_id);
         ws.set_subagent_active(&child_key, active);
         if !active {
-            ws.release_subagent_coalescers(&child_key);
+            release_child_key = Some(child_key);
         }
     }
 
     for broadcast in broadcasts {
         broadcast.send(ws);
+    }
+
+    if let Some(child_key) = release_child_key {
+        ws.release_subagent_coalescers(&child_key);
     }
 
     outcome
@@ -1533,7 +1550,7 @@ mod tests {
         let first_outcome = settle_timed_out_watcher(
             ws.subagent_sync(),
             &db,
-            ws.as_ref(),
+            &ws,
             &target,
             None,
             WatcherTimeoutKind::DiscoveryGrace,
@@ -1578,7 +1595,7 @@ mod tests {
         let duplicate_outcome = settle_timed_out_watcher(
             ws.subagent_sync(),
             &db,
-            ws.as_ref(),
+            &ws,
             &target,
             None,
             WatcherTimeoutKind::WatchLifetime,
@@ -1759,7 +1776,7 @@ mod tests {
         let live_abort_outcome = settle_timed_out_watcher(
             ws.subagent_sync(),
             &db,
-            ws.as_ref(),
+            &ws,
             &live_target,
             None,
             WatcherTimeoutKind::DiscoveryGrace,
@@ -1790,7 +1807,7 @@ mod tests {
         let cancelled_outcome = settle_timed_out_watcher(
             ws.subagent_sync(),
             &db,
-            ws.as_ref(),
+            &ws,
             &live_target,
             Some(&cancel_rx),
             WatcherTimeoutKind::WatchLifetime,
@@ -1817,7 +1834,7 @@ mod tests {
         let missing_outcome = sync_child_once(
             ws.subagent_sync(),
             &db,
-            ws.as_ref(),
+            &ws,
             &state_dir,
             user_id,
             session_id,
@@ -2148,7 +2165,7 @@ mod tests {
         let stale_guard = SubagentTimeoutDiscoveryGuard::default();
         let abort_outcome = settle_timed_out_watcher_locked(
             &db,
-            ws.as_ref(),
+            &ws,
             &race_target,
             None,
             WatcherTimeoutKind::DiscoveryGrace,
@@ -2632,7 +2649,7 @@ mod tests {
         let outcome = sync_child_once(
             ws.subagent_sync(),
             &db,
-            ws.as_ref(),
+            &ws,
             &state_dir,
             user_id,
             session_id,
