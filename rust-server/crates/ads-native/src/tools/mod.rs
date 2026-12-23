@@ -345,15 +345,22 @@ impl NativeToolExecutor {
             (true, false) => format!("stderr:\n{}", result.stderr),
             (false, false) => format!("{}\nstderr:\n{}", result.stdout, result.stderr),
         };
-        let mut aggregated = self
+        let mut raw_aggregated = self
             .command_output
             .lock()
             .expect("command output")
             .get(&result.session_id)
             .cloned()
             .unwrap_or_default();
-        aggregated.push_str(&delta);
-        let aggregated = trim_output(&slice_tail_utf16(&aggregated, MAX_TOOL_OUTPUT_CHARS));
+        raw_aggregated.push_str(&delta);
+        // Strip inline `data:image/...;base64,...` before tail slicing so truncation cannot
+        // sever the `data:image/` prefix and leave up to 64 KiB of orphaned raw base64.
+        let sanitized_aggregated =
+            ads_contract::text_sanitize::strip_inline_image_data_urls(&raw_aggregated);
+        let aggregated = trim_output(&slice_tail_utf16(
+            sanitized_aggregated.as_ref(),
+            MAX_TOOL_OUTPUT_CHARS,
+        ));
         if result.running {
             self.command_output
                 .lock()
@@ -412,14 +419,7 @@ impl NativeToolExecutor {
                 frame_allowed: false,
                 status,
                 exit_code: result.exit_code,
-                aggregated_output: Some(
-                    self.redact(
-                        ads_contract::text_sanitize::strip_inline_image_data_urls(
-                            aggregated.trim_end(),
-                        )
-                        .as_ref(),
-                    ),
-                ),
+                aggregated_output: Some(self.redact(aggregated.trim_end())),
             }),
         }
     }
@@ -1503,5 +1503,99 @@ mod tests {
         assert!(blocked.to_string().contains("disabled in read-only mode"));
         executor.dispose().await;
         readonly.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn command_result_strips_oversized_inline_image_before_tail_truncation_and_middleware() {
+        let directory = tempdir().expect("temp dir");
+        let b64 = "G".repeat(MAX_TOOL_OUTPUT_CHARS + 24_000);
+        let expected_bytes = (MAX_TOOL_OUTPUT_CHARS + 24_000) * 3 / 4;
+        let expected_placeholder =
+            format!("[omitted data:image/png base64, ~{expected_bytes} bytes]");
+        let stdout = format!("before data:image/png;base64,{b64} after");
+
+        let make_read = |session_id: &str| CommandRead {
+            session_id: session_id.to_string(),
+            call_id: "call-img-big".to_string(),
+            command: "screenshot".to_string(),
+            running: false,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+            elapsed_ms: 12,
+            stdout: stdout.clone(),
+            stderr: String::new(),
+            truncated_stdout: false,
+            truncated_stderr: false,
+        };
+
+        // 1. Without middleware: `aggregated_output`, `output`, and `loop_result` strip before
+        //    64 KiB tail slicing and never emit raw truncated base64.
+        let plain_executor = NativeToolExecutor::new(
+            directory.path().to_path_buf(),
+            Vec::new(),
+            Cancellation::new(),
+            None,
+        )
+        .expect("plain executor");
+        let plain_res = plain_executor
+            .command_result(make_read("sess-plain"), false)
+            .await;
+        let agg = plain_res
+            .command
+            .as_ref()
+            .and_then(|c| c.aggregated_output.as_deref())
+            .expect("aggregated output");
+        assert_eq!(agg, format!("before {expected_placeholder} after"));
+        assert!(plain_res.output.contains(&expected_placeholder));
+        assert!(!plain_res.output.contains(&"G".repeat(64)));
+        assert!(
+            plain_res
+                .loop_result
+                .as_deref()
+                .is_some_and(|s| s.contains(&expected_placeholder) && !s.contains(&"G".repeat(64)))
+        );
+        plain_executor.dispose().await;
+
+        // 2. With ContextArtifactMiddleware: stripping before tail slicing prevents middleware
+        //    from seeing a 64 KiB raw base64 tail and clobbering the stripped JSON `output`.
+        let context = TurnContext {
+            turn_id: "turn-img".to_string(),
+            session_id: "session-img".to_string(),
+            workspace_root: directory.path().to_path_buf(),
+            channel: crate::MiddlewareChannel::Web,
+            prompt: "capture".to_string(),
+            original_prompt: Some("capture".to_string()),
+            metadata: None,
+        };
+        let mw_executor = NativeToolExecutor::new(
+            directory.path().to_path_buf(),
+            Vec::new(),
+            Cancellation::new(),
+            None,
+        )
+        .expect("mw executor")
+        .with_middleware(
+            MiddlewarePipeline::new().with(Arc::new(crate::ContextArtifactMiddleware::new())),
+            context,
+        );
+        let mw_res = mw_executor
+            .command_result(make_read("sess-mw"), false)
+            .await;
+        let mw_agg = mw_res
+            .command
+            .as_ref()
+            .and_then(|c| c.aggregated_output.as_deref())
+            .expect("mw aggregated output");
+        assert_eq!(mw_agg, format!("before {expected_placeholder} after"));
+        let parsed_output: Value =
+            serde_json::from_str(&mw_res.output).expect("stripped JSON output preserved");
+        assert_eq!(
+            parsed_output["stdout"],
+            json!(format!("before {expected_placeholder} after"))
+        );
+        assert!(!mw_res.output.contains(&"G".repeat(64)));
+        mw_executor.dispose().await;
     }
 }

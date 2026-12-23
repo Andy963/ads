@@ -1695,7 +1695,12 @@ pub fn sync_agy_transcript_with_options(
                     && is_new
                     && !is_trailing_running
                 {
-                    let bounded = truncate_agy_chars(thinking, MAX_AGY_ASSISTANT_TEXT_CHARS);
+                    let stripped_thinking =
+                        ads_contract::text_sanitize::strip_inline_image_data_urls(thinking);
+                    let bounded = truncate_agy_chars(
+                        stripped_thinking.as_ref(),
+                        MAX_AGY_ASSISTANT_TEXT_CHARS,
+                    );
                     result.new_events.push(AgyChildEvent {
                         event: json!({
                             "type": "thought",
@@ -1726,7 +1731,12 @@ pub fn sync_agy_transcript_with_options(
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty());
                         if let Some(report) = report_msg.as_deref() {
-                            let bounded = truncate_agy_chars(report, MAX_AGY_ASSISTANT_TEXT_CHARS);
+                            let stripped_report =
+                                ads_contract::text_sanitize::strip_inline_image_data_urls(report);
+                            let bounded = truncate_agy_chars(
+                                stripped_report.as_ref(),
+                                MAX_AGY_ASSISTANT_TEXT_CHARS,
+                            );
                             latest_send_message_report = Some(bounded.clone());
                             if is_new && !is_trailing_running {
                                 let item_id =

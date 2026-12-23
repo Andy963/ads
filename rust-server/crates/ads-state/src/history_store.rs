@@ -503,7 +503,8 @@ impl HistoryStore {
     ) -> StateResult<bool> {
         let session_id = session_id.trim();
         let client_message_id = client_message_id.trim();
-        let trimmed_text = new_text.trim();
+        let stripped = ads_contract::text_sanitize::strip_inline_image_data_urls(new_text.trim());
+        let trimmed_text = stripped.trim();
         if session_id.is_empty() || client_message_id.is_empty() || trimmed_text.is_empty() {
             return Ok(false);
         }

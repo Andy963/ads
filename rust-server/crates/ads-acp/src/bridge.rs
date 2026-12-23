@@ -3597,16 +3597,20 @@ fn extract_subagent_output(tool_call: &ToolCallInfo) -> Option<String> {
         }
     }
     if !parts.is_empty() {
+        let joined = parts.join("\n\n");
+        let stripped = ads_contract::text_sanitize::strip_inline_image_data_urls(&joined);
         return Some(truncate_bridge_chars(
-            &parts.join("\n\n"),
+            stripped.as_ref(),
             MAX_ACP_SUBAGENT_OUTPUT_CHARS,
         ));
     }
     match tool_call.raw_output.as_ref()? {
         Value::String(text) => {
             let trimmed = text.trim();
-            (!trimmed.is_empty())
-                .then(|| truncate_bridge_chars(trimmed, MAX_ACP_SUBAGENT_OUTPUT_CHARS))
+            (!trimmed.is_empty()).then(|| {
+                let stripped = ads_contract::text_sanitize::strip_inline_image_data_urls(trimmed);
+                truncate_bridge_chars(stripped.as_ref(), MAX_ACP_SUBAGENT_OUTPUT_CHARS)
+            })
         }
         Value::Object(obj) => first_non_empty_str(
             obj,
@@ -3614,7 +3618,10 @@ fn extract_subagent_output(tool_call: &ToolCallInfo) -> Option<String> {
                 "output", "result", "text", "content", "summary", "error", "message",
             ],
         )
-        .map(|text| truncate_bridge_chars(text, MAX_ACP_SUBAGENT_OUTPUT_CHARS)),
+        .map(|text| {
+            let stripped = ads_contract::text_sanitize::strip_inline_image_data_urls(text);
+            truncate_bridge_chars(stripped.as_ref(), MAX_ACP_SUBAGENT_OUTPUT_CHARS)
+        }),
         _ => None,
     }
 }
