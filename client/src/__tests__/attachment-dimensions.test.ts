@@ -37,12 +37,23 @@ describe("uploaded image attachment dimensions (Issue #918)", () => {
       dimensions: null,
     });
 
-    // External, protocol-relative, and non-root-relative URLs (even with `/api/attachments/.../raw`
-    // paths) are never mutated and cannot poison the local attachment dimension cache.
+    // External, protocol-relative, WHATWG origin-escape (`/\...`, `/\t/...`), and
+    // non-root-relative URLs (even with `/api/attachments/.../raw` paths) are never mutated
+    // and cannot poison the local attachment dimension cache.
     const externalMatchingPath = "https://external.example/api/attachments/att-ext/raw#w=9999&h=1";
     const protocolRelative = "//external.example/api/attachments/att-ext/raw#w=9999&h=1";
+    const backslashOriginEscape = "/\\evil.com/api/attachments/att-ext/raw#w=9999&h=1";
+    const tabOriginEscape = "/\t/evil.com/api/attachments/att-ext/raw#w=9999&h=1";
+    const localhostBackslashEscape = "/\\localhost/api/attachments/att-ext/raw#w=9999&h=1";
     const relativeNoLeadingSlash = "api/attachments/att-ext/raw#w=100&h=100";
-    for (const untrusted of [externalMatchingPath, protocolRelative, relativeNoLeadingSlash]) {
+    for (const untrusted of [
+      externalMatchingPath,
+      protocolRelative,
+      backslashOriginEscape,
+      tabOriginEscape,
+      localhostBackslashEscape,
+      relativeNoLeadingSlash,
+    ]) {
       expect(parseAttachmentDimensionsFromUrl(untrusted)).toEqual({
         cleanUrl: untrusted,
         dimensions: null,
@@ -162,6 +173,11 @@ describe("uploaded image attachment dimensions (Issue #918)", () => {
     );
     expect(viewerImgs[1]!.attributes("width")).toBeUndefined();
     expect(viewerImgs[1]!.attributes("style")).toBeUndefined();
+
+    // Once the image finishes decoding (`@load`), release the pre-decode inline style so
+    // EXIF-rotated JPEGs adopt their true decoded natural dimensions without pillarboxing.
+    await viewerImgs[0]!.trigger("load");
+    expect(viewerImgs[0]!.attributes("style")).toBeUndefined();
 
     wrapper.unmount();
   });

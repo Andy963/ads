@@ -14,6 +14,15 @@ const MAX_IMAGE_DIMENSION = 20_000;
 const MAX_CACHED_ATTACHMENT_DIMENSIONS = 512;
 const POSITIVE_INT_RE = /^[1-9]\d{0,4}$/;
 const ATTACHMENT_RAW_PATH_RE = /^\/api\/attachments\/([^/?#]+)\/raw$/i;
+const SENTINEL_ORIGIN = "http://ads-same-origin.invalid";
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 const dimensionCache = new Map<string, ImageDimensions>();
 
@@ -46,15 +55,16 @@ export function normalizeImageDimensions(width: unknown, height: unknown): Image
  */
 function attachmentDimensionCacheKey(url: string): string | null {
   const trimmed = String(url ?? "").trim();
-  if (!trimmed) return null;
+  if (!trimmed || hasAsciiControlChar(trimmed)) return null;
   const lowered = trimmed.toLowerCase();
   if (lowered.startsWith("data:") || lowered.startsWith("blob:") || lowered.startsWith("file:")) {
     return null;
   }
-  if (trimmed.startsWith("//")) {
+  if (trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
     return null;
   }
   const isRootRelative = trimmed.startsWith("/");
+  let expectedOrigin = SENTINEL_ORIGIN;
   if (!isRootRelative) {
     if (!/^https?:\/\//i.test(trimmed)) {
       return null;
@@ -62,17 +72,13 @@ function attachmentDimensionCacheKey(url: string): string | null {
     if (typeof window === "undefined" || !window.location?.origin || window.location.origin === "null") {
       return null;
     }
-    try {
-      const abs = new URL(trimmed);
-      if (abs.origin !== window.location.origin) {
-        return null;
-      }
-    } catch {
-      return null;
-    }
+    expectedOrigin = window.location.origin;
   }
   try {
-    const parsed = new URL(trimmed, "http://localhost");
+    const parsed = isRootRelative ? new URL(trimmed, SENTINEL_ORIGIN) : new URL(trimmed);
+    if (parsed.origin !== expectedOrigin) {
+      return null;
+    }
     const match = ATTACHMENT_RAW_PATH_RE.exec(parsed.pathname);
     if (!match?.[1]) return null;
     const workspace = parsed.searchParams.get("workspace")?.trim() ?? "";
@@ -239,6 +245,10 @@ function findMarkdownImageSpans(content: string): MarkdownImageSpan[] {
       }
       while (pos < content.length) {
         const ch = content[pos]!;
+        if (ch === "\\" && pos + 1 < content.length) {
+          pos += 2;
+          continue;
+        }
         if (ch === ")") {
           foundClose = pos;
           break;

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref, watch } from "vue";
 import DraggableModal from "./DraggableModal.vue";
 
 type PendingImagePreview = {
@@ -17,8 +18,39 @@ const emit = defineEmits<{
   (e: "close"): void;
 }>();
 
+const loadedImageKeys = ref<Set<string>>(new Set());
+
+function previewLoadKey(img: PendingImagePreview): string {
+  return `${img.key}\0${img.src}`;
+}
+
+function markImageLoaded(img: PendingImagePreview): void {
+  const key = previewLoadKey(img);
+  if (loadedImageKeys.value.has(key)) return;
+  const next = new Set(loadedImageKeys.value);
+  next.add(key);
+  loadedImageKeys.value = next;
+}
+
+watch(
+  () => props.previews,
+  (previews) => {
+    if (loadedImageKeys.value.size === 0) return;
+    const activeKeys = new Set(previews.map(previewLoadKey));
+    const retained = new Set<string>();
+    for (const key of loadedImageKeys.value) {
+      if (activeKeys.has(key)) retained.add(key);
+    }
+    if (retained.size !== loadedImageKeys.value.size) {
+      loadedImageKeys.value = retained;
+    }
+  },
+);
+
 function viewerImageStyle(img: PendingImagePreview): Record<string, string> | undefined {
-  if (!img.width || !img.height) return undefined;
+  if (!img.width || !img.height || loadedImageKeys.value.has(previewLoadKey(img))) {
+    return undefined;
+  }
   return {
     aspectRatio: `auto ${img.width} / ${img.height}`,
     width: `min(${img.width}px, var(--viewer-max-w), calc(var(--viewer-max-h) * ${img.width} / ${img.height}))`,
@@ -53,6 +85,8 @@ function viewerImageStyle(img: PendingImagePreview): Record<string, string> | un
                 :height="img.height"
                 :style="viewerImageStyle(img)"
                 alt=""
+                @load="markImageLoaded(img)"
+                @error="markImageLoaded(img)"
               />
             </template>
           </div>
