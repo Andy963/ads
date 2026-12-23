@@ -16,14 +16,16 @@ import {
   unwrapExecuteCommand,
   type DistilledExecuteCommand,
 } from "../lib/executeCommandDisplay";
+import {
+  splitUserMessageImages,
+  type UserMessageImageAttachment,
+} from "../lib/attachmentDimensions";
 import { formatTurnTimingLabel } from "../lib/workDuration";
 
 const LIVE_STEP_MESSAGE_ID = "live-step";
-const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^)]+)\)/g;
 
 function userMessageText(content: string): string {
-  if (!content) return "";
-  return content.replace(MARKDOWN_IMAGE_RE, "").trim();
+  return splitUserMessageImages(content).text;
 }
 
 type ExecuteRowDisplay = {
@@ -67,19 +69,8 @@ function executeDisplayFor(message: RenderMessage): ExecuteRowDisplay {
   return executeDisplayByMessageId.value.get(message.id) ?? getExecuteRowDisplay(message);
 }
 
-function userMessageAttachments(content: string): Array<{ alt: string; url: string }> {
-  if (!content) return [];
-  const attachments: Array<{ alt: string; url: string }> = [];
-  const re = new RegExp(MARKDOWN_IMAGE_RE.source, "g");
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(content)) !== null) {
-    const alt = match[1] || "";
-    const url = match[2] || "";
-    if (url) {
-      attachments.push({ alt, url });
-    }
-  }
-  return attachments;
+function userMessageAttachments(content: string): UserMessageImageAttachment[] {
+  return splitUserMessageImages(content).attachments;
 }
 
 const props = withDefaults(defineProps<{
@@ -126,13 +117,14 @@ const expandedSubagentToolIds = ref<Set<string>>(new Set());
 const expandedSubagentToolGroupIds = ref<Set<string>>(new Set());
 const expandedExecuteIds = ref<Set<string>>(new Set());
 const messageImageViewerOpen = ref(false);
-const messageImageViewerPreviews = ref<Array<{ key: string; src: string; href: string }>>([]);
+const messageImageViewerPreviews = ref<Array<{ key: string; src: string; href: string; width?: number; height?: number }>>([]);
 
-function openMessageImageViewer(attachments: Array<{ alt: string; url: string }>, startIndex = 0): void {
+function openMessageImageViewer(attachments: UserMessageImageAttachment[], startIndex = 0): void {
   messageImageViewerPreviews.value = attachments.map((a, i) => ({
     key: `msg-img-${i}-${a.url}`,
     src: a.url,
     href: a.url,
+    ...(a.width && a.height ? { width: a.width, height: a.height } : {}),
   }));
   messageImageViewerOpen.value = true;
 }
@@ -1587,7 +1579,14 @@ function getAssistantTint(m: RenderMessage): AssistantBubbleTint | undefined {
                   :data-testid="`msg-attachment-thumb-${attIdx}`"
                   @click="openMessageImageViewer(userMessageAttachments(m.content), attIdx)"
                 >
-                  <img :src="att.url" :alt="att.alt || ''" class="msgAttachmentImg" />
+                  <img
+                    :src="att.url"
+                    :alt="att.alt || ''"
+                    :width="att.width"
+                    :height="att.height"
+                    :style="att.width && att.height ? { aspectRatio: `auto ${att.width} / ${att.height}` } : undefined"
+                    class="msgAttachmentImg"
+                  />
                 </button>
               </div>
             </template>

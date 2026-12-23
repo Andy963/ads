@@ -613,10 +613,12 @@ watch(
 }
 
 .md :deep(img) {
+  --md-img-max-w: 25%;
+  --md-img-max-h: 20vh;
   display: block;
-  max-width: 25%;
+  max-width: var(--md-img-max-w);
   height: auto;
-  max-height: 20vh;
+  max-height: var(--md-img-max-h);
   object-fit: contain;
 }
 
@@ -664,7 +666,7 @@ watch(
 
 @media (max-width: 480px) {
   .md :deep(img) {
-    max-width: 50%;
+    --md-img-max-w: 50%;
   }
 }
 </style>

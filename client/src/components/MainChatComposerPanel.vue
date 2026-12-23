@@ -25,6 +25,8 @@ type PendingImagePreview = {
   key: string;
   src: string;
   href: string;
+  width?: number;
+  height?: number;
 };
 
 type TextSelectionRange = {
@@ -257,6 +259,7 @@ const pendingImagePreviews = computed<PendingImagePreview[]>(() => {
       key: `${idx}-${keySeed}`,
       src: resolved?.src ?? "",
       href: resolved?.href ?? "",
+      ...(resolved?.width && resolved?.height ? { width: resolved.width, height: resolved.height } : {}),
     };
   });
 });

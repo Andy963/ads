@@ -74,7 +74,7 @@ describe("issue-911: image prompt outbox recovery and bubble delivery status", (
 
     expect(sendPrompt).toHaveBeenCalledTimes(1);
     const [sentPayload, clientMessageId] = sendPrompt.mock.calls[0] as [Record<string, unknown>, string];
-    expect(sentPayload.text).toBe(`Two serious issues\n\n![attachment 1](${attachmentUrl})`);
+    expect(sentPayload.text).toBe(`Two serious issues\n\n![attachment 1](${attachmentUrl}#w=100&h=100)`);
     expect(sentPayload.images).toBeUndefined();
 
     // Durable outbox must record sentAwaitingAck with attachment URL text and zero raw base64.
@@ -85,7 +85,7 @@ describe("issue-911: image prompt outbox recovery and bubble delivery status", (
     expect(snapshot.sent).toHaveLength(1);
     expect(snapshot.sent[0]).toMatchObject({
       clientMessageId,
-      text: `Two serious issues\n\n![attachment 1](${attachmentUrl})`,
+      text: `Two serious issues\n\n![attachment 1](${attachmentUrl}#w=100&h=100)`,
       sentAwaitingAck: true,
     });
 
@@ -195,7 +195,7 @@ describe("issue-911: image prompt outbox recovery and bubble delivery status", (
     expect(fetchMock).toHaveBeenCalledTimes(2); // Must NOT re-upload images on replay.
     const [replayedPayload, replayedId] = sendPrompt.mock.calls[1] as [Record<string, unknown>, string];
     expect(replayedId).toBe(clientMessageId);
-    expect(replayedPayload.text).toBe(`Dropped frame prompt\n\n![attachment 1](${attachmentUrl})`);
+    expect(replayedPayload.text).toBe(`Dropped frame prompt\n\n![attachment 1](${attachmentUrl}#w=100&h=100)`);
     expect(replayedPayload.replay_incomplete).toBe(true);
     expect(replayedPayload.images).toBeUndefined();
     const replayingBubble = rt.messages.value.find((m) => m.role === "user" && m.id === clientMessageId);

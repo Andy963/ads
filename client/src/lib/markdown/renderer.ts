@@ -1,6 +1,7 @@
 import MarkdownIt from "markdown-it";
 
 import { hljs, normalizeLang } from "./highlight";
+import { resolveImageDimensions } from "../attachmentDimensions";
 import {
   BARE_FILE_URL_GLOBAL_RE,
   TRAILING_PUNCT_RE,
@@ -84,6 +85,36 @@ md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
     token.attrSet("rel", "noreferrer noopener");
   }
   return defaultLinkOpenRenderer(tokens, idx, options, env, self);
+};
+
+const defaultImageRenderer =
+  md.renderer.rules.image ??
+  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+
+md.renderer.rules.image = (tokens, idx, options, env, self) => {
+  const token = tokens[idx];
+  const rawSrc = String(token.attrGet("src") ?? "");
+  if (rawSrc) {
+    const { cleanUrl, dimensions } = resolveImageDimensions(rawSrc);
+    if (cleanUrl !== rawSrc) {
+      token.attrSet("src", cleanUrl);
+    }
+    if (dimensions) {
+      token.attrSet("width", String(dimensions.width));
+      token.attrSet("height", String(dimensions.height));
+      const existingStyle = String(token.attrGet("style") ?? "").trim();
+      // Use `auto W / H` so EXIF-rotated JPEGs adopt their true decoded aspect ratio after load,
+      // and cap width proportionally to `--md-img-max-h` so portrait/square images never pillarbox.
+      const sizingDecl =
+        `aspect-ratio: auto ${dimensions.width} / ${dimensions.height}; ` +
+        `max-width: min(var(--md-img-max-w, 25%), calc(var(--md-img-max-h, 20vh) * ${dimensions.width} / ${dimensions.height}))`;
+      token.attrSet(
+        "style",
+        existingStyle ? `${existingStyle.replace(/;?\s*$/, "; ")}${sizingDecl}` : sizingDecl,
+      );
+    }
+  }
+  return defaultImageRenderer(tokens, idx, options, env, self);
 };
 
 md.inline.ruler.before("link", "file_ref", (state, silent) => {

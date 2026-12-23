@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import { ref, watch } from "vue";
 import DraggableModal from "./DraggableModal.vue";
 
 type PendingImagePreview = {
   key: string;
   src: string;
   href: string;
+  width?: number;
+  height?: number;
 };
 
 const props = defineProps<{
@@ -14,6 +17,45 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "close"): void;
 }>();
+
+const loadedImageKeys = ref<Set<string>>(new Set());
+
+function previewLoadKey(img: PendingImagePreview): string {
+  return `${img.key}\0${img.src}`;
+}
+
+function markImageLoaded(img: PendingImagePreview): void {
+  const key = previewLoadKey(img);
+  if (loadedImageKeys.value.has(key)) return;
+  const next = new Set(loadedImageKeys.value);
+  next.add(key);
+  loadedImageKeys.value = next;
+}
+
+watch(
+  () => props.previews,
+  (previews) => {
+    if (loadedImageKeys.value.size === 0) return;
+    const activeKeys = new Set(previews.map(previewLoadKey));
+    const retained = new Set<string>();
+    for (const key of loadedImageKeys.value) {
+      if (activeKeys.has(key)) retained.add(key);
+    }
+    if (retained.size !== loadedImageKeys.value.size) {
+      loadedImageKeys.value = retained;
+    }
+  },
+);
+
+function viewerImageStyle(img: PendingImagePreview): Record<string, string> | undefined {
+  if (!img.width || !img.height || loadedImageKeys.value.has(previewLoadKey(img))) {
+    return undefined;
+  }
+  return {
+    aspectRatio: `auto ${img.width} / ${img.height}`,
+    width: `min(${img.width}px, var(--viewer-max-w), calc(var(--viewer-max-h) * ${img.width} / ${img.height}))`,
+  };
+}
 </script>
 
 <template>
@@ -35,7 +77,17 @@ const emit = defineEmits<{
         <div class="attachmentsViewerBody">
           <div class="attachmentsViewerImages">
             <template v-for="img in props.previews" :key="img.key">
-              <img v-if="img.src" class="attachmentsViewerImg" :src="img.src" alt="" />
+              <img
+                v-if="img.src"
+                class="attachmentsViewerImg"
+                :src="img.src"
+                :width="img.width"
+                :height="img.height"
+                :style="viewerImageStyle(img)"
+                alt=""
+                @load="markImageLoaded(img)"
+                @error="markImageLoaded(img)"
+              />
             </template>
           </div>
         </div>
@@ -111,12 +163,14 @@ const emit = defineEmits<{
 }
 
 .attachmentsViewerImg {
+  --viewer-max-w: min(878px, calc(100vw - 46px));
+  --viewer-max-h: min(76vh, calc(var(--ads-visual-viewport-height, 100dvh) - 96px));
   display: block;
   flex: 0 0 auto;
   width: auto;
   height: auto;
-  max-width: min(878px, calc(100vw - 46px));
-  max-height: min(76vh, calc(var(--ads-visual-viewport-height, 100dvh) - 96px));
+  max-width: var(--viewer-max-w);
+  max-height: var(--viewer-max-h);
   object-fit: contain;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);

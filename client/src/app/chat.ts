@@ -20,6 +20,7 @@ import {
 } from "./outbox";
 import { RETIRED_ACOPILOT_WIRE_SESSION_IDS, WIRE_ACOPILOT_SESSION_ID } from "../lib/laneWire";
 import { TURN_FAILURE_CARD_PREFIX } from "../lib/turnFailure";
+import { appendAttachmentDimensionsFragment, registerAttachmentDimensions } from "../lib/attachmentDimensions";
 
 type UploadedImageAttachment = {
   id: string;
@@ -123,6 +124,7 @@ export function createChatActions(ctx: AppContext) {
         if (!parsed?.id || !parsed?.url) {
           throw new Error("Invalid JSON response");
         }
+        registerAttachmentDimensions(parsed.url, parsed);
         results.push(parsed);
       } catch (error) {
         throw new Error(`Invalid JSON response: ${error instanceof Error ? error.message : String(error)}`);
@@ -136,7 +138,9 @@ export function createChatActions(ctx: AppContext) {
     const base = String(text ?? "").trim();
     const list = Array.isArray(attachments) ? attachments : [];
     if (list.length === 0) return base;
-    const imgs = list.map((a, idx) => `![attachment ${idx + 1}](${a.url})`).join("\n");
+    const imgs = list
+      .map((a, idx) => `![attachment ${idx + 1}](${appendAttachmentDimensionsFragment(a.url, a)})`)
+      .join("\n");
     if (!base) return imgs;
     return `${base}\n\n${imgs}`;
   };
