@@ -11,15 +11,14 @@ use ads_runtime::LaneTurn;
 use ads_state::{
     AppendSyncEvent, CancelPromptInput, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
     DEFAULT_HISTORY_MAX_TEXT_LENGTH, EnqueuePromptInput, HistoryStore, IndexedHistoryEntry,
-    PromotePromptInput, PromptQueueCancelReason, PromptQueueEntry, PromptQueueLane,
-    PromptQueuePromoteReason, PromptQueueStatus, PromptQueueStore, REASONING_EFFORTS,
-    ReconcilePromptIdentitiesInput, SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT, StateDb, StateError,
-    SyncEventStore, UpdateWebProject, UpsertSubagentSession, WEB_SUBAGENT_NAMESPACE,
-    bump_lane_generation, delete_subagent_sessions_for_parent,
+    PromotePromptInput, PromptHistoryStatus, PromptQueueCancelReason, PromptQueueEntry,
+    PromptQueueLane, PromptQueuePromoteReason, PromptQueueStatus, PromptQueueStore,
+    REASONING_EFFORTS, ReconcilePromptIdentitiesInput, SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+    StateDb, StateError, SyncEventStore, UpdateWebProject, UpsertSubagentSession,
+    WEB_SUBAGENT_NAMESPACE, bump_lane_generation, delete_subagent_sessions_for_parent,
     finalize_running_subagent_sessions_for_parent_turn, get_lane_generation, get_subagent_session,
-    get_web_project, history_client_message_id, initialize_model_services,
-    is_subagent_chat_session_id, lane_history_keys, logical_history_key,
-    resolve_conversation_model, subagent_chat_session_id, update_web_project,
+    get_web_project, initialize_model_services, is_subagent_chat_session_id, lane_history_keys,
+    logical_history_key, resolve_conversation_model, subagent_chat_session_id, update_web_project,
     upsert_subagent_session_checked,
 };
 use axum::body::Bytes;
@@ -369,6 +368,9 @@ pub struct WebSocketHub {
     command_cancels: Mutex<HashMap<String, CommandCancel>>,
     delta_coalescers: Mutex<HashMap<String, Arc<DeltaStreamCoalescer>>>,
     command_coalescers: Mutex<HashMap<String, Arc<CommandSnapshotCoalescer>>>,
+    latest_sync_seqs: Mutex<HashMap<String, i64>>,
+    #[cfg(test)]
+    sync_seq_db_lookups: AtomicUsize,
     active_subagents: Mutex<HashSet<String>>,
     subagent_sync: Arc<crate::subagent_sync::SubagentSyncRegistry>,
     next_command_token: AtomicU64,
@@ -390,6 +392,9 @@ impl WebSocketHub {
             command_cancels: Mutex::new(HashMap::new()),
             delta_coalescers: Mutex::new(HashMap::new()),
             command_coalescers: Mutex::new(HashMap::new()),
+            latest_sync_seqs: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            sync_seq_db_lookups: AtomicUsize::new(0),
             active_subagents: Mutex::new(HashSet::new()),
             subagent_sync: Arc::new(crate::subagent_sync::SubagentSyncRegistry::new()),
             next_command_token: AtomicU64::new(1),
@@ -574,8 +579,124 @@ impl WebSocketHub {
             .cloned()
             .collect();
         for coalescer in coalescers {
-            coalescer.flush_due(db, now);
+            if let Some(seq) = coalescer.flush_due(db, now) {
+                self.record_lane_sync_seq(coalescer.namespace(), coalescer.lane_key(), seq);
+            }
         }
+    }
+
+    pub(crate) fn record_lane_sync_seq(&self, namespace: &str, lane_key: &str, seq: i64) {
+        if seq <= 0 {
+            return;
+        }
+        let namespace = namespace.trim();
+        let lane_key = lane_key.trim();
+        if namespace.is_empty() || lane_key.is_empty() {
+            return;
+        }
+        if namespace == SUBAGENT_NAMESPACE && !self.is_subagent_active(lane_key) {
+            return;
+        }
+        let key = format!("{namespace}::{lane_key}");
+        let mut seqs = self
+            .latest_sync_seqs
+            .lock()
+            .expect("latest sync seq registry lock");
+        seqs.entry(key)
+            .and_modify(|current| *current = (*current).max(seq))
+            .or_insert(seq);
+    }
+
+    fn observe_lane_sync_seq(&self, namespace: &str, lane_key: &str, seq: i64) {
+        if seq < 0 {
+            return;
+        }
+        let namespace = namespace.trim();
+        let lane_key = lane_key.trim();
+        if namespace.is_empty() || lane_key.is_empty() {
+            return;
+        }
+        if namespace == SUBAGENT_NAMESPACE && !self.is_subagent_active(lane_key) {
+            return;
+        }
+        let key = format!("{namespace}::{lane_key}");
+        let mut seqs = self
+            .latest_sync_seqs
+            .lock()
+            .expect("latest sync seq registry lock");
+        seqs.entry(key)
+            .and_modify(|current| *current = (*current).max(seq))
+            .or_insert(seq);
+    }
+
+    fn clear_lane_sync_seqs(&self, namespace: &str, lane_keys: &[String]) {
+        let namespace = namespace.trim();
+        if namespace.is_empty() || lane_keys.is_empty() {
+            return;
+        }
+        let mut seqs = self
+            .latest_sync_seqs
+            .lock()
+            .expect("latest sync seq registry lock");
+        for lane_key in lane_keys {
+            let lane_key = lane_key.trim();
+            if !lane_key.is_empty() {
+                seqs.remove(&format!("{namespace}::{lane_key}"));
+            }
+        }
+    }
+
+    fn latest_lane_sync_seq(&self, db: &StateDb, namespace: &str, lane_key: &str) -> i64 {
+        let namespace = namespace.trim();
+        let lane_key = lane_key.trim();
+        if namespace.is_empty() || lane_key.is_empty() {
+            return 0;
+        }
+        let key = format!("{namespace}::{lane_key}");
+        if let Some(&seq) = self
+            .latest_sync_seqs
+            .lock()
+            .expect("latest sync seq registry lock")
+            .get(&key)
+        {
+            return seq;
+        }
+        #[cfg(test)]
+        self.sync_seq_db_lookups.fetch_add(1, Ordering::Relaxed);
+        let Ok(connection) = db.connect() else {
+            return 0;
+        };
+        let Ok(db_seq) = SyncEventStore::default().get_latest_seq(&connection, namespace, lane_key)
+        else {
+            return 0;
+        };
+        if namespace == SUBAGENT_NAMESPACE && !self.is_subagent_active(lane_key) {
+            return db_seq;
+        }
+        let mut seqs = self
+            .latest_sync_seqs
+            .lock()
+            .expect("latest sync seq registry lock");
+        let entry = seqs
+            .entry(key)
+            .and_modify(|current| *current = (*current).max(db_seq))
+            .or_insert(db_seq);
+        *entry
+    }
+
+    #[cfg(test)]
+    fn sync_seq_db_lookup_count(&self) -> usize {
+        self.sync_seq_db_lookups.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_lane_sync_seq(&self, namespace: &str, lane_key: &str) -> Option<i64> {
+        let key = format!("{}::{}", namespace.trim(), lane_key.trim());
+        self.latest_sync_seqs
+            .lock()
+            .expect("latest sync seq registry lock")
+            .get(&key)
+            .copied()
     }
 
     pub(crate) fn set_subagent_active(&self, child_history_key: &str, active: bool) {
@@ -615,6 +736,10 @@ impl WebSocketHub {
             .lock()
             .expect("command coalescer registry lock")
             .remove(&coalescer_key);
+        self.latest_sync_seqs
+            .lock()
+            .expect("latest sync seq registry lock")
+            .remove(&coalescer_key);
     }
 
     pub(crate) fn retire_subagent_lanes(&self, child_history_keys: &[String]) {
@@ -648,10 +773,15 @@ impl WebSocketHub {
                 .command_coalescers
                 .lock()
                 .expect("command coalescer registry lock");
+            let mut sync_seqs = self
+                .latest_sync_seqs
+                .lock()
+                .expect("latest sync seq registry lock");
             for key in &key_set {
                 let coalescer_key = format!("{SUBAGENT_NAMESPACE}::{key}");
                 deltas.remove(&coalescer_key);
                 commands.remove(&coalescer_key);
+                sync_seqs.remove(&coalescer_key);
             }
         }
         let targets = {
@@ -1046,6 +1176,9 @@ impl WebSocketHub {
         payload: &Value,
     ) -> usize {
         let history_key = history_key_for_generation(logical_history_key, generation);
+        if let Some(seq) = payload.get("seq").and_then(Value::as_i64) {
+            self.record_lane_sync_seq(resolve_namespace(chat_session_id), &history_key, seq);
+        }
         let targets = {
             let connections = self
                 .connections
@@ -2009,6 +2142,13 @@ async fn send_bootstrap_frames(
             (None, _) => false,
         }
     };
+    if let Some(lane) = prompt_queue_lane
+        && !(is_subagent_lane && !in_flight)
+    {
+        state
+            .ws
+            .observe_lane_sync_seq(&lane.namespace, &lane.history_key, bootstrap.latest_seq);
+    }
     bootstrap_guard.reset(bootstrap.latest_seq, in_flight);
     if !send_json(
         socket,
@@ -2323,6 +2463,9 @@ pub(crate) fn emit_prompt_queue_snapshot(state: &AppState, fallback: &PromptQueu
     .flatten();
     let framed = match seq {
         Some(seq) => {
+            state
+                .ws
+                .record_lane_sync_seq(&current.lane_namespace, &history_key, seq);
             let mut frame = payload;
             if let Some(record) = frame.as_object_mut() {
                 record.insert("seq".to_string(), json!(seq));
@@ -2462,6 +2605,7 @@ pub(crate) fn emit_lane_turn_event_with(
             .get("metadataOnly")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+    let mut release_subagent_after_broadcast = false;
     if event_type == "delta" {
         attach_delta_snapshot(db, ws, &turn.lane_namespace, &turn.history_key, &mut framed);
     } else if event_type == "command"
@@ -2473,8 +2617,12 @@ pub(crate) fn emit_lane_turn_event_with(
                 .delta_snapshot_for(db, &turn.lane_namespace, &turn.history_key)
                 .is_some()
         {
-            ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
-                .finish_phase(db);
+            if let Some(seq) = ws
+                .delta_coalescer(&turn.lane_namespace, &turn.history_key)
+                .finish_phase(db)
+            {
+                ws.record_lane_sync_seq(&turn.lane_namespace, &turn.history_key, seq);
+            }
         }
     } else if event_type == "result" || event_type == "error" {
         if is_subagent_lane {
@@ -2485,7 +2633,7 @@ pub(crate) fn emit_lane_turn_event_with(
                 ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
                     .finish(db);
             }
-            ws.release_subagent_coalescers(&turn.history_key);
+            release_subagent_after_broadcast = true;
         } else {
             ws.delta_coalescer(&turn.lane_namespace, &turn.history_key)
                 .finish(db);
@@ -2593,10 +2741,11 @@ pub(crate) fn emit_lane_turn_event_with(
         })
         .ok()
         .flatten();
-        if let Some(seq) = seq
-            && let Some(record) = framed.as_object_mut()
-        {
-            record.insert("seq".to_string(), json!(seq));
+        if let Some(seq) = seq {
+            ws.record_lane_sync_seq(&turn.lane_namespace, &turn.history_key, seq);
+            if let Some(record) = framed.as_object_mut() {
+                record.insert("seq".to_string(), json!(seq));
+            }
         }
     }
     ws.broadcast_lane_frame(
@@ -2607,6 +2756,9 @@ pub(crate) fn emit_lane_turn_event_with(
         turn.lane_generation,
         &framed,
     );
+    if release_subagent_after_broadcast {
+        ws.release_subagent_coalescers(&turn.history_key);
+    }
     watcher_target
 }
 
@@ -2760,9 +2912,10 @@ fn finalize_parent_turn_running_subagents(
     };
 
     let mut broadcasts: Vec<PreparedLaneBroadcast> = Vec::with_capacity(finalized.len() * 2);
+    let mut released_child_keys: Vec<String> = Vec::with_capacity(finalized.len());
     for record in finalized {
         ws.set_subagent_active(&record.child_history_key, false);
-        ws.release_subagent_coalescers(&record.child_history_key);
+        released_child_keys.push(record.child_history_key.clone());
         let completed_at = record.completed_at.unwrap_or(now);
         let child_error = json!({
             "type": "error",
@@ -2785,6 +2938,7 @@ fn finalize_parent_turn_running_subagents(
         // `sync_events` and broadcast without duplicating history.
         if let Some(child_broadcast) = persist_subagent_child_event_on_conn(
             &mut connection,
+            ws,
             parent_turn,
             &record.subagent_id,
             &record.child_session_id,
@@ -2835,6 +2989,7 @@ fn finalize_parent_turn_running_subagents(
         let sanitized_card = sanitize_subagent_card_for_history(&parent_card_map);
         broadcasts.push(persist_subagent_parent_snapshot_on_conn(
             &mut connection,
+            ws,
             parent_turn,
             &record.subagent_id,
             record.revision,
@@ -2845,6 +3000,9 @@ fn finalize_parent_turn_running_subagents(
     drop(connection);
     for broadcast in broadcasts {
         broadcast.send(ws);
+    }
+    for child_key in released_child_keys {
+        ws.release_subagent_coalescers(&child_key);
     }
 }
 
@@ -2875,6 +3033,7 @@ impl PreparedLaneBroadcast {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn persist_subagent_child_event_on_conn(
     connection: &mut rusqlite::Connection,
+    ws: &WebSocketHub,
     parent_turn: &LaneTurn,
     subagent_id: &str,
     child_session_id: &str,
@@ -2976,10 +3135,11 @@ pub(crate) fn persist_subagent_child_event_on_conn(
                 .ok()
                 .flatten()
         };
-        if let Some(seq) = seq
-            && let Some(obj) = framed.as_object_mut()
-        {
-            obj.insert("seq".to_string(), json!(seq));
+        if let Some(seq) = seq {
+            ws.record_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key, seq);
+            if let Some(obj) = framed.as_object_mut() {
+                obj.insert("seq".to_string(), json!(seq));
+            }
         }
     }
 
@@ -2999,6 +3159,7 @@ pub(crate) fn persist_subagent_child_event_on_conn(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn persist_subagent_parent_snapshot_on_conn(
     connection: &mut rusqlite::Connection,
+    ws: &WebSocketHub,
     parent_turn: &LaneTurn,
     subagent_id: &str,
     revision: i64,
@@ -3032,10 +3193,11 @@ pub(crate) fn persist_subagent_parent_snapshot_on_conn(
         )
         .ok()
         .flatten();
-    if let Some(seq) = seq
-        && let Some(obj) = framed.as_object_mut()
-    {
-        obj.insert("seq".to_string(), json!(seq));
+    if let Some(seq) = seq {
+        ws.record_lane_sync_seq(&parent_turn.lane_namespace, &parent_turn.history_key, seq);
+        if let Some(obj) = framed.as_object_mut() {
+            obj.insert("seq".to_string(), json!(seq));
+        }
     }
     PreparedLaneBroadcast {
         auth_user_id: parent_turn.auth_user_id.clone(),
@@ -3739,6 +3901,9 @@ fn prompt_queue_cancelled_payload(
         .ok()
         .flatten();
         if let Some(seq) = seq {
+            state
+                .ws
+                .record_lane_sync_seq(&lane.namespace, &lane.history_key, seq);
             if let Some(record) = payload.as_object_mut() {
                 record.insert("seq".to_string(), json!(seq));
             }
@@ -3776,6 +3941,9 @@ fn attach_command_snapshot(
     let Some(position) = position else {
         return;
     };
+    if let Some(seq) = position.persisted_seq {
+        ws.record_lane_sync_seq(lane_namespace, history_key, seq);
+    }
     if let Some(command) = record.get_mut("command").and_then(Value::as_object_mut) {
         command.insert("identity".to_string(), json!(position.identity));
         command.insert(
@@ -3816,20 +3984,22 @@ fn attach_delta_snapshot(
     );
     let coalescer = ws.delta_coalescer(lane_namespace, history_key);
     let position = coalescer.append_delta(db, &delta, ts, Some(identity));
+    let snapshot_seq = position.as_ref().and_then(|pos| pos.snapshot_seq);
     if let Some(position) = position {
+        if let Some(seq) = position.persisted_seq {
+            ws.record_lane_sync_seq(lane_namespace, history_key, seq);
+        }
         record.insert("streamId".to_string(), json!(position.stream_id));
         record.insert("startOffset".to_string(), json!(position.start_offset));
         record.insert("endOffset".to_string(), json!(position.end_offset));
     }
-    let after_seq = db
-        .connect()
-        .ok()
-        .and_then(|connection| {
-            SyncEventStore::default()
-                .get_latest_seq(&connection, lane_namespace, history_key)
-                .ok()
-        })
-        .unwrap_or(0);
+    let mut after_seq = ws.latest_lane_sync_seq(db, lane_namespace, history_key);
+    if let Some(snapshot_seq) = snapshot_seq
+        && snapshot_seq > after_seq
+    {
+        ws.record_lane_sync_seq(lane_namespace, history_key, snapshot_seq);
+        after_seq = snapshot_seq;
+    }
     record.insert("afterSeq".to_string(), json!(after_seq));
 }
 
@@ -4537,41 +4707,6 @@ fn normalize_prompt_queue_payload(payload: Option<&Value>) -> Map<String, Value>
     }
 }
 
-fn prompt_history_status(
-    entries: &[HistoryEntry],
-    client_message_id: &str,
-) -> Option<&'static str> {
-    let has_persisted_prompt = entries.iter().any(|entry| {
-        entry.role == "user"
-            && history_client_message_id(entry.kind.as_deref()) == client_message_id
-    });
-    if !has_persisted_prompt {
-        return None;
-    }
-    let mut in_turn = false;
-    let mut last_terminal = None;
-    for entry in entries {
-        if entry.role == "user" {
-            in_turn = history_client_message_id(entry.kind.as_deref()) == client_message_id;
-            if in_turn {
-                last_terminal = None;
-            }
-            continue;
-        }
-        if !in_turn {
-            continue;
-        }
-        if entry.role == "ai"
-            && !ads_state::is_intermediate_assistant_history_kind(entry.kind.as_deref())
-        {
-            last_terminal = Some("completed");
-        } else if entry.role == "status" && entry.kind.as_deref() == Some("error") {
-            last_terminal = Some("failed");
-        }
-    }
-    Some(last_terminal.unwrap_or("running"))
-}
-
 fn prompt_history_status_for_lane(
     state: &AppState,
     lane: &LaneBinding,
@@ -4584,8 +4719,11 @@ fn prompt_history_status_for_lane(
         history_config.max_entries_per_session,
         history_config.max_text_length,
     );
-    let entries = history.get(&connection, &lane.history_key).ok()?;
-    prompt_history_status(&entries, client_message_id)
+    history
+        .prompt_status(&connection, &lane.history_key, client_message_id)
+        .ok()
+        .flatten()
+        .map(PromptHistoryStatus::as_str)
 }
 
 fn build_prompt_rejection_error_frame(
@@ -5564,6 +5702,7 @@ async fn clear_command_history(connection: &ConnectionContext<'_>) {
 async fn persist_lane_event(connection: &ConnectionContext<'_>, payload: Value) -> Value {
     let lane = connection.lane.clone();
     let db = connection.state.auth.db().clone();
+    let ws = Arc::clone(&connection.state.ws);
     let namespace = lane.namespace.clone();
     let history_key = lane.history_key.clone();
     tokio::task::spawn_blocking(move || {
@@ -5610,10 +5749,11 @@ async fn persist_lane_event(connection: &ConnectionContext<'_>, payload: Value) 
                 })
                 .ok()
                 .flatten();
-            if let Some(seq) = seq
-                && let Some(record) = framed.as_object_mut()
-            {
-                record.insert("seq".to_string(), json!(seq));
+            if let Some(seq) = seq {
+                ws.record_lane_sync_seq(&namespace, &history_key, seq);
+                if let Some(record) = framed.as_object_mut() {
+                    record.insert("seq".to_string(), json!(seq));
+                }
             }
         }
         framed
@@ -6356,6 +6496,7 @@ async fn reset_shared_and_reply(
         lane_generations,
         bootstrap,
         deleted_subagent_keys,
+        cleared_sync_lanes,
     } = match reset {
         Ok(Ok(reset)) => reset,
         Ok(Err(error)) => {
@@ -6375,6 +6516,14 @@ async fn reset_shared_and_reply(
             .await;
         }
     };
+    for (namespace, sync_keys) in &cleared_sync_lanes {
+        state.ws.clear_lane_sync_seqs(namespace, sync_keys);
+    }
+    state.ws.observe_lane_sync_seq(
+        &next_lane.namespace,
+        &next_lane.history_key,
+        bootstrap.latest_seq,
+    );
     if !deleted_subagent_keys.is_empty() {
         state.ws.retire_subagent_lanes(&deleted_subagent_keys);
     }
@@ -6484,7 +6633,12 @@ async fn reset_lane_and_reply(
     })
     .await;
 
-    let (next_lane, bootstrap, deleted_subagent_keys) = match reset {
+    let LaneResetResult {
+        next_lane,
+        bootstrap,
+        deleted_subagent_keys,
+        cleared_sync_keys,
+    } = match reset {
         Ok(Ok(reset)) => reset,
         Ok(Err(error)) => {
             eprintln!("[ads-ws] clear_history failed: {error}");
@@ -6503,6 +6657,14 @@ async fn reset_lane_and_reply(
             .await;
         }
     };
+    state
+        .ws
+        .clear_lane_sync_seqs(&next_lane.namespace, &cleared_sync_keys);
+    state.ws.observe_lane_sync_seq(
+        &next_lane.namespace,
+        &next_lane.history_key,
+        bootstrap.latest_seq,
+    );
     if !deleted_subagent_keys.is_empty() {
         state.ws.retire_subagent_lanes(&deleted_subagent_keys);
     }
@@ -7081,73 +7243,82 @@ async fn handle_task_resume(
     let acp_driver_id = prepared.acp_driver_id;
     let acp_account_id = prepared.acp_account_id;
 
-    let applied = tokio::task::spawn_blocking(
-        move || -> Result<(LaneBinding, Bootstrap, Vec<String>), StateError> {
-            finalize_native_session_before_reset(&db, &current_lane, &workspace_root, true);
-            let (next_lane, _, deleted_subagent_keys) = reset_lane_state(
-                &db,
-                registry_for_db.as_deref(),
-                &current_lane,
-                history_config,
-                &workspace_root,
-            )?;
+    let applied = tokio::task::spawn_blocking(move || -> Result<LaneResetResult, StateError> {
+        finalize_native_session_before_reset(&db, &current_lane, &workspace_root, true);
+        let LaneResetResult {
+            next_lane,
+            deleted_subagent_keys,
+            cleared_sync_keys,
+            ..
+        } = reset_lane_state(
+            &db,
+            registry_for_db.as_deref(),
+            &current_lane,
+            history_config,
+            &workspace_root,
+        )?;
 
-            let mut db_conn = db.connect()?;
-            if !backfill_entries.is_empty() {
-                let history_store = HistoryStore::new(
-                    &next_lane.namespace,
-                    history_config.max_entries_per_session,
-                    history_config.max_text_length,
-                );
-                history_store.replace_entries(
-                    &db_conn,
-                    &next_lane.history_key,
-                    &backfill_entries,
-                )?;
+        let mut db_conn = db.connect()?;
+        if !backfill_entries.is_empty() {
+            let history_store = HistoryStore::new(
+                &next_lane.namespace,
+                history_config.max_entries_per_session,
+                history_config.max_text_length,
+            );
+            history_store.replace_entries(&db_conn, &next_lane.history_key, &backfill_entries)?;
+        }
+
+        if let Some(driver_id) = acp_driver_id.as_deref() {
+            let new_storage_key = ads_acp::build_acp_session_storage_key(
+                &next_lane.history_key,
+                &workspace_root.to_string_lossy(),
+                driver_id,
+                acp_account_id.as_deref(),
+                &next_lane.namespace,
+            );
+            if let Some(runner) = registry_for_db
+                .as_deref()
+                .and_then(|reg| reg.acp_runner_for_agent(&agent_id))
+            {
+                runner.bind_session_id(&new_storage_key, &target_session_id)?;
+            } else {
+                ads_acp::save_acp_session_id(&db, &new_storage_key, &target_session_id)?;
             }
-
-            if let Some(driver_id) = acp_driver_id.as_deref() {
-                let new_storage_key = ads_acp::build_acp_session_storage_key(
-                    &next_lane.history_key,
-                    &workspace_root.to_string_lossy(),
-                    driver_id,
-                    acp_account_id.as_deref(),
-                    &next_lane.namespace,
-                );
-                if let Some(runner) = registry_for_db
-                    .as_deref()
-                    .and_then(|reg| reg.acp_runner_for_agent(&agent_id))
-                {
-                    runner.bind_session_id(&new_storage_key, &target_session_id)?;
-                } else {
-                    ads_acp::save_acp_session_id(&db, &new_storage_key, &target_session_id)?;
-                }
-            } else if agent_id == crate::runtimes::NATIVE_AGENT_ID {
-                let now = ads_contract::time::now_unix_millis();
-                ads_state::save_native_transcript_override(
-                    &db_conn,
-                    &next_lane.history_key,
-                    &target_session_id,
-                    now,
-                )?;
-            }
-
-            let mut bootstrap = load_bootstrap_for_lane(
-                &mut db_conn,
-                registry_for_db.as_deref(),
-                &next_lane,
-                history_config,
-                &workspace_root,
-                None,
-                BootstrapWorkspaceMode::PathOnly,
+        } else if agent_id == crate::runtimes::NATIVE_AGENT_ID {
+            let now = ads_contract::time::now_unix_millis();
+            ads_state::save_native_transcript_override(
+                &db_conn,
+                &next_lane.history_key,
+                &target_session_id,
+                now,
             )?;
-            decorate_resumed_bootstrap(&mut bootstrap, Some(&target_session_id));
-            Ok((next_lane, bootstrap, deleted_subagent_keys))
-        },
-    )
+        }
+
+        let mut bootstrap = load_bootstrap_for_lane(
+            &mut db_conn,
+            registry_for_db.as_deref(),
+            &next_lane,
+            history_config,
+            &workspace_root,
+            None,
+            BootstrapWorkspaceMode::PathOnly,
+        )?;
+        decorate_resumed_bootstrap(&mut bootstrap, Some(&target_session_id));
+        Ok(LaneResetResult {
+            next_lane,
+            bootstrap,
+            deleted_subagent_keys,
+            cleared_sync_keys,
+        })
+    })
     .await;
 
-    let (next_lane, bootstrap, deleted_subagent_keys) = match applied {
+    let LaneResetResult {
+        next_lane,
+        bootstrap,
+        deleted_subagent_keys,
+        cleared_sync_keys,
+    } = match applied {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
             eprintln!("[ads-ws] task_resume failed: {error}");
@@ -7174,6 +7345,14 @@ async fn handle_task_resume(
             .await;
         }
     };
+    state
+        .ws
+        .clear_lane_sync_seqs(&next_lane.namespace, &cleared_sync_keys);
+    state.ws.observe_lane_sync_seq(
+        &next_lane.namespace,
+        &next_lane.history_key,
+        bootstrap.latest_seq,
+    );
 
     if !deleted_subagent_keys.is_empty() {
         state.ws.retire_subagent_lanes(&deleted_subagent_keys);
@@ -7218,6 +7397,14 @@ struct SharedResetResult {
     lane_generations: HashMap<String, i64>,
     bootstrap: Bootstrap,
     deleted_subagent_keys: Vec<String>,
+    cleared_sync_lanes: Vec<(&'static str, Vec<String>)>,
+}
+
+struct LaneResetResult {
+    next_lane: LaneBinding,
+    bootstrap: Bootstrap,
+    deleted_subagent_keys: Vec<String>,
+    cleared_sync_keys: Vec<String>,
 }
 
 fn reset_shared_state(
@@ -7232,6 +7419,7 @@ fn reset_shared_state(
     let now = ads_contract::time::now_unix_millis();
     let mut lane_generations = HashMap::new();
     let mut deleted_subagent_keys = Vec::new();
+    let mut cleared_sync_lanes = Vec::new();
     for chat_session_id in chat_session_ids {
         let logical_history_key = format!(
             "{}::{}::{}",
@@ -7250,6 +7438,7 @@ fn reset_shared_state(
         history_store.clear_logical_lane(&connection, &logical_history_key)?;
         let sync_keys = lane_history_keys(&logical_history_key, current_generation);
         SyncEventStore::default().clear_lanes(&mut connection, namespace, &sync_keys)?;
+        cleared_sync_lanes.push((namespace, sync_keys));
         let deleted = delete_subagent_sessions_for_parent(
             &connection,
             &source_lane.auth_user_id,
@@ -7281,6 +7470,7 @@ fn reset_shared_state(
         lane_generations,
         bootstrap,
         deleted_subagent_keys,
+        cleared_sync_lanes,
     })
 }
 
@@ -7290,7 +7480,7 @@ fn reset_lane_state(
     lane: &LaneBinding,
     history_config: HistoryConfig,
     workspace_root: &Path,
-) -> Result<(LaneBinding, Bootstrap, Vec<String>), StateError> {
+) -> Result<LaneResetResult, StateError> {
     let mut connection = db.connect()?;
     let now = ads_contract::time::now_unix_millis();
     let current_generation = get_lane_generation(
@@ -7337,7 +7527,12 @@ fn reset_lane_state(
         None,
         BootstrapWorkspaceMode::PathOnly,
     )?;
-    Ok((next_lane, bootstrap, deleted_subagent_keys))
+    Ok(LaneResetResult {
+        next_lane,
+        bootstrap,
+        deleted_subagent_keys,
+        cleared_sync_keys: sync_keys,
+    })
 }
 
 async fn wait_for_overflow(overflow_rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -7854,7 +8049,7 @@ fn collect_completed_client_message_ids(entries: &[HistoryEntry]) -> Vec<String>
     let mut current = String::new();
     for entry in entries {
         if entry.role == "user" {
-            current = history_client_message_id(entry.kind.as_deref());
+            current = ads_state::history_client_message_id(entry.kind.as_deref());
             continue;
         }
         if current.is_empty() {
@@ -8784,64 +8979,116 @@ mod tests {
 
     #[test]
     fn derives_prompt_history_status_from_the_last_terminal_entry() {
-        let entry = |role: &str, kind: Option<&str>| HistoryEntry {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let connection = db.connect().expect("connection");
+        let store = HistoryStore::new(ACTIONS_NAMESPACE, 200, 64 * 1024);
+        let mk = |role: &str, kind: Option<&str>, ts: i64| HistoryEntry {
             role: role.to_string(),
-            text: String::new(),
-            ts: 0,
+            text: format!("entry-{ts}"),
+            ts,
             kind: kind.map(str::to_string),
         };
+
+        store
+            .replace_entries(
+                &connection,
+                "lane-running",
+                &[mk("user", Some("client_message_id:cm-1"), 1)],
+            )
+            .expect("replace running");
         assert_eq!(
-            prompt_history_status(&[entry("user", Some("client_message_id:cm-1"))], "cm-1"),
+            store
+                .prompt_status(&connection, "lane-running", "cm-1")
+                .expect("status")
+                .map(PromptHistoryStatus::as_str),
             Some("running")
         );
-        assert_eq!(
-            prompt_history_status(
+
+        store
+            .replace_entries(
+                &connection,
+                "lane-failed",
                 &[
-                    entry("user", Some("client_message_id:cm-1")),
-                    entry("ai", None),
-                    entry("status", Some("error")),
+                    mk("user", Some("client_message_id:cm-1"), 1),
+                    mk("ai", None, 2),
+                    mk("status", Some("error"), 3),
                 ],
-                "cm-1"
-            ),
+            )
+            .expect("replace failed");
+        assert_eq!(
+            store
+                .prompt_status(&connection, "lane-failed", "cm-1")
+                .expect("status")
+                .map(PromptHistoryStatus::as_str),
             Some("failed")
         );
-        assert_eq!(
-            prompt_history_status(
+
+        store
+            .replace_entries(
+                &connection,
+                "lane-completed",
                 &[
-                    entry("user", Some("client_message_id:cm-1")),
-                    entry("status", Some("error")),
-                    entry("ai", None),
+                    mk("user", Some("client_message_id:cm-1"), 1),
+                    mk("status", Some("error"), 2),
+                    mk("ai", None, 3),
                 ],
-                "cm-1"
-            ),
+            )
+            .expect("replace completed");
+        assert_eq!(
+            store
+                .prompt_status(&connection, "lane-completed", "cm-1")
+                .expect("status")
+                .map(PromptHistoryStatus::as_str),
             Some("completed")
         );
+
         let phase_kind =
             ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-1", false);
         let terminal_kind =
             ads_state::build_assistant_phase_history_kind("cm-1", "cm-1-assistant-2", true);
-        assert_eq!(
-            prompt_history_status(
+        store
+            .replace_entries(
+                &connection,
+                "lane-phase",
                 &[
-                    entry("user", Some("client_message_id:cm-1")),
-                    entry("ai", Some(phase_kind.as_str())),
+                    mk("user", Some("client_message_id:cm-1"), 1),
+                    mk("ai", Some(phase_kind.as_str()), 2),
                 ],
-                "cm-1"
-            ),
+            )
+            .expect("replace phase");
+        assert_eq!(
+            store
+                .prompt_status(&connection, "lane-phase", "cm-1")
+                .expect("status")
+                .map(PromptHistoryStatus::as_str),
             Some("running")
         );
+
+        store
+            .add(
+                &connection,
+                "lane-phase",
+                mk("ai", Some(terminal_kind.as_str()), 3),
+            )
+            .expect("add terminal");
         assert_eq!(
-            prompt_history_status(
-                &[
-                    entry("user", Some("client_message_id:cm-1")),
-                    entry("ai", Some(phase_kind.as_str())),
-                    entry("ai", Some(terminal_kind.as_str())),
-                ],
-                "cm-1"
-            ),
+            store
+                .prompt_status(&connection, "lane-phase", "cm-1")
+                .expect("status")
+                .map(PromptHistoryStatus::as_str),
             Some("completed")
         );
-        assert_eq!(prompt_history_status(&[entry("user", None)], "cm-1"), None);
+
+        store
+            .replace_entries(&connection, "lane-missing", &[mk("user", None, 1)])
+            .expect("replace missing");
+        assert_eq!(
+            store
+                .prompt_status(&connection, "lane-missing", "cm-1")
+                .expect("status"),
+            None
+        );
     }
 
     #[test]
@@ -9715,5 +9962,317 @@ mod tests {
         assert_eq!(retry["clientMessageId"], "cmid-1");
         assert!(retry.get("rejectedBeforeAck").is_none());
         assert_eq!(retry["message"], "Agent unavailable");
+    }
+
+    #[test]
+    fn attach_delta_snapshot_tracks_after_seq_without_per_chunk_db_lookups() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let ws = WebSocketHub::new(WebSocketConfig::default());
+        let namespace = ACTIONS_NAMESPACE;
+        let logical_key = "user-1::session-1::main";
+        let history_key = logical_key;
+
+        // Pre-existing persisted event in SQLite before any live delta arrives.
+        let initial_seq = {
+            let mut conn = db.connect().expect("conn");
+            SyncEventStore::default()
+                .append(
+                    &mut conn,
+                    AppendSyncEvent {
+                        namespace,
+                        lane_key: history_key,
+                        event_type: "prompt_queue",
+                        event_id: Some("prompt_queue:cm-1"),
+                        revision: None,
+                        payload: &json!({ "type": "prompt_queue" }),
+                        ts: Some(1_000),
+                        run_id: None,
+                    },
+                )
+                .expect("append initial")
+                .expect("initial seq")
+        };
+
+        // First delta flushes a new `delta_snapshot` row (AUTOINCREMENT seq > initial_seq),
+        // seeding the in-memory cache with 0 `get_latest_seq` lookups.
+        let mut first_delta = json!({
+            "type": "delta",
+            "delta": "Hello ",
+            "ts": 1_100,
+            "clientMessageId": "cm-1",
+        });
+        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut first_delta);
+        let first_after_seq = first_delta["afterSeq"].as_i64().expect("afterSeq");
+        assert!(first_after_seq > initial_seq);
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
+        // Subsequent rapid chunks stay inside the 750ms coalescing window and must not
+        // perform any `get_latest_seq` SQLite lookups.
+        for chunk in ["world", "!", " chunk-3", " chunk-4"] {
+            let mut frame = json!({
+                "type": "delta",
+                "delta": chunk,
+                "ts": 1_101,
+                "clientMessageId": "cm-1",
+            });
+            attach_delta_snapshot(&db, &ws, namespace, history_key, &mut frame);
+            assert_eq!(frame["afterSeq"].as_i64(), Some(first_after_seq));
+        }
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
+        // Command snapshot persistence advances the cached seq without any extra DB read.
+        let mut command_frame = json!({
+            "type": "command",
+            "ts": 1_200,
+            "command": {
+                "id": "cmd-1",
+                "command": "cargo test",
+                "status": "running",
+                "outputDelta": "running..."
+            }
+        });
+        attach_command_snapshot(&db, &ws, namespace, history_key, &mut command_frame);
+        let mut after_cmd_delta = json!({
+            "type": "delta",
+            "delta": " after-cmd",
+            "ts": 1_201,
+            "clientMessageId": "cm-1",
+        });
+        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut after_cmd_delta);
+        let after_cmd_seq = after_cmd_delta["afterSeq"].as_i64().expect("afterSeq");
+        assert!(after_cmd_seq > first_after_seq);
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
+        // Ensure a pending un-flushed chunk exists even if earlier DB writes took > 750 ms
+        // under heavy parallel test load, then verify timer flush advances the cached seq.
+        let mut pending_delta = json!({
+            "type": "delta",
+            "delta": " pending-for-timer",
+            "ts": 1_201,
+            "clientMessageId": "cm-1",
+        });
+        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut pending_delta);
+        let seq_before_timer_flush = pending_delta["afterSeq"].as_i64().expect("afterSeq");
+        assert!(seq_before_timer_flush >= after_cmd_seq);
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
+        let future_now = ads_contract::time::now_unix_millis() + 10_000;
+        ws.flush_delta_snapshots(&db, future_now);
+        let db_latest = {
+            let conn = db.connect().expect("conn");
+            SyncEventStore::default()
+                .get_latest_seq(&conn, namespace, history_key)
+                .expect("latest")
+        };
+        assert!(db_latest > seq_before_timer_flush);
+        let mut after_flush_delta = json!({
+            "type": "delta",
+            "delta": " after-flush",
+            "ts": 1_202,
+            "clientMessageId": "cm-1",
+        });
+        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut after_flush_delta);
+        assert_eq!(after_flush_delta["afterSeq"].as_i64(), Some(db_latest));
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
+        // Warm-cache race guard: if a coalescer flush committed a newer `delta_snapshot` seq
+        // before `flush_delta_snapshots` recorded it in `latest_sync_seqs`, the next live delta
+        // must still catch up to `position.snapshot_seq` instead of emitting a stale `afterSeq`.
+        let race_now = ads_contract::time::now_unix_millis() + 20_000;
+        let raced_seq = ws
+            .delta_coalescer(namespace, history_key)
+            .flush_due(&db, race_now)
+            .expect("direct flush_due persists new snapshot seq");
+        assert!(raced_seq > db_latest);
+        assert_eq!(
+            ws.cached_lane_sync_seq(namespace, history_key),
+            Some(db_latest)
+        );
+        let mut after_race_delta = json!({
+            "type": "delta",
+            "delta": " after-race",
+            "ts": 1_203,
+            "clientMessageId": "cm-1",
+        });
+        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut after_race_delta);
+        assert_eq!(after_race_delta["afterSeq"].as_i64(), Some(raced_seq));
+        assert_eq!(
+            ws.cached_lane_sync_seq(namespace, history_key),
+            Some(raced_seq)
+        );
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
+        // Broadcasting a persisted frame with a higher `seq` (e.g. subagent sync) also advances cache.
+        let synthetic_seq = raced_seq + 5;
+        ws.broadcast_lane_frame(
+            "user-1",
+            "session-1",
+            "main",
+            logical_key,
+            1,
+            &json!({ "type": "subagent", "seq": synthetic_seq }),
+        );
+        let mut after_broadcast_delta = json!({
+            "type": "delta",
+            "delta": " after-subagent",
+            "ts": 1_204,
+            "clientMessageId": "cm-1",
+        });
+        attach_delta_snapshot(&db, &ws, namespace, history_key, &mut after_broadcast_delta);
+        assert_eq!(
+            after_broadcast_delta["afterSeq"].as_i64(),
+            Some(synthetic_seq)
+        );
+        assert_eq!(ws.sync_seq_db_lookup_count(), 0);
+
+        // Cold hub fallback: when a restarted hub sees deltas without a fresh flush, it performs
+        // at most one DB `get_latest_seq` lookup and caches it for all subsequent chunks.
+        let cold_ws = WebSocketHub::new(WebSocketConfig::default());
+        let mut empty_delta_1 = json!({ "type": "delta", "delta": "", "ts": 1_300 });
+        attach_delta_snapshot(&db, &cold_ws, namespace, history_key, &mut empty_delta_1);
+        assert_eq!(empty_delta_1["afterSeq"].as_i64(), Some(raced_seq));
+        assert_eq!(cold_ws.sync_seq_db_lookup_count(), 1);
+
+        let mut empty_delta_2 = json!({ "type": "delta", "delta": "", "ts": 1_301 });
+        attach_delta_snapshot(&db, &cold_ws, namespace, history_key, &mut empty_delta_2);
+        assert_eq!(empty_delta_2["afterSeq"].as_i64(), Some(raced_seq));
+        assert_eq!(cold_ws.sync_seq_db_lookup_count(), 1);
+
+        // Clearing sync lanes evicts stale cache so cleared lanes fall back to DB (`0`).
+        {
+            let mut conn = db.connect().expect("conn");
+            SyncEventStore::default()
+                .clear_lanes(&mut conn, namespace, &[history_key.to_string()])
+                .expect("clear lanes");
+        }
+        cold_ws.clear_lane_sync_seqs(namespace, &[history_key.to_string()]);
+        let mut post_clear_delta = json!({ "type": "delta", "delta": "", "ts": 1_400 });
+        attach_delta_snapshot(&db, &cold_ws, namespace, history_key, &mut post_clear_delta);
+        assert_eq!(post_clear_delta["afterSeq"].as_i64(), Some(0));
+        assert_eq!(cold_ws.sync_seq_db_lookup_count(), 2);
+    }
+
+    #[test]
+    fn subagent_sync_persistence_records_seq_immediately_and_evicts_completed_subagents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+        let ws = WebSocketHub::new(WebSocketConfig::default());
+        let parent_logical = "user-1::session-1::main";
+        let child_session_id = "subagent:sub-1";
+        let child_history_key = logical_history_key("user-1", "session-1", child_session_id);
+        let parent_turn = LaneTurn {
+            key: ads_runtime::LaneTurnKey::PromptQueue(1),
+            kind: ads_runtime::LaneTurnKind::UserPrompt,
+            client_message_id: "cm-parent".to_string(),
+            auth_user_id: "user-1".to_string(),
+            user_id: 1,
+            session_id: "session-1".to_string(),
+            chat_session_id: "main".to_string(),
+            history_key: parent_logical.to_string(),
+            logical_history_key: parent_logical.to_string(),
+            lane_namespace: ACTIONS_NAMESPACE.to_string(),
+            lane_generation: 1,
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            payload: serde_json::Map::new(),
+            history_display_text: None,
+            created_at: 2_000,
+            started_at: Some(2_000),
+        };
+
+        // Mark subagent active while streaming and persist child + parent rows inside conn helpers
+        // WITHOUT calling `broadcast.send(&ws)` yet.
+        ws.set_subagent_active(&child_history_key, true);
+        let (child_broadcast, parent_broadcast) = {
+            let mut conn = db.connect().expect("conn");
+            let child = persist_subagent_child_event_on_conn(
+                &mut conn,
+                &ws,
+                &parent_turn,
+                "sub-1",
+                child_session_id,
+                json!({ "type": "status", "message": "working", "ts": 2_000 }),
+                None,
+            )
+            .expect("child broadcast");
+            let parent = persist_subagent_parent_snapshot_on_conn(
+                &mut conn,
+                &ws,
+                &parent_turn,
+                "sub-1",
+                1,
+                2_001,
+                json!({ "id": "sub-1", "status": "running" }),
+            );
+            (child, parent)
+        };
+
+        let child_seq = child_broadcast.frame["seq"].as_i64().expect("child seq");
+        let parent_seq = parent_broadcast.frame["seq"].as_i64().expect("parent seq");
+        assert_eq!(
+            ws.cached_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key),
+            Some(child_seq)
+        );
+        assert_eq!(
+            ws.cached_lane_sync_seq(ACTIONS_NAMESPACE, parent_logical),
+            Some(parent_seq)
+        );
+
+        // Live parent delta emitted before `parent_broadcast.send(&ws)` already carries `parent_seq`.
+        let mut parent_delta = json!({
+            "type": "delta",
+            "delta": "parent streaming",
+            "ts": 2_002,
+            "clientMessageId": "cm-parent",
+        });
+        attach_delta_snapshot(
+            &db,
+            &ws,
+            ACTIONS_NAMESPACE,
+            parent_logical,
+            &mut parent_delta,
+        );
+        assert!(parent_delta["afterSeq"].as_i64().unwrap_or(0) >= parent_seq);
+
+        // Terminal subagent turn event via `emit_lane_turn_event_with` must evict the child cache
+        // entry AFTER persisting and broadcasting the terminal frame.
+        let child_turn = LaneTurn {
+            key: ads_runtime::LaneTurnKey::PromptQueue(2),
+            kind: ads_runtime::LaneTurnKind::UserPrompt,
+            client_message_id: "subagent:sub-1".to_string(),
+            auth_user_id: "user-1".to_string(),
+            user_id: 1,
+            session_id: "session-1".to_string(),
+            chat_session_id: child_session_id.to_string(),
+            history_key: child_history_key.clone(),
+            logical_history_key: child_history_key.clone(),
+            lane_namespace: SUBAGENT_NAMESPACE.to_string(),
+            lane_generation: 1,
+            workspace_root: dir.path().to_string_lossy().to_string(),
+            payload: serde_json::Map::new(),
+            history_display_text: None,
+            created_at: 2_000,
+            started_at: Some(2_000),
+        };
+        emit_lane_turn_event_with(
+            &db,
+            &ws,
+            &child_turn,
+            None,
+            json!({ "type": "result", "ok": true, "output": "done" }),
+        );
+        assert_eq!(
+            ws.cached_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key),
+            None
+        );
+
+        // Once inactive, late/terminal broadcasts and historical opens must not re-insert into cache.
+        ws.set_subagent_active(&child_history_key, false);
+        child_broadcast.send(&ws);
+        ws.observe_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key, child_seq + 10);
+        assert_eq!(
+            ws.cached_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key),
+            None
+        );
     }
 }

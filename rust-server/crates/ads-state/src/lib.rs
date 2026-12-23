@@ -68,7 +68,7 @@ pub use cwd_store::{WEB_CWD_NAMESPACE, get_user_cwd, set_user_cwd};
 pub use history_store::{
     ASSISTANT_ITEM_HISTORY_PREFIX, ASSISTANT_PHASE_HISTORY_PREFIX,
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
-    HistoryStore, HistoryWindow, IndexedHistoryEntry, PromptExecutionMetadata,
+    HistoryStore, HistoryWindow, IndexedHistoryEntry, PromptExecutionMetadata, PromptHistoryStatus,
     assistant_phase_client_message_id, build_assistant_phase_history_kind,
     build_client_message_history_kind, history_client_message_id,
     history_key_belongs_to_logical_lane, history_key_for_generation,
