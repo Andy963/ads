@@ -887,7 +887,7 @@ mod tests {
 
     #[test]
     fn extract_ignores_fenced_and_inline_code_and_parses_query() {
-        let text = "Look at `![inline](/api/attachments/skip-inline/raw)`\n```md\n![fenced](/api/attachments/skip-fenced/raw)\n```\nReal:\n![attachment 1](/api/attachments/att-1/raw?workspace=%2Ftmp%2Fproj)\n![attachment 2](/api/attachments/att-2/raw)";
+        let text = "Look at `![inline](/api/attachments/skip-inline/raw)`\n```md\n![fenced](/api/attachments/skip-fenced/raw)\n```\nReal:\n![attachment 1](/api/attachments/att-1/raw?workspace=%2Ftmp%2Fproj#w=1280&h=720)\n![attachment 2](/api/attachments/att-2/raw#w=640&h=480)";
         let refs = extract_prompt_attachment_references(text).expect("extract");
         assert_eq!(
             refs,

@@ -5,6 +5,8 @@ type PendingImagePreview = {
   key: string;
   src: string;
   href: string;
+  width?: number;
+  height?: number;
 };
 
 const props = defineProps<{
@@ -35,7 +37,15 @@ const emit = defineEmits<{
         <div class="attachmentsViewerBody">
           <div class="attachmentsViewerImages">
             <template v-for="img in props.previews" :key="img.key">
-              <img v-if="img.src" class="attachmentsViewerImg" :src="img.src" alt="" />
+              <img
+                v-if="img.src"
+                class="attachmentsViewerImg"
+                :src="img.src"
+                :width="img.width"
+                :height="img.height"
+                :style="img.width && img.height ? { aspectRatio: `${img.width} / ${img.height}` } : undefined"
+                alt=""
+              />
             </template>
           </div>
         </div>
@@ -113,7 +123,6 @@ const emit = defineEmits<{
 .attachmentsViewerImg {
   display: block;
   flex: 0 0 auto;
-  width: auto;
   height: auto;
   max-width: min(878px, calc(100vw - 46px));
   max-height: min(76vh, calc(var(--ads-visual-viewport-height, 100dvh) - 96px));

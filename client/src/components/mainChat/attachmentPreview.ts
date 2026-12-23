@@ -1,6 +1,10 @@
+import { resolveImageDimensions } from "../../lib/attachmentDimensions";
+
 export type ComposerImagePreview = {
   src: string;
   href: string;
+  width?: number;
+  height?: number;
 };
 
 const MARKDOWN_IMAGE_RE = /^!\[[^\]]*\]\((.+)\)$/s;
@@ -182,7 +186,16 @@ function appendTokenQuery(url: string, token?: string): string {
 export function resolveComposerImagePreview(raw: string, options?: { apiToken?: string }): ComposerImagePreview | null {
   const normalized = normalizeComposerImageSource(raw);
   if (!normalized) return null;
-  const finalUrl = appendTokenQuery(normalized, options?.apiToken);
+  const { cleanUrl, dimensions } = resolveImageDimensions(normalized);
+  const finalUrl = appendTokenQuery(cleanUrl, options?.apiToken);
+  if (dimensions) {
+    return {
+      src: finalUrl,
+      href: finalUrl,
+      width: dimensions.width,
+      height: dimensions.height,
+    };
+  }
   return {
     src: finalUrl,
     href: finalUrl,
