@@ -5273,6 +5273,7 @@ mod tests {
         fs::create_dir_all(&wide_acp_dir).expect("mkdir wide acp");
         let wide_conn = create_summary_db(&wide_acp_dir);
         let wide_root = "wide-root";
+        wide_conn.execute_batch("BEGIN").expect("begin wide batch");
         wide_conn
             .execute(
                 "INSERT INTO conversation_summaries (
@@ -5304,6 +5305,9 @@ mod tests {
                 [],
             )
             .expect("insert wide grandchild");
+        wide_conn
+            .execute_batch("COMMIT")
+            .expect("commit wide batch");
         assert!(has_active_descendant_on_conn(&wide_conn, wide_root));
         wide_conn
             .execute(
