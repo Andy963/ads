@@ -2864,6 +2864,10 @@ fn normalize_tool_call_info(info: &mut ToolCallInfo) {
     if let Some(raw_output) = info.raw_output.as_mut() {
         *raw_output = sanitize_json_value(raw_output.clone(), TOOL_TEXT_LIMIT, 0, false);
     }
+    for item in &mut info.content {
+        *item =
+            ads_contract::text_sanitize::strip_inline_image_data_urls_in_json(std::mem::take(item));
+    }
 
     let mut normalized_exec = Map::new();
     if let Some(command) = command {
@@ -2921,6 +2925,8 @@ fn first_str<'a>(obj: Option<&'a Map<String, Value>>, keys: &[&str]) -> Option<&
 }
 
 fn bound_tail_text(text: &str, limit: usize, prefix: &str) -> String {
+    let stripped = ads_contract::text_sanitize::strip_inline_image_data_urls(text);
+    let text = stripped.as_ref();
     if text.len() <= limit {
         return text.to_string();
     }
@@ -2933,6 +2939,8 @@ fn bound_tail_text(text: &str, limit: usize, prefix: &str) -> String {
 }
 
 fn bound_head_text(text: &str, limit: usize, suffix: &str) -> String {
+    let stripped = ads_contract::text_sanitize::strip_inline_image_data_urls(text);
+    let text = stripped.as_ref();
     if text.len() <= limit {
         return text.to_string();
     }
@@ -2971,7 +2979,8 @@ fn sanitize_json_value(
                 .map(|item| sanitize_json_value(item, text_limit, depth + 1, preserve_head))
                 .collect(),
         ),
-        Value::Object(map) => {
+        Value::Object(mut map) => {
+            ads_contract::text_sanitize::sanitize_structured_image_block(&mut map);
             let mut next = Map::new();
             for (k, v) in map.into_iter().take(MAX_ITEMS) {
                 next.insert(
@@ -4581,5 +4590,65 @@ mod quota_tests {
             }],
         };
         assert_eq!(earliest_agy_five_hour_reset_ms(&weekly_only), None);
+    }
+
+    #[test]
+    fn normalize_tool_call_info_strips_inline_image_base64_before_truncation() {
+        let oversized_b64 = "C".repeat(TOOL_TEXT_LIMIT + 4_000);
+        let mut info = ToolCallInfo {
+            tool_call_id: "call-img-1".to_string(),
+            title: Some(format!("capture data:image/png;base64,{oversized_b64}")),
+            kind: Some("tool".to_string()),
+            status: Some("completed".to_string()),
+            content: vec![
+                json!({"type": "image", "mimeType": "image/webp", "data": oversized_b64}),
+                json!({"type": "text", "text": "/api/attachments/keep.png"}),
+            ],
+            locations: Vec::new(),
+            raw_input: Some(json!({
+                "note": format!("input data:image/jpeg;base64,{oversized_b64}")
+            })),
+            raw_output: Some(json!({
+                "combinedOutput": format!("prefix data:image/png;base64,{oversized_b64} suffix"),
+                "nested": [format!("data:image/gif;base64,{oversized_b64}")]
+            })),
+            extra: Map::new(),
+        };
+
+        normalize_tool_call_info(&mut info);
+
+        let expected_bytes = (TOOL_TEXT_LIMIT + 4_000) * 3 / 4;
+        assert_eq!(
+            info.title.as_deref(),
+            Some(
+                format!("capture [omitted data:image/png base64, ~{expected_bytes} bytes]")
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            info.raw_output.as_ref().unwrap()["combinedOutput"],
+            json!(format!(
+                "prefix [omitted data:image/png base64, ~{expected_bytes} bytes] suffix"
+            ))
+        );
+        assert_eq!(
+            info.raw_output.as_ref().unwrap()["nested"][0],
+            json!(format!(
+                "[omitted data:image/gif base64, ~{expected_bytes} bytes]"
+            ))
+        );
+        assert_eq!(
+            info.extra["normalized"]["aggregatedOutput"],
+            json!(format!(
+                "prefix [omitted data:image/png base64, ~{expected_bytes} bytes] suffix"
+            ))
+        );
+        assert_eq!(
+            info.content[0]["data"],
+            json!(format!(
+                "[omitted data:image/webp base64, ~{expected_bytes} bytes]"
+            ))
+        );
+        assert_eq!(info.content[1]["text"], json!("/api/attachments/keep.png"));
     }
 }

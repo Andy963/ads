@@ -503,7 +503,8 @@ impl HistoryStore {
     ) -> StateResult<bool> {
         let session_id = session_id.trim();
         let client_message_id = client_message_id.trim();
-        let trimmed_text = new_text.trim();
+        let stripped = ads_contract::text_sanitize::strip_inline_image_data_urls(new_text.trim());
+        let trimmed_text = stripped.trim();
         if session_id.is_empty() || client_message_id.is_empty() || trimmed_text.is_empty() {
             return Ok(false);
         }
@@ -757,11 +758,12 @@ impl HistoryStore {
 
     fn normalize(&self, entry: HistoryEntry) -> Option<HistoryEntry> {
         let role = entry.role.trim().to_string();
-        let text = entry.text.trim().to_string();
+        let stripped = ads_contract::text_sanitize::strip_inline_image_data_urls(entry.text.trim());
+        let text = stripped.trim();
         if role.is_empty() || text.is_empty() {
             return None;
         }
-        let text = truncate_utf16(&text, self.max_text_length);
+        let text = truncate_utf16(text, self.max_text_length);
         let kind = entry
             .kind
             .map(|value| value.trim().to_string())
@@ -1570,6 +1572,38 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("idx_history_entries_client_message_id")),
             "expected query plan to use idx_history_entries_client_message_id, got: {details:?}"
+        );
+    }
+
+    #[test]
+    fn append_strips_inline_image_data_urls_before_truncation_and_preserves_attachments() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = crate::StateDb::open(dir.path().join("state.db")).expect("state db");
+        let connection = db.connect().expect("connection");
+        let store = HistoryStore::new("web-actions", 50, 512);
+
+        let huge_b64 = "B".repeat(4_000);
+        let raw_text = format!(
+            "before data:image/png;base64,{huge_b64} middle /api/attachments/img-1.png after"
+        );
+        store
+            .add(
+                &connection,
+                "lane-img",
+                HistoryEntry {
+                    role: "status".to_string(),
+                    text: raw_text,
+                    ts: 1_700_000_000_000,
+                    kind: Some("command".to_string()),
+                },
+            )
+            .expect("add history");
+
+        let entries = store.get(&connection, "lane-img").expect("get history");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].text,
+            "before [omitted data:image/png base64, ~3000 bytes] middle /api/attachments/img-1.png after"
         );
     }
 }
