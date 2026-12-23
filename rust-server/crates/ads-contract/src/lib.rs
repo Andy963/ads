@@ -9,6 +9,7 @@ pub mod role_profiles;
 pub mod schedule;
 pub mod serde_support;
 pub mod sync;
+pub mod text_sanitize;
 pub mod time;
 pub mod ws;
 

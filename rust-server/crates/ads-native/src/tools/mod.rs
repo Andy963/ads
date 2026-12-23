@@ -366,7 +366,8 @@ impl NativeToolExecutor {
                 .remove(&result.session_id);
         }
         let status = result.terminal_status().to_string();
-        let mut payload = result.payload();
+        let mut payload =
+            ads_contract::text_sanitize::strip_inline_image_data_urls_in_json(result.payload());
         if let Value::Object(record) = &mut payload {
             shrink_payload(record);
         }
@@ -389,12 +390,12 @@ impl NativeToolExecutor {
         let output = self.redact(&output);
         let loop_result = Some(
             self.redact(
-                &json!({
+                &ads_contract::text_sanitize::strip_inline_image_data_urls_in_json(json!({
                     "exit_code": result.exit_code,
                     "timed_out": result.timed_out,
                     "stdout": result.stdout,
                     "stderr": result.stderr,
-                })
+                }))
                 .to_string(),
             ),
         );
@@ -411,7 +412,14 @@ impl NativeToolExecutor {
                 frame_allowed: false,
                 status,
                 exit_code: result.exit_code,
-                aggregated_output: Some(self.redact(aggregated.trim_end())),
+                aggregated_output: Some(
+                    self.redact(
+                        ads_contract::text_sanitize::strip_inline_image_data_urls(
+                            aggregated.trim_end(),
+                        )
+                        .as_ref(),
+                    ),
+                ),
             }),
         }
     }

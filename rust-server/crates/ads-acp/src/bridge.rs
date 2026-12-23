@@ -2186,9 +2186,11 @@ impl AcpEventBridge {
             .or(tool_call.kind.as_deref())
             .unwrap_or("tool");
         let status = tool_call.status.as_deref().unwrap_or("in_progress");
+        let sanitized_label =
+            ads_contract::text_sanitize::strip_inline_image_data_urls(command_label);
         let mut command = Map::new();
         command.insert("id".to_string(), json!(tool_call.tool_call_id));
-        command.insert("command".to_string(), json!(command_label));
+        command.insert("command".to_string(), json!(sanitized_label.as_ref()));
         command.insert("status".to_string(), json!(status));
         if let Some(kind) = tool_call.kind.as_ref() {
             command.insert("kind".to_string(), json!(kind));
@@ -2197,10 +2199,20 @@ impl AcpEventBridge {
             command.insert("locations".to_string(), json!(tool_call.locations));
         }
         if let Some(raw_input) = tool_call.raw_input.as_ref() {
-            command.insert("rawInput".to_string(), raw_input.clone());
+            command.insert(
+                "rawInput".to_string(),
+                ads_contract::text_sanitize::strip_inline_image_data_urls_in_json(
+                    raw_input.clone(),
+                ),
+            );
         }
         if let Some(raw_output) = tool_call.raw_output.as_ref() {
-            command.insert("rawOutput".to_string(), raw_output.clone());
+            command.insert(
+                "rawOutput".to_string(),
+                ads_contract::text_sanitize::strip_inline_image_data_urls_in_json(
+                    raw_output.clone(),
+                ),
+            );
         }
         if let Some(exit_code) = tool_call
             .extra
@@ -2218,7 +2230,13 @@ impl AcpEventBridge {
             command.insert("exit_code".to_string(), json!(exit_code));
         }
         if !tool_call.content.is_empty() {
-            command.insert("content".to_string(), json!(tool_call.content));
+            let sanitized_content: Vec<Value> = tool_call
+                .content
+                .iter()
+                .cloned()
+                .map(ads_contract::text_sanitize::strip_inline_image_data_urls_in_json)
+                .collect();
+            command.insert("content".to_string(), Value::Array(sanitized_content));
         }
         self.emit_ads(json!({
             "type": "command",
@@ -4805,5 +4823,56 @@ mod tests {
         bridge.handle_update(native_update_1);
         bridge.handle_update(native_update_2);
         assert_eq!(bridge.subagent_count(), 3);
+    }
+
+    #[test]
+    fn emit_command_frame_strips_inline_image_base64_in_raw_fields_and_content() {
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let sink = std::sync::Arc::clone(&emitted);
+        let ctx = ads_runtime::PromptRunContext::new(std::sync::Arc::new(move |ev| {
+            sink.lock().expect("emitted").push(ev);
+        }));
+        let mut bridge = AcpEventBridge::new("cm-img-strip", Some(ctx));
+        let payload = "E".repeat(400);
+        let update = SessionUpdate::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-bridge-img",
+            "title": "take_screenshot",
+            "status": "completed",
+            "rawInput": {
+                "preview": format!("data:image/png;base64,{payload}")
+            },
+            "rawOutput": {
+                "stdout": format!("Captured data:image/jpeg;base64,{payload} ok")
+            },
+            "content": [
+                {"type": "image", "mimeType": "image/png", "data": payload},
+                {"type": "text", "text": "/api/attachments/ok.png"}
+            ]
+        }))
+        .expect("parse tool_call");
+        bridge.handle_update(update);
+
+        let frames = emitted.lock().expect("frames");
+        let cmd_frame = frames
+            .iter()
+            .find(|ev| ev["type"] == "command")
+            .expect("command frame");
+        assert_eq!(
+            cmd_frame["command"]["rawInput"]["preview"],
+            json!("[omitted data:image/png base64, ~300 bytes]")
+        );
+        assert_eq!(
+            cmd_frame["command"]["rawOutput"]["stdout"],
+            json!("Captured [omitted data:image/jpeg base64, ~300 bytes] ok")
+        );
+        assert_eq!(
+            cmd_frame["command"]["content"][0]["data"],
+            json!("[omitted data:image/png base64, ~300 bytes]")
+        );
+        assert_eq!(
+            cmd_frame["command"]["content"][1]["text"],
+            json!("/api/attachments/ok.png")
+        );
     }
 }

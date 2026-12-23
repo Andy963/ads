@@ -1871,7 +1871,10 @@ pub fn sync_agy_transcript_with_options(
                     {
                         last_step_is_terminal_planner_reply = true;
                     }
-                    let bounded = truncate_agy_chars(content, MAX_AGY_ASSISTANT_TEXT_CHARS);
+                    let stripped_content =
+                        ads_contract::text_sanitize::strip_inline_image_data_urls(content);
+                    let bounded =
+                        truncate_agy_chars(stripped_content.as_ref(), MAX_AGY_ASSISTANT_TEXT_CHARS);
                     let duplicates_send_message = latest_send_message_report
                         .as_deref()
                         .is_some_and(|report| report == bounded);
@@ -1970,8 +1973,12 @@ pub fn sync_agy_transcript_with_options(
                     let skip_dup_running =
                         is_trailing_running && last_running_step_key == Some(running_key.as_str());
                     if is_new && !skip_dup_running {
-                        let bounded_output = (!cleaned_output.is_empty()).then(|| {
-                            truncate_agy_chars(&cleaned_output, MAX_AGY_TOOL_OUTPUT_CHARS)
+                        let stripped_output =
+                            ads_contract::text_sanitize::strip_inline_image_data_urls(
+                                &cleaned_output,
+                            );
+                        let bounded_output = (!stripped_output.is_empty()).then(|| {
+                            truncate_agy_chars(stripped_output.as_ref(), MAX_AGY_TOOL_OUTPUT_CHARS)
                         });
                         let mut cmd = Map::new();
                         cmd.insert("id".to_string(), json!(pending.step_id));
@@ -2191,7 +2198,8 @@ pub fn sync_agy_transcript_with_options(
 
 /// Ensures serialized JSON for a child `command` history entry stays strictly below
 /// `HistoryStore`'s 64 KiB UTF-16 truncation limit so `JSON.parse` never sees broken JSON.
-pub fn bound_command_json_for_history(mut value: Value) -> Value {
+pub fn bound_command_json_for_history(value: Value) -> Value {
+    let mut value = ads_contract::text_sanitize::strip_inline_image_data_urls_in_json(value);
     if value.to_string().encode_utf16().count() <= MAX_HISTORY_JSON_UTF16_UNITS {
         return value;
     }
@@ -2225,7 +2233,8 @@ pub fn bound_command_json_for_history(mut value: Value) -> Value {
 
 /// Ensures serialized JSON for a child `file_change` (`patch`) history entry stays strictly
 /// below `HistoryStore`'s 64 KiB UTF-16 truncation limit without corrupting JSON syntax.
-pub fn bound_patch_json_for_history(mut value: Value) -> Value {
+pub fn bound_patch_json_for_history(value: Value) -> Value {
+    let mut value = ads_contract::text_sanitize::strip_inline_image_data_urls_in_json(value);
     if value.to_string().encode_utf16().count() <= MAX_HISTORY_JSON_UTF16_UNITS {
         return value;
     }
@@ -5316,5 +5325,18 @@ mod tests {
             )
             .expect("idle wide grandchild");
         assert!(!has_active_descendant_on_conn(&wide_conn, wide_root));
+    }
+
+    #[test]
+    fn bound_command_json_for_history_strips_inline_image_base64_before_size_truncation() {
+        let huge_b64 = "F".repeat(70_000);
+        let bounded = bound_command_json_for_history(json!({
+            "id": "step-img",
+            "output": format!("start data:image/png;base64,{huge_b64} end")
+        }));
+        assert_eq!(
+            bounded["output"],
+            json!("start [omitted data:image/png base64, ~52500 bytes] end")
+        );
     }
 }
