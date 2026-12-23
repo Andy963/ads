@@ -6,7 +6,10 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use ads_state::{PromptExecutionMetadata, build_client_message_history_kind};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
+use rusqlite::types::ValueRef;
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -343,24 +346,41 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SummaryColumnPresence {
+    Present,
+    Absent,
+    TableMissing,
+}
+
+fn try_summary_table_has_column(
+    conn: &Connection,
+    column: &str,
+) -> rusqlite::Result<SummaryColumnPresence> {
+    let (total_cols, matched_cols): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN name = ?1 THEN 1 ELSE 0 END), 0)
+         FROM pragma_table_info('conversation_summaries')",
+        params![column],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if total_cols == 0 {
+        Ok(SummaryColumnPresence::TableMissing)
+    } else if matched_cols > 0 {
+        Ok(SummaryColumnPresence::Present)
+    } else {
+        Ok(SummaryColumnPresence::Absent)
+    }
+}
+
 fn summary_table_has_workspace_uris(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('conversation_summaries') WHERE name = 'workspace_uris'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )
-    .unwrap_or(0)
-        > 0
+    summary_table_has_column(conn, "workspace_uris")
 }
 
 fn summary_table_has_column(conn: &Connection, column: &str) -> bool {
-    conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('conversation_summaries') WHERE name = ?1",
-        params![column],
-        |row| row.get::<_, i64>(0),
+    matches!(
+        try_summary_table_has_column(conn, column),
+        Ok(SummaryColumnPresence::Present)
     )
-    .unwrap_or(0)
-        > 0
 }
 
 pub fn parse_agy_workspace_paths(raw_uris: &str) -> Vec<String> {
@@ -585,18 +605,23 @@ fn query_summary_on_conn(
     conn: &Connection,
     conversation_id: &str,
 ) -> Option<AgyConversationSummary> {
-    let sql = if summary_table_has_workspace_uris(conn) {
-        "SELECT conversation_id, title, status, agent_name, parent_conversation_id,
-                not_fully_idle, killed, step_count, last_modified_time, workspace_uris
-         FROM conversation_summaries
-         WHERE conversation_id = ?1"
-    } else {
-        "SELECT conversation_id, title, status, agent_name, parent_conversation_id,
-                not_fully_idle, killed, step_count, last_modified_time, ''
-         FROM conversation_summaries
-         WHERE conversation_id = ?1"
+    let workspace_expr = match try_summary_table_has_column(conn, "workspace_uris").ok()? {
+        SummaryColumnPresence::Present => "workspace_uris",
+        SummaryColumnPresence::Absent => "''",
+        SummaryColumnPresence::TableMissing => return None,
     };
-    conn.query_row(sql, params![conversation_id.trim()], map_summary_row)
+    let parent_expr = match try_summary_table_has_column(conn, "parent_conversation_id").ok()? {
+        SummaryColumnPresence::Present => "parent_conversation_id",
+        SummaryColumnPresence::Absent => "''",
+        SummaryColumnPresence::TableMissing => return None,
+    };
+    let sql = format!(
+        "SELECT conversation_id, title, status, agent_name, {parent_expr},
+                not_fully_idle, killed, step_count, last_modified_time, {workspace_expr}
+         FROM conversation_summaries
+         WHERE conversation_id = ?1"
+    );
+    conn.query_row(&sql, params![conversation_id.trim()], map_summary_row)
         .optional()
         .ok()
         .flatten()
@@ -613,19 +638,48 @@ fn query_agy_conversation_summary_with_descendants(
     if !db_path.is_file() {
         return None;
     }
-    let conn = open_readonly_sqlite(&db_path)?;
-    let summary = query_summary_on_conn(&conn, conversation_id)?;
+    let mut conn = open_readonly_sqlite(&db_path)?;
+    // Keep the parent summary lookup and the entire descendant BFS on one SQLite read snapshot
+    // so concurrent descendant-to-parent handoffs cannot yield a torn (parent=IDLE, child=IDLE) view.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .ok()?;
+    let summary = query_summary_on_conn(&tx, conversation_id)?;
     let has_active_descendant = if !summary.killed
         && summary
             .status
             .trim()
             .eq_ignore_ascii_case("CASCADE_RUN_STATUS_IDLE")
     {
-        has_active_descendant_on_conn(&conn, &summary.conversation_id)
+        has_active_descendant_on_conn(&tx, &summary.conversation_id)
     } else {
         false
     };
+    let _ = tx.finish();
     Some((summary, has_active_descendant))
+}
+
+fn sqlite_row_flag_is_true(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<bool> {
+    match row.get_ref(idx)? {
+        ValueRef::Null => Ok(false),
+        ValueRef::Integer(v) => Ok(v != 0),
+        ValueRef::Real(v) => Ok(v.is_finite() && v != 0.0),
+        ValueRef::Text(bytes) => {
+            let text = std::str::from_utf8(bytes).unwrap_or("").trim();
+            if text.eq_ignore_ascii_case("true") {
+                Ok(true)
+            } else if text.eq_ignore_ascii_case("false") || text.is_empty() {
+                Ok(false)
+            } else if let Ok(v) = text.parse::<i64>() {
+                Ok(v != 0)
+            } else if let Ok(v) = text.parse::<f64>() {
+                Ok(v.is_finite() && v != 0.0)
+            } else {
+                Ok(false)
+            }
+        }
+        ValueRef::Blob(_) => Ok(false),
+    }
 }
 
 fn is_agy_summary_active(status: &str, not_fully_idle: bool, killed: bool) -> bool {
@@ -645,8 +699,13 @@ fn is_agy_summary_active(status: &str, not_fully_idle: bool, killed: bool) -> bo
 /// finalized prematurely.
 fn has_active_descendant_on_conn(conn: &Connection, root_conversation_id: &str) -> bool {
     let root_id = root_conversation_id.trim();
-    if root_id.is_empty() || !summary_table_has_column(conn, "parent_conversation_id") {
+    if root_id.is_empty() {
         return false;
+    }
+    match try_summary_table_has_column(conn, "parent_conversation_id") {
+        Ok(SummaryColumnPresence::Present) => {}
+        Ok(SummaryColumnPresence::Absent) => return false,
+        Ok(SummaryColumnPresence::TableMissing) | Err(_) => return true,
     }
     let mut visited = HashSet::new();
     visited.insert(root_id.to_string());
@@ -672,8 +731,8 @@ fn has_active_descendant_on_conn(conn: &Connection, root_conversation_id: &str) 
             Ok((
                 row.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                row.get::<_, i64>(2).unwrap_or(0) != 0,
-                row.get::<_, i64>(3).unwrap_or(0) != 0,
+                sqlite_row_flag_is_true(row, 2)?,
+                sqlite_row_flag_is_true(row, 3)?,
             ))
         }) else {
             return true;
@@ -712,8 +771,8 @@ fn open_readonly_sqlite(path: &Path) -> Option<Connection> {
 
 fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgyConversationSummary> {
     let last_mod: String = row.get::<_, Option<String>>(8)?.unwrap_or_default();
-    let not_fully_idle = row.get::<_, i64>(5).unwrap_or(0) != 0;
-    let killed = row.get::<_, i64>(6).unwrap_or(0) != 0;
+    let not_fully_idle = sqlite_row_flag_is_true(row, 5)?;
+    let killed = sqlite_row_flag_is_true(row, 6)?;
     Ok(AgyConversationSummary {
         conversation_id: row.get(0)?,
         title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -5028,12 +5087,13 @@ mod tests {
         let depth5_ignored = sync_child(AgyTranscriptSyncOptions::default());
         assert_eq!(depth5_ignored.terminal_status, Some("completed"));
 
-        // 5. Terminal descendants (`FAILED`, `CANCELLED`, `killed = 1`) do not block completion.
+        // 5. Terminal descendants (`ERROR`, `FAILED`, `CANCELLED`, `killed = 1`) do not block completion.
         conn.execute(
             "DELETE FROM conversation_summaries WHERE conversation_id LIKE 'desc-%'",
             [],
         )
         .expect("clear desc");
+        upsert_row("desc-error", child_id, "CASCADE_RUN_STATUS_ERROR", 1, 0, 2);
         upsert_row("desc-fail", child_id, "CASCADE_RUN_STATUS_FAILED", 1, 0, 2);
         upsert_row(
             "desc-cancel",
@@ -5053,6 +5113,23 @@ mod tests {
         );
         let terminal_descendants = sync_child(AgyTranscriptSyncOptions::default());
         assert_eq!(terminal_descendants.terminal_status, Some("completed"));
+
+        // Text/real boolean encodings in `numeric` columns are decoded accurately.
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_summaries (
+                conversation_id, status, agent_name, parent_conversation_id,
+                not_fully_idle, killed, step_count, last_modified_time
+             ) VALUES ('desc-text-active', 'CASCADE_RUN_STATUS_IDLE', 'research', ?1, 'true', 'false', 2, '2026-12-23 06:01:05.000+00:00')",
+            params![child_id],
+        )
+        .expect("insert text flag row");
+        assert!(has_active_descendant_on_conn(&conn, child_id));
+        conn.execute(
+            "UPDATE conversation_summaries SET not_fully_idle = 0.0, killed = 'true' WHERE conversation_id = 'desc-text-active'",
+            [],
+        )
+        .expect("update text flag row");
+        assert!(!has_active_descendant_on_conn(&conn, child_id));
 
         // 6. Cycles in `parent_conversation_id` (reachable self-loop and multi-node cycle back to
         //    `child_id`) terminate cleanly without infinite recursion.
@@ -5106,5 +5183,134 @@ mod tests {
             ..AgyTranscriptSyncOptions::default()
         });
         assert_eq!(behind_now_complete.terminal_status, Some("completed"));
+    }
+
+    #[test]
+    fn descendant_check_handles_legacy_schema_sqlite_errors_and_visited_bound() {
+        // 1. Legacy schema without `parent_conversation_id` falls back to `false` and allows
+        //    parent completion rather than failing closed or failing summary reads.
+        let legacy_dir = tempdir().expect("legacy tempdir");
+        let legacy_acp_dir = legacy_dir.path().join("antigravity-cli");
+        fs::create_dir_all(&legacy_acp_dir).expect("mkdir legacy acp");
+        let legacy_conn = Connection::open(legacy_acp_dir.join("conversation_summaries.db"))
+            .expect("open legacy db");
+        legacy_conn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id text PRIMARY KEY,
+                    title text NOT NULL DEFAULT '',
+                    step_count integer NOT NULL DEFAULT 0,
+                    last_modified_time datetime NOT NULL,
+                    status text NOT NULL DEFAULT '',
+                    agent_name text NOT NULL DEFAULT '',
+                    not_fully_idle numeric NOT NULL DEFAULT 0,
+                    killed numeric NOT NULL DEFAULT 0
+                );",
+            )
+            .expect("legacy schema");
+        legacy_conn
+            .execute(
+                "INSERT INTO conversation_summaries (
+                    conversation_id, status, agent_name, not_fully_idle, killed, step_count, last_modified_time
+                 ) VALUES ('legacy-child', 'CASCADE_RUN_STATUS_IDLE', 'research', 0, 0, 2, '2026-12-23 06:01:05.000+00:00')",
+                [],
+            )
+            .expect("insert legacy row");
+        assert!(!has_active_descendant_on_conn(&legacy_conn, "legacy-child"));
+        let (summary, has_active) =
+            query_agy_conversation_summary_with_descendants(&legacy_acp_dir, "legacy-child")
+                .expect("legacy summary query");
+        assert_eq!(summary.conversation_id, "legacy-child");
+        assert!(!has_active);
+
+        // 2. Missing `conversation_summaries` table fails closed (`true`).
+        let empty_conn = Connection::open_in_memory().expect("open empty db");
+        assert!(has_active_descendant_on_conn(
+            &empty_conn,
+            "missing-table-child"
+        ));
+
+        // 3. Transient SQLite lock (`SQLITE_BUSY`) during schema/descendant lookup fails closed (`true`)
+        //    instead of failing open (`false`).
+        let busy_dir = tempdir().expect("busy tempdir");
+        let busy_acp_dir = busy_dir.path().join("antigravity-cli");
+        fs::create_dir_all(&busy_acp_dir).expect("mkdir busy acp");
+        let writer_conn = create_summary_db(&busy_acp_dir);
+        writer_conn
+            .execute(
+                "INSERT INTO conversation_summaries (
+                    conversation_id, status, agent_name, parent_conversation_id,
+                    not_fully_idle, killed, step_count, last_modified_time
+                 ) VALUES ('busy-parent', 'CASCADE_RUN_STATUS_IDLE', 'research', 'root', 0, 0, 2, '2026-12-23 06:01:05.000+00:00')",
+                [],
+            )
+            .expect("insert busy row");
+        let reader_conn = Connection::open_with_flags(
+            busy_acp_dir.join("conversation_summaries.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .expect("open readonly reader");
+        reader_conn
+            .busy_timeout(Duration::from_millis(0))
+            .expect("zero busy timeout");
+        writer_conn
+            .execute_batch("BEGIN EXCLUSIVE")
+            .expect("acquire exclusive lock");
+        assert!(
+            has_active_descendant_on_conn(&reader_conn, "busy-parent"),
+            "SQLITE_BUSY on schema guard must fail closed"
+        );
+        writer_conn.execute_batch("ROLLBACK").expect("release lock");
+        assert!(
+            !has_active_descendant_on_conn(&reader_conn, "busy-parent"),
+            "once lock is released with no descendants, check returns false"
+        );
+
+        // 4. `MAX_AGY_DESCENDANT_VISITED` bounds the BFS frontier cleanly without hitting
+        //    SQLite parameter limits even with > MAX_AGY_DESCENDANT_VISITED wide children.
+        let wide_dir = tempdir().expect("wide tempdir");
+        let wide_acp_dir = wide_dir.path().join("antigravity-cli");
+        fs::create_dir_all(&wide_acp_dir).expect("mkdir wide acp");
+        let wide_conn = create_summary_db(&wide_acp_dir);
+        let wide_root = "wide-root";
+        wide_conn
+            .execute(
+                "INSERT INTO conversation_summaries (
+                    conversation_id, status, agent_name, parent_conversation_id,
+                    not_fully_idle, killed, step_count, last_modified_time
+                 ) VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', 'top', 0, 0, 2, '2026-12-23 06:01:05.000+00:00')",
+                params![wide_root],
+            )
+            .expect("insert wide root");
+        for idx in 0..(MAX_AGY_DESCENDANT_VISITED + 20) {
+            let child = format!("wide-child-{idx:04}");
+            wide_conn
+                .execute(
+                    "INSERT INTO conversation_summaries (
+                        conversation_id, status, agent_name, parent_conversation_id,
+                        not_fully_idle, killed, step_count, last_modified_time
+                     ) VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 'research', ?2, 0, 0, 2, '2026-12-23 06:01:05.000+00:00')",
+                    params![child, wide_root],
+                )
+                .expect("insert wide child");
+        }
+        // Depth-2 active child under the first direct child is within the bounded frontier.
+        wide_conn
+            .execute(
+                "INSERT INTO conversation_summaries (
+                    conversation_id, status, agent_name, parent_conversation_id,
+                    not_fully_idle, killed, step_count, last_modified_time
+                 ) VALUES ('wide-grandchild-active', 'CASCADE_RUN_STATUS_RUNNING', 'research', 'wide-child-0000', 1, 0, 1, '2026-12-23 06:01:05.000+00:00')",
+                [],
+            )
+            .expect("insert wide grandchild");
+        assert!(has_active_descendant_on_conn(&wide_conn, wide_root));
+        wide_conn
+            .execute(
+                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = 'wide-grandchild-active'",
+                [],
+            )
+            .expect("idle wide grandchild");
+        assert!(!has_active_descendant_on_conn(&wide_conn, wide_root));
     }
 }
