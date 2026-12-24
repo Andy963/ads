@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { nextTick } from "vue";
 import { config, flushPromises, mount } from "@vue/test-utils";
 import { markPendingAgyLoginView } from "../lib/agyPendingLogin";
 import ModelManager from "../components/ModelManager.vue";
@@ -30,20 +29,6 @@ function fixture() {
   };
   return { providers, models, services, profiles, api };
 }
-function touchEvent(type: string, touches: Array<{ clientX: number; clientY: number }>, changedTouches = touches): Event {
-  const event = new Event(type, { bubbles: true, cancelable: true });
-  Object.defineProperties(event, {
-    touches: { value: touches },
-    changedTouches: { value: changedTouches },
-  });
-  return event;
-}
-async function swipeModel(row: { element: Element }, start: { clientX: number; clientY: number }, end: { clientX: number; clientY: number }): Promise<void> {
-  row.element.dispatchEvent(touchEvent("touchstart", [start]));
-  row.element.dispatchEvent(touchEvent("touchmove", [end]));
-  row.element.dispatchEvent(touchEvent("touchend", [], [end]));
-  await nextTick();
-}
 beforeEach(() => { config.global.stubs.teleport = true; });
 afterEach(() => { delete config.global.stubs.teleport; vi.restoreAllMocks(); localStorage.clear(); sessionStorage.clear(); });
 
@@ -59,6 +44,13 @@ describe("provider-first model management", () => {
     await wrapper.get('[data-testid="provider-settings-tab"]').trigger("click");
     await flushPromises();
     expect(wrapper.get('[data-testid="provider-settings-tab"]').attributes("aria-pressed")).toBe("true");
+    expect(wrapper.get('[data-testid="provider-toggle-p1"]').attributes("aria-expanded")).toBe("false");
+    expect(wrapper.get('[data-testid="provider-toggle-p2"]').attributes("aria-expanded")).toBe("false");
+    expect(wrapper.find('[data-testid="model-row-m1"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="model-row-m2"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="provider-toggle-p1"]').trigger("click");
+    await wrapper.get('[data-testid="provider-toggle-p2"]').trigger("click");
     expect(wrapper.get('[data-testid="provider-row-p1"]').find('[data-testid="model-row-m1"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="provider-row-p1"]').find('[data-testid="model-row-m2"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="provider-row-p2"]').find('[data-testid="model-row-m2"]').exists()).toBe(true);
@@ -69,6 +61,8 @@ describe("provider-first model management", () => {
     await flushPromises();
     expect(reopened.get('[data-testid="provider-settings-tab"]').attributes("aria-pressed")).toBe("true");
     expect(reopened.get('[data-testid="settings-providers-panel"]').exists()).toBe(true);
+    expect(reopened.get('[data-testid="provider-toggle-p1"]').attributes("aria-expanded")).toBe("true");
+    expect(reopened.get('[data-testid="provider-toggle-p2"]').attributes("aria-expanded")).toBe("true");
     reopened.unmount();
 
     const overridden = mount(ModelManager, { props: { api: api as any, initialSection: "conversation" } });
@@ -98,6 +92,7 @@ describe("provider-first model management", () => {
     const { api } = fixture();
     const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
+    await wrapper.get('[data-testid="provider-toggle-p1"]').trigger("click");
     await wrapper.get('[data-testid="provider-edit-p1"]').trigger("click");
     expect(wrapper.get('[data-testid="provider-dialog"] .sheetBody').classes()).toContain("settingsScrollArea");
     expect(wrapper.get('[data-testid="provider-dialog"]').text()).toContain("Native runtime uses the selected API format: Responses or Chat completions.");
@@ -117,6 +112,7 @@ describe("provider-first model management", () => {
     const { api } = fixture();
     const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
+    await wrapper.get('[data-testid="provider-toggle-p2"]').trigger("click");
     await wrapper.get('[data-testid="provider-edit-p2"]').trigger("click");
     expect(wrapper.get('[data-testid="provider-api-key"]').attributes("placeholder")).toBe("Enter API key");
     wrapper.unmount();
@@ -138,6 +134,7 @@ describe("provider-first model management", () => {
     const { api } = fixture();
     const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
+    await wrapper.get('[data-testid="provider-toggle-p2"]').trigger("click");
     await wrapper.get('[data-testid="provider-add-model-p2"]').trigger("click");
     await wrapper.get('[data-testid="model-manager-model-id"]').setValue("new-model");
     await wrapper.get('[data-testid="model-form"]').trigger("submit");
@@ -164,93 +161,123 @@ describe("provider-first model management", () => {
     wrapper.unmount();
   });
 
-  it("reveals a delete action for a horizontal model swipe and suppresses the follow-up click", async () => {
-    const { api } = fixture();
+  it("collapses providers by default, orders Connection and Add model above models, and keeps actions button independent", async () => {
+    const { api, providers, models } = fixture();
+    models.push({
+      id: "m-legacy",
+      modelId: "legacy-model",
+      displayName: "legacy-model",
+      provider: "",
+      providerId: null as unknown as string,
+      isEnabled: true,
+      isDefault: false,
+    });
     const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
-    const row = wrapper.get('[data-testid="model-row-m1"]');
-    await swipeModel(row, { clientX: 180, clientY: 40 }, { clientX: 90, clientY: 42 });
-    expect(row.attributes("style")).toContain("translateX(-80px)");
-    expect(wrapper.get('[data-testid="model-swipe-delete-m1"]').attributes("tabindex")).toBe("0");
-    await row.trigger("click");
-    expect(wrapper.find('[data-testid="model-manager-dialog"]').exists()).toBe(false);
-    expect(row.attributes("style")).toContain("translateX(0px)");
+
+    // Collapsed by default with summary info visible.
+    const p1Toggle = wrapper.get('[data-testid="provider-toggle-p1"]');
+    expect(p1Toggle.attributes("aria-expanded")).toBe("false");
+    expect(p1Toggle.text()).toContain("Provider One");
+    expect(wrapper.get('[data-testid="provider-count-p1"]').text()).toBe("1 model");
+    expect(p1Toggle.text()).toContain("Ready");
+    expect(wrapper.find('[data-testid="provider-body-p1"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="provider-toggle-unassigned"]').attributes("aria-expanded")).toBe("false");
+    expect(wrapper.get('[data-testid="provider-count-unassigned"]').text()).toBe("1 model");
+
+    // Clicking overflow actions must not expand the card.
+    await wrapper.get('[data-testid="provider-actions-p1"]').trigger("click");
+    expect(wrapper.get('[data-testid="provider-actions"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="provider-toggle-p1"]').attributes("aria-expanded")).toBe("false");
+    await wrapper.get('[data-testid="provider-actions"] [data-testid="sheet-cancel"]').trigger("click");
+
+    // Expanding shows Connection, Add model, then model rows in order.
+    await p1Toggle.trigger("click");
+    expect(p1Toggle.attributes("aria-expanded")).toBe("true");
+    const rowOrder = wrapper
+      .get('[data-testid="provider-body-p1"]')
+      .findAll("button")
+      .map(button => button.attributes("data-testid"));
+    expect(rowOrder).toEqual(["provider-edit-p1", "provider-add-model-p1", "model-row-m1"]);
+    expect(wrapper.find('[data-testid^="model-swipe-delete-"]').exists()).toBe(false);
+
+    // Unassigned legacy models group expands cleanly too.
+    await wrapper.get('[data-testid="provider-toggle-unassigned"]').trigger("click");
+    expect(wrapper.get('[data-testid="provider-body-unassigned"]').find('[data-testid="model-row-m-legacy"]').exists()).toBe(true);
+    expect(wrapper.get('[data-testid="provider-row-unassigned"]').text()).toContain("Choose a provider when editing these legacy models.");
+
+    // Newly created provider auto-expands, and deleted providers are pruned from storage.
+    api.post.mockImplementationOnce(async () => {
+      const created = { id: "p3", name: "Provider Three", baseUrl: "https://three.invalid/v1", isEnabled: true, hasCredential: false };
+      providers.push(created);
+      return created;
+    });
+    await wrapper.get('[data-testid="provider-add"]').trigger("click");
+    await wrapper.get('[data-testid="provider-name"]').setValue("Provider Three");
+    await wrapper.get('[data-testid="provider-base-url"]').setValue("https://three.invalid/v1");
+    await wrapper.get('[data-testid="provider-form"]').trigger("submit");
+    await flushPromises();
+    expect(wrapper.get('[data-testid="provider-toggle-p3"]').attributes("aria-expanded")).toBe("true");
+    expect(wrapper.get('[data-testid="provider-count-p3"]').text()).toBe("0 models");
+
+    api.delete.mockImplementationOnce(async () => {
+      const index = providers.findIndex(item => item.id === "p3");
+      if (index >= 0) providers.splice(index, 1);
+      return {};
+    });
+    await wrapper.get('[data-testid="provider-actions-p3"]').trigger("click");
+    await wrapper.get('[data-testid="provider-delete-p3"]').trigger("click");
+    const confirmDeleteBtn = wrapper.get('[data-testid="settings-delete-confirm"]').findAll("button").find(b => b.text().includes("Delete"));
+    await confirmDeleteBtn!.trigger("click");
+    await flushPromises();
+    expect(JSON.parse(localStorage.getItem("ads.expandedModelProviders") || "[]")).not.toContain("p3");
     wrapper.unmount();
   });
 
-  it("opens the existing delete confirmation without opening the model editor", async () => {
+  it("omits duplicate modelId subtitle when displayName matches modelId and keeps it when aliased", async () => {
+    const { api, models } = fixture();
+    models.push({
+      id: "m-same",
+      modelId: "gemini-3.1-pro",
+      displayName: "gemini-3.1-pro",
+      provider: "Provider One",
+      providerId: "p1",
+      isEnabled: true,
+      isDefault: false,
+    });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
+    await flushPromises();
+    await wrapper.get('[data-testid="provider-toggle-p1"]').trigger("click");
+
+    const aliasedRow = wrapper.get('[data-testid="model-row-m1"]');
+    expect(aliasedRow.find(".settingsDetail").exists()).toBe(true);
+    expect(aliasedRow.find(".settingsDetail").text()).toBe("same-name");
+
+    const duplicateRow = wrapper.get('[data-testid="model-row-m-same"]');
+    expect(duplicateRow.text()).toContain("gemini-3.1-pro");
+    expect(duplicateRow.find(".settingsDetail").exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("deletes a model through the edit sheet confirmation without horizontal swipe controls", async () => {
     const { api } = fixture();
     const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
-    const row = wrapper.get('[data-testid="model-row-m1"]');
-    await swipeModel(row, { clientX: 180, clientY: 40 }, { clientX: 90, clientY: 42 });
-    await wrapper.get('[data-testid="model-swipe-delete-m1"]').trigger("click");
-    expect(wrapper.find('[data-testid="model-manager-dialog"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="settings-delete-confirm"]').text()).toContain("Delete Provider One model?");
+    await wrapper.get('[data-testid="provider-toggle-p1"]').trigger("click");
+    expect(wrapper.find('[data-testid="model-swipe-delete-m1"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="model-row-m1"]').trigger("click");
+    await wrapper.get('[data-testid="model-manager-delete"]').trigger("click");
+    const confirm = wrapper.get('[data-testid="settings-delete-confirm"]');
+    expect(confirm.text()).toContain("Delete Provider One model?");
     expect(api.delete).not.toHaveBeenCalled();
-    wrapper.unmount();
-  });
 
-  it("lets predominantly vertical movement pass through without opening the swipe action", async () => {
-    const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
-    await flushPromises();
-    const row = wrapper.get('[data-testid="model-row-m1"]');
-    await swipeModel(row, { clientX: 100, clientY: 40 }, { clientX: 104, clientY: 120 });
-    expect(row.attributes("style")).toContain("translateX(0px)");
-    expect(wrapper.get('[data-testid="model-swipe-delete-m1"]').attributes("tabindex")).toBe("-1");
-    await row.trigger("click");
-    expect(wrapper.get('[data-testid="model-manager-dialog"]').exists()).toBe(true);
-    wrapper.unmount();
-  });
-
-  it("closes an open swipe action when another model row or an outside control is clicked", async () => {
-    const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
-    await flushPromises();
-    const firstRow = wrapper.get('[data-testid="model-row-m1"]');
-    await swipeModel(firstRow, { clientX: 180, clientY: 40 }, { clientX: 90, clientY: 42 });
-    await wrapper.get('[data-testid="model-row-m2"]').trigger("click");
-    expect(firstRow.attributes("style")).toContain("translateX(0px)");
-    expect(wrapper.find('[data-testid="model-manager-dialog"]').exists()).toBe(false);
-    await swipeModel(firstRow, { clientX: 180, clientY: 40 }, { clientX: 90, clientY: 42 });
-    await wrapper.get('[data-testid="provider-add-model-p1"]').trigger("click");
-    expect(firstRow.attributes("style")).toContain("translateX(0px)");
-    expect(wrapper.get('[data-testid="model-manager-dialog"]').exists()).toBe(true);
-    wrapper.unmount();
-  });
-
-  it("does not bleed destructive red background when models enter busy or delete states", async () => {
-    const { api } = fixture();
-    let resolveDelete: () => void = () => {};
-    api.delete.mockImplementationOnce(() => new Promise<void>(resolve => { resolveDelete = resolve; }));
-
-    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
-    await flushPromises();
-
-    const row = wrapper.get('[data-testid="model-row-m1"]');
-    const rowSwipe = wrapper.get(".modelRowSwipe");
-    expect(rowSwipe.classes()).not.toContain("destructive");
-
-    await swipeModel(row, { clientX: 180, clientY: 40 }, { clientX: 90, clientY: 42 });
-    expect(wrapper.get('[data-testid="model-row-m1"]').attributes("style")).toContain("translateX(-80px)");
-
-    await wrapper.get('[data-testid="model-swipe-delete-m1"]').trigger("click");
-    expect(wrapper.get('[data-testid="settings-delete-confirm"]').exists()).toBe(true);
-    expect(wrapper.get('[data-testid="model-row-m1"]').attributes("style")).toContain("translateX(0px)");
-
-    const confirmButton = wrapper.get('[data-testid="settings-delete-confirm"]').findAll("button").find(b => b.text().includes("Delete"));
+    const confirmButton = confirm.findAll("button").find(b => b.text().includes("Delete"));
     expect(confirmButton).toBeDefined();
     await confirmButton!.trigger("click");
-    await nextTick();
-
-    const surfaceButton = wrapper.get('[data-testid="model-row-m1"]');
-    expect(surfaceButton.attributes("disabled")).toBeDefined();
-    expect(rowSwipe.classes()).not.toContain("revealed");
-    expect(rowSwipe.classes()).not.toContain("destructive");
-
-    resolveDelete();
     await flushPromises();
+    expect(api.delete).toHaveBeenCalledWith("/api/model-configs/m1?removeReferences=true");
+    expect(wrapper.find('[data-testid="model-manager-dialog"]').exists()).toBe(false);
     wrapper.unmount();
   });
 
@@ -278,6 +305,7 @@ describe("model token limits", () => {
     Object.assign(models[0], { configJson });
     const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
+    await wrapper.get('[data-testid="provider-toggle-p1"]').trigger("click");
     await wrapper.get(`[data-testid="${create ? "provider-add-model-p1" : "model-row-m1"}"]`).trigger("click");
     return {
       api,
@@ -315,6 +343,7 @@ describe("model token limits", () => {
     expect(output().element.value).toBe("1024");
     await wrapper.get('[data-testid="model-manager-dialog"] [data-testid="sheet-cancel"]').trigger("click");
     expect(wrapper.find('[data-testid="model-manager-dialog"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="provider-toggle-p2"]').trigger("click");
     await wrapper.get('[data-testid="model-row-m2"]').trigger("click");
     expect(wrapper.get<HTMLInputElement>('[data-testid="model-manager-max-input-tokens"]').element.value).toBe("");
     expect(wrapper.get<HTMLInputElement>('[data-testid="model-manager-max-output-tokens"]').element.value).toBe("");
@@ -526,6 +555,7 @@ describe("model token limits", () => {
     const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" }, attachTo: host, global: { stubs: { teleport: false } } });
     try {
       await flushPromises();
+      await wrapper.get('[data-testid="provider-toggle-p1"]').trigger("click");
       await wrapper.get('[data-testid="model-row-m1"]').trigger("click");
       await flushPromises();
       const input = document.querySelector<HTMLInputElement>('[data-testid="model-manager-max-input-tokens"]')!;

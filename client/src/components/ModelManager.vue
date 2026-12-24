@@ -71,8 +71,6 @@ const notice = ref("");
 watch([section, activeTab], () => {
   error.value = "";
   notice.value = "";
-  closeModelSwipe();
-  clearSuppressedModelRowClick();
   if (activeTab.value !== "models" || section.value !== "runtimes") {
     clearPendingAgyLoginView();
   }
@@ -94,18 +92,58 @@ watch(
 );
 const providerActions = ref<ModelProvider | null>(null);
 const deleteTarget = ref<{ kind: "provider" | "model"; id: string; name: string } | null>(null);
-const MODEL_ROW_SWIPE_WIDTH_PX = 80;
-const MODEL_ROW_SWIPE_THRESHOLD_PX = 8;
-const modelSwipeOpenId = ref<string | null>(null);
-const activeModelSwipeId = ref<string | null>(null);
-const activeModelSwipeOffset = ref(0);
-let modelTouchStartX = 0;
-let modelTouchStartY = 0;
-let modelTouchStartOffset = 0;
-let modelTouchAxis: "horizontal" | "vertical" | null = null;
-let modelTouchMoved = false;
-let suppressNextModelRowClick = false;
-let swipeClickResetTimer: number | null = null;
+const EXPANDED_PROVIDERS_KEY = "ads.expandedModelProviders";
+function readExpandedProviders(): Set<string> {
+  try {
+    const raw = localStorage.getItem(EXPANDED_PROVIDERS_KEY);
+    if (!raw) return new Set();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === "string" && item.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+function writeExpandedProviders(ids: ReadonlySet<string>): void {
+  try {
+    localStorage.setItem(EXPANDED_PROVIDERS_KEY, JSON.stringify([...ids]));
+  } catch {
+    // Storage may be unavailable in restricted contexts.
+  }
+}
+const expandedProviders = ref<Set<string>>(readExpandedProviders());
+function isProviderExpanded(groupId: string): boolean {
+  return expandedProviders.value.has(groupId);
+}
+function setProviderExpanded(groupId: string, expanded: boolean): void {
+  const next = new Set(expandedProviders.value);
+  if (expanded) next.add(groupId);
+  else next.delete(groupId);
+  expandedProviders.value = next;
+  writeExpandedProviders(next);
+}
+function toggleProvider(groupId: string): void {
+  setProviderExpanded(groupId, !isProviderExpanded(groupId));
+}
+function pruneExpandedProviders(): void {
+  const validIds = new Set(groups.value.map(group => group.id));
+  const next = new Set([...expandedProviders.value].filter(id => validIds.has(id)));
+  if (next.size !== expandedProviders.value.size) {
+    expandedProviders.value = next;
+    writeExpandedProviders(next);
+  }
+}
+function formatModelCount(count: number): string {
+  return `${count} ${count === 1 ? "model" : "models"}`;
+}
+function providerInitial(provider: ModelProvider | null): string {
+  const trimmed = provider?.name.trim();
+  return trimmed ? trimmed.slice(0, 1).toUpperCase() : "?";
+}
+function shouldShowModelId(model: ModelConfig): boolean {
+  const modelId = model.modelId.trim();
+  return Boolean(modelId) && model.displayName.trim() !== modelId;
+}
 const providerForm = reactive({ id: "", name: "", baseUrl: "", apiKey: "", hasCredential: false, wireApi: "responses", isEnabled: true });
 const modelForm = reactive({ id: "", providerId: "", modelId: "", displayName: "", config: "{}", maxInputTokens: "", maxOutputTokens: "" });
 const parsedModelConfig = computed<Record<string, unknown> | null>(() => {
@@ -152,105 +190,9 @@ const groups = computed(() => [
   ...providers.value.map((provider) => ({ id: provider.id, provider, models: models.value.filter((model) => model.providerId === provider.id) })),
   ...(models.value.some((model) => !model.providerId) ? [{ id: "unassigned", provider: null, models: models.value.filter((model) => !model.providerId) }] : []),
 ]);
-function modelSwipeOffset(modelId: string): number {
-  if (activeModelSwipeId.value === modelId) return activeModelSwipeOffset.value;
-  return modelSwipeOpenId.value === modelId ? -MODEL_ROW_SWIPE_WIDTH_PX : 0;
-}
-function closeModelSwipe(): void {
-  modelSwipeOpenId.value = null;
-  activeModelSwipeId.value = null;
-  activeModelSwipeOffset.value = 0;
-}
-function readTouchPoint(event: TouchEvent): { x: number; y: number } | null {
-  const touch = event.touches[0] ?? event.changedTouches[0];
-  return touch ? { x: touch.clientX, y: touch.clientY } : null;
-}
-function handleModelTouchStart(model: ModelConfig, event: TouchEvent): void {
-  if (busy.value || event.touches.length !== 1) return;
-  if (modelSwipeOpenId.value !== null && modelSwipeOpenId.value !== model.id) modelSwipeOpenId.value = null;
-  const point = readTouchPoint(event);
-  if (!point) return;
-  modelTouchStartX = point.x;
-  modelTouchStartY = point.y;
-  modelTouchStartOffset = modelSwipeOpenId.value === model.id ? -MODEL_ROW_SWIPE_WIDTH_PX : 0;
-  modelTouchAxis = null;
-  modelTouchMoved = false;
-  activeModelSwipeId.value = model.id;
-  activeModelSwipeOffset.value = modelTouchStartOffset;
-}
-function handleModelTouchMove(modelId: string, event: TouchEvent): void {
-  if (activeModelSwipeId.value !== modelId) return;
-  const point = readTouchPoint(event);
-  if (!point) return;
-  const deltaX = point.x - modelTouchStartX;
-  const deltaY = point.y - modelTouchStartY;
-  const absoluteX = Math.abs(deltaX);
-  const absoluteY = Math.abs(deltaY);
-  if (modelTouchAxis === null) {
-    if (Math.max(absoluteX, absoluteY) < MODEL_ROW_SWIPE_THRESHOLD_PX) return;
-    if (absoluteY > absoluteX) {
-      modelTouchAxis = "vertical";
-      activeModelSwipeId.value = null;
-      return;
-    }
-    modelTouchAxis = "horizontal";
-  }
-  if (modelTouchAxis !== "horizontal") return;
-  modelTouchMoved = true;
-  event.preventDefault();
-  activeModelSwipeOffset.value = Math.max(-MODEL_ROW_SWIPE_WIDTH_PX, Math.min(0, modelTouchStartOffset + deltaX));
-}
-function clearSuppressedModelRowClick(): void {
-  suppressNextModelRowClick = false;
-  if (swipeClickResetTimer !== null) {
-    window.clearTimeout(swipeClickResetTimer);
-    swipeClickResetTimer = null;
-  }
-}
-function suppressRowClickAfterSwipe(): void {
-  suppressNextModelRowClick = true;
-  if (swipeClickResetTimer !== null) window.clearTimeout(swipeClickResetTimer);
-  swipeClickResetTimer = window.setTimeout(() => {
-    suppressNextModelRowClick = false;
-    swipeClickResetTimer = null;
-  }, 400);
-}
-function finishModelTouch(modelId: string, event: TouchEvent, cancelled = false): void {
-  if (activeModelSwipeId.value !== modelId) return;
-  const wasHorizontalSwipe = modelTouchAxis === "horizontal" && modelTouchMoved;
-  if (wasHorizontalSwipe) {
-    modelSwipeOpenId.value = !cancelled && activeModelSwipeOffset.value <= -MODEL_ROW_SWIPE_WIDTH_PX / 2 ? modelId : null;
-    suppressRowClickAfterSwipe();
-    event.preventDefault();
-  }
-  activeModelSwipeId.value = null;
-  activeModelSwipeOffset.value = 0;
-  modelTouchAxis = null;
-  modelTouchMoved = false;
-}
-function handleModelRowClick(model: ModelConfig, event: MouseEvent): void {
-  if (suppressNextModelRowClick) {
-    clearSuppressedModelRowClick();
-    closeModelSwipe();
-    event.preventDefault();
-    return;
-  }
-  if (modelSwipeOpenId.value !== null) {
-    closeModelSwipe();
-    event.preventDefault();
-    return;
-  }
-  editModel(model.providerId || "", model);
-}
-function handleModelManagerClick(event: MouseEvent): void {
-  const target = event.target;
-  if (!(target instanceof Element) || !target.closest(".modelRowSwipe")) {
-    closeModelSwipe();
-    clearSuppressedModelRowClick();
-  }
-}
 async function load(): Promise<void> {
   [providers.value, models.value] = await Promise.all([props.api.get<ModelProvider[]>("/api/model-providers"), props.api.get<ModelConfig[]>("/api/model-configs")]);
+  pruneExpandedProviders();
 }
 async function perform(work: () => Promise<void>): Promise<void> {
   if (busy.value) return;
@@ -270,11 +212,25 @@ function closeProvider(): void { providerDialog.value = false; providerForm.apiK
 async function saveProvider(): Promise<void> {
   if (providerEditor.value && !providerEditor.value.reportValidity()) return;
   await perform(async () => {
+    const isCreate = !providerForm.id;
+    const previousIds = isCreate ? new Set(providers.value.map(item => item.id)) : null;
     const payload = { name: providerForm.name.trim(), baseUrl: providerForm.baseUrl.trim(), wireApi: providerForm.wireApi, isEnabled: providerForm.isEnabled, ...(providerForm.apiKey.trim() ? { apiKey: providerForm.apiKey.trim() } : {}) };
-    if (providerForm.id) await props.api.patch(`/api/model-providers/${encodeURIComponent(providerForm.id)}`, payload);
-    else await props.api.post("/api/model-providers", payload);
+    let createdId: string | null = null;
+    if (providerForm.id) {
+      await props.api.patch(`/api/model-providers/${encodeURIComponent(providerForm.id)}`, payload);
+    } else {
+      const created = await props.api.post<{ id?: unknown } | undefined>("/api/model-providers", payload);
+      if (typeof created?.id === "string" && created.id) createdId = created.id;
+    }
     closeProvider();
     await load();
+    if (isCreate) {
+      const expandedId =
+        (createdId && providers.value.some(item => item.id === createdId) ? createdId : null) ??
+        providers.value.find(item => !previousIds?.has(item.id))?.id ??
+        null;
+      if (expandedId) setProviderExpanded(expandedId, true);
+    }
     emit("changed");
   });
 }
@@ -292,7 +248,6 @@ async function deleteProvider(provider: ModelProvider): Promise<void> {
   deleteTarget.value = { kind: "provider", id: provider.id, name: provider.name };
 }
 function editModel(providerId: string, model?: ModelConfig): void {
-  closeModelSwipe();
   Object.assign(modelForm, { id: model?.id ?? "", providerId, modelId: model?.modelId ?? "", displayName: model?.displayName ?? "", config: JSON.stringify(model?.configJson ?? { reasoningEfforts: ["medium", "high"], defaultReasoningEffort: "high" }, null, 2) });
   syncTokenFields();
   modelDialog.value = true;
@@ -316,10 +271,13 @@ async function saveModel(): Promise<void> {
     emit("changed");
   });
 }
-async function deleteModel(model: ModelConfig): Promise<void> {
-  closeModelSwipe();
+function deleteModel(model: ModelConfig): void {
   error.value = "";
   deleteTarget.value = { kind: "model", id: model.id, name: model.displayName };
+}
+function deleteEditingModel(): void {
+  const target = models.value.find(item => item.id === modelForm.id);
+  if (target) deleteModel(target);
 }
 async function confirmDelete(): Promise<void> {
   const target = deleteTarget.value;
@@ -336,12 +294,11 @@ async function confirmDelete(): Promise<void> {
 onMounted(() => perform(load));
 onBeforeUnmount(() => {
   providerForm.apiKey = "";
-  clearSuppressedModelRowClick();
 });
 </script>
 
 <template>
-  <section class="iosSettings modelManager" data-testid="model-manager" @click="handleModelManagerClick">
+  <section class="iosSettings modelManager" data-testid="model-manager">
     <header v-if="showHeader" class="managerHeader">
       <h2>Settings</h2><button type="button" class="settingsIconButton" aria-label="Close settings" @click="emit('close')">✕</button>
     </header>
@@ -372,31 +329,66 @@ onBeforeUnmount(() => {
             <h2>Add your first provider</h2><p>Connect an OpenAI-compatible service for the Native runtime, then sync its models.</p>
             <button type="button" class="settingsPrimary" :disabled="busy" @click="editProvider()">Add provider</button>
           </div>
-          <article v-for="group in groups" :key="group.id" class="settingsBlock" :data-testid="'provider-row-' + group.id">
-            <div class="providerHeading">
-              <h2 class="settingsBlockTitle">{{ group.provider?.name || 'Unassigned models' }}</h2>
-              <button v-if="group.provider" type="button" class="settingsIconButton" :aria-label="'Actions for ' + group.provider.name" :data-testid="'provider-actions-' + group.id" :disabled="busy" @click="providerActions = group.provider">
-                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6" /><circle cx="12" cy="12" r="1.6" /><circle cx="19" cy="12" r="1.6" /></svg>
-              </button>
-            </div>
+          <article v-for="group in groups" :key="group.id" class="settingsBlock providerCard" :data-testid="'provider-row-' + group.id">
             <div class="settingsList">
-              <button v-if="group.provider" type="button" class="settingsRow" :disabled="busy" :data-testid="'provider-edit-' + group.id" @click="editProvider(group.provider)">
-                <span class="providerSymbol" aria-hidden="true">{{ group.provider.name.slice(0, 1).toUpperCase() }}</span>
-                <span class="settingsRowContent"><span>Connection</span><small class="settingsDetail">{{ group.provider.baseUrl }}</small></span>
-                <span class="connectionStatus" :class="{ ready: group.provider.isEnabled && group.provider.hasCredential }">{{ !group.provider.isEnabled ? 'Off' : group.provider.hasCredential ? 'Ready' : 'Set up' }}</span>
-                <span class="settingsChevron" aria-hidden="true">›</span>
-              </button>
-              <div v-for="model in group.models" :key="model.id" class="modelRowSwipe" :class="{ revealed: modelSwipeOpenId === model.id, swiping: activeModelSwipeId === model.id }">
-                <button type="button" class="modelSwipeDelete" :disabled="busy" :tabindex="modelSwipeOpenId === model.id ? 0 : -1" :aria-hidden="modelSwipeOpenId !== model.id" :data-testid="'model-swipe-delete-' + model.id" @click.stop="deleteModel(model)">Delete</button>
-                <button type="button" class="settingsRow modelRow modelRowSurface" :class="{ swiping: activeModelSwipeId === model.id }" :disabled="busy" :style="{ transform: `translateX(${modelSwipeOffset(model.id)}px)` }" :data-testid="'model-row-' + model.id"
-                  @click="handleModelRowClick(model, $event)" @touchstart.passive="handleModelTouchStart(model, $event)" @touchmove="handleModelTouchMove(model.id, $event)" @touchend="finishModelTouch(model.id, $event)" @touchcancel="finishModelTouch(model.id, $event, true)">
-                  <span class="settingsRowContent"><span>{{ model.displayName }}</span><small class="settingsDetail">{{ model.modelId }}</small></span>
+              <div class="providerSummaryHeader">
+                <button
+                  type="button"
+                  class="settingsRow providerSummaryToggle"
+                  :aria-expanded="isProviderExpanded(group.id)"
+                  :aria-controls="'provider-body-' + group.id"
+                  :data-testid="'provider-toggle-' + group.id"
+                  @click="toggleProvider(group.id)"
+                >
+                  <span class="providerSymbol" :class="{ muted: !group.provider }" aria-hidden="true">{{ providerInitial(group.provider) }}</span>
+                  <span class="settingsRowContent">
+                    <span class="providerSummaryName">{{ group.provider?.name || 'Unassigned models' }}</span>
+                    <small class="settingsDetail" :data-testid="'provider-count-' + group.id">{{ formatModelCount(group.models.length) }}</small>
+                  </span>
+                  <span v-if="group.provider" class="connectionStatus" :class="{ ready: group.provider.isEnabled && group.provider.hasCredential }">
+                    {{ !group.provider.isEnabled ? 'Off' : group.provider.hasCredential ? 'Ready' : 'Set up' }}
+                  </span>
+                  <svg class="providerExpandChevron" :class="{ expanded: isProviderExpanded(group.id) }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+                <button
+                  v-if="group.provider"
+                  type="button"
+                  class="settingsIconButton providerActionsBtn"
+                  :aria-label="'Actions for ' + group.provider.name"
+                  :data-testid="'provider-actions-' + group.id"
+                  :disabled="busy"
+                  @click="providerActions = group.provider"
+                >
+                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6" /><circle cx="12" cy="12" r="1.6" /><circle cx="19" cy="12" r="1.6" /></svg>
+                </button>
+              </div>
+              <div v-if="isProviderExpanded(group.id)" :id="'provider-body-' + group.id" class="providerBody" :data-testid="'provider-body-' + group.id">
+                <button v-if="group.provider" type="button" class="settingsRow" :disabled="busy" :data-testid="'provider-edit-' + group.id" @click="editProvider(group.provider)">
+                  <span class="settingsRowContent"><span>Connection</span><small class="settingsDetail">{{ group.provider.baseUrl }}</small></span>
+                  <span class="connectionStatus" :class="{ ready: group.provider.isEnabled && group.provider.hasCredential }">{{ !group.provider.isEnabled ? 'Off' : group.provider.hasCredential ? 'Ready' : 'Set up' }}</span>
+                  <span class="settingsChevron" aria-hidden="true">›</span>
+                </button>
+                <button v-if="group.provider" type="button" class="settingsRow tinted" :disabled="busy" :data-testid="'provider-add-model-' + group.id" @click="editModel(group.id)"><span aria-hidden="true">＋</span>Add model</button>
+                <button
+                  v-for="model in group.models"
+                  :key="model.id"
+                  type="button"
+                  class="settingsRow modelRow"
+                  :disabled="busy"
+                  :data-testid="'model-row-' + model.id"
+                  @click="editModel(model.providerId || '', model)"
+                >
+                  <span class="settingsRowContent">
+                    <span>{{ model.displayName }}</span>
+                    <small v-if="shouldShowModelId(model)" class="settingsDetail">{{ model.modelId }}</small>
+                  </span>
                   <span class="settingsChevron" aria-hidden="true">›</span>
                 </button>
               </div>
-              <button v-if="group.provider" type="button" class="settingsRow tinted" :disabled="busy" :data-testid="'provider-add-model-' + group.id" @click="editModel(group.id)"><span aria-hidden="true">＋</span>Add model</button>
             </div>
-            <p v-if="!group.provider" class="settingsNote">Choose a provider when editing these legacy models.</p>
+            <p v-if="!group.provider && isProviderExpanded(group.id)" class="settingsNote">Choose a provider when editing these legacy models.</p>
           </article>
         </div>
         <AntigravityAccountsPanel v-else-if="section === 'runtimes'" :api="api" @changed="emit('changed')" />
@@ -445,7 +437,7 @@ onBeforeUnmount(() => {
           <details class="settingsBlock modelAdvanced"><summary>Advanced options</summary><div class="settingsList">
             <label class="settingsField"><span>Model configuration (JSON)</span><textarea :value="modelForm.config" rows="7" autocapitalize="none" spellcheck="false" data-testid="model-manager-config-json" @input="updateModelConfig(($event.target as HTMLTextAreaElement).value)" /></label>
           </div><p class="settingsNote">Includes effort tiers and provider-specific options. Existing values are preserved.</p></details>
-          <div v-if="modelForm.id" class="settingsBlock settingsList"><button type="button" class="settingsRow destructive centered" @click="deleteModel(models.find(m => m.id === modelForm.id)!)">Delete model</button></div>
+          <div v-if="modelForm.id" class="settingsBlock settingsList"><button type="button" class="settingsRow destructive centered" data-testid="model-manager-delete" @click="deleteEditingModel">Delete model</button></div>
         </fieldset>
       </form>
     </SettingsSheet>
@@ -477,9 +469,15 @@ onBeforeUnmount(() => {
 .destinationHeader { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .destinationHeader h1 { margin: 0; font-size: 30px; line-height: 1.2; letter-spacing: -.03em; font-weight: 700; }
 .introduction { margin: 10px 0 0; }
-.providerHeading { display: flex; align-items: center; justify-content: space-between; padding-left: 16px; }
-.providerHeading .settingsBlockTitle { margin: 0; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.providerSummaryHeader { display: flex; align-items: center; background: var(--settings-surface); }
+.providerSummaryToggle { width: auto; flex: 1 1 auto; min-width: 0; }
+.providerSummaryName { font-weight: 600; }
+.providerActionsBtn { margin-right: 4px; }
+.providerExpandChevron { width: 18px; height: 18px; flex: 0 0 auto; color: var(--chevron-color); transition: transform .18s ease; }
+.providerExpandChevron.expanded { transform: rotate(180deg); }
+.providerBody { border-top: .5px solid var(--settings-separator); }
 .providerSymbol { display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 32px; border-radius: 8px; background: var(--selection-bg); color: var(--settings-tint); font-size: 17px; font-weight: 600; }
+.providerSymbol.muted { background: var(--surface-2); color: var(--settings-secondary); }
 .connectionStatus { font-size: 12px; color: var(--settings-secondary); }
 .connectionStatus.ready { color: var(--success-ios); }
 .emptyProviders { padding: 48px 16px; text-align: center; }
