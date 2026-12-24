@@ -1352,7 +1352,7 @@
     flex: 1 1 auto;
     height: 100%;
     max-height: none;
-    border-radius: 13px;
+    border-radius: 0;
   }
   .mobileMainPanel :deep(.modelHeader),
   .mobileMainPanel :deep(.ruleHeader) {

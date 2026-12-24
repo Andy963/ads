@@ -68,6 +68,15 @@
         left: 0;
         right: 0;
       }
+      @media (display-mode: standalone), (display-mode: fullscreen) {
+        html, body {
+          height: var(--ads-standalone-full-height, 100vh);
+          bottom: auto;
+        }
+        #app {
+          height: var(--ads-visual-viewport-height, 100vh);
+        }
+      }
     </style>
   </head>
   <body>
