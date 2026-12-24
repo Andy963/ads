@@ -19,7 +19,7 @@ function apiFixture() {
   };
 }
 beforeEach(() => { config.global.stubs.teleport = true; });
-afterEach(() => { delete config.global.stubs.teleport; vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => { delete config.global.stubs.teleport; vi.unstubAllGlobals(); vi.restoreAllMocks(); localStorage.clear(); sessionStorage.clear(); });
 
 describe("voice services", () => {
   it.each(["transcription", "correction"] as const)("uses the %s service picker without duplicate connection forms", async section => {
@@ -34,15 +34,17 @@ describe("voice services", () => {
     wrapper.unmount();
   });
 
-  it.each([true, false])("keeps providers, conversation, transcription and correction panels exclusive with tabs=%s", async showTabs => {
+  it.each([true, false])("keeps runtimes, providers, conversation, transcription and correction panels exclusive with tabs=%s", async showTabs => {
     const wrapper = mount(ModelManager, { props: { api: apiFixture() as any, showTabs } });
     await flushPromises();
-    expect(wrapper.find('[data-testid="settings-providers-panel"]').exists()).toBe(true);
-    for (const [tab, panel] of [["voice", "voice-settings"], ["correction", "correction-settings"], ["conversation", "service-models-conversation"]]) {
+    expect(wrapper.find('[data-testid="settings-runtimes-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="settings-providers-panel"]').exists()).toBe(false);
+    for (const [tab, panel] of [["provider", "settings-providers-panel"], ["voice", "voice-settings"], ["correction", "correction-settings"], ["conversation", "service-models-conversation"]]) {
       await wrapper.get('[data-testid="' + tab + '-settings-tab"]').trigger("click");
       await flushPromises();
       expect(wrapper.find('[data-testid="' + panel + '"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="settings-providers-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="settings-runtimes-panel"]').exists()).toBe(false);
+      if (tab !== "provider") expect(wrapper.find('[data-testid="settings-providers-panel"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="lane-prompt-panel"]').exists()).toBe(false);
     }
     wrapper.unmount();

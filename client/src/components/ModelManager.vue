@@ -25,16 +25,43 @@ type SettingsTab = "models" | "notifications";
 const props = withDefaults(defineProps<{ api: ApiClient; agent?: string | null; showHeader?: boolean; showTabs?: boolean; initialTab?: SettingsTab; initialSection?: string }>(), { showHeader: true, showTabs: true, initialTab: "models" });
 const emit = defineEmits<{ (e: "close"): void; (e: "changed"): void }>();
 const activeTab = ref<SettingsTab>(props.initialTab);
-const section = ref(
-  props.initialSection || (props.initialTab === "models" && hasPendingAgyLoginView() ? "runtimes" : "providers"),
-);
 const sections = [
-  { id: "providers", label: "Providers", title: "Providers", icon: "M4 7h16M4 17h16M7 4v6m10 4v6" },
   { id: "runtimes", label: "Runtimes", title: "Runtimes", icon: "M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83" },
+  { id: "providers", label: "Providers", title: "Providers", icon: "M4 7h16M4 17h16M7 4v6m10 4v6" },
   { id: "conversation", label: "Chat", title: "Conversation", icon: "M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-1 1v-9.5A8.5 8.5 0 0 1 11.5 3h1a8.5 8.5 0 0 1 8.5 8.5Z" },
   { id: "transcription", label: "Speech", title: "Transcription", icon: "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8" },
   { id: "correction", label: "Correction", title: "Correction", icon: "m4 13 5 5L20 6M4 5h6M4 9h3" },
-];
+] as const;
+type ModelSettingsSection = (typeof sections)[number]["id"];
+const MODEL_SETTINGS_SECTION_KEY = "ads.modelSettingsSection";
+function isModelSettingsSection(value: unknown): value is ModelSettingsSection {
+  return typeof value === "string" && sections.some(tab => tab.id === value);
+}
+function readStoredSection(): ModelSettingsSection | null {
+  try {
+    const stored = localStorage.getItem(MODEL_SETTINGS_SECTION_KEY);
+    return isModelSettingsSection(stored) ? stored : null;
+  } catch {
+    return null;
+  }
+}
+function writeStoredSection(value: ModelSettingsSection): void {
+  try {
+    localStorage.setItem(MODEL_SETTINGS_SECTION_KEY, value);
+  } catch {
+    // Storage may be unavailable in restricted contexts.
+  }
+}
+function resolveInitialSection(initialTab: SettingsTab, initialSection?: string): ModelSettingsSection {
+  if (isModelSettingsSection(initialSection)) return initialSection;
+  if (initialTab === "models" && hasPendingAgyLoginView()) return "runtimes";
+  return readStoredSection() ?? "runtimes";
+}
+const section = ref<ModelSettingsSection>(resolveInitialSection(props.initialTab, props.initialSection));
+function selectSection(next: ModelSettingsSection): void {
+  section.value = next;
+  writeStoredSection(next);
+}
 const sectionTitle = computed(() => sections.find(tab => tab.id === section.value)?.title);
 const providers = ref<ModelProvider[]>([]);
 const models = ref<ModelConfig[]>([]);
@@ -325,7 +352,7 @@ onBeforeUnmount(() => {
     <template v-if="activeTab === 'models'">
       <nav class="settingsDestinations" aria-label="Model services">
         <button v-for="tab in sections" :key="tab.id" type="button" :class="{ active: section === tab.id }" :aria-pressed="section === tab.id"
-          :data-testid="(tab.id === 'transcription' ? 'voice' : tab.id === 'providers' ? 'provider' : tab.id === 'runtimes' ? 'runtime' : tab.id) + '-settings-tab'" @click="section = tab.id">
+          :data-testid="(tab.id === 'transcription' ? 'voice' : tab.id === 'providers' ? 'provider' : tab.id === 'runtimes' ? 'runtime' : tab.id) + '-settings-tab'" @click="selectSection(tab.id)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="tab.icon" /></svg>
           <span>{{ tab.label }}</span>
         </button>

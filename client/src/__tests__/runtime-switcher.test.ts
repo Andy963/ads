@@ -362,7 +362,11 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     const wrapper = mount(ModelManager, { props: { api: api as any } });
     await flushPromises();
 
-    expect(wrapper.get('[data-testid="provider-settings-tab"]').attributes("aria-pressed")).toBe("true");
+    expect(wrapper.get('[data-testid="runtime-settings-tab"]').attributes("aria-pressed")).toBe("true");
+    expect(wrapper.get('[data-testid="settings-runtimes-panel"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="provider-settings-tab"]').trigger("click");
+    await flushPromises();
     expect(wrapper.get('[data-testid="settings-providers-panel"]').text()).toContain(
       "Native runtime providers",
     );
@@ -401,9 +405,11 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(wrapper.find('[data-testid="runtimes-panel-feedback"]').exists()).toBe(false);
 
     wrapper.unmount();
+    localStorage.setItem("ads.modelSettingsSection", "providers");
     const restoredWrapper = mount(ModelManager, { props: { api: api as any, initialTab: "models" } });
     await flushPromises();
     expect(restoredWrapper.get('[data-testid="settings-runtimes-panel"]').exists()).toBe(true);
+    expect(localStorage.getItem("ads.modelSettingsSection")).toBe("providers");
     expect(restoredWrapper.get('[data-testid="agy-login-link-default"]').attributes("href")).toBe(authUrl);
     const codeInput = restoredWrapper.get('[data-testid="agy-login-code-default"]');
     expect(codeInput.element.closest(".settingsField")).toBeNull();

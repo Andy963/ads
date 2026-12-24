@@ -297,6 +297,7 @@ describe("mobile navigation behavior", () => {
     await settleUi(wrapper);
 
     expect(wrapper.find('[data-testid="mobile-drawer-toggle"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="mobile-settings-done"]').exists()).toBe(false);
     expect(wrapper.find(".chatShell").exists()).toBe(true);
     expect(wrapper.find(".mobileMainPanel").exists()).toBe(false);
     expect(wrapper.findAll(".laneTab").map((tab) => tab.text())).toEqual(["Acopilot", "GitHub"]);
@@ -345,6 +346,7 @@ describe("mobile navigation behavior", () => {
     expect(wrapper.find('[data-testid="settings-panel"]').attributes("data-show-tabs")).toBe("false");
     expect(wrapper.find('[data-testid="settings-panel"]').attributes("data-initial-tab")).toBe("models");
     expect(wrapper.find('[data-testid="mobile-context-menu-toggle"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="mobile-settings-done"]').text().trim()).toBe("完成");
 
     await wrapper.find('[data-testid="mobile-drawer-toggle"]').trigger("click");
     await settleUi(wrapper);
@@ -352,8 +354,16 @@ describe("mobile navigation behavior", () => {
     await settleUi(wrapper);
     expect(wrapper.find('[data-testid="settings-panel"]').attributes("data-initial-tab")).toBe("notifications");
 
-    // Settings views expose no duplicate contextual actions, so the menu button stays hidden.
+    // Settings views expose no duplicate contextual actions, so the menu button stays hidden while Done returns to projects.
     expect(wrapper.find('[data-testid="mobile-context-menu-toggle"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="mobile-settings-done"]').text().trim()).toBe("完成");
+
+    await wrapper.get('[data-testid="mobile-settings-done"]').trigger("click");
+    await settleUi(wrapper);
+    expect(wrapper.find(".chatShell").exists()).toBe(true);
+    expect(wrapper.find('[data-testid="settings-panel"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="mobile-settings-done"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="mobile-context-menu-toggle"]').exists()).toBe(true);
 
     wrapper.unmount();
   }, 40_000);
