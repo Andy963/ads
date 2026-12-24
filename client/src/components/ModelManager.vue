@@ -141,8 +141,8 @@ function providerInitial(provider: ModelProvider | null): string {
   return trimmed ? trimmed.slice(0, 1).toUpperCase() : "?";
 }
 function shouldShowModelId(model: ModelConfig): boolean {
-  const modelId = model.modelId.trim();
-  return Boolean(modelId) && model.displayName.trim() !== modelId;
+  const modelId = (model.modelId ?? "").trim();
+  return Boolean(modelId) && (model.displayName ?? "").trim() !== modelId;
 }
 const providerForm = reactive({ id: "", name: "", baseUrl: "", apiKey: "", hasCredential: false, wireApi: "responses", isEnabled: true });
 const modelForm = reactive({ id: "", providerId: "", modelId: "", displayName: "", config: "{}", maxInputTokens: "", maxOutputTokens: "" });
@@ -336,7 +336,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="settingsRow providerSummaryToggle"
                   :aria-expanded="isProviderExpanded(group.id)"
-                  :aria-controls="'provider-body-' + group.id"
+                  :aria-controls="isProviderExpanded(group.id) ? 'provider-body-' + group.id : undefined"
                   :data-testid="'provider-toggle-' + group.id"
                   @click="toggleProvider(group.id)"
                 >

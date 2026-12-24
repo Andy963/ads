@@ -175,9 +175,10 @@ describe("provider-first model management", () => {
     const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
 
-    // Collapsed by default with summary info visible.
+    // Collapsed by default with summary info visible (and no dangling aria-controls).
     const p1Toggle = wrapper.get('[data-testid="provider-toggle-p1"]');
     expect(p1Toggle.attributes("aria-expanded")).toBe("false");
+    expect(p1Toggle.attributes("aria-controls")).toBeUndefined();
     expect(p1Toggle.text()).toContain("Provider One");
     expect(wrapper.get('[data-testid="provider-count-p1"]').text()).toBe("1 model");
     expect(p1Toggle.text()).toContain("Ready");
@@ -191,15 +192,23 @@ describe("provider-first model management", () => {
     expect(wrapper.get('[data-testid="provider-toggle-p1"]').attributes("aria-expanded")).toBe("false");
     await wrapper.get('[data-testid="provider-actions"] [data-testid="sheet-cancel"]').trigger("click");
 
-    // Expanding shows Connection, Add model, then model rows in order.
+    // Expanding shows Connection, Add model, then model rows in order, and collapsing hides them again.
     await p1Toggle.trigger("click");
     expect(p1Toggle.attributes("aria-expanded")).toBe("true");
+    expect(p1Toggle.attributes("aria-controls")).toBe("provider-body-p1");
     const rowOrder = wrapper
       .get('[data-testid="provider-body-p1"]')
       .findAll("button")
       .map(button => button.attributes("data-testid"));
     expect(rowOrder).toEqual(["provider-edit-p1", "provider-add-model-p1", "model-row-m1"]);
     expect(wrapper.find('[data-testid^="model-swipe-delete-"]').exists()).toBe(false);
+
+    await p1Toggle.trigger("click");
+    expect(p1Toggle.attributes("aria-expanded")).toBe("false");
+    expect(p1Toggle.attributes("aria-controls")).toBeUndefined();
+    expect(wrapper.find('[data-testid="provider-body-p1"]').exists()).toBe(false);
+    expect(JSON.parse(localStorage.getItem("ads.expandedModelProviders") || "[]")).not.toContain("p1");
+    await p1Toggle.trigger("click");
 
     // Unassigned legacy models group expands cleanly too.
     await wrapper.get('[data-testid="provider-toggle-unassigned"]').trigger("click");
@@ -232,19 +241,57 @@ describe("provider-first model management", () => {
     await flushPromises();
     expect(JSON.parse(localStorage.getItem("ads.expandedModelProviders") || "[]")).not.toContain("p3");
     wrapper.unmount();
+
+    // Corrupt or non-array storage payloads recover cleanly to collapsed defaults.
+    for (const badPayload of ["{not-json", JSON.stringify({ p1: true })]) {
+      localStorage.setItem("ads.expandedModelProviders", badPayload);
+      const recovered = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
+      await flushPromises();
+      expect(recovered.get('[data-testid="provider-toggle-p1"]').attributes("aria-expanded")).toBe("false");
+      recovered.unmount();
+    }
   });
 
-  it("omits duplicate modelId subtitle when displayName matches modelId and keeps it when aliased", async () => {
+  it("omits duplicate or missing modelId subtitles safely and keeps them when aliased", async () => {
     const { api, models } = fixture();
-    models.push({
-      id: "m-same",
-      modelId: "gemini-3.1-pro",
-      displayName: "gemini-3.1-pro",
-      provider: "Provider One",
-      providerId: "p1",
-      isEnabled: true,
-      isDefault: false,
-    });
+    models.push(
+      {
+        id: "m-same",
+        modelId: "gemini-3.1-pro",
+        displayName: "gemini-3.1-pro",
+        provider: "Provider One",
+        providerId: "p1",
+        isEnabled: true,
+        isDefault: false,
+      },
+      {
+        id: "m-trimmed",
+        modelId: " gemini-3.5-flash ",
+        displayName: "gemini-3.5-flash",
+        provider: "Provider One",
+        providerId: "p1",
+        isEnabled: true,
+        isDefault: false,
+      },
+      {
+        id: "m-null-id",
+        modelId: null as unknown as string,
+        displayName: "Null ID model",
+        provider: "Provider One",
+        providerId: "p1",
+        isEnabled: true,
+        isDefault: false,
+      },
+      {
+        id: "m-missing-id",
+        modelId: undefined as unknown as string,
+        displayName: "Missing ID model",
+        provider: "Provider One",
+        providerId: "p1",
+        isEnabled: true,
+        isDefault: false,
+      },
+    );
     const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     await wrapper.get('[data-testid="provider-toggle-p1"]').trigger("click");
@@ -253,9 +300,16 @@ describe("provider-first model management", () => {
     expect(aliasedRow.find(".settingsDetail").exists()).toBe(true);
     expect(aliasedRow.find(".settingsDetail").text()).toBe("same-name");
 
-    const duplicateRow = wrapper.get('[data-testid="model-row-m-same"]');
-    expect(duplicateRow.text()).toContain("gemini-3.1-pro");
-    expect(duplicateRow.find(".settingsDetail").exists()).toBe(false);
+    for (const [id, label] of [
+      ["m-same", "gemini-3.1-pro"],
+      ["m-trimmed", "gemini-3.5-flash"],
+      ["m-null-id", "Null ID model"],
+      ["m-missing-id", "Missing ID model"],
+    ]) {
+      const row = wrapper.get(`[data-testid="model-row-${id}"]`);
+      expect(row.text()).toContain(label);
+      expect(row.find(".settingsDetail").exists()).toBe(false);
+    }
     wrapper.unmount();
   });
 
