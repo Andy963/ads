@@ -4,16 +4,31 @@ type ViewportMetrics = { topPx: number; bottomPx: number; heightPx: number; left
 type InternalViewportMetrics = ViewportMetrics & { standaloneFullHeightPx: number | null };
 
 let standaloneProbeEl: HTMLDivElement | null = null;
+type CachedStandaloneProbe = {
+  innerWidth: number;
+  rawLayoutHeightPx: number;
+  safeAreaTopPx: number;
+  probeVhHeightPx: number;
+};
+let cachedStandaloneProbe: CachedStandaloneProbe | null = null;
+
+function isIosStandalone(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    (navigator as Navigator & { standalone?: boolean }).standalone === true
+  );
+}
 
 function isStandaloneDisplayMode(): boolean {
   const matchMediaStandalone =
     typeof window.matchMedia === "function" &&
     (window.matchMedia("(display-mode: standalone)").matches ||
       window.matchMedia("(display-mode: fullscreen)").matches);
-  const iosStandalone =
-    typeof navigator !== "undefined" &&
-    (navigator as Navigator & { standalone?: boolean }).standalone === true;
-  return matchMediaStandalone || iosStandalone;
+  return matchMediaStandalone || isIosStandalone();
+}
+
+function invalidateStandaloneProbeCache(): void {
+  cachedStandaloneProbe = null;
 }
 
 function getStandaloneProbe(): HTMLDivElement | null {
@@ -48,14 +63,29 @@ function readStandaloneScreenHeightPx(innerWidth: number, innerHeight: number): 
 }
 
 function readStandaloneTopInsetDeficit(rawLayoutHeightPx: number): number {
-  const probe = getStandaloneProbe();
-  if (!probe) return 0;
-  const computed = window.getComputedStyle(probe);
-  const safeAreaTopPx = Math.max(0, Math.round(Number.parseFloat(computed.paddingTop) || 0));
+  const innerWidth = window.innerWidth;
+  let safeAreaTopPx: number;
+  let probeVhHeightPx: number;
+  if (
+    cachedStandaloneProbe &&
+    cachedStandaloneProbe.innerWidth === innerWidth &&
+    cachedStandaloneProbe.rawLayoutHeightPx === rawLayoutHeightPx
+  ) {
+    safeAreaTopPx = cachedStandaloneProbe.safeAreaTopPx;
+    probeVhHeightPx = cachedStandaloneProbe.probeVhHeightPx;
+  } else {
+    const probe = getStandaloneProbe();
+    if (!probe) return 0;
+    const computed = window.getComputedStyle(probe);
+    safeAreaTopPx = Math.max(0, Math.round(Number.parseFloat(computed.paddingTop) || 0));
+    const probeRectHeight = safeAreaTopPx > 0 ? probe.getBoundingClientRect().height : 0;
+    probeVhHeightPx = Number.isFinite(probeRectHeight) ? Math.round(probeRectHeight) : 0;
+    cachedStandaloneProbe = { innerWidth, rawLayoutHeightPx, safeAreaTopPx, probeVhHeightPx };
+  }
   if (safeAreaTopPx <= 0) return 0;
-  const probeRectHeight = probe.getBoundingClientRect().height;
-  const probeVhHeightPx = Number.isFinite(probeRectHeight) ? Math.round(probeRectHeight) : 0;
-  const screenHeightPx = readStandaloneScreenHeightPx(window.innerWidth, rawLayoutHeightPx);
+  // Restrict the screen.height fallback to iOS Home Screen web apps (navigator.standalone)
+  // so non-iOS standalone PWAs with OS navigation bars cannot expand behind system chrome.
+  const screenHeightPx = isIosStandalone() ? readStandaloneScreenHeightPx(innerWidth, rawLayoutHeightPx) : 0;
   const candidateFullHeightPx = Math.max(probeVhHeightPx, screenHeightPx);
   const deficit = candidateFullHeightPx - rawLayoutHeightPx;
   return deficit > 0 && deficit <= safeAreaTopPx + 2 ? deficit : 0;
@@ -178,6 +208,7 @@ function resetWindowScroll(): void {
 }
 
 function scheduleBurst(): void {
+  invalidateStandaloneProbeCache();
   resetWindowScroll();
   scheduleApplyViewportVars();
   for (const delay of [50, 150, 300, 500, 800, 1200, 1800]) {

@@ -56,6 +56,7 @@ describe("chat visual viewport anchoring", () => {
     for (const probe of document.querySelectorAll("[data-ads-viewport-probe]")) {
       probe.remove();
     }
+    delete (navigator as Navigator & { standalone?: boolean }).standalone;
     if (originalRootStyle === null) document.documentElement.removeAttribute("style");
     else document.documentElement.setAttribute("style", originalRootStyle);
     vi.clearAllTimers();
@@ -213,13 +214,14 @@ describe("chat visual viewport anchoring", () => {
 
   function stubStandaloneEnvironment(options: {
     standalone: boolean;
+    iosStandalone?: boolean;
     safeAreaTopPx: number;
     probeVhHeightPx: number;
     innerWidth: number;
     innerHeight: number;
     screenWidth: number;
     screenHeight: number;
-  }): void {
+  }): { getBoundingClientRectSpy: ReturnType<typeof vi.spyOn> } {
     vi.stubGlobal("innerWidth", options.innerWidth);
     vi.stubGlobal("innerHeight", options.innerHeight);
     vi.stubGlobal("screen", { width: options.screenWidth, height: options.screenHeight });
@@ -229,6 +231,10 @@ describe("chat visual viewport anchoring", () => {
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     }));
+    Object.defineProperty(navigator, "standalone", {
+      value: options.iosStandalone ?? false,
+      configurable: true,
+    });
     const nativeGetComputedStyle = window.getComputedStyle.bind(window);
     vi.spyOn(window, "getComputedStyle").mockImplementation((el: Element) => {
       const style = nativeGetComputedStyle(el);
@@ -244,7 +250,7 @@ describe("chat visual viewport anchoring", () => {
       return style;
     });
     const nativeRect = Element.prototype.getBoundingClientRect;
-    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const getBoundingClientRectSpy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
       if (this instanceof HTMLElement && this.dataset.adsViewportProbe === "true") {
         return {
           top: 0,
@@ -260,11 +266,13 @@ describe("chat visual viewport anchoring", () => {
       }
       return nativeRect.call(this);
     });
+    return { getBoundingClientRectSpy };
   }
 
-  it("compensates iOS standalone top-inset height deficit when keyboard is closed and preserves keyboard clamping", async () => {
-    stubStandaloneEnvironment({
+  it("compensates iOS standalone top-inset height deficit when keyboard is closed, caches steady-state probe reads, and preserves keyboard clamping", async () => {
+    const { getBoundingClientRectSpy } = stubStandaloneEnvironment({
       standalone: true,
+      iosStandalone: true,
       safeAreaTopPx: 59,
       probeVhHeightPx: 852,
       innerWidth: 393,
@@ -283,6 +291,11 @@ describe("chat visual viewport anchoring", () => {
     expect(cssVariable("--ads-standalone-full-height")).toBe("852px");
     expect(cssVariable("--app-top")).toBe("0px");
     expect(cssVariable("--app-bottom")).toBe("0px");
+
+    // Steady-state 250ms polling reuses cached probe measurements without forcing layout.
+    getBoundingClientRectSpy.mockClear();
+    vi.advanceTimersByTime(1000);
+    expect(getBoundingClientRectSpy).not.toHaveBeenCalled();
 
     // Keyboard opens: #app must clamp to visualViewport height so composer never sits behind keyboard.
     input.focus();
@@ -306,9 +319,10 @@ describe("chat visual viewport anchoring", () => {
     expect(cssVariable("--app-bottom")).toBe("0px");
   });
 
-  it("falls back to screen height in iOS standalone mode even when 100vh probe is also short", async () => {
+  it("falls back to screen height via navigator.standalone even when matchMedia is false and 100vh probe is short", async () => {
     stubStandaloneEnvironment({
-      standalone: true,
+      standalone: false,
+      iosStandalone: true,
       safeAreaTopPx: 59,
       probeVhHeightPx: 793,
       innerWidth: 393,
@@ -325,6 +339,27 @@ describe("chat visual viewport anchoring", () => {
     expect(cssVariable("--ads-visual-viewport-height")).toBe("852px");
     expect(cssVariable("--ads-standalone-full-height")).toBe("852px");
     expect(cssVariable("--app-bottom")).toBe("0px");
+  });
+
+  it("does not apply screen height fallback on non-iOS standalone PWAs when 100vh matches layout height", async () => {
+    stubStandaloneEnvironment({
+      standalone: true,
+      iosStandalone: false,
+      safeAreaTopPx: 59,
+      probeVhHeightPx: 793,
+      innerWidth: 393,
+      innerHeight: 793,
+      screenWidth: 393,
+      screenHeight: 852,
+    });
+    viewport.height = 793;
+    viewport.offsetTop = 0;
+
+    const { installViewportCssVars } = await import("./viewport");
+    installViewportCssVars();
+
+    expect(cssVariable("--ads-visual-viewport-height")).toBe("793px");
+    expect(cssVariable("--ads-standalone-full-height")).toBe("793px");
   });
 
   it("does not overshoot when standalone viewport already matches full screen", async () => {
@@ -369,6 +404,7 @@ describe("chat visual viewport anchoring", () => {
     viewport.scale = 1;
     stubStandaloneEnvironment({
       standalone: true,
+      iosStandalone: true,
       safeAreaTopPx: 24,
       probeVhHeightPx: 1342,
       innerWidth: 500,
@@ -398,11 +434,13 @@ describe("chat visual viewport anchoring", () => {
     expect(cssVariable("--ads-standalone-full-height")).toBe("");
   });
 
-  it("keeps mobile Settings edge-to-edge without rounded bottom corners and standalone shell height fallback", () => {
+  it("keeps mobile Settings edge-to-edge without rounded bottom corners and preserves standalone shell height cascade", () => {
     const appCss = fs.readFileSync(path.resolve(__dirname, "../App.css"), "utf8");
+    const globalCss = fs.readFileSync(path.resolve(__dirname, "../global.css"), "utf8");
     const indexHtml = fs.readFileSync(path.resolve(__dirname, "../../index.html"), "utf8");
     expect(appCss).toMatch(/\.mobileMainPanel\s*:deep\(\.modelManager\)[^{]*\{[^}]*border-radius:\s*0;/s);
     expect(indexHtml).toContain("height: var(--ads-standalone-full-height, 100vh);");
     expect(indexHtml).toContain("height: var(--ads-visual-viewport-height, 100vh);");
+    expect(globalCss).not.toMatch(/html\s*,\s*body\s*\{[^}]*\bheight\s*:/s);
   });
 });
