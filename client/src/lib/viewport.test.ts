@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type ListenerRegistration = {
@@ -8,7 +10,7 @@ type ListenerRegistration = {
 };
 
 describe("chat visual viewport anchoring", () => {
-  let viewport: EventTarget & { height: number; offsetTop: number };
+  let viewport: EventTarget & { height: number; offsetTop: number; scale?: number };
   let input: HTMLTextAreaElement;
   let originalRootStyle: string | null;
   const listeners: ListenerRegistration[] = [];
@@ -51,6 +53,9 @@ describe("chat visual viewport anchoring", () => {
       target.removeEventListener(type, listener, options);
     }
     input.remove();
+    for (const probe of document.querySelectorAll("[data-ads-viewport-probe]")) {
+      probe.remove();
+    }
     if (originalRootStyle === null) document.documentElement.removeAttribute("style");
     else document.documentElement.setAttribute("style", originalRootStyle);
     vi.clearAllTimers();
@@ -204,5 +209,200 @@ describe("chat visual viewport anchoring", () => {
     window.dispatchEvent(new Event("resize"));
     vi.advanceTimersByTime(32);
     expect(cssVariable("--ads-visual-viewport-height")).toBe("440px");
+  });
+
+  function stubStandaloneEnvironment(options: {
+    standalone: boolean;
+    safeAreaTopPx: number;
+    probeVhHeightPx: number;
+    innerWidth: number;
+    innerHeight: number;
+    screenWidth: number;
+    screenHeight: number;
+  }): void {
+    vi.stubGlobal("innerWidth", options.innerWidth);
+    vi.stubGlobal("innerHeight", options.innerHeight);
+    vi.stubGlobal("screen", { width: options.screenWidth, height: options.screenHeight });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: options.standalone && query.includes("standalone"),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const nativeGetComputedStyle = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((el: Element) => {
+      const style = nativeGetComputedStyle(el);
+      if (el instanceof HTMLElement && el.dataset.adsViewportProbe === "true") {
+        return new Proxy(style, {
+          get(target, prop) {
+            if (prop === "paddingTop") return `${options.safeAreaTopPx}px`;
+            const value = Reflect.get(target, prop);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }
+      return style;
+    });
+    const nativeRect = Element.prototype.getBoundingClientRect;
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this instanceof HTMLElement && this.dataset.adsViewportProbe === "true") {
+        return {
+          top: 0,
+          left: 0,
+          right: 0,
+          bottom: options.probeVhHeightPx,
+          width: 0,
+          height: options.probeVhHeightPx,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return nativeRect.call(this);
+    });
+  }
+
+  it("compensates iOS standalone top-inset height deficit when keyboard is closed and preserves keyboard clamping", async () => {
+    stubStandaloneEnvironment({
+      standalone: true,
+      safeAreaTopPx: 59,
+      probeVhHeightPx: 852,
+      innerWidth: 393,
+      innerHeight: 793,
+      screenWidth: 393,
+      screenHeight: 852,
+    });
+    viewport.height = 793;
+    viewport.offsetTop = 0;
+    viewport.scale = 1;
+
+    const { installViewportCssVars } = await import("./viewport");
+    installViewportCssVars();
+
+    expect(cssVariable("--ads-visual-viewport-height")).toBe("852px");
+    expect(cssVariable("--ads-standalone-full-height")).toBe("852px");
+    expect(cssVariable("--app-top")).toBe("0px");
+    expect(cssVariable("--app-bottom")).toBe("0px");
+
+    // Keyboard opens: #app must clamp to visualViewport height so composer never sits behind keyboard.
+    input.focus();
+    updateViewport(457, 0);
+    expect(cssVariable("--ads-visual-viewport-height")).toBe("457px");
+    expect(cssVariable("--ads-standalone-full-height")).toBe("852px");
+    expect(cssVariable("--app-top")).toBe("0px");
+    expect(cssVariable("--app-bottom")).toBe("395px");
+
+    // Keyboard pans vertically.
+    updateViewport(457, 60, "scroll");
+    expect(cssVariable("--ads-visual-viewport-height")).toBe("457px");
+    expect(cssVariable("--app-top")).toBe("60px");
+    expect(cssVariable("--app-bottom")).toBe("335px");
+
+    // Keyboard dismisses: full standalone height restores seamlessly.
+    input.blur();
+    updateViewport(793, 0);
+    expect(cssVariable("--ads-visual-viewport-height")).toBe("852px");
+    expect(cssVariable("--app-top")).toBe("0px");
+    expect(cssVariable("--app-bottom")).toBe("0px");
+  });
+
+  it("falls back to screen height in iOS standalone mode even when 100vh probe is also short", async () => {
+    stubStandaloneEnvironment({
+      standalone: true,
+      safeAreaTopPx: 59,
+      probeVhHeightPx: 793,
+      innerWidth: 393,
+      innerHeight: 793,
+      screenWidth: 393,
+      screenHeight: 852,
+    });
+    viewport.height = 793;
+    viewport.offsetTop = 0;
+
+    const { installViewportCssVars } = await import("./viewport");
+    installViewportCssVars();
+
+    expect(cssVariable("--ads-visual-viewport-height")).toBe("852px");
+    expect(cssVariable("--ads-standalone-full-height")).toBe("852px");
+    expect(cssVariable("--app-bottom")).toBe("0px");
+  });
+
+  it("does not overshoot when standalone viewport already matches full screen", async () => {
+    stubStandaloneEnvironment({
+      standalone: true,
+      safeAreaTopPx: 59,
+      probeVhHeightPx: 852,
+      innerWidth: 393,
+      innerHeight: 852,
+      screenWidth: 393,
+      screenHeight: 852,
+    });
+    viewport.height = 852;
+    viewport.offsetTop = 0;
+    const { installViewportCssVars } = await import("./viewport");
+    installViewportCssVars();
+    expect(cssVariable("--ads-visual-viewport-height")).toBe("852px");
+    expect(cssVariable("--ads-standalone-full-height")).toBe("852px");
+    expect(cssVariable("--app-bottom")).toBe("0px");
+  });
+
+  it("does not expand past visual viewport during standalone pinch zoom", async () => {
+    viewport.height = 793;
+    viewport.offsetTop = 0;
+    viewport.scale = 1.5;
+    stubStandaloneEnvironment({
+      standalone: true,
+      safeAreaTopPx: 59,
+      probeVhHeightPx: 852,
+      innerWidth: 393,
+      innerHeight: 793,
+      screenWidth: 393,
+      screenHeight: 852,
+    });
+    const { readViewportMetrics } = await import("./viewport");
+    expect(readViewportMetrics().heightPx).toBe(793);
+  });
+
+  it("excludes narrower standalone split-view windows from screen height fallback", async () => {
+    viewport.height = 1342;
+    viewport.offsetTop = 0;
+    viewport.scale = 1;
+    stubStandaloneEnvironment({
+      standalone: true,
+      safeAreaTopPx: 24,
+      probeVhHeightPx: 1342,
+      innerWidth: 500,
+      innerHeight: 1342,
+      screenWidth: 1024,
+      screenHeight: 1366,
+    });
+    const { readViewportMetrics } = await import("./viewport");
+    expect(readViewportMetrics().heightPx).toBe(1342);
+  });
+
+  it("leaves non-standalone browser tabs untouched and omits standalone full-height var", async () => {
+    viewport.height = 793;
+    viewport.offsetTop = 0;
+    stubStandaloneEnvironment({
+      standalone: false,
+      safeAreaTopPx: 59,
+      probeVhHeightPx: 852,
+      innerWidth: 393,
+      innerHeight: 793,
+      screenWidth: 393,
+      screenHeight: 852,
+    });
+    const { installViewportCssVars } = await import("./viewport");
+    installViewportCssVars();
+    expect(cssVariable("--ads-visual-viewport-height")).toBe("793px");
+    expect(cssVariable("--ads-standalone-full-height")).toBe("");
+  });
+
+  it("keeps mobile Settings edge-to-edge without rounded bottom corners and standalone shell height fallback", () => {
+    const appCss = fs.readFileSync(path.resolve(__dirname, "../App.css"), "utf8");
+    const indexHtml = fs.readFileSync(path.resolve(__dirname, "../../index.html"), "utf8");
+    expect(appCss).toMatch(/\.mobileMainPanel\s*:deep\(\.modelManager\)[^{]*\{[^}]*border-radius:\s*0;/s);
+    expect(indexHtml).toContain("height: var(--ads-standalone-full-height, 100vh);");
+    expect(indexHtml).toContain("height: var(--ads-visual-viewport-height, 100vh);");
   });
 });
