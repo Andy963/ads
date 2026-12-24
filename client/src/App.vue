@@ -1902,6 +1902,17 @@ const acopilotOperationalError = computed(() => loggedIn.value
           <el-icon :size="16" aria-hidden="true"><Setting /></el-icon>
         </button>
         <button
+          v-if="isMobile && loggedIn && mobileDrawerSection === 'settings'"
+          type="button"
+          class="mobileTopbarDoneBtn"
+          title="返回项目"
+          aria-label="完成"
+          data-testid="mobile-settings-done"
+          @click.stop="closeMobileModule"
+        >
+          完成
+        </button>
+        <button
           v-if="isMobile && loggedIn && mobileContextActions.length"
           type="button"
           class="topbarIconBtn mobileContextMenuBtn"

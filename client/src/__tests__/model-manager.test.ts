@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
 import { config, flushPromises, mount } from "@vue/test-utils";
+import { markPendingAgyLoginView } from "../lib/agyPendingLogin";
 import ModelManager from "../components/ModelManager.vue";
 import ModelServicePicker from "../components/ModelServicePicker.vue";
 import {
@@ -47,9 +48,15 @@ beforeEach(() => { config.global.stubs.teleport = true; });
 afterEach(() => { delete config.global.stubs.teleport; vi.restoreAllMocks(); localStorage.clear(); sessionStorage.clear(); });
 
 describe("provider-first model management", () => {
-  it("opens providers first and nests each model under its own provider", async () => {
+  it("opens runtimes by default, persists tab switches across remounts, and honors overrides without clobbering storage", async () => {
     const { api } = fixture();
     const wrapper = mount(ModelManager, { props: { api: api as any } });
+    await flushPromises();
+    expect(wrapper.get('[data-testid="runtime-settings-tab"]').attributes("aria-pressed")).toBe("true");
+    expect(wrapper.get('[data-testid="settings-runtimes-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="settings-providers-panel"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="provider-settings-tab"]').trigger("click");
     await flushPromises();
     expect(wrapper.get('[data-testid="provider-settings-tab"]').attributes("aria-pressed")).toBe("true");
     expect(wrapper.get('[data-testid="provider-row-p1"]').find('[data-testid="model-row-m1"]').exists()).toBe(true);
@@ -57,11 +64,39 @@ describe("provider-first model management", () => {
     expect(wrapper.get('[data-testid="provider-row-p2"]').find('[data-testid="model-row-m2"]').exists()).toBe(true);
     expect(wrapper.get(".settingsBody").classes()).toContain("settingsScrollArea");
     wrapper.unmount();
+
+    const reopened = mount(ModelManager, { props: { api: api as any } });
+    await flushPromises();
+    expect(reopened.get('[data-testid="provider-settings-tab"]').attributes("aria-pressed")).toBe("true");
+    expect(reopened.get('[data-testid="settings-providers-panel"]').exists()).toBe(true);
+    reopened.unmount();
+
+    const overridden = mount(ModelManager, { props: { api: api as any, initialSection: "conversation" } });
+    await flushPromises();
+    expect(overridden.get('[data-testid="conversation-settings-tab"]').attributes("aria-pressed")).toBe("true");
+    overridden.unmount();
+
+    const afterOverride = mount(ModelManager, { props: { api: api as any } });
+    await flushPromises();
+    expect(afterOverride.get('[data-testid="provider-settings-tab"]').attributes("aria-pressed")).toBe("true");
+    afterOverride.unmount();
+
+    markPendingAgyLoginView();
+    const pendingLogin = mount(ModelManager, { props: { api: api as any } });
+    await flushPromises();
+    expect(pendingLogin.get('[data-testid="runtime-settings-tab"]').attributes("aria-pressed")).toBe("true");
+    pendingLogin.unmount();
+
+    localStorage.setItem("ads.modelSettingsSection", "unknown-section");
+    const invalidStored = mount(ModelManager, { props: { api: api as any, initialSection: "invalid-prop" } });
+    await flushPromises();
+    expect(invalidStored.get('[data-testid="runtime-settings-tab"]').attributes("aria-pressed")).toBe("true");
+    invalidStored.unmount();
   });
 
   it("edits an existing provider with an empty key preserving the stored credential", async () => {
     const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     await wrapper.get('[data-testid="provider-edit-p1"]').trigger("click");
     expect(wrapper.get('[data-testid="provider-dialog"] .sheetBody').classes()).toContain("settingsScrollArea");
@@ -80,7 +115,7 @@ describe("provider-first model management", () => {
 
   it("does not claim a key is saved for an unconfigured provider", async () => {
     const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     await wrapper.get('[data-testid="provider-edit-p2"]').trigger("click");
     expect(wrapper.get('[data-testid="provider-api-key"]').attributes("placeholder")).toBe("Enter API key");
@@ -89,7 +124,7 @@ describe("provider-first model management", () => {
 
   it("synchronizes only the chosen provider and does not call the legacy discovery endpoint", async () => {
     const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     await wrapper.get('[data-testid="provider-actions-p2"]').trigger("click");
     await wrapper.get('[data-testid="provider-sync-p2"]').trigger("click");
@@ -101,7 +136,7 @@ describe("provider-first model management", () => {
 
   it("creates a model attached to its provider without enabling a service", async () => {
     const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     await wrapper.get('[data-testid="provider-add-model-p2"]').trigger("click");
     await wrapper.get('[data-testid="model-manager-model-id"]').setValue("new-model");
@@ -115,7 +150,7 @@ describe("provider-first model management", () => {
   it("keeps failed saves visible inside the provider dialog without storing secrets in browser storage", async () => {
     const { api } = fixture();
     api.post.mockRejectedValueOnce(new Error("Provider save failed"));
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     await wrapper.get('[data-testid="provider-add"]').trigger("click");
     await wrapper.get('[data-testid="provider-name"]').setValue("New");
@@ -131,7 +166,7 @@ describe("provider-first model management", () => {
 
   it("reveals a delete action for a horizontal model swipe and suppresses the follow-up click", async () => {
     const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     const row = wrapper.get('[data-testid="model-row-m1"]');
     await swipeModel(row, { clientX: 180, clientY: 40 }, { clientX: 90, clientY: 42 });
@@ -145,7 +180,7 @@ describe("provider-first model management", () => {
 
   it("opens the existing delete confirmation without opening the model editor", async () => {
     const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     const row = wrapper.get('[data-testid="model-row-m1"]');
     await swipeModel(row, { clientX: 180, clientY: 40 }, { clientX: 90, clientY: 42 });
@@ -158,7 +193,7 @@ describe("provider-first model management", () => {
 
   it("lets predominantly vertical movement pass through without opening the swipe action", async () => {
     const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     const row = wrapper.get('[data-testid="model-row-m1"]');
     await swipeModel(row, { clientX: 100, clientY: 40 }, { clientX: 104, clientY: 120 });
@@ -171,7 +206,7 @@ describe("provider-first model management", () => {
 
   it("closes an open swipe action when another model row or an outside control is clicked", async () => {
     const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     const firstRow = wrapper.get('[data-testid="model-row-m1"]');
     await swipeModel(firstRow, { clientX: 180, clientY: 40 }, { clientX: 90, clientY: 42 });
@@ -190,7 +225,7 @@ describe("provider-first model management", () => {
     let resolveDelete: () => void = () => {};
     api.delete.mockImplementationOnce(() => new Promise<void>(resolve => { resolveDelete = resolve; }));
 
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
 
     const row = wrapper.get('[data-testid="model-row-m1"]');
@@ -221,7 +256,7 @@ describe("provider-first model management", () => {
 
   it("opens provider delete confirmation stating models will also be deleted, and deletes with removeReferences", async () => {
     const { api } = fixture();
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     await wrapper.get('[data-testid="provider-actions-p1"]').trigger("click");
     await wrapper.get('[data-testid="provider-delete-p1"]').trigger("click");
@@ -241,7 +276,7 @@ describe("model token limits", () => {
   async function openEditor(configJson: Record<string, unknown> = {}, create = false) {
     const { api, models } = fixture();
     Object.assign(models[0], { configJson });
-    const wrapper = mount(ModelManager, { props: { api: api as any } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" } });
     await flushPromises();
     await wrapper.get(`[data-testid="${create ? "provider-add-model-p1" : "model-row-m1"}"]`).trigger("click");
     return {
@@ -488,7 +523,7 @@ describe("model token limits", () => {
     const { api } = fixture();
     const host = document.createElement("div");
     document.body.appendChild(host);
-    const wrapper = mount(ModelManager, { props: { api: api as any }, attachTo: host, global: { stubs: { teleport: false } } });
+    const wrapper = mount(ModelManager, { props: { api: api as any, initialSection: "providers" }, attachTo: host, global: { stubs: { teleport: false } } });
     try {
       await flushPromises();
       await wrapper.get('[data-testid="model-row-m1"]').trigger("click");
@@ -576,8 +611,8 @@ describe("settings tabs without role instructions or reviewer settings", () => {
     expect(wrapper.find('[data-testid="settings-tab-models"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="settings-tab-notifications"]').exists()).toBe(true);
     expect(wrapper.findAll(".settingsDestinations button").map((button) => button.text().trim())).toEqual([
-      "Providers",
       "Runtimes",
+      "Providers",
       "Chat",
       "Speech",
       "Correction",
