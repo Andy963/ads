@@ -950,3 +950,396 @@ async fn task_resume_refreshes_stale_lane_generation_and_rejects_in_flight_turn(
 
     let _ = release_tx.send(());
 }
+
+#[tokio::test]
+async fn zero_turn_sessions_excluded_across_all_runtimes_preserve_scan_budget_single_turn_toggle_and_quick_resume()
+ {
+    // --- 1. Antigravity (AGY) ---
+    {
+        let harness = setup_resume_harness(AGY_DEFAULT_AGENT_ID);
+        let acp_dir = harness.gemini_dir.join("antigravity-cli");
+        let workspace_uri = format!("[\"file://{}\"]", harness.workspace.to_string_lossy());
+
+        let summary_conn = Connection::open(acp_dir.join("conversation_summaries.db")).expect("db");
+        summary_conn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                    killed INTEGER NOT NULL DEFAULT 0,
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time TEXT NOT NULL DEFAULT ''
+                );
+                BEGIN;",
+            )
+            .expect("schema");
+        // Seed 420 newer zero-step rows (exceeding MAX_AGY_SUMMARY_SCAN = 400), including default titles.
+        for idx in 0..420 {
+            let minute = idx / 60;
+            let second = idx % 60;
+            summary_conn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES
+                     (?1, 'New conversation', '', 'CASCADE_RUN_STATUS_IDLE', '', '', ?2, 0, 0, 0, ?3)",
+                    rusqlite::params![
+                        format!("agy-zero-{idx:03}"),
+                        workspace_uri,
+                        format!("2026-12-25 12:{minute:02}:{second:02}+00:00"),
+                    ],
+                )
+                .expect("insert zero-step");
+        }
+        // Seed 1 legitimate single-step session and 1 older multi-step real session (newest real).
+        summary_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES
+                  ('agy-real-latest', 'Real AGY Session', 'Multi-step work', 'CASCADE_RUN_STATUS_IDLE', '', '', ?1, 0, 0, 10, '2026-12-25 11:02:00+00:00'),
+                  ('agy-single-1', 'Single Step AGY', 'One step', 'CASCADE_RUN_STATUS_IDLE', '', '', ?1, 0, 0, 1, '2026-12-25 11:01:00+00:00')",
+                rusqlite::params![workspace_uri],
+            )
+            .expect("insert real agy");
+        summary_conn.execute_batch("COMMIT").expect("commit");
+        drop(summary_conn);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let origin = "http://localhost:8787";
+        let cookie = login_cookie(&harness.app, origin).await;
+        let app_clone = harness.app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app_clone).await;
+        });
+
+        let ws_url = format!("ws://{addr}/ws?sessionId=default&chatSessionId=acopilot");
+        let (mut ws, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+            .await
+            .expect("connect");
+        let _ = drain_bootstrap(&mut ws).await;
+
+        // includeNoise: false -> only real multi-step session, hidden.singleTurn == 1 (NOT 421).
+        ws.send(Message::Text(
+            json!({ "type": "session_list", "payload": { "includeAllCwds": false, "includeNoise": false } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("list agy default");
+        let default_res = read_until_type(&mut ws, "session_list_result").await;
+        let default_ids: Vec<&str> = default_res["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|v| v["sessionId"].as_str())
+            .collect();
+        assert_eq!(default_ids, vec!["agy-real-latest"]);
+        assert_eq!(default_res["hidden"]["singleTurn"], json!(1));
+
+        // includeNoise: true -> real + single-step only; ZERO zero-step rows exposed.
+        ws.send(Message::Text(
+            json!({ "type": "session_list", "payload": { "includeAllCwds": false, "includeNoise": true } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("list agy noise");
+        let noise_res = read_until_type(&mut ws, "session_list_result").await;
+        let noise_ids: Vec<&str> = noise_res["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|v| v["sessionId"].as_str())
+            .collect();
+        assert_eq!(noise_ids, vec!["agy-real-latest", "agy-single-1"]);
+        assert_eq!(noise_res["hidden"]["singleTurn"], json!(0));
+
+        // Quick-resume without threadId skips all 420 newer zero-step rows and picks agy-real-latest.
+        ws.send(Message::Text(
+            json!({ "type": "task_resume", "payload": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("quick resume agy");
+        let reset = read_until_type(&mut ws, "session_reset").await;
+        assert_eq!(reset["threadId"], "agy-real-latest");
+        let _ = read_until_type(&mut ws, "welcome").await;
+        let _ = read_until_type(&mut ws, "history").await;
+    }
+
+    // --- 2. Codex ---
+    {
+        let harness = setup_resume_harness(CODEX_AGENT_ID);
+        let day_dir = harness.codex_home.join("sessions/2026/12/25");
+        fs::create_dir_all(&day_dir).expect("mkdir codex day");
+        let cwd_str = harness.workspace.to_string_lossy().to_string();
+
+        let write_codex = |filename: &str, lines: &[Value]| {
+            fs::write(
+                day_dir.join(filename),
+                lines
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .expect("write codex rollout");
+        };
+
+        // Write older single-turn and real sessions first so empty files have >= mtime and higher filename.
+        write_codex(
+            "rollout-2026-12-25T08-00-01-codex-single-1.jsonl",
+            &[
+                json!({
+                    "timestamp": "2026-12-25T08:00:01Z",
+                    "type": "session_meta",
+                    "payload": { "id": "codex-single-1", "cwd": cwd_str, "source": "vscode", "timestamp": "2026-12-25T08:00:01Z" }
+                }),
+                json!({
+                    "timestamp": "2026-12-25T08:00:02Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Single codex prompt"}] }
+                }),
+            ],
+        );
+        write_codex(
+            "rollout-2026-12-25T08-00-02-codex-real-latest.jsonl",
+            &[
+                json!({
+                    "timestamp": "2026-12-25T08:00:02Z",
+                    "type": "session_meta",
+                    "payload": { "id": "codex-real-latest", "cwd": cwd_str, "source": "vscode", "timestamp": "2026-12-25T08:00:02Z" }
+                }),
+                json!({
+                    "timestamp": "2026-12-25T08:00:03Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Real codex task"}] }
+                }),
+                json!({
+                    "timestamp": "2026-12-25T08:00:04Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Completed real codex task."}] }
+                }),
+            ],
+        );
+
+        // Seed 420 newer zero-turn Codex rollouts (exceeding MAX_CODEX_ROLLOUT_SCAN = 400).
+        for idx in 0..420 {
+            let sid = format!("codex-zero-{idx:03}");
+            let mut lines = vec![json!({
+                "timestamp": "2026-12-25T09:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": sid, "cwd": cwd_str, "source": "vscode", "timestamp": "2026-12-25T09:00:00Z" }
+            })];
+            if idx % 2 == 0 {
+                lines.push(json!({
+                    "timestamp": "2026-12-25T09:00:01Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions\n<INSTRUCTIONS>rules</INSTRUCTIONS>"}] }
+                }));
+            }
+            write_codex(
+                &format!("rollout-2026-12-25T09-{idx:04}-{sid}.jsonl"),
+                &lines,
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let origin = "http://localhost:8787";
+        let cookie = login_cookie(&harness.app, origin).await;
+        let app_clone = harness.app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app_clone).await;
+        });
+
+        let ws_url = format!("ws://{addr}/ws?sessionId=default&chatSessionId=acopilot");
+        let (mut ws, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+            .await
+            .expect("connect");
+        let _ = drain_bootstrap(&mut ws).await;
+
+        // includeNoise: false -> only codex-real-latest, hidden.singleTurn == 1.
+        ws.send(Message::Text(
+            json!({ "type": "session_list", "payload": { "includeAllCwds": false, "includeNoise": false } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("list codex default");
+        let default_res = read_until_type(&mut ws, "session_list_result").await;
+        let default_ids: Vec<&str> = default_res["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|v| v["sessionId"].as_str())
+            .collect();
+        assert_eq!(default_ids, vec!["codex-real-latest"]);
+        assert_eq!(default_res["hidden"]["singleTurn"], json!(1));
+
+        // includeNoise: true -> real + single-turn only; ZERO zero-turn rollouts exposed.
+        ws.send(Message::Text(
+            json!({ "type": "session_list", "payload": { "includeAllCwds": false, "includeNoise": true } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("list codex noise");
+        let noise_res = read_until_type(&mut ws, "session_list_result").await;
+        let noise_ids: Vec<&str> = noise_res["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|v| v["sessionId"].as_str())
+            .collect();
+        assert_eq!(noise_ids.len(), 2, "got {noise_ids:?}");
+        assert!(noise_ids.contains(&"codex-real-latest"));
+        assert!(noise_ids.contains(&"codex-single-1"));
+        assert_eq!(noise_res["hidden"]["singleTurn"], json!(0));
+
+        // Quick-resume without threadId skips all 420 zero-turn rollouts and picks a real session.
+        ws.send(Message::Text(
+            json!({ "type": "task_resume", "payload": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("quick resume codex");
+        let reset = read_until_type(&mut ws, "session_reset").await;
+        let resumed_id = reset["threadId"].as_str().expect("threadId");
+        assert!(
+            resumed_id == "codex-real-latest" || resumed_id == "codex-single-1",
+            "quick-resume must never select a zero-turn rollout: {resumed_id}"
+        );
+        let _ = read_until_type(&mut ws, "welcome").await;
+        let _ = read_until_type(&mut ws, "history").await;
+    }
+
+    // --- 3. Native + empty-only quick-resume error ---
+    {
+        let harness = setup_resume_harness(NATIVE_AGENT_ID);
+        let cwd_str = harness.workspace.to_string_lossy().to_string();
+        {
+            let conn = harness.db.connect().expect("conn");
+            upsert_native_session(
+                &conn,
+                &UpsertNativeSessionInput {
+                    transcript_id: "native-zero-1".to_string(),
+                    auth_user_id: "user-1".to_string(),
+                    project_id: "proj-1".to_string(),
+                    chat_session_id: "acopilot".to_string(),
+                    cwd: cwd_str.clone(),
+                    title: "Empty Native".to_string(),
+                    preview: String::new(),
+                    turn_count: 0,
+                    created_at: 1_700_000_900,
+                    updated_at: 1_700_000_900,
+                    archived_at: None,
+                },
+            )
+            .expect("seed empty native");
+            upsert_native_session(
+                &conn,
+                &UpsertNativeSessionInput {
+                    transcript_id: "native-real-1".to_string(),
+                    auth_user_id: "user-1".to_string(),
+                    project_id: "proj-1".to_string(),
+                    chat_session_id: "acopilot".to_string(),
+                    cwd: cwd_str,
+                    title: "Real Native".to_string(),
+                    preview: "Completed work".to_string(),
+                    turn_count: 2,
+                    created_at: 1_700_000_100,
+                    updated_at: 1_700_000_200,
+                    archived_at: None,
+                },
+            )
+            .expect("seed real native");
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let origin = "http://localhost:8787";
+        let cookie = login_cookie(&harness.app, origin).await;
+        let app_clone = harness.app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app_clone).await;
+        });
+
+        let ws_url = format!("ws://{addr}/ws?sessionId=default&chatSessionId=acopilot");
+        let (mut ws, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+            .await
+            .expect("connect");
+        let _ = drain_bootstrap(&mut ws).await;
+
+        for include_noise in [false, true] {
+            ws.send(Message::Text(
+                json!({
+                    "type": "session_list",
+                    "payload": { "includeAllCwds": false, "includeNoise": include_noise }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("list native");
+            let res = read_until_type(&mut ws, "session_list_result").await;
+            let ids: Vec<&str> = res["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .filter_map(|v| v["sessionId"].as_str())
+                .collect();
+            assert_eq!(ids, vec!["native-real-1"]);
+            assert_eq!(res["hidden"]["singleTurn"], json!(0));
+        }
+
+        // Quick-resume skips newer zero-turn native-zero-1 and selects native-real-1.
+        ws.send(Message::Text(
+            json!({ "type": "task_resume", "payload": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("quick resume native");
+        let reset = read_until_type(&mut ws, "session_reset").await;
+        assert_eq!(reset["threadId"], "native-real-1");
+        let _ = read_until_type(&mut ws, "welcome").await;
+        let _ = read_until_type(&mut ws, "history").await;
+
+        // Seed a turn so native-real-1 is recognized as current, then quick-resume must fail
+        // rather than picking native-zero-1 or re-selecting the current session.
+        {
+            let conn = harness.db.connect().expect("conn");
+            let store = NativeTranscriptStore::new(&conn, &[]);
+            store
+                .claim_transcript("native-real-1", "w1")
+                .expect("claim");
+            store
+                .begin_turn(BeginNativeTurn {
+                    transcript_id: "native-real-1".to_string(),
+                    turn_id: "t1".to_string(),
+                    messages: json!([]),
+                    entries: json!([{"kind":"message","message":{"role":"user","content":"hi"}}]),
+                    provider: json!({"provider":"openai","model":"gpt-5"}),
+                    writer_id: Some("w1".to_string()),
+                    incremental: false,
+                })
+                .expect("begin turn");
+        }
+        ws.send(Message::Text(
+            json!({ "type": "task_resume", "payload": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("quick resume when no other real sessions exist");
+        let err = read_until_type(&mut ws, "error").await;
+        assert_eq!(err["errorInfo"]["code"], "resume_failed");
+    }
+}

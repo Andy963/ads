@@ -1127,6 +1127,10 @@ pub async fn probe_codex_runtime(
     let auth_methods = init.auth_methods.clone();
 
     let new_session_res = session.new_session(&session_ctx).await;
+    if new_session_res.is_ok() {
+        let close_timeout = timeout.min(crate::session::DEFAULT_SESSION_CLOSE_TIMEOUT);
+        let _ = session.close_session_best_effort(close_timeout).await;
+    }
     session.shutdown().await;
 
     match new_session_res {

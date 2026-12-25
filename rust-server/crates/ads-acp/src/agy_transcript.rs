@@ -440,7 +440,7 @@ pub fn list_agy_resumable_conversations(
     } else {
         "''"
     };
-    let mut predicates = Vec::new();
+    let mut predicates = vec!["COALESCE(step_count, 0) > 0"];
     if has_parent {
         predicates.push("TRIM(COALESCE(parent_conversation_id, '')) = ''");
     }
@@ -5347,6 +5347,69 @@ mod tests {
         assert_eq!(
             bounded["output"],
             json!("start [omitted data:image/png base64, ~52500 bytes] end")
+        );
+    }
+
+    #[test]
+    fn list_agy_resumable_conversations_drops_zero_step_rows_without_consuming_scan_limit() {
+        let dir = tempdir().expect("tempdir");
+        let acp_dir = dir.path().join("antigravity-cli");
+        fs::create_dir_all(&acp_dir).expect("mkdir acp_dir");
+
+        let conn = Connection::open(acp_dir.join("conversation_summaries.db")).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0,
+                step_count INTEGER,
+                last_modified_time TEXT NOT NULL DEFAULT ''
+            );",
+        )
+        .expect("schema");
+
+        // Seed 15 newer never-used rows (step_count = 0, -1, or NULL, even with a default title).
+        for idx in 0..15 {
+            let step_val: Option<i64> = match idx % 3 {
+                0 => Some(0),
+                1 => Some(-1),
+                _ => None,
+            };
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES
+                 (?1, 'New conversation', '', 'CASCADE_RUN_STATUS_IDLE', '', '', '[\"file:///repo/ads\"]', 0, 0, ?2, ?3)",
+                params![
+                    format!("conv-zero-{idx:02}"),
+                    step_val,
+                    format!("2026-12-25 12:{idx:02}:00+00:00"),
+                ],
+            )
+            .expect("insert zero-step row");
+        }
+        // Seed 1 single-step row and 3 older multi-step real conversations.
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES
+              ('conv-single-1', 'Single Step', 'One prompt', 'CASCADE_RUN_STATUS_IDLE', '', '', '[\"file:///repo/ads\"]', 0, 0, 1, '2026-12-25 11:04:00+00:00'),
+              ('conv-real-3', 'Real 3', 'Third', 'CASCADE_RUN_STATUS_IDLE', '', '', '[\"file:///repo/ads\"]', 0, 0, 8, '2026-12-25 11:03:00+00:00'),
+              ('conv-real-2', 'Real 2', 'Second', 'CASCADE_RUN_STATUS_IDLE', '', '', '[\"file:///repo/ads\"]', 0, 0, 6, '2026-12-25 11:02:00+00:00'),
+              ('conv-real-1', 'Real 1', 'First', 'CASCADE_RUN_STATUS_IDLE', '', '', '[\"file:///repo/ads\"]', 0, 0, 4, '2026-12-25 11:01:00+00:00')",
+            [],
+        )
+        .expect("insert real rows");
+        drop(conn);
+
+        let listed = list_agy_resumable_conversations(&acp_dir, 4).expect("list");
+        let ids: Vec<&str> = listed.iter().map(|c| c.conversation_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["conv-single-1", "conv-real-3", "conv-real-2", "conv-real-1"],
+            "zero-step rows must be excluded and never consume the bounded scan limit"
         );
     }
 }

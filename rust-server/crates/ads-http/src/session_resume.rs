@@ -283,6 +283,9 @@ pub fn backfill_legacy_native_sessions_for_user(
                 continue;
             }
             let summary = summarize_native_transcript_turns(connection, &transcript_id);
+            if summary.turn_count <= 0 {
+                continue;
+            }
             let _ = upsert_native_session(
                 connection,
                 &UpsertNativeSessionInput {
@@ -511,8 +514,10 @@ pub fn list_resumable_sessions_for_lane(
                         }
                         let is_current =
                             current_session_id.as_deref() == Some(conv.conversation_id.as_str());
-                        let is_empty_noise =
-                            conv.step_count <= 1 && conv.title.trim().is_empty() && !is_current;
+                        if conv.step_count <= 0 && !is_current {
+                            continue;
+                        }
+                        let is_single_turn_noise = conv.step_count == 1 && !is_current;
                         let title = compact_snippet(&conv.title, 120);
                         let preview = compact_snippet(&conv.preview, 240);
                         let dto = ResumableSessionDto {
@@ -524,7 +529,7 @@ pub fn list_resumable_sessions_for_lane(
                             message_count: (conv.step_count > 0)
                                 .then_some(conv.step_count as usize),
                             user_turns: None,
-                            single_turn: Some(is_empty_noise),
+                            single_turn: Some(is_single_turn_noise),
                             created_at: None,
                             updated_at: conv.updated_at_ms,
                             source: "agy_summary",
@@ -554,6 +559,12 @@ pub fn list_resumable_sessions_for_lane(
                     for session in sessions {
                         let is_current =
                             current_session_id.as_deref() == Some(session.session_id.as_str());
+                        let is_zero_turn = session.scan_complete
+                            && session.user_turns == 0
+                            && session.message_count == 0;
+                        if is_zero_turn && !is_current {
+                            continue;
+                        }
                         let is_noise = session.scan_complete
                             && session.message_count < 2
                             && session.user_turns <= 1
@@ -604,7 +615,9 @@ pub fn list_resumable_sessions_for_lane(
                             }
                             let is_current = current_session_id.as_deref()
                                 == Some(record.transcript_id.as_str());
-                            let is_noise = record.turn_count <= 0 && !is_current;
+                            if record.turn_count <= 0 && !is_current {
+                                continue;
+                            }
                             raw_items.push(ResumableSessionDto {
                                 agent_id: effective_agent_id.clone(),
                                 session_id: record.transcript_id,
@@ -614,7 +627,7 @@ pub fn list_resumable_sessions_for_lane(
                                 message_count: None,
                                 user_turns: (record.turn_count > 0)
                                     .then_some(record.turn_count as usize),
-                                single_turn: Some(is_noise),
+                                single_turn: Some(false),
                                 created_at: (record.created_at > 0).then_some(record.created_at),
                                 updated_at: record.updated_at,
                                 source: "native_transcript",
@@ -706,7 +719,6 @@ pub fn prepare_session_resume(
                 .items
                 .iter()
                 .find(|item| !item.is_current)
-                .or_else(|| listing.items.first())
                 .map(|item| item.session_id.clone())
                 .ok_or_else(|| "当前目录下没有可恢复的历史会话".to_string())?
         }

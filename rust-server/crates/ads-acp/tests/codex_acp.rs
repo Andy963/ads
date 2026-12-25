@@ -625,3 +625,152 @@ fn codex_driver_advertises_subagents_client_capability() {
     assert_eq!(caps.subagents, Some(json!({})));
     assert!(!caps.terminal);
 }
+
+#[tokio::test]
+async fn probe_codex_runtime_sends_best_effort_session_close_when_supported() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("ws");
+    fs::create_dir_all(&workspace).expect("ws");
+    let codex_home = temp.path().join("codex-home");
+    fs::create_dir_all(&codex_home).expect("codex home");
+    let log_path = temp.path().join("probe-rpc-log.jsonl");
+
+    let script_path = temp.path().join("mock-codex-close-probe.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["MOCK_PROBE_LOG"]
+advertise_close = os.environ.get("ADVERTISE_CLOSE", "0") == "1"
+codex_home = os.environ.get("CODEX_HOME", "")
+
+def record(obj):
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    record({"method": method, "params": params})
+
+    if method == "initialize":
+        session_caps = {"close": {}} if advertise_close else {}
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "codex-acp", "version": "0.10.2"},
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": session_caps
+                },
+                "authMethods": []
+            }
+        })
+    elif method == "session/new":
+        sid = "codex-probe-throwaway-1"
+        if codex_home:
+            day_dir = os.path.join(codex_home, "sessions", "2026", "12", "25")
+            os.makedirs(day_dir, exist_ok=True)
+            rollout_file = os.path.join(day_dir, f"rollout-2026-12-25T10-00-00-{sid}.jsonl")
+            with open(rollout_file, "w") as fh:
+                fh.write(json.dumps({
+                    "timestamp": "2026-12-25T10:00:00Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": sid,
+                        "cwd": params.get("cwd", ""),
+                        "source": "vscode",
+                        "timestamp": "2026-12-25T10:00:00Z"
+                    }
+                }) + "\n")
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": sid,
+                "configOptions": [{
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gpt-5.3-codex",
+                    "options": [{"value": "gpt-5.3-codex", "name": "GPT-5.3 Codex"}]
+                }]
+            }
+        })
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif req_id is not None:
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#;
+    fs::write(&script_path, script).expect("write script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod");
+    }
+
+    // 1. Agent advertises `sessionCapabilities.close` -> probe invokes `session/close`.
+    let cfg_with_close = CodexDriverConfig::default()
+        .with_binary(script_path.to_string_lossy().as_ref())
+        .with_codex_home(&codex_home)
+        .with_env("MOCK_PROBE_LOG", log_path.to_string_lossy().as_ref())
+        .with_env("ADVERTISE_CLOSE", "1");
+    let res_close = probe_codex_runtime(&cfg_with_close, &workspace).await;
+    assert_eq!(res_close.status, CodexProbeStatus::Ready);
+    let logged: Vec<serde_json::Value> = fs::read_to_string(&log_path)
+        .expect("read log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert!(
+        logged.iter().any(|entry| {
+            entry["method"] == "session/close"
+                && entry["params"]["sessionId"] == "codex-probe-throwaway-1"
+        }),
+        "probe must invoke session/close when capability is advertised: {logged:?}"
+    );
+    // Even though `session/new` wrote a zero-turn rollout file, resumable listing must exclude it.
+    let resumable = ads_acp::list_codex_resumable_sessions(&codex_home, 50, Some(&workspace))
+        .expect("list codex resumable");
+    assert!(
+        resumable.is_empty(),
+        "throwaway zero-turn probe session must never appear as resumable: {resumable:?}"
+    );
+
+    // 2. Agent omits `sessionCapabilities.close` -> probe skips `session/close`.
+    let _ = fs::remove_file(&log_path);
+    let cfg_without_close = CodexDriverConfig::default()
+        .with_binary(script_path.to_string_lossy().as_ref())
+        .with_codex_home(&codex_home)
+        .with_env("MOCK_PROBE_LOG", log_path.to_string_lossy().as_ref())
+        .with_env("ADVERTISE_CLOSE", "0");
+    let res_no_close = probe_codex_runtime(&cfg_without_close, &workspace).await;
+    assert_eq!(res_no_close.status, CodexProbeStatus::Ready);
+    let logged_no_close: Vec<serde_json::Value> = fs::read_to_string(&log_path)
+        .expect("read log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert!(
+        !logged_no_close
+            .iter()
+            .any(|entry| entry["method"] == "session/close"),
+        "probe must skip session/close when agent does not advertise close capability: {logged_no_close:?}"
+    );
+    let resumable_after = ads_acp::list_codex_resumable_sessions(&codex_home, 50, Some(&workspace))
+        .expect("list codex resumable");
+    assert!(resumable_after.is_empty());
+}

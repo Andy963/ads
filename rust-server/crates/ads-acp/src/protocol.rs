@@ -89,6 +89,8 @@ pub struct SessionCapabilities {
     pub fork: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -119,6 +121,18 @@ impl AgentCapabilities {
             Some(Value::Null) | None => self
                 .extra
                 .get("resumeSession")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            Some(_) => true,
+        }
+    }
+
+    pub fn supports_close(&self) -> bool {
+        match self.session_capabilities.close.as_ref() {
+            Some(Value::Bool(enabled)) => *enabled,
+            Some(Value::Null) | None => self
+                .extra
+                .get("closeSession")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             Some(_) => true,
@@ -756,6 +770,12 @@ pub struct SessionPromptResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCancelParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCloseParams {
     pub session_id: String,
 }
 

@@ -3450,6 +3450,10 @@ pub async fn probe_agy_runtime(config: &AgyDriverConfig, workspace_root: &Path) 
     let auth_methods = init.auth_methods.clone();
 
     let new_session_res = session.new_session(&session_ctx).await;
+    if new_session_res.is_ok() {
+        let close_timeout = timeout.min(crate::session::DEFAULT_SESSION_CLOSE_TIMEOUT);
+        let _ = session.close_session_best_effort(close_timeout).await;
+    }
     session.shutdown().await;
 
     match new_session_res {
@@ -4896,5 +4900,164 @@ mod quota_tests {
             .await;
         assert_eq!(after_inv.status, AgyProbeStatus::Error);
         assert!(after_inv.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_agy_runtime_sends_best_effort_session_close_when_supported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).expect("ws");
+        let gemini_dir = dir.path().join("gemini");
+        let acp_dir = gemini_dir.join("antigravity-cli");
+        std::fs::create_dir_all(&acp_dir).expect("acp dir");
+        let log_path = dir.path().join("agy-probe-log.jsonl");
+
+        let script_path = dir.path().join("mock-agy-close-probe.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sqlite3, sys
+
+log_path = os.environ["MOCK_AGY_PROBE_LOG"]
+advertise_close = os.environ.get("ADVERTISE_CLOSE", "0") == "1"
+summary_db = os.environ.get("MOCK_AGY_SUMMARY_DB", "")
+
+def record(obj):
+    with open(log_path, "a") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    record({"method": method, "params": params})
+
+    if method == "initialize":
+        session_caps = {"close": {}} if advertise_close else {}
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "agy", "version": "1.5.24"},
+                "agentCapabilities": {
+                    "loadSession": False,
+                    "sessionCapabilities": session_caps
+                },
+                "authMethods": []
+            }
+        })
+    elif method == "session/new":
+        sid = "agy-probe-throwaway-1"
+        if summary_db:
+            conn = sqlite3.connect(summary_db)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                    killed INTEGER NOT NULL DEFAULT 0,
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time TEXT NOT NULL DEFAULT ''
+                )
+            """)
+            cwd = params.get("cwd", "")
+            conn.execute(
+                "INSERT OR REPLACE INTO conversation_summaries VALUES (?, 'New conversation', '', 'CASCADE_RUN_STATUS_IDLE', '', '', ?, 0, 0, 0, '2026-12-25 10:00:00+00:00')",
+                (sid, json.dumps([f"file://{cwd}"]))
+            )
+            conn.commit()
+            conn.close()
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": sid,
+                "configOptions": [{
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gemini-3-pro",
+                    "options": [{"value": "gemini-3-pro", "name": "Gemini 3 Pro"}]
+                }]
+            }
+        })
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif req_id is not None:
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#;
+        std::fs::write(&script_path, script).expect("write script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script_path, perms).expect("chmod");
+        }
+
+        let summary_db = acp_dir.join("conversation_summaries.db");
+
+        // 1. Agent advertises `sessionCapabilities.close` -> probe invokes `session/close`.
+        let cfg_with_close = AgyDriverConfig::default()
+            .with_binary(script_path.to_string_lossy().as_ref())
+            .with_host_gemini_dir(&gemini_dir)
+            .with_env("MOCK_AGY_PROBE_LOG", log_path.to_string_lossy().as_ref())
+            .with_env("MOCK_AGY_SUMMARY_DB", summary_db.to_string_lossy().as_ref())
+            .with_env("ADVERTISE_CLOSE", "1");
+        let res_close = probe_agy_runtime(&cfg_with_close, &workspace).await;
+        assert_eq!(res_close.status, AgyProbeStatus::Ready);
+        let logged: Vec<Value> = std::fs::read_to_string(&log_path)
+            .expect("read log")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert!(
+            logged.iter().any(|entry| {
+                entry["method"] == "session/close"
+                    && entry["params"]["sessionId"] == "agy-probe-throwaway-1"
+            }),
+            "probe_agy_runtime must invoke session/close when capability is advertised: {logged:?}"
+        );
+        let listed = crate::agy_transcript::list_agy_resumable_conversations(&acp_dir, 50)
+            .expect("list agy resumable");
+        assert!(
+            listed.is_empty(),
+            "0-step throwaway probe row must never appear as resumable: {listed:?}"
+        );
+
+        // 2. Agent omits `sessionCapabilities.close` -> probe skips `session/close`.
+        let _ = std::fs::remove_file(&log_path);
+        let cfg_without_close = AgyDriverConfig::default()
+            .with_binary(script_path.to_string_lossy().as_ref())
+            .with_host_gemini_dir(&gemini_dir)
+            .with_env("MOCK_AGY_PROBE_LOG", log_path.to_string_lossy().as_ref())
+            .with_env("MOCK_AGY_SUMMARY_DB", summary_db.to_string_lossy().as_ref())
+            .with_env("ADVERTISE_CLOSE", "0");
+        let res_no_close = probe_agy_runtime(&cfg_without_close, &workspace).await;
+        assert_eq!(res_no_close.status, AgyProbeStatus::Ready);
+        let logged_no_close: Vec<Value> = std::fs::read_to_string(&log_path)
+            .expect("read log")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert!(
+            !logged_no_close
+                .iter()
+                .any(|entry| entry["method"] == "session/close"),
+            "probe_agy_runtime must skip session/close when unsupported: {logged_no_close:?}"
+        );
     }
 }
