@@ -5,16 +5,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ads_contract::time::now_unix_millis;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::Mutex;
 
 use crate::bridge::AutoDenyPermissionHandler;
 use crate::driver::{AcpDriver, AcpLaunchContext, AcpLaunchSpec, AcpSessionContext};
 use crate::drivers::agy::resolve_acp_probe_timeout;
+use crate::drivers::probe_cache::{ProbeCache, ProbeCacheValue};
 use crate::error::{AcpError, AcpResult};
 use crate::protocol::{
     AuthMethod, ClientCapabilities, ConfigOption, ConfigOptionValue, ConfigOptionsState,
@@ -26,6 +26,8 @@ pub const CODEX_DRIVER_ID: &str = "codex";
 pub const CODEX_ACP_BINARY_ENV: &str = "ADS_CODEX_ACP_BIN";
 pub const DEFAULT_CODEX_ACP_BINARY: &str = "codex-acp";
 pub const DEFAULT_CODEX_PROBE_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_CODEX_PROBE_STALE_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_CODEX_PROBE_ERROR_BACKOFF: Duration = Duration::from_secs(30);
 
 const MAX_AUTH_META_FILE_BYTES: u64 = 256 * 1024;
 const MAX_UPDATE_PLAN_TRACKED: usize = 256;
@@ -1198,23 +1200,53 @@ fn probe_error_result(
     }
 }
 
+impl ProbeCacheValue for CodexProbeResult {
+    fn is_ready(&self) -> bool {
+        self.status == CodexProbeStatus::Ready
+    }
+
+    fn is_transient_error(&self) -> bool {
+        self.status == CodexProbeStatus::Error
+    }
+
+    fn account_email(&self) -> Option<&str> {
+        self.account_email.as_deref()
+    }
+}
+
 /// Thread-safe cached prober for `codex-acp`.
-#[derive(Default)]
 pub struct CodexProbeCache {
-    entries: Mutex<HashMap<String, CodexProbeResult>>,
+    inner: ProbeCache<CodexProbeResult>,
+}
+
+impl Default for CodexProbeCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CodexProbeCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: ProbeCache::new(
+                DEFAULT_CODEX_PROBE_STALE_TTL,
+                DEFAULT_CODEX_PROBE_ERROR_BACKOFF,
+            ),
+        }
+    }
+
+    pub fn with_policy(stale_ttl: Duration, error_backoff: Duration) -> Self {
+        Self {
+            inner: ProbeCache::with_policy(stale_ttl, error_backoff),
+        }
     }
 
     pub async fn cached(&self, cache_key: &str) -> Option<CodexProbeResult> {
-        self.entries.lock().await.get(cache_key).cloned()
+        self.inner.cached_at(cache_key, Instant::now()).await
     }
 
     pub async fn invalidate(&self, cache_key: &str) {
-        self.entries.lock().await.remove(cache_key);
+        self.inner.invalidate(cache_key).await;
     }
 
     pub async fn get_or_probe(
@@ -1224,19 +1256,84 @@ impl CodexProbeCache {
         config: &CodexDriverConfig,
         workspace_root: &Path,
     ) -> CodexProbeResult {
-        let now = now_unix_millis();
-        let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
-        if let Some(existing) = self.entries.lock().await.get(cache_key).cloned()
-            && now.saturating_sub(existing.probed_at_ms) <= ttl_ms
-        {
-            return existing;
-        }
-        let fresh = probe_codex_runtime(config, workspace_root).await;
-        self.entries
-            .lock()
+        let disk_email_before = self.read_disk_email_if_cached(cache_key, config).await;
+        let captured_epoch = match self
+            .inner
+            .lookup_cached_or_epoch(cache_key, ttl, Instant::now(), disk_email_before.as_deref())
             .await
-            .insert(cache_key.to_string(), fresh.clone());
-        fresh
+        {
+            Ok(hit) => return hit,
+            Err(epoch) => epoch,
+        };
+        let fresh = probe_codex_runtime(config, workspace_root).await;
+        let disk_email_after = if fresh.status == CodexProbeStatus::Error {
+            self.read_disk_email_if_cached(cache_key, config).await
+        } else {
+            None
+        };
+        self.inner
+            .commit_probe_result(
+                cache_key,
+                ttl,
+                Instant::now(),
+                captured_epoch,
+                fresh,
+                disk_email_after.as_deref(),
+            )
+            .await
+    }
+
+    async fn read_disk_email_if_cached(
+        &self,
+        cache_key: &str,
+        config: &CodexDriverConfig,
+    ) -> Option<String> {
+        if !self.inner.has_ready_account_email(cache_key).await {
+            return None;
+        }
+        let cfg = config.clone();
+        tokio::task::spawn_blocking(move || read_codex_auth_metadata(&cfg).1)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(test)]
+    async fn cached_at(&self, cache_key: &str, now: Instant) -> Option<CodexProbeResult> {
+        self.inner.cached_at(cache_key, now).await
+    }
+
+    #[cfg(test)]
+    async fn get_or_probe_at<F>(
+        &self,
+        cache_key: &str,
+        ttl: Duration,
+        now: Instant,
+        disk_account_email: Option<&str>,
+        probe_fn: F,
+    ) -> CodexProbeResult
+    where
+        F: FnOnce() -> CodexProbeResult,
+    {
+        let captured_epoch = match self
+            .inner
+            .lookup_cached_or_epoch(cache_key, ttl, now, disk_account_email)
+            .await
+        {
+            Ok(hit) => return hit,
+            Err(epoch) => epoch,
+        };
+        let fresh = probe_fn();
+        self.inner
+            .commit_probe_result(
+                cache_key,
+                ttl,
+                now,
+                captured_epoch,
+                fresh,
+                disk_account_email,
+            )
+            .await
     }
 }
 
@@ -1286,5 +1383,284 @@ mod tests {
                 "[omitted data:image/png base64, ~{expected_bytes} bytes]"
             ))
         );
+    }
+
+    fn sample_codex_ready(model_id: &str, email: Option<&str>) -> CodexProbeResult {
+        CodexProbeResult {
+            status: CodexProbeStatus::Ready,
+            binary_path: Some("/usr/bin/codex-acp".to_string()),
+            version: Some("0.9.1".to_string()),
+            auth_method: Some("chatgpt".to_string()),
+            account_email: email.map(str::to_string),
+            auth_methods: Vec::new(),
+            models: vec![ConfigOptionValue {
+                value: model_id.to_string(),
+                name: format!("Model {model_id}"),
+                description: None,
+            }],
+            thought_levels: vec![ConfigOptionValue {
+                value: "high".to_string(),
+                name: "High".to_string(),
+                description: None,
+            }],
+            modes: None,
+            config_options: Vec::new(),
+            message: None,
+            probed_at_ms: 1_000,
+        }
+    }
+
+    fn sample_codex_status(status: CodexProbeStatus, message: &str) -> CodexProbeResult {
+        CodexProbeResult {
+            status,
+            binary_path: (status != CodexProbeStatus::BinaryNotFound)
+                .then(|| "/usr/bin/codex-acp".to_string()),
+            version: Some("0.9.1".to_string()),
+            auth_method: None,
+            account_email: None,
+            auth_methods: Vec::new(),
+            models: Vec::new(),
+            thought_levels: Vec::new(),
+            modes: None,
+            config_options: Vec::new(),
+            message: Some(message.to_string()),
+            probed_at_ms: 2_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_probe_cache_retains_ready_across_transient_error_expires_and_invalidates() {
+        let cache = CodexProbeCache::with_policy(Duration::from_secs(300), Duration::from_secs(30));
+        let ttl = Duration::from_secs(300);
+        let t0 = Instant::now();
+
+        // 1. Cold-start transient Error is backed off briefly and NOT pinned for the full positive TTL.
+        let mut probe_calls = 0usize;
+        let first = cache
+            .get_or_probe_at("default", ttl, t0, None, || {
+                probe_calls += 1;
+                sample_codex_status(CodexProbeStatus::Error, "temporary spawn failure")
+            })
+            .await;
+        assert_eq!(first.status, CodexProbeStatus::Error);
+        assert_eq!(probe_calls, 1);
+
+        // Within 30s backoff -> served from backoff without re-probing.
+        let during_backoff = cache
+            .get_or_probe_at("default", ttl, t0 + Duration::from_secs(10), None, || {
+                probe_calls += 1;
+                sample_codex_ready("gpt-5.3-codex", Some("alice@example.com"))
+            })
+            .await;
+        assert_eq!(during_backoff.status, CodexProbeStatus::Error);
+        assert_eq!(probe_calls, 1);
+
+        // Past 30s backoff (well before 300s positive TTL) -> retries and transitions to Ready.
+        let recovered = cache
+            .get_or_probe_at("default", ttl, t0 + Duration::from_secs(31), None, || {
+                probe_calls += 1;
+                sample_codex_ready("gpt-5.3-codex", Some("alice@example.com"))
+            })
+            .await;
+        assert_eq!(recovered.status, CodexProbeStatus::Ready);
+        assert_eq!(recovered.models[0].value, "gpt-5.3-codex");
+        assert_eq!(probe_calls, 2);
+
+        // 2. Positive TTL expires; transient Error enters bounded fallback and retains Ready catalog.
+        let t_fail1 = t0 + Duration::from_secs(332);
+        let retained = cache
+            .get_or_probe_at("default", ttl, t_fail1, Some("alice@example.com"), || {
+                probe_calls += 1;
+                sample_codex_status(CodexProbeStatus::Error, "rpc timeout #1")
+            })
+            .await;
+        assert_eq!(retained.status, CodexProbeStatus::Ready);
+        assert_eq!(retained.models[0].value, "gpt-5.3-codex");
+        assert_eq!(probe_calls, 3);
+
+        // Inside retry backoff -> serves retained Ready without spawning another probe.
+        let retained_cached = cache
+            .get_or_probe_at(
+                "default",
+                ttl,
+                t_fail1 + Duration::from_secs(10),
+                Some("alice@example.com"),
+                || {
+                    probe_calls += 1;
+                    sample_codex_status(CodexProbeStatus::Error, "should not run")
+                },
+            )
+            .await;
+        assert_eq!(retained_cached.status, CodexProbeStatus::Ready);
+        assert_eq!(probe_calls, 3);
+
+        // After retry backoff -> re-probes, fails transiently again, retains Ready without extending window.
+        let t_fail2 = t_fail1 + Duration::from_secs(35);
+        let retained_again = cache
+            .get_or_probe_at("default", ttl, t_fail2, Some("alice@example.com"), || {
+                probe_calls += 1;
+                sample_codex_status(CodexProbeStatus::Error, "rpc timeout #2")
+            })
+            .await;
+        assert_eq!(retained_again.status, CodexProbeStatus::Ready);
+        assert_eq!(probe_calls, 4);
+
+        // 3. Past bounded stale_ttl from t_fail1 -> cached_at returns None and probe error clears catalog.
+        let t_expired = t_fail1 + Duration::from_secs(301);
+        assert!(cache.cached_at("default", t_expired).await.is_none());
+        let expired = cache
+            .get_or_probe_at("default", ttl, t_expired, Some("alice@example.com"), || {
+                probe_calls += 1;
+                sample_codex_status(CodexProbeStatus::Error, "still failing")
+            })
+            .await;
+        assert_eq!(expired.status, CodexProbeStatus::Error);
+        assert!(expired.models.is_empty());
+        assert_eq!(probe_calls, 5);
+
+        // 4. Deterministic failures (AuthenticationRequired, BinaryNotFound) and account switch
+        //    immediately invalidate retained Ready entries.
+        let t_ready2 = t_expired + Duration::from_secs(40);
+        let ready2 = cache
+            .get_or_probe_at("default", ttl, t_ready2, Some("alice@example.com"), || {
+                sample_codex_ready("gpt-5.4", Some("alice@example.com"))
+            })
+            .await;
+        assert_eq!(ready2.status, CodexProbeStatus::Ready);
+
+        // Disk account switched to bob@example.com + transient Error -> immediately invalidated.
+        let switched_err = cache
+            .get_or_probe_at(
+                "default",
+                ttl,
+                t_ready2 + Duration::from_secs(1),
+                Some("bob@example.com"),
+                || sample_codex_status(CodexProbeStatus::Error, "transient after switch"),
+            )
+            .await;
+        assert_eq!(switched_err.status, CodexProbeStatus::Error);
+        assert!(switched_err.models.is_empty());
+
+        // Restore Ready, then fail with AuthenticationRequired -> immediately invalidated.
+        let t_ready3 = t_ready2 + Duration::from_secs(40);
+        let ready3 = cache
+            .get_or_probe_at("default", ttl, t_ready3, Some("bob@example.com"), || {
+                sample_codex_ready("gpt-5.4", Some("bob@example.com"))
+            })
+            .await;
+        assert_eq!(ready3.status, CodexProbeStatus::Ready);
+
+        let auth_err = cache
+            .get_or_probe_at(
+                "default",
+                ttl,
+                t_ready3 + Duration::from_secs(301),
+                Some("bob@example.com"),
+                || sample_codex_status(CodexProbeStatus::AuthenticationRequired, "sign in"),
+            )
+            .await;
+        assert_eq!(auth_err.status, CodexProbeStatus::AuthenticationRequired);
+        assert!(auth_err.models.is_empty());
+
+        // Restore Ready, then fail with BinaryNotFound -> immediately invalidated.
+        let t_ready4 = t_ready3 + Duration::from_secs(605);
+        let ready4 = cache
+            .get_or_probe_at("default", ttl, t_ready4, Some("bob@example.com"), || {
+                sample_codex_ready("gpt-5.4", Some("bob@example.com"))
+            })
+            .await;
+        assert_eq!(ready4.status, CodexProbeStatus::Ready);
+
+        let missing = cache
+            .get_or_probe_at(
+                "default",
+                ttl,
+                t_ready4 + Duration::from_secs(301),
+                Some("bob@example.com"),
+                || sample_codex_status(CodexProbeStatus::BinaryNotFound, "not found"),
+            )
+            .await;
+        assert_eq!(missing.status, CodexProbeStatus::BinaryNotFound);
+        assert!(missing.models.is_empty());
+
+        // 5. Concurrent invalidation is isolated per key: invalidating "other" while "default"
+        //    is mid-probe must not disrupt "default"'s fallback retention or caching, while
+        //    invalidating "default" mid-probe must prevent resurrecting stale state.
+        let t_iso = t_ready4 + Duration::from_secs(605);
+        let _ = cache
+            .get_or_probe_at("default", ttl, t_iso, Some("bob@example.com"), || {
+                sample_codex_ready("gpt-5.4", Some("bob@example.com"))
+            })
+            .await;
+        let _ = cache
+            .get_or_probe_at("other", ttl, t_iso, Some("other@example.com"), || {
+                sample_codex_ready("gpt-5.3-codex", Some("other@example.com"))
+            })
+            .await;
+        let t_iso_probe = t_iso + Duration::from_secs(301);
+        let captured_default_epoch = cache
+            .inner
+            .lookup_cached_or_epoch("default", ttl, t_iso_probe, Some("bob@example.com"))
+            .await
+            .expect_err("positive ttl expired");
+        cache.invalidate("other").await;
+        let retained_after_other_inv = cache
+            .inner
+            .commit_probe_result(
+                "default",
+                ttl,
+                t_iso_probe,
+                captured_default_epoch,
+                sample_codex_status(CodexProbeStatus::Error, "transient while other invalidated"),
+                Some("bob@example.com"),
+            )
+            .await;
+        assert_eq!(retained_after_other_inv.status, CodexProbeStatus::Ready);
+        assert_eq!(retained_after_other_inv.models[0].value, "gpt-5.4");
+        assert!(cache.cached_at("other", t_iso_probe).await.is_none());
+
+        // Invalidating the same key mid-probe must prevent caching or resurrecting fallback.
+        let t_same_inv = t_iso_probe + Duration::from_secs(35);
+        let captured_same_epoch = cache
+            .inner
+            .lookup_cached_or_epoch("default", ttl, t_same_inv, Some("bob@example.com"))
+            .await
+            .expect_err("backoff elapsed");
+        cache.invalidate("default").await;
+        let raw_err = cache
+            .inner
+            .commit_probe_result(
+                "default",
+                ttl,
+                t_same_inv,
+                captured_same_epoch,
+                sample_codex_status(
+                    CodexProbeStatus::Error,
+                    "transient while default invalidated",
+                ),
+                Some("bob@example.com"),
+            )
+            .await;
+        assert_eq!(raw_err.status, CodexProbeStatus::Error);
+        assert!(cache.cached_at("default", t_same_inv).await.is_none());
+
+        // 6. Smaller caller TTL caps an earlier error backoff and extreme durations never panic.
+        let large_cache = CodexProbeCache::with_policy(Duration::MAX, Duration::MAX);
+        let err_stored = large_cache
+            .get_or_probe_at("k", Duration::from_secs(300), t0, None, || {
+                sample_codex_status(CodexProbeStatus::Error, "initial error")
+            })
+            .await;
+        assert_eq!(err_stored.status, CodexProbeStatus::Error);
+        let retried_with_small_ttl = large_cache
+            .get_or_probe_at(
+                "k",
+                Duration::from_secs(10),
+                t0 + Duration::from_secs(12),
+                None,
+                || sample_codex_ready("gpt-5.4", None),
+            )
+            .await;
+        assert_eq!(retried_with_small_ttl.status, CodexProbeStatus::Ready);
     }
 }

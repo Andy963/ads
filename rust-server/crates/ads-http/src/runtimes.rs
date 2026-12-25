@@ -12,9 +12,10 @@ use ads_acp::{
     CODEX_ACP_BINARY_ENV, CodexDriver, CodexDriverConfig, CodexProbeResult, CodexProbeStatus,
     DEFAULT_CODEX_ACP_BINARY, QuotaUsageChecker, TurnSuccessMetrics,
     clear_host_agy_oauth_credentials, earliest_agy_five_hour_reset_ms, probe_agy_runtime,
-    probe_codex_runtime, query_agy_usage_quota, read_agy_profile_email, resolve_acp_probe_timeout,
-    resolve_agy_binary, resolve_agy_data_dirs, resolve_agy_host_gemini_dir,
-    resolve_codex_acp_binary, start_agy_login, validate_agy_login_response,
+    probe_codex_runtime, query_agy_usage_quota, read_agy_profile_email, read_codex_auth_metadata,
+    resolve_acp_probe_timeout, resolve_agy_binary, resolve_agy_data_dirs,
+    resolve_agy_host_gemini_dir, resolve_codex_acp_binary, start_agy_login,
+    validate_agy_login_response,
 };
 use ads_contract::models::ModelConfig;
 use ads_contract::time::now_unix_millis;
@@ -48,12 +49,14 @@ pub const AGY_USAGE_AUTO_REFRESH_MIN_TOOL_CALLS_ENV: &str =
 pub const AGY_USAGE_AUTO_REFRESH_COOLDOWN_MS_ENV: &str = "ADS_AGY_USAGE_AUTO_REFRESH_COOLDOWN_MS";
 pub const AGY_USAGE_AUTO_REFRESH_FAILURE_COOLDOWN_MS_ENV: &str =
     "ADS_AGY_USAGE_AUTO_REFRESH_FAILURE_COOLDOWN_MS";
+pub const RUNTIME_PROBE_STALE_TTL_MS_ENV: &str = "ADS_RUNTIME_PROBE_STALE_TTL_MS";
 
 pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_ENABLED: bool = true;
 pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_MIN_TURN_MS: i64 = 90_000;
 pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_MIN_TOOL_CALLS: usize = 6;
 pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_COOLDOWN_MS: i64 = 15 * 60 * 1_000;
 pub const DEFAULT_AGY_USAGE_AUTO_REFRESH_FAILURE_COOLDOWN_MS: i64 = 30 * 60 * 1_000;
+pub const DEFAULT_RUNTIME_PROBE_STALE_TTL: Duration = Duration::from_secs(5 * 60);
 
 const LEGACY_AGY_ACCOUNTS_NAMESPACE: &str = "web_agy_accounts";
 const LEGACY_AGY_DEFAULT_ACCOUNT_NAMESPACE: &str = "web_agy_default_account";
@@ -86,6 +89,10 @@ pub struct RuntimeAgentDescriptor {
     pub verification: Option<AgyVerificationChallenge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_quota: Option<AgyUsageQuotaSnapshot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -113,6 +120,10 @@ pub struct AgyAccountView {
     pub verification: Option<AgyVerificationChallenge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_quota: Option<AgyUsageQuotaSnapshot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,6 +169,167 @@ impl From<StateError> for RuntimeApiError {
     }
 }
 
+trait ProbeSnapshot: Clone {
+    fn is_ready(&self) -> bool;
+    fn is_transient_error(&self) -> bool;
+    fn error_message(&self) -> Option<String>;
+}
+
+impl ProbeSnapshot for CodexProbeResult {
+    fn is_ready(&self) -> bool {
+        self.status == CodexProbeStatus::Ready
+    }
+
+    fn is_transient_error(&self) -> bool {
+        self.status == CodexProbeStatus::Error
+    }
+
+    fn error_message(&self) -> Option<String> {
+        describe_codex_probe_error(self)
+    }
+}
+
+impl ProbeSnapshot for AgyProbeResult {
+    fn is_ready(&self) -> bool {
+        self.status == AgyProbeStatus::Ready
+    }
+
+    fn is_transient_error(&self) -> bool {
+        self.status == AgyProbeStatus::Error
+    }
+
+    fn error_message(&self) -> Option<String> {
+        describe_agy_probe_error(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProbeFallbackState<T> {
+    started_at: Instant,
+    latest_error: T,
+}
+
+struct EffectiveProbe<'a, T> {
+    probe: &'a T,
+    stale: bool,
+    refresh_error: Option<String>,
+}
+
+enum ProbeTransition {
+    Updated,
+    RetainedFallback {
+        elapsed: Duration,
+        stale_ttl: Duration,
+        error: Option<String>,
+    },
+    FallbackExpired {
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ManagedProbe<T> {
+    probe: T,
+    fallback: Option<ProbeFallbackState<T>>,
+}
+
+impl<T: ProbeSnapshot> ManagedProbe<T> {
+    fn new(probe: T) -> Self {
+        Self {
+            probe,
+            fallback: None,
+        }
+    }
+
+    fn effective_at(&self, now: Instant, stale_ttl: Duration) -> EffectiveProbe<'_, T> {
+        let Some(fb) = self.fallback.as_ref() else {
+            return EffectiveProbe {
+                probe: &self.probe,
+                stale: false,
+                refresh_error: None,
+            };
+        };
+        let within_ttl =
+            !stale_ttl.is_zero() && now.saturating_duration_since(fb.started_at) < stale_ttl;
+        if within_ttl && self.probe.is_ready() {
+            EffectiveProbe {
+                probe: &self.probe,
+                stale: true,
+                refresh_error: fb.latest_error.error_message(),
+            }
+        } else {
+            EffectiveProbe {
+                probe: &fb.latest_error,
+                stale: false,
+                refresh_error: None,
+            }
+        }
+    }
+
+    fn apply_probe_at(
+        &mut self,
+        incoming: T,
+        now: Instant,
+        stale_ttl: Duration,
+        force_invalidate: bool,
+    ) -> ProbeTransition {
+        if incoming.is_ready() {
+            self.probe = incoming;
+            self.fallback = None;
+            return ProbeTransition::Updated;
+        }
+        if incoming.is_transient_error()
+            && !force_invalidate
+            && self.probe.is_ready()
+            && !stale_ttl.is_zero()
+        {
+            if let Some(existing_fb) = self.fallback.as_mut() {
+                let elapsed = now.saturating_duration_since(existing_fb.started_at);
+                if elapsed < stale_ttl {
+                    existing_fb.latest_error = incoming;
+                    let error = existing_fb.latest_error.error_message();
+                    return ProbeTransition::RetainedFallback {
+                        elapsed,
+                        stale_ttl,
+                        error,
+                    };
+                }
+                let error = incoming.error_message();
+                self.probe = incoming;
+                self.fallback = None;
+                return ProbeTransition::FallbackExpired { error };
+            }
+            let error = incoming.error_message();
+            self.fallback = Some(ProbeFallbackState {
+                started_at: now,
+                latest_error: incoming,
+            });
+            return ProbeTransition::RetainedFallback {
+                elapsed: Duration::ZERO,
+                stale_ttl,
+                error,
+            };
+        }
+        self.probe = incoming;
+        self.fallback = None;
+        ProbeTransition::Updated
+    }
+
+    fn replace_and_invalidate(&mut self, replacement: T) {
+        self.probe = replacement;
+        self.fallback = None;
+    }
+
+    fn invalidate_fallback(&mut self) -> bool {
+        if let Some(fb) = self.fallback.take() {
+            self.probe = fb.latest_error;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 struct AgyAutoUsageRefreshState {
     in_flight: bool,
@@ -167,7 +339,7 @@ struct AgyAutoUsageRefreshState {
 
 struct AgyRuntimeState {
     generation: u64,
-    probe: AgyProbeResult,
+    probe: ManagedProbe<AgyProbeResult>,
     verification: Option<AgyVerificationChallenge>,
     usage_quota: Option<AgyUsageQuotaSnapshot>,
     auto_usage_refresh: AgyAutoUsageRefreshState,
@@ -193,6 +365,7 @@ pub struct RuntimeRegistryConfig {
     pub codex_probe_timeout: Duration,
     pub agy_binary: String,
     pub agy_probe_timeout: Duration,
+    pub probe_stale_ttl: Duration,
     pub agy_host_gemini_dir: Option<PathBuf>,
     pub agy_usage_auto_refresh_enabled: bool,
     pub agy_usage_auto_refresh_min_turn_ms: i64,
@@ -247,6 +420,12 @@ impl RuntimeRegistryConfig {
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| ads_acp::DEFAULT_AGY_BINARY.to_string());
         let probe_timeout = resolve_acp_probe_timeout();
+        let probe_stale_ttl_ms = parse_i64_env(
+            RUNTIME_PROBE_STALE_TTL_MS_ENV,
+            DEFAULT_RUNTIME_PROBE_STALE_TTL.as_millis() as i64,
+            0,
+        );
+        let probe_stale_ttl = Duration::from_millis(probe_stale_ttl_ms as u64);
         let workspaces_db_path = state_dir.join("workspaces.db");
         Self {
             db,
@@ -261,6 +440,7 @@ impl RuntimeRegistryConfig {
             codex_probe_timeout: probe_timeout,
             agy_binary,
             agy_probe_timeout: probe_timeout,
+            probe_stale_ttl,
             agy_host_gemini_dir: None,
             agy_usage_auto_refresh_enabled: parse_bool_env(
                 AGY_USAGE_AUTO_REFRESH_ENABLED_ENV,
@@ -298,10 +478,11 @@ pub struct RuntimeRegistry {
     native_scheduler: Option<Arc<dyn ScheduleExecutor>>,
     codex_driver_config: CodexDriverConfig,
     codex_runner: Arc<AcpPromptRunner>,
-    codex_probe: RwLock<CodexProbeResult>,
+    codex_probe: RwLock<ManagedProbe<CodexProbeResult>>,
     agy_driver_config: AgyDriverConfig,
     agy_runner: Arc<AcpPromptRunner>,
     agy_state: RwLock<AgyRuntimeState>,
+    probe_stale_ttl: Duration,
     agy_usage_auto_refresh_enabled: bool,
     agy_usage_auto_refresh_min_turn_ms: i64,
     agy_usage_auto_refresh_min_tool_calls: usize,
@@ -400,16 +581,17 @@ impl RuntimeRegistry {
                 native_scheduler: config.native_scheduler,
                 codex_driver_config: codex_cfg,
                 codex_runner,
-                codex_probe: RwLock::new(codex_initial),
+                codex_probe: RwLock::new(ManagedProbe::new(codex_initial)),
                 agy_driver_config: agy_cfg,
                 agy_runner,
                 agy_state: RwLock::new(AgyRuntimeState {
                     generation: 1,
-                    probe: agy_initial,
+                    probe: ManagedProbe::new(agy_initial),
                     verification: None,
                     usage_quota: cached_quota,
                     auto_usage_refresh: AgyAutoUsageRefreshState::default(),
                 }),
+                probe_stale_ttl: config.probe_stale_ttl,
                 agy_usage_auto_refresh_enabled: config.agy_usage_auto_refresh_enabled,
                 agy_usage_auto_refresh_min_turn_ms: config.agy_usage_auto_refresh_min_turn_ms,
                 agy_usage_auto_refresh_min_tool_calls: config.agy_usage_auto_refresh_min_tool_calls,
@@ -470,10 +652,16 @@ impl RuntimeRegistry {
         expected_generation: Option<u64>,
     ) {
         let recorded = {
+            let now = Instant::now();
             let mut state = self.agy_state.write().expect("agy state write lock");
+            let effective_status = state
+                .probe
+                .effective_at(now, self.probe_stale_ttl)
+                .probe
+                .status;
             if expected_generation.is_some_and(|generation| state.generation != generation)
                 || matches!(
-                    state.probe.status,
+                    effective_status,
                     AgyProbeStatus::AuthenticationRequired | AgyProbeStatus::BinaryNotFound
                 )
             {
@@ -510,9 +698,10 @@ impl RuntimeRegistry {
     }
 
     pub fn agy_needs_verification_reprobe(&self) -> bool {
-        self.agy_state
-            .read()
-            .expect("agy state read lock")
+        let state = self.agy_state.read().expect("agy state read lock");
+        state
+            .probe
+            .effective_at(Instant::now(), self.probe_stale_ttl)
             .probe
             .status
             == AgyProbeStatus::VerificationRequired
@@ -520,11 +709,14 @@ impl RuntimeRegistry {
 
     fn current_agy_blocking_verification(&self) -> Option<AgyVerificationChallenge> {
         let state = self.agy_state.read().expect("agy state read lock");
-        if state.probe.status == AgyProbeStatus::VerificationRequired {
+        let effective = state
+            .probe
+            .effective_at(Instant::now(), self.probe_stale_ttl);
+        if effective.probe.status == AgyProbeStatus::VerificationRequired {
             state
                 .verification
                 .clone()
-                .or_else(|| state.probe.verification.clone())
+                .or_else(|| effective.probe.verification.clone())
         } else {
             None
         }
@@ -576,7 +768,7 @@ impl RuntimeRegistry {
     async fn run_probe_pass(&self) {
         let codex_probe =
             probe_codex_runtime(&self.codex_driver_config, &self.default_workspace_root).await;
-        *self.codex_probe.write().expect("codex probe lock") = codex_probe;
+        self.apply_codex_probe_result(codex_probe).await;
 
         let captured_generation = self
             .agy_state
@@ -585,16 +777,138 @@ impl RuntimeRegistry {
             .generation;
         let agy_probe =
             probe_agy_runtime(&self.agy_driver_config, &self.default_workspace_root).await;
-        {
-            let mut state = self.agy_state.write().expect("agy state write lock");
-            if state.generation == captured_generation {
-                state.verification = agy_probe.verification.clone();
-                state.probe = agy_probe;
-            }
-        }
+        self.apply_agy_probe_result(captured_generation, agy_probe)
+            .await;
 
         self.initial_probe_done.store(true, Ordering::Release);
         self.broadcast_agents_snapshot();
+    }
+
+    async fn apply_codex_probe_result(&self, probe: CodexProbeResult) {
+        let disk_email = if probe.status == CodexProbeStatus::Error {
+            let prev_has_email = {
+                let managed = self.codex_probe.read().expect("codex probe lock");
+                managed.probe.account_email.is_some()
+            };
+            if prev_has_email {
+                let cfg = self.codex_driver_config.clone();
+                tokio::task::spawn_blocking(move || read_codex_auth_metadata(&cfg).1)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut managed = self.codex_probe.write().expect("codex probe lock");
+        let now = Instant::now();
+        let prev_email = managed.probe.account_email.clone();
+        let probe_email = probe.account_email.as_deref().or(disk_email.as_deref());
+        let account_switched = emails_differ(prev_email.as_deref(), probe_email);
+        match managed.apply_probe_at(probe, now, self.probe_stale_ttl, account_switched) {
+            ProbeTransition::RetainedFallback {
+                elapsed,
+                stale_ttl,
+                error,
+            } => {
+                eprintln!(
+                    "[ads-http] codex runtime probe failed transiently ({}); retaining last usable catalog ({}ms/{}ms stale window)",
+                    error.as_deref().unwrap_or("unknown error"),
+                    elapsed.as_millis(),
+                    stale_ttl.as_millis()
+                );
+            }
+            ProbeTransition::FallbackExpired { error } => {
+                eprintln!(
+                    "[ads-http] codex runtime fallback catalog expired after transient probe failure ({}); clearing discovered models",
+                    error.as_deref().unwrap_or("unknown error")
+                );
+            }
+            ProbeTransition::Updated => {}
+        }
+    }
+
+    async fn apply_agy_probe_result(&self, captured_generation: u64, probe: AgyProbeResult) {
+        let disk_email = if probe.status == AgyProbeStatus::Error {
+            let cfg = self.agy_driver_config.clone();
+            tokio::task::spawn_blocking(move || read_agy_profile_email(&cfg))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        let _mutation = self.mutation_lock.lock().await;
+        let (still_valid, prev_email, prev_status) = {
+            let state = self.agy_state.read().expect("agy state read lock");
+            // Use the underlying last-known probe identity so an external account switch or
+            // sign-out arriving after passive fallback expiry still triggers runner recycling
+            // and cached usage-quota cleanup.
+            (
+                state.generation == captured_generation,
+                state.probe.probe.account_email.clone(),
+                state.probe.probe.status,
+            )
+        };
+        if !still_valid {
+            return;
+        }
+        let probe_email = probe.account_email.as_deref().or(disk_email.as_deref());
+        let account_switched = emails_differ(prev_email.as_deref(), probe_email);
+        let signed_out = prev_status == AgyProbeStatus::Ready
+            && probe.status == AgyProbeStatus::AuthenticationRequired;
+        let entered_verification = probe.status == AgyProbeStatus::VerificationRequired;
+        if account_switched || signed_out || entered_verification {
+            self.agy_runner.recycle().await;
+        }
+        if account_switched || signed_out {
+            let db = self.db.clone();
+            let _ = tokio::task::spawn_blocking(move || delete_default_agy_usage_quota(&db)).await;
+        }
+        let mut state = self.agy_state.write().expect("agy state write lock");
+        if state.generation != captured_generation {
+            return;
+        }
+        let now = Instant::now();
+        let incoming_status = probe.status;
+        let incoming_verification = probe.verification.clone();
+        match state
+            .probe
+            .apply_probe_at(probe, now, self.probe_stale_ttl, account_switched)
+        {
+            ProbeTransition::RetainedFallback {
+                elapsed,
+                stale_ttl,
+                error,
+            } => {
+                eprintln!(
+                    "[ads-http] agy runtime probe failed transiently ({}); retaining last usable catalog ({}ms/{}ms stale window)",
+                    error.as_deref().unwrap_or("unknown error"),
+                    elapsed.as_millis(),
+                    stale_ttl.as_millis()
+                );
+            }
+            ProbeTransition::FallbackExpired { error } => {
+                eprintln!(
+                    "[ads-http] agy runtime fallback catalog expired after transient probe failure ({}); clearing discovered models",
+                    error.as_deref().unwrap_or("unknown error")
+                );
+                state.verification = incoming_verification;
+            }
+            ProbeTransition::Updated => {
+                if account_switched || signed_out {
+                    state.usage_quota = None;
+                    state.auto_usage_refresh = AgyAutoUsageRefreshState::default();
+                } else if incoming_status == AgyProbeStatus::Ready {
+                    state.auto_usage_refresh.cooldown_until_ms = None;
+                }
+                state.verification = incoming_verification;
+            }
+        }
     }
 
     /// Resolves a runtime agent ID: normalizes `"agy"` and any legacy `"agy:*"` identifier to
@@ -611,6 +925,7 @@ impl RuntimeRegistry {
     }
 
     pub fn list_agents(&self) -> Vec<RuntimeAgentDescriptor> {
+        let now = Instant::now();
         let mut agents = Vec::new();
         if self.native_runner.is_some() {
             agents.push(RuntimeAgentDescriptor {
@@ -626,17 +941,21 @@ impl RuntimeRegistry {
                 tier: None,
                 verification: None,
                 usage_quota: None,
+                stale: false,
+                refresh_error: None,
             });
         }
         {
-            let codex_probe = self.codex_probe.read().expect("codex probe lock");
+            let codex_managed = self.codex_probe.read().expect("codex probe lock");
+            let effective = codex_managed.effective_at(now, self.probe_stale_ttl);
+            let codex_probe = effective.probe;
             let ready = codex_probe.status == CodexProbeStatus::Ready;
             agents.push(RuntimeAgentDescriptor {
                 id: CODEX_AGENT_ID.to_string(),
                 name: "Codex".to_string(),
                 kind: "codex".to_string(),
                 ready,
-                error: describe_codex_probe_error(&codex_probe),
+                error: describe_codex_probe_error(codex_probe),
                 account_id: None,
                 auth_method: ready.then(|| codex_probe.auth_method.clone()).flatten(),
                 version: codex_probe.version.clone(),
@@ -644,11 +963,13 @@ impl RuntimeRegistry {
                 tier: None,
                 verification: None,
                 usage_quota: None,
+                stale: effective.stale,
+                refresh_error: effective.refresh_error,
             });
         }
         {
             let agy = self.agy_state.read().expect("agy state read lock");
-            agents.push(agy_state_to_descriptor(&agy));
+            agents.push(agy_state_to_descriptor(&agy, now, self.probe_stale_ttl));
         }
         agents
     }
@@ -820,9 +1141,11 @@ impl RuntimeRegistry {
         if is_agy_agent_id(target) {
             let first_value = {
                 let agy = self.agy_state.read().expect("agy state read lock");
-                (agy.probe.status == AgyProbeStatus::Ready)
+                let effective = agy.probe.effective_at(Instant::now(), self.probe_stale_ttl);
+                (effective.probe.status == AgyProbeStatus::Ready)
                     .then(|| {
-                        agy.probe
+                        effective
+                            .probe
                             .models
                             .iter()
                             .map(|opt| opt.value.trim())
@@ -939,7 +1262,10 @@ impl RuntimeRegistry {
             if stripped.is_empty() {
                 return None;
             }
-            let probe = self.codex_probe.read().expect("codex probe lock");
+            let managed = self.codex_probe.read().expect("codex probe lock");
+            let probe = managed
+                .effective_at(Instant::now(), self.probe_stale_ttl)
+                .probe;
             if probe.status != CodexProbeStatus::Ready {
                 return None;
             }
@@ -981,17 +1307,20 @@ impl RuntimeRegistry {
                 return None;
             }
             let agy = self.agy_state.read().expect("agy state read lock");
-            if agy.probe.status != AgyProbeStatus::Ready {
+            let agy_probe = agy
+                .probe
+                .effective_at(Instant::now(), self.probe_stale_ttl)
+                .probe;
+            if agy_probe.status != AgyProbeStatus::Ready {
                 return None;
             }
-            if let Some(option) = agy.probe.models.iter().find(|option| {
+            if let Some(option) = agy_probe.models.iter().find(|option| {
                 option.value.trim().eq_ignore_ascii_case(stripped)
                     || option.name.trim().eq_ignore_ascii_case(stripped)
             }) {
                 return Some(option.value.trim().to_string());
             }
-            let mut families: Vec<&str> = agy
-                .probe
+            let mut families: Vec<&str> = agy_probe
                 .models
                 .iter()
                 .map(|option| option.value.trim())
@@ -1009,8 +1338,7 @@ impl RuntimeRegistry {
                 let suffix = stripped[family.len() + 1..].to_ascii_lowercase();
                 if EFFORT_ORDER.contains(&suffix.as_str())
                     || matches!(suffix.as_str(), "none" | "off" | "ultra")
-                    || agy
-                        .probe
+                    || agy_probe
                         .thought_levels
                         .iter()
                         .any(|opt| opt.value.trim().eq_ignore_ascii_case(&suffix))
@@ -1024,7 +1352,13 @@ impl RuntimeRegistry {
     }
 
     pub fn is_codex_ready(&self) -> bool {
-        self.codex_probe.read().expect("codex probe lock").status == CodexProbeStatus::Ready
+        self.codex_probe
+            .read()
+            .expect("codex probe lock")
+            .effective_at(Instant::now(), self.probe_stale_ttl)
+            .probe
+            .status
+            == CodexProbeStatus::Ready
     }
 
     pub fn runner_for(&self, agent_id: &str) -> Result<Arc<dyn PromptQueueRunner>, String> {
@@ -1041,8 +1375,9 @@ impl RuntimeRegistry {
         }
         if is_agy_agent_id(target) {
             let agy = self.agy_state.read().expect("agy state read lock");
-            if agy.probe.status != AgyProbeStatus::Ready {
-                return Err(describe_agy_probe_error(&agy.probe)
+            let effective = agy.probe.effective_at(Instant::now(), self.probe_stale_ttl);
+            if effective.probe.status != AgyProbeStatus::Ready {
+                return Err(describe_agy_probe_error(effective.probe)
                     .unwrap_or_else(|| "Antigravity runtime is not ready.".to_string()));
             }
             return Ok(Arc::clone(&self.agy_runner) as Arc<dyn PromptQueueRunner>);
@@ -1087,6 +1422,8 @@ impl RuntimeRegistry {
                 .read()
                 .expect("agy state read lock")
                 .probe
+                .effective_at(Instant::now(), self.probe_stale_ttl)
+                .probe
                 .status
                 == AgyProbeStatus::Ready
         {
@@ -1113,7 +1450,10 @@ impl RuntimeRegistry {
 
     /// Synthesizes live `ModelConfig` entries for all discovered models on a ready `codex` ACP runtime.
     pub fn discovered_codex_models(&self, existing_ids: &HashSet<String>) -> Vec<ModelConfig> {
-        let probe = self.codex_probe.read().expect("codex probe lock");
+        let managed = self.codex_probe.read().expect("codex probe lock");
+        let probe = managed
+            .effective_at(Instant::now(), self.probe_stale_ttl)
+            .probe;
         if probe.status != CodexProbeStatus::Ready {
             return Vec::new();
         }
@@ -1172,11 +1512,14 @@ impl RuntimeRegistry {
     /// Synthesizes live `ModelConfig` entries for all discovered models on a ready `agy` ACP runtime.
     pub fn discovered_agy_models(&self, existing_ids: &HashSet<String>) -> Vec<ModelConfig> {
         let agy = self.agy_state.read().expect("agy state read lock");
-        if agy.probe.status != AgyProbeStatus::Ready {
+        let agy_probe = agy
+            .probe
+            .effective_at(Instant::now(), self.probe_stale_ttl)
+            .probe;
+        if agy_probe.status != AgyProbeStatus::Ready {
             return Vec::new();
         }
-        let mut efforts: Vec<String> = agy
-            .probe
+        let mut efforts: Vec<String> = agy_probe
             .thought_levels
             .iter()
             .map(|opt| opt.value.trim().to_ascii_lowercase())
@@ -1192,7 +1535,7 @@ impl RuntimeRegistry {
 
         let mut seen = HashSet::new();
         let mut results = Vec::new();
-        for model in &agy.probe.models {
+        for model in &agy_probe.models {
             let value = model.value.trim();
             if value.is_empty() || !seen.insert(value.to_string()) {
                 continue;
@@ -1336,7 +1679,15 @@ impl RuntimeRegistry {
             let new_generation = self.alloc_generation();
             {
                 let mut state = self.agy_state.write().expect("agy state write lock");
+                let prev = state
+                    .probe
+                    .effective_at(Instant::now(), self.probe_stale_ttl)
+                    .probe
+                    .clone();
                 state.generation = new_generation;
+                state
+                    .probe
+                    .replace_and_invalidate(reauthenticating_agy_probe(&prev));
                 state.verification = None;
                 state.usage_quota = None;
                 state.auto_usage_refresh = AgyAutoUsageRefreshState::default();
@@ -1462,10 +1813,15 @@ impl RuntimeRegistry {
         {
             let mut state = self.agy_state.write().expect("agy state write lock");
             if state.generation == new_generation {
-                state.probe = signed_out_agy_probe(
-                    &state.probe,
+                let prev = state
+                    .probe
+                    .effective_at(Instant::now(), self.probe_stale_ttl)
+                    .probe
+                    .clone();
+                state.probe.replace_and_invalidate(signed_out_agy_probe(
+                    &prev,
                     "Signed out. Sign in with Google OAuth to use Antigravity.".to_string(),
-                );
+                ));
                 state.verification = None;
                 state.usage_quota = None;
                 state.auto_usage_refresh = AgyAutoUsageRefreshState::default();
@@ -1553,7 +1909,12 @@ impl RuntimeRegistry {
                     let should_reset_probe = {
                         let state = self.agy_state.read().expect("agy state read lock");
                         state.generation == captured_generation
-                            && state.probe.status != AgyProbeStatus::AuthenticationRequired
+                            && state
+                                .probe
+                                .effective_at(Instant::now(), self.probe_stale_ttl)
+                                .probe
+                                .status
+                                != AgyProbeStatus::AuthenticationRequired
                     };
                     if should_reset_probe {
                         self.agy_runner.recycle().await;
@@ -1576,8 +1937,16 @@ impl RuntimeRegistry {
                             if state.usage_quota.take().is_some() {
                                 should_broadcast = true;
                             }
-                            if state.probe.status != AgyProbeStatus::AuthenticationRequired {
-                                state.probe = signed_out_agy_probe(&state.probe, message.clone());
+                            let prev = state
+                                .probe
+                                .effective_at(Instant::now(), self.probe_stale_ttl)
+                                .probe
+                                .clone();
+                            if prev.status != AgyProbeStatus::AuthenticationRequired {
+                                state.probe.replace_and_invalidate(signed_out_agy_probe(
+                                    &prev,
+                                    message.clone(),
+                                ));
                                 should_broadcast = true;
                             }
                         }
@@ -1610,7 +1979,15 @@ impl RuntimeRegistry {
                             .to_string(),
                     ));
                 }
-                (state.probe.account_email.clone(), state.probe.status)
+                let effective = state
+                    .probe
+                    .effective_at(Instant::now(), self.probe_stale_ttl);
+                // Read prior account identity from the underlying probe so an external account
+                // switch after passive fallback expiry still recycles the runner and refreshes.
+                (
+                    state.probe.probe.account_email.clone(),
+                    effective.probe.status,
+                )
             };
 
             let driver_cfg_after = self.agy_driver_config.clone();
@@ -1645,9 +2022,11 @@ impl RuntimeRegistry {
                     if state.usage_quota.take().is_some() {
                         should_broadcast = true;
                     }
-                    if let Some(email) = disk_email_after {
-                        state.probe.account_email = Some(email);
-                        state.probe.tier = None;
+                    if state.probe.invalidate_fallback() {
+                        should_broadcast = true;
+                    } else if let Some(email) = disk_email_after {
+                        state.probe.probe.account_email = Some(email);
+                        state.probe.probe.tier = None;
                         should_broadcast = true;
                     }
                 }
@@ -1682,16 +2061,20 @@ impl RuntimeRegistry {
                 if state.verification.take().is_some() {
                     cleared_verification = true;
                 }
-                if let Some(email) = disk_email_after
+                if switched_from_cached && state.probe.invalidate_fallback() {
+                    should_broadcast = true;
+                    needs_probe_refresh = true;
+                } else if let Some(email) = disk_email_after
                     && state
+                        .probe
                         .probe
                         .account_email
                         .as_deref()
                         .is_none_or(|prev| !prev.trim().eq_ignore_ascii_case(email.trim()))
                 {
-                    state.probe.account_email = Some(email);
+                    state.probe.probe.account_email = Some(email);
                     if switched_from_cached {
-                        state.probe.tier = None;
+                        state.probe.probe.tier = None;
                     }
                     should_broadcast = true;
                 }
@@ -1724,10 +2107,15 @@ impl RuntimeRegistry {
         validate_single_account_id(account_id)?;
         let (captured_generation, had_verification) = {
             let state = self.agy_state.read().expect("agy state read lock");
+            let effective_status = state
+                .probe
+                .effective_at(Instant::now(), self.probe_stale_ttl)
+                .probe
+                .status;
             (
                 state.generation,
                 state.verification.is_some()
-                    || state.probe.status == AgyProbeStatus::VerificationRequired,
+                    || effective_status == AgyProbeStatus::VerificationRequired,
             )
         };
         if had_verification {
@@ -1738,44 +2126,8 @@ impl RuntimeRegistry {
             let _guard = self.probe_lock.lock().await;
             probe_agy_runtime(&self.agy_driver_config, &self.default_workspace_root).await
         };
-        {
-            let _mutation = self.mutation_lock.lock().await;
-            let (still_valid, prev_email, prev_status) = {
-                let state = self.agy_state.read().expect("agy state read lock");
-                (
-                    state.generation == captured_generation,
-                    state.probe.account_email.clone(),
-                    state.probe.status,
-                )
-            };
-            if still_valid {
-                let account_switched =
-                    emails_differ(prev_email.as_deref(), probe.account_email.as_deref());
-                let signed_out = prev_status == AgyProbeStatus::Ready
-                    && probe.status == AgyProbeStatus::AuthenticationRequired;
-                let entered_verification = probe.status == AgyProbeStatus::VerificationRequired;
-                if account_switched || signed_out || entered_verification {
-                    self.agy_runner.recycle().await;
-                }
-                if account_switched || signed_out {
-                    let db = self.db.clone();
-                    let _ =
-                        tokio::task::spawn_blocking(move || delete_default_agy_usage_quota(&db))
-                            .await;
-                }
-                let mut state = self.agy_state.write().expect("agy state write lock");
-                if state.generation == captured_generation {
-                    if account_switched || signed_out {
-                        state.usage_quota = None;
-                        state.auto_usage_refresh = AgyAutoUsageRefreshState::default();
-                    } else if probe.status == AgyProbeStatus::Ready {
-                        state.auto_usage_refresh.cooldown_until_ms = None;
-                    }
-                    state.verification = probe.verification.clone();
-                    state.probe = probe;
-                }
-            }
-        }
+        self.apply_agy_probe_result(captured_generation, probe)
+            .await;
         self.broadcast_agents_snapshot();
         Ok(self.default_account_view().await)
     }
@@ -1841,6 +2193,8 @@ impl RuntimeRegistry {
                 &state,
                 now_ms,
                 self.agy_usage_auto_refresh_cooldown_ms,
+                Instant::now(),
+                self.probe_stale_ttl,
             ) {
                 return;
             }
@@ -1988,7 +2342,7 @@ impl RuntimeRegistry {
             .as_ref()
             .map(|active| active.authorization_url.clone());
         let agy = self.agy_state.read().expect("agy state read lock");
-        agy_state_to_account_view(&agy, pending_url)
+        agy_state_to_account_view(&agy, pending_url, Instant::now(), self.probe_stale_ttl)
     }
 
     fn broadcast_agents_snapshot(&self) {
@@ -2049,6 +2403,24 @@ fn signed_out_agy_probe(prev: &AgyProbeResult, message: String) -> AgyProbeResul
         modes: None,
         config_options: Vec::new(),
         message: Some(message),
+        probed_at_ms: now_unix_millis(),
+    }
+}
+
+fn reauthenticating_agy_probe(prev: &AgyProbeResult) -> AgyProbeResult {
+    AgyProbeResult {
+        status: AgyProbeStatus::Error,
+        binary_path: prev.binary_path.clone(),
+        version: prev.version.clone(),
+        account_email: None,
+        tier: None,
+        verification: None,
+        auth_methods: prev.auth_methods.clone(),
+        models: Vec::new(),
+        thought_levels: Vec::new(),
+        modes: None,
+        config_options: Vec::new(),
+        message: Some("Probing Antigravity runtime...".to_string()),
         probed_at_ms: now_unix_millis(),
     }
 }
@@ -2559,8 +2931,11 @@ fn should_trigger_background_usage_refresh(
     state: &AgyRuntimeState,
     now_ms: i64,
     cooldown_ms: i64,
+    now: Instant,
+    probe_stale_ttl: Duration,
 ) -> bool {
-    if state.probe.status != AgyProbeStatus::Ready || state.verification.is_some() {
+    let effective = state.probe.effective_at(now, probe_stale_ttl);
+    if effective.probe.status != AgyProbeStatus::Ready || state.verification.is_some() {
         return false;
     }
     if state.auto_usage_refresh.in_flight {
@@ -2679,10 +3054,16 @@ fn resolve_account_display_label(probe: &AgyProbeResult) -> String {
     "Google OAuth".to_string()
 }
 
-fn agy_state_to_descriptor(state: &AgyRuntimeState) -> RuntimeAgentDescriptor {
-    let ready = state.probe.status == AgyProbeStatus::Ready;
+fn agy_state_to_descriptor(
+    state: &AgyRuntimeState,
+    now: Instant,
+    probe_stale_ttl: Duration,
+) -> RuntimeAgentDescriptor {
+    let effective = state.probe.effective_at(now, probe_stale_ttl);
+    let probe = effective.probe;
+    let ready = probe.status == AgyProbeStatus::Ready;
     let show_email = matches!(
-        state.probe.status,
+        probe.status,
         AgyProbeStatus::Ready | AgyProbeStatus::VerificationRequired
     );
     RuntimeAgentDescriptor {
@@ -2690,46 +3071,50 @@ fn agy_state_to_descriptor(state: &AgyRuntimeState) -> RuntimeAgentDescriptor {
         name: "Antigravity".to_string(),
         kind: "agy".to_string(),
         ready,
-        error: describe_agy_probe_error(&state.probe),
+        error: describe_agy_probe_error(probe),
         account_id: Some(AGY_DEFAULT_ACCOUNT_ID.to_string()),
         auth_method: Some(AGY_OAUTH_AUTH_METHOD.to_string()),
-        version: state.probe.version.clone(),
-        account_email: show_email
-            .then(|| state.probe.account_email.clone())
-            .flatten(),
-        tier: ready.then(|| state.probe.tier.clone()).flatten(),
+        version: probe.version.clone(),
+        account_email: show_email.then(|| probe.account_email.clone()).flatten(),
+        tier: ready.then(|| probe.tier.clone()).flatten(),
         verification: state.verification.clone(),
         usage_quota: state.usage_quota.clone(),
+        stale: effective.stale,
+        refresh_error: effective.refresh_error,
     }
 }
 
 fn agy_state_to_account_view(
     state: &AgyRuntimeState,
     authorization_url: Option<String>,
+    now: Instant,
+    probe_stale_ttl: Duration,
 ) -> AgyAccountView {
-    let ready = state.probe.status == AgyProbeStatus::Ready;
+    let effective = state.probe.effective_at(now, probe_stale_ttl);
+    let probe = effective.probe;
+    let ready = probe.status == AgyProbeStatus::Ready;
     let show_email = matches!(
-        state.probe.status,
+        probe.status,
         AgyProbeStatus::Ready | AgyProbeStatus::VerificationRequired
     );
     AgyAccountView {
         id: AGY_DEFAULT_ACCOUNT_ID.to_string(),
         agent_id: AGY_DEFAULT_AGENT_ID.to_string(),
-        label: resolve_account_display_label(&state.probe),
+        label: resolve_account_display_label(probe),
         auth_method: AGY_OAUTH_AUTH_METHOD.to_string(),
         ready,
-        status: state.probe.status,
-        version: state.probe.version.clone(),
-        account_email: show_email
-            .then(|| state.probe.account_email.clone())
-            .flatten(),
-        tier: ready.then(|| state.probe.tier.clone()).flatten(),
-        error: describe_agy_probe_error(&state.probe),
-        model_count: state.probe.models.len(),
+        status: probe.status,
+        version: probe.version.clone(),
+        account_email: show_email.then(|| probe.account_email.clone()).flatten(),
+        tier: ready.then(|| probe.tier.clone()).flatten(),
+        error: describe_agy_probe_error(probe),
+        model_count: probe.models.len(),
         login_pending: authorization_url.is_some(),
         authorization_url,
         verification: state.verification.clone(),
         usage_quota: state.usage_quota.clone(),
+        stale: effective.stale,
+        refresh_error: effective.refresh_error,
     }
 }
 
@@ -2839,7 +3224,7 @@ mod tests {
     fn make_ready_agy_state(usage_quota: Option<AgyUsageQuotaSnapshot>) -> AgyRuntimeState {
         AgyRuntimeState {
             generation: 1,
-            probe: AgyProbeResult {
+            probe: ManagedProbe::new(AgyProbeResult {
                 status: AgyProbeStatus::Ready,
                 binary_path: Some("agy".to_string()),
                 version: Some("1.5.24".to_string()),
@@ -2853,7 +3238,7 @@ mod tests {
                 config_options: Vec::new(),
                 message: None,
                 probed_at_ms: 1_000,
-            },
+            }),
             verification: None,
             usage_quota,
             auto_usage_refresh: AgyAutoUsageRefreshState::default(),
@@ -2934,6 +3319,8 @@ mod tests {
         let reset_at = ads_acp::parse_agy_timestamp_ms("2026-12-16T05:00:00Z").expect("reset");
         let queried_at = reset_at - 120_000;
         let cooldown_ms = 900_000;
+        let now = Instant::now();
+        let stale_ttl = DEFAULT_RUNTIME_PROBE_STALE_TTL;
 
         let mut state = make_ready_agy_state(Some(sample_snapshot(
             queried_at,
@@ -2944,13 +3331,17 @@ mod tests {
         assert!(!should_trigger_background_usage_refresh(
             &state,
             reset_at - 10_000,
-            cooldown_ms
+            cooldown_ms,
+            now,
+            stale_ttl,
         ));
         // Crossing future 5h reset_time bypasses cooldown once.
         assert!(should_trigger_background_usage_refresh(
             &state,
             reset_at + 1_000,
-            cooldown_ms
+            cooldown_ms,
+            now,
+            stale_ttl,
         ));
 
         // After an attempt post-reset, cooldown applies again even if reset_time stays unbumped.
@@ -2958,7 +3349,9 @@ mod tests {
         assert!(!should_trigger_background_usage_refresh(
             &state,
             reset_at + 20_000,
-            cooldown_ms
+            cooldown_ms,
+            now,
+            stale_ttl,
         ));
 
         // Stale reset_time <= queried_at must never bypass cooldown.
@@ -2969,7 +3362,9 @@ mod tests {
         assert!(!should_trigger_background_usage_refresh(
             &stale_state,
             reset_at + 120_000,
-            cooldown_ms
+            cooldown_ms,
+            now,
+            stale_ttl,
         ));
 
         // Mixed-group snapshot: a past reset_time on one group must not shadow a valid future reset_time on another group.
@@ -2990,7 +3385,9 @@ mod tests {
         assert!(should_trigger_background_usage_refresh(
             &mixed_state,
             reset_at + 1_000,
-            cooldown_ms
+            cooldown_ms,
+            now,
+            stale_ttl,
         ));
 
         // Failure circuit breaker holds even across reset_time.
@@ -3002,12 +3399,16 @@ mod tests {
         assert!(!should_trigger_background_usage_refresh(
             &broken,
             reset_at + 5_000,
-            cooldown_ms
+            cooldown_ms,
+            now,
+            stale_ttl,
         ));
         assert!(should_trigger_background_usage_refresh(
             &broken,
             reset_at + 1_800_000,
-            cooldown_ms
+            cooldown_ms,
+            now,
+            stale_ttl,
         ));
 
         // Pending verification or non-ready status suppresses refresh.
@@ -3022,7 +3423,9 @@ mod tests {
         assert!(!should_trigger_background_usage_refresh(
             &verifying,
             reset_at,
-            cooldown_ms
+            cooldown_ms,
+            now,
+            stale_ttl,
         ));
     }
 
@@ -3044,18 +3447,237 @@ mod tests {
                 1_700_000_000_000,
                 Some("2026-12-16T05:00:00Z"),
             )),
+            stale: false,
+            refresh_error: None,
         };
         let json_with = serde_json::to_value(&with_quota).expect("serialize");
         assert_eq!(
             json_with["usageQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
             json!(72)
         );
+        assert!(json_with.get("stale").is_none());
+        assert!(json_with.get("refreshError").is_none());
 
         let without_quota = RuntimeAgentDescriptor {
             usage_quota: None,
-            ..with_quota
+            ..with_quota.clone()
         };
         let json_without = serde_json::to_value(&without_quota).expect("serialize");
         assert!(json_without.get("usageQuota").is_none());
+
+        let degraded = RuntimeAgentDescriptor {
+            stale: true,
+            refresh_error: Some("transient rpc timeout".to_string()),
+            ..with_quota
+        };
+        let json_degraded = serde_json::to_value(&degraded).expect("serialize");
+        assert_eq!(json_degraded["stale"], json!(true));
+        assert_eq!(
+            json_degraded["refreshError"],
+            json!("transient rpc timeout")
+        );
+    }
+
+    fn sample_codex_probe(status: CodexProbeStatus, message: Option<&str>) -> CodexProbeResult {
+        CodexProbeResult {
+            status,
+            binary_path: (status != CodexProbeStatus::BinaryNotFound)
+                .then(|| "/usr/bin/codex-acp".to_string()),
+            version: Some("0.9.1".to_string()),
+            auth_method: (status == CodexProbeStatus::Ready).then(|| "chatgpt".to_string()),
+            account_email: (status == CodexProbeStatus::Ready)
+                .then(|| "codex@example.com".to_string()),
+            auth_methods: Vec::new(),
+            models: if status == CodexProbeStatus::Ready {
+                vec![ads_acp::ConfigOptionValue {
+                    value: "gpt-5.3-codex".to_string(),
+                    name: "GPT-5.3 Codex".to_string(),
+                    description: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            thought_levels: if status == CodexProbeStatus::Ready {
+                vec![ads_acp::ConfigOptionValue {
+                    value: "high".to_string(),
+                    name: "High".to_string(),
+                    description: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            modes: None,
+            config_options: Vec::new(),
+            message: message.map(str::to_string),
+            probed_at_ms: 1_000,
+        }
+    }
+
+    fn sample_agy_probe(status: AgyProbeStatus, message: Option<&str>) -> AgyProbeResult {
+        AgyProbeResult {
+            status,
+            binary_path: (status != AgyProbeStatus::BinaryNotFound)
+                .then(|| "/usr/bin/agy".to_string()),
+            version: Some("1.5.24".to_string()),
+            account_email: (status == AgyProbeStatus::Ready).then(|| "agy@example.com".to_string()),
+            tier: (status == AgyProbeStatus::Ready).then(|| "Pro".to_string()),
+            verification: (status == AgyProbeStatus::VerificationRequired).then(|| {
+                AgyVerificationChallenge {
+                    url: "https://accounts.google.com/v3/signin/continue?plt=abc".to_string(),
+                    link_text: Some("Verify".to_string()),
+                    message: message.map(str::to_string),
+                    learn_more_url: None,
+                    detected_at: None,
+                }
+            }),
+            auth_methods: Vec::new(),
+            models: if status == AgyProbeStatus::Ready {
+                vec![ads_acp::ConfigOptionValue {
+                    value: "gemini-3-pro".to_string(),
+                    name: "Gemini 3 Pro".to_string(),
+                    description: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            thought_levels: if status == AgyProbeStatus::Ready {
+                vec![ads_acp::ConfigOptionValue {
+                    value: "high".to_string(),
+                    name: "High".to_string(),
+                    description: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            modes: None,
+            config_options: Vec::new(),
+            message: message.map(str::to_string),
+            probed_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn managed_probe_retains_ready_across_transient_errors_and_expires_bounded_window() {
+        let stale_ttl = Duration::from_secs(300);
+        let t0 = Instant::now();
+
+        // Cold-start transient Error keeps runtime non-ready.
+        let mut codex = ManagedProbe::new(sample_codex_probe(
+            CodexProbeStatus::Error,
+            Some("Probing Codex ACP runtime..."),
+        ));
+        let tr = codex.apply_probe_at(
+            sample_codex_probe(CodexProbeStatus::Error, Some("cold failure")),
+            t0,
+            stale_ttl,
+            false,
+        );
+        assert!(matches!(tr, ProbeTransition::Updated));
+        let eff = codex.effective_at(t0, stale_ttl);
+        assert_eq!(eff.probe.status, CodexProbeStatus::Error);
+        assert!(!eff.stale);
+        assert!(eff.probe.models.is_empty());
+
+        // Transition to Ready.
+        let _ = codex.apply_probe_at(
+            sample_codex_probe(CodexProbeStatus::Ready, None),
+            t0 + Duration::from_secs(1),
+            stale_ttl,
+            false,
+        );
+
+        // Transient Error enters bounded fallback and retains Ready catalog.
+        let t_fail1 = t0 + Duration::from_secs(600);
+        let tr = codex.apply_probe_at(
+            sample_codex_probe(CodexProbeStatus::Error, Some("rpc timeout #1")),
+            t_fail1,
+            stale_ttl,
+            false,
+        );
+        assert!(matches!(tr, ProbeTransition::RetainedFallback { .. }));
+        let eff = codex.effective_at(t_fail1 + Duration::from_secs(10), stale_ttl);
+        assert_eq!(eff.probe.status, CodexProbeStatus::Ready);
+        assert_eq!(eff.probe.models.len(), 1);
+        assert!(eff.stale);
+        assert_eq!(eff.refresh_error.as_deref(), Some("rpc timeout #1"));
+
+        // Repeated transient error updates refresh_error without extending fallback start.
+        let tr2 = codex.apply_probe_at(
+            sample_codex_probe(CodexProbeStatus::Error, Some("rpc timeout #2")),
+            t_fail1 + Duration::from_secs(200),
+            stale_ttl,
+            false,
+        );
+        assert!(matches!(tr2, ProbeTransition::RetainedFallback { .. }));
+        let eff2 = codex.effective_at(t_fail1 + Duration::from_secs(201), stale_ttl);
+        assert_eq!(eff2.probe.status, CodexProbeStatus::Ready);
+        assert_eq!(eff2.refresh_error.as_deref(), Some("rpc timeout #2"));
+
+        // Past stale_ttl from t_fail1 -> exits fallback readiness immediately on read.
+        let eff_expired = codex.effective_at(t_fail1 + Duration::from_secs(300), stale_ttl);
+        assert_eq!(eff_expired.probe.status, CodexProbeStatus::Error);
+        assert!(eff_expired.probe.models.is_empty());
+        assert!(!eff_expired.stale);
+        assert!(eff_expired.refresh_error.is_none());
+        assert_eq!(eff_expired.probe.message.as_deref(), Some("rpc timeout #2"));
+
+        // Probe arriving past stale_ttl permanently clears fallback.
+        let tr_exp = codex.apply_probe_at(
+            sample_codex_probe(CodexProbeStatus::Error, Some("still failing")),
+            t_fail1 + Duration::from_secs(305),
+            stale_ttl,
+            false,
+        );
+        assert!(matches!(tr_exp, ProbeTransition::FallbackExpired { .. }));
+        assert_eq!(codex.probe.status, CodexProbeStatus::Error);
+        assert!(codex.fallback.is_none());
+
+        // Deterministic invalidations and force_invalidate immediately clear AGY fallback.
+        for deterministic in [
+            sample_agy_probe(AgyProbeStatus::BinaryNotFound, Some("missing")),
+            sample_agy_probe(AgyProbeStatus::AuthenticationRequired, Some("signed out")),
+            sample_agy_probe(AgyProbeStatus::VerificationRequired, Some("verify")),
+        ] {
+            let mut agy = ManagedProbe::new(sample_agy_probe(AgyProbeStatus::Ready, None));
+            let _ = agy.apply_probe_at(
+                sample_agy_probe(AgyProbeStatus::Error, Some("transient")),
+                t0,
+                stale_ttl,
+                false,
+            );
+            assert!(agy.effective_at(t0, stale_ttl).stale);
+            let expected_status = deterministic.status;
+            let _ =
+                agy.apply_probe_at(deterministic, t0 + Duration::from_secs(5), stale_ttl, false);
+            let eff = agy.effective_at(t0 + Duration::from_secs(5), stale_ttl);
+            assert_eq!(eff.probe.status, expected_status);
+            assert!(eff.probe.models.is_empty());
+            assert!(!eff.stale);
+        }
+
+        // force_invalidate (e.g. account switch) clears Ready even on transient Error.
+        let mut switched = ManagedProbe::new(sample_agy_probe(AgyProbeStatus::Ready, None));
+        let _ = switched.apply_probe_at(
+            sample_agy_probe(AgyProbeStatus::Error, Some("transient after switch")),
+            t0,
+            stale_ttl,
+            true,
+        );
+        let eff = switched.effective_at(t0, stale_ttl);
+        assert_eq!(eff.probe.status, AgyProbeStatus::Error);
+        assert!(eff.probe.models.is_empty());
+        assert!(!eff.stale);
+
+        // Zero stale_ttl disables transient fallback retention.
+        let mut no_retention = ManagedProbe::new(sample_codex_probe(CodexProbeStatus::Ready, None));
+        let _ = no_retention.apply_probe_at(
+            sample_codex_probe(CodexProbeStatus::Error, Some("transient")),
+            t0,
+            Duration::ZERO,
+            false,
+        );
+        let eff = no_retention.effective_at(t0, Duration::ZERO);
+        assert_eq!(eff.probe.status, CodexProbeStatus::Error);
+        assert!(eff.probe.models.is_empty());
     }
 }

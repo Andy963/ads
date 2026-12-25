@@ -6,20 +6,20 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ads_contract::time::now_unix_millis;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::agy_transcript::parse_agy_timestamp_ms;
 use crate::bridge::AutoDenyPermissionHandler;
 use crate::driver::{AcpDriver, AcpLaunchContext, AcpLaunchSpec, AcpSessionContext};
+use crate::drivers::probe_cache::{ProbeCache, ProbeCacheValue};
 use crate::error::{AcpError, AcpResult, QuotaExhaustedDetails, VerificationRequiredDetails};
 use crate::protocol::{
     AuthMethod, ClientCapabilities, ConfigOption, ConfigOptionValue, ConfigOptionsState,
@@ -50,6 +50,8 @@ pub const AGY_ADS_HOST_SYSTEM_PROMPT_APPEND: &str = concat!(
     "ADS Web does not open file:// links; do not format file references as file:// URLs, and use short filenames (or minimal relative paths only when needed for disambiguation)."
 );
 pub const DEFAULT_AGY_PROBE_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_AGY_PROBE_STALE_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_AGY_PROBE_ERROR_BACKOFF: Duration = Duration::from_secs(30);
 pub const AGENT_PROBE_TIMEOUT_ENV: &str = "ADS_AGENT_PROBE_TIMEOUT_MS";
 pub const ACP_PROBE_TIMEOUT_ENV: &str = "ADS_ACP_PROBE_TIMEOUT_MS";
 pub const DEFAULT_ACP_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -3564,23 +3566,50 @@ fn probe_error_result(
     }
 }
 
+impl ProbeCacheValue for AgyProbeResult {
+    fn is_ready(&self) -> bool {
+        self.status == AgyProbeStatus::Ready
+    }
+
+    fn is_transient_error(&self) -> bool {
+        self.status == AgyProbeStatus::Error
+    }
+
+    fn account_email(&self) -> Option<&str> {
+        self.account_email.as_deref()
+    }
+}
+
 /// Thread-safe cached prober preventing redundant PyInstaller unpack storms on frequent status checks.
-#[derive(Default)]
 pub struct AgyProbeCache {
-    entries: Mutex<HashMap<String, AgyProbeResult>>,
+    inner: ProbeCache<AgyProbeResult>,
+}
+
+impl Default for AgyProbeCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AgyProbeCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: ProbeCache::new(DEFAULT_AGY_PROBE_STALE_TTL, DEFAULT_AGY_PROBE_ERROR_BACKOFF),
+        }
+    }
+
+    pub fn with_policy(stale_ttl: Duration, error_backoff: Duration) -> Self {
+        Self {
+            inner: ProbeCache::with_policy(stale_ttl, error_backoff),
+        }
     }
 
     pub async fn cached(&self, cache_key: &str) -> Option<AgyProbeResult> {
-        self.entries.lock().await.get(cache_key).cloned()
+        self.inner.cached_at(cache_key, Instant::now()).await
     }
 
     pub async fn invalidate(&self, cache_key: &str) {
-        self.entries.lock().await.remove(cache_key);
+        self.inner.invalidate(cache_key).await;
     }
 
     pub async fn get_or_probe(
@@ -3590,19 +3619,84 @@ impl AgyProbeCache {
         config: &AgyDriverConfig,
         workspace_root: &Path,
     ) -> AgyProbeResult {
-        let now = now_unix_millis();
-        let ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
-        if let Some(existing) = self.entries.lock().await.get(cache_key).cloned()
-            && now.saturating_sub(existing.probed_at_ms) <= ttl_ms
-        {
-            return existing;
-        }
-        let fresh = probe_agy_runtime(config, workspace_root).await;
-        self.entries
-            .lock()
+        let disk_email_before = self.read_disk_email_if_cached(cache_key, config).await;
+        let captured_epoch = match self
+            .inner
+            .lookup_cached_or_epoch(cache_key, ttl, Instant::now(), disk_email_before.as_deref())
             .await
-            .insert(cache_key.to_string(), fresh.clone());
-        fresh
+        {
+            Ok(hit) => return hit,
+            Err(epoch) => epoch,
+        };
+        let fresh = probe_agy_runtime(config, workspace_root).await;
+        let disk_email_after = if fresh.status == AgyProbeStatus::Error {
+            self.read_disk_email_if_cached(cache_key, config).await
+        } else {
+            None
+        };
+        self.inner
+            .commit_probe_result(
+                cache_key,
+                ttl,
+                Instant::now(),
+                captured_epoch,
+                fresh,
+                disk_email_after.as_deref(),
+            )
+            .await
+    }
+
+    async fn read_disk_email_if_cached(
+        &self,
+        cache_key: &str,
+        config: &AgyDriverConfig,
+    ) -> Option<String> {
+        if !self.inner.has_ready_account_email(cache_key).await {
+            return None;
+        }
+        let cfg = config.clone();
+        tokio::task::spawn_blocking(move || read_agy_profile_email(&cfg))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(test)]
+    async fn cached_at(&self, cache_key: &str, now: Instant) -> Option<AgyProbeResult> {
+        self.inner.cached_at(cache_key, now).await
+    }
+
+    #[cfg(test)]
+    async fn get_or_probe_at<F>(
+        &self,
+        cache_key: &str,
+        ttl: Duration,
+        now: Instant,
+        disk_account_email: Option<&str>,
+        probe_fn: F,
+    ) -> AgyProbeResult
+    where
+        F: FnOnce() -> AgyProbeResult,
+    {
+        let captured_epoch = match self
+            .inner
+            .lookup_cached_or_epoch(cache_key, ttl, now, disk_account_email)
+            .await
+        {
+            Ok(hit) => return hit,
+            Err(epoch) => epoch,
+        };
+        let fresh = probe_fn();
+        self.inner
+            .commit_probe_result(
+                cache_key,
+                ttl,
+                now,
+                captured_epoch,
+                fresh,
+                disk_account_email,
+            )
+            .await
     }
 }
 
@@ -4650,5 +4744,157 @@ mod quota_tests {
             ))
         );
         assert_eq!(info.content[1]["text"], json!("/api/attachments/keep.png"));
+    }
+
+    fn sample_agy_ready(model_id: &str, email: Option<&str>) -> AgyProbeResult {
+        AgyProbeResult {
+            status: AgyProbeStatus::Ready,
+            binary_path: Some("/usr/bin/agy".to_string()),
+            version: Some("1.5.24".to_string()),
+            account_email: email.map(str::to_string),
+            tier: Some("Pro".to_string()),
+            verification: None,
+            auth_methods: Vec::new(),
+            models: vec![ConfigOptionValue {
+                value: model_id.to_string(),
+                name: format!("Model {model_id}"),
+                description: None,
+            }],
+            thought_levels: vec![ConfigOptionValue {
+                value: "high".to_string(),
+                name: "High".to_string(),
+                description: None,
+            }],
+            modes: None,
+            config_options: Vec::new(),
+            message: None,
+            probed_at_ms: 1_000,
+        }
+    }
+
+    fn sample_agy_status(status: AgyProbeStatus, message: &str) -> AgyProbeResult {
+        AgyProbeResult {
+            status,
+            binary_path: (status != AgyProbeStatus::BinaryNotFound)
+                .then(|| "/usr/bin/agy".to_string()),
+            version: Some("1.5.24".to_string()),
+            account_email: None,
+            tier: None,
+            verification: (status == AgyProbeStatus::VerificationRequired).then(|| {
+                AgyVerificationChallenge {
+                    url: "https://accounts.google.com/v3/signin/continue?plt=test".to_string(),
+                    link_text: Some("Verify your account".to_string()),
+                    message: Some(message.to_string()),
+                    learn_more_url: None,
+                    detected_at: None,
+                }
+            }),
+            auth_methods: Vec::new(),
+            models: Vec::new(),
+            thought_levels: Vec::new(),
+            modes: None,
+            config_options: Vec::new(),
+            message: Some(message.to_string()),
+            probed_at_ms: 2_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_probe_cache_retains_ready_across_transient_error_expires_and_invalidates() {
+        let cache = AgyProbeCache::with_policy(Duration::from_secs(300), Duration::from_secs(30));
+        let ttl = Duration::from_secs(300);
+        let t0 = Instant::now();
+
+        // 1. Cold-start transient Error is NOT pinned for full positive TTL.
+        let mut calls = 0usize;
+        let first = cache
+            .get_or_probe_at("default", ttl, t0, None, || {
+                calls += 1;
+                sample_agy_status(AgyProbeStatus::Error, "transient startup timeout")
+            })
+            .await;
+        assert_eq!(first.status, AgyProbeStatus::Error);
+        assert_eq!(calls, 1);
+
+        let recovered = cache
+            .get_or_probe_at("default", ttl, t0 + Duration::from_secs(31), None, || {
+                calls += 1;
+                sample_agy_ready("gemini-3-pro", Some("alice@example.com"))
+            })
+            .await;
+        assert_eq!(recovered.status, AgyProbeStatus::Ready);
+        assert_eq!(recovered.models[0].value, "gemini-3-pro");
+        assert_eq!(calls, 2);
+
+        // 2. Transient Error after TTL expiry retains Ready snapshot within stale_ttl.
+        let t_fail1 = t0 + Duration::from_secs(332);
+        let retained = cache
+            .get_or_probe_at("default", ttl, t_fail1, Some("alice@example.com"), || {
+                calls += 1;
+                sample_agy_status(AgyProbeStatus::Error, "rpc closed")
+            })
+            .await;
+        assert_eq!(retained.status, AgyProbeStatus::Ready);
+        assert_eq!(retained.models[0].value, "gemini-3-pro");
+        assert_eq!(calls, 3);
+
+        // Repeated transient error after backoff retains Ready without extending stale window.
+        let t_fail2 = t_fail1 + Duration::from_secs(35);
+        let retained2 = cache
+            .get_or_probe_at("default", ttl, t_fail2, Some("alice@example.com"), || {
+                calls += 1;
+                sample_agy_status(AgyProbeStatus::Error, "rpc closed again")
+            })
+            .await;
+        assert_eq!(retained2.status, AgyProbeStatus::Ready);
+        assert_eq!(calls, 4);
+
+        // 3. Past stale_ttl from t_fail1 -> expired and cleared.
+        let t_expired = t_fail1 + Duration::from_secs(301);
+        assert!(cache.cached_at("default", t_expired).await.is_none());
+        let expired = cache
+            .get_or_probe_at("default", ttl, t_expired, Some("alice@example.com"), || {
+                calls += 1;
+                sample_agy_status(AgyProbeStatus::Error, "still down")
+            })
+            .await;
+        assert_eq!(expired.status, AgyProbeStatus::Error);
+        assert!(expired.models.is_empty());
+
+        // 4. VerificationRequired, AuthenticationRequired, BinaryNotFound, and invalidate()
+        //    immediately clear a retained Ready snapshot.
+        let t_ready2 = t_expired + Duration::from_secs(40);
+        let _ = cache
+            .get_or_probe_at("default", ttl, t_ready2, Some("alice@example.com"), || {
+                sample_agy_ready("gemini-3-pro", Some("alice@example.com"))
+            })
+            .await;
+        let verify = cache
+            .get_or_probe_at(
+                "default",
+                ttl,
+                t_ready2 + Duration::from_secs(301),
+                Some("alice@example.com"),
+                || sample_agy_status(AgyProbeStatus::VerificationRequired, "verify account"),
+            )
+            .await;
+        assert_eq!(verify.status, AgyProbeStatus::VerificationRequired);
+        assert!(verify.models.is_empty());
+
+        let t_ready3 = t_ready2 + Duration::from_secs(605);
+        let _ = cache
+            .get_or_probe_at("default", ttl, t_ready3, Some("alice@example.com"), || {
+                sample_agy_ready("gemini-3-pro", Some("alice@example.com"))
+            })
+            .await;
+        cache.invalidate("default").await;
+        assert!(cache.cached_at("default", t_ready3).await.is_none());
+        let after_inv = cache
+            .get_or_probe_at("default", ttl, t_ready3, Some("alice@example.com"), || {
+                sample_agy_status(AgyProbeStatus::Error, "transient after invalidate")
+            })
+            .await;
+        assert_eq!(after_inv.status, AgyProbeStatus::Error);
+        assert!(after_inv.models.is_empty());
     }
 }
