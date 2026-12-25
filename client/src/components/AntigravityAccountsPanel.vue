@@ -723,7 +723,6 @@ onBeforeUnmount(() => {
               >
                 <div class="agyUsageGroupHeader">
                   <span class="agyUsageGroupName">{{ group.name }}</span>
-                  <small v-if="group.description" class="agyUsageGroupDesc">{{ group.description }}</small>
                 </div>
                 <div class="agyUsageBuckets">
                   <div
@@ -770,7 +769,7 @@ onBeforeUnmount(() => {
         {{ accountNotice }}
       </p>
       <p class="settingsNote" data-testid="agy-accounts-note">
-        Uses the host Antigravity CLI Google OAuth session. Query usage fetches 5h and weekly remaining quota on demand.
+        Host Antigravity OAuth session.
       </p>
     </article>
 
@@ -891,10 +890,6 @@ onBeforeUnmount(() => {
   font-size: 13px;
   font-weight: 600;
   color: var(--settings-text);
-}
-.agyUsageGroupDesc {
-  font-size: 11px;
-  color: var(--settings-secondary);
 }
 .agyUsageBuckets {
   display: grid;
