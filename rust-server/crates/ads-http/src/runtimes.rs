@@ -1982,8 +1982,10 @@ impl RuntimeRegistry {
                 let effective = state
                     .probe
                     .effective_at(Instant::now(), self.probe_stale_ttl);
+                // Read prior account identity from the underlying probe so an external account
+                // switch after passive fallback expiry still recycles the runner and refreshes.
                 (
-                    effective.probe.account_email.clone(),
+                    state.probe.probe.account_email.clone(),
                     effective.probe.status,
                 )
             };

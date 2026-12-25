@@ -21,7 +21,8 @@ struct CachedProbeEntry<T> {
     result: T,
     cached_at: Instant,
     fallback_since: Option<Instant>,
-    retry_after: Option<Instant>,
+    last_error_at: Option<Instant>,
+    error_backoff_window: Duration,
 }
 
 struct ProbeCacheState<T> {
@@ -80,7 +81,11 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
         {
             return None;
         }
-        if entry.result.is_transient_error() && entry.retry_after.is_some_and(|until| now >= until)
+        if entry.result.is_transient_error()
+            && entry.last_error_at.is_some_and(|at| {
+                entry.error_backoff_window.is_zero()
+                    || now.saturating_duration_since(at) >= entry.error_backoff_window
+            })
         {
             return None;
         }
@@ -112,6 +117,7 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
         now: Instant,
         disk_account_email: Option<&str>,
     ) -> Result<T, u64> {
+        let caller_backoff = self.effective_error_backoff(ttl);
         let state = self.state.lock().await;
         if let Some(entry) = state.entries.get(cache_key) {
             if let Some(fallback_since) = entry.fallback_since {
@@ -119,15 +125,23 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
                     && now.saturating_duration_since(fallback_since) < self.stale_ttl;
                 let account_switched =
                     probe_emails_differ(entry.result.account_email(), disk_account_email);
+                let effective_backoff = entry.error_backoff_window.min(caller_backoff);
                 if within_fallback
                     && !account_switched
-                    && !ttl.is_zero()
-                    && entry.retry_after.is_some_and(|until| now < until)
+                    && !effective_backoff.is_zero()
+                    && entry
+                        .last_error_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < effective_backoff)
                 {
                     return Ok(entry.result.clone());
                 }
             } else if entry.result.is_transient_error() {
-                if !ttl.is_zero() && entry.retry_after.is_some_and(|until| now < until) {
+                let effective_backoff = entry.error_backoff_window.min(caller_backoff);
+                if !effective_backoff.is_zero()
+                    && entry
+                        .last_error_at
+                        .is_some_and(|at| now.saturating_duration_since(at) < effective_backoff)
+                {
                     return Ok(entry.result.clone());
                 }
             } else {
@@ -175,7 +189,8 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
                     result: fresh.clone(),
                     cached_at: finished_at,
                     fallback_since: None,
-                    retry_after: None,
+                    last_error_at: None,
+                    error_backoff_window: Duration::ZERO,
                 },
             );
             return fresh;
@@ -193,7 +208,8 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
                 let fallback_start = existing.fallback_since.unwrap_or(finished_at);
                 if finished_at.saturating_duration_since(fallback_start) < self.stale_ttl {
                     existing.fallback_since = Some(fallback_start);
-                    existing.retry_after = (!backoff.is_zero()).then(|| finished_at + backoff);
+                    existing.last_error_at = Some(finished_at);
+                    existing.error_backoff_window = backoff;
                     return existing.result.clone();
                 }
             }
@@ -206,7 +222,8 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
                         result: fresh.clone(),
                         cached_at: finished_at,
                         fallback_since: None,
-                        retry_after: Some(finished_at + backoff),
+                        last_error_at: Some(finished_at),
+                        error_backoff_window: backoff,
                     },
                 );
             }
@@ -220,7 +237,8 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
                 result: fresh.clone(),
                 cached_at: finished_at,
                 fallback_since: None,
-                retry_after: None,
+                last_error_at: None,
+                error_backoff_window: Duration::ZERO,
             },
         );
         fresh

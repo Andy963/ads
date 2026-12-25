@@ -1643,5 +1643,24 @@ mod tests {
             .await;
         assert_eq!(raw_err.status, CodexProbeStatus::Error);
         assert!(cache.cached_at("default", t_same_inv).await.is_none());
+
+        // 6. Smaller caller TTL caps an earlier error backoff and extreme durations never panic.
+        let large_cache = CodexProbeCache::with_policy(Duration::MAX, Duration::MAX);
+        let err_stored = large_cache
+            .get_or_probe_at("k", Duration::from_secs(300), t0, None, || {
+                sample_codex_status(CodexProbeStatus::Error, "initial error")
+            })
+            .await;
+        assert_eq!(err_stored.status, CodexProbeStatus::Error);
+        let retried_with_small_ttl = large_cache
+            .get_or_probe_at(
+                "k",
+                Duration::from_secs(10),
+                t0 + Duration::from_secs(12),
+                None,
+                || sample_codex_ready("gpt-5.4", None),
+            )
+            .await;
+        assert_eq!(retried_with_small_ttl.status, CodexProbeStatus::Ready);
     }
 }

@@ -4750,6 +4750,7 @@ async fn runtime_registry_retains_codex_and_agy_catalogs_across_transient_probe_
 
     let codex_mode = dir.path().join("codex-mode.txt");
     let agy_mode = dir.path().join("agy-mode.txt");
+    let agy_pid_log = dir.path().join("agy-prompt-pids.txt");
     fs::write(&codex_mode, "error").expect("write codex mode");
     fs::write(&agy_mode, "error").expect("write agy mode");
 
@@ -4844,6 +4845,7 @@ for line in sys.stdin:
 
     let agy_script = dir.path().join("mock-agy-flaky.py");
     let agy_mode_escaped = agy_mode.to_string_lossy().replace('\\', "\\\\");
+    let agy_pid_log_escaped = agy_pid_log.to_string_lossy().replace('\\', "\\\\");
     fs::write(
         &agy_script,
         format!(
@@ -4851,6 +4853,7 @@ for line in sys.stdin:
 import json, os, sys
 
 MODE_FILE = "{agy_mode_escaped}"
+PID_LOG_FILE = "{agy_pid_log_escaped}"
 
 def current_mode():
     try:
@@ -4859,6 +4862,33 @@ def current_mode():
         return "ready"
 
 args = sys.argv[1:]
+if "-p" in args and "/usage" in args:
+    print(json.dumps({{
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "num_turns": 0,
+        "command": {{
+            "name": "usage",
+            "data": {{
+                "groups": [
+                    {{
+                        "name": "Gemini",
+                        "buckets": [
+                            {{
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 0.85,
+                                "reset_time": "2026-12-30T12:00:00Z"
+                            }}
+                        ]
+                    }}
+                ]
+            }}
+        }}
+    }}), flush=True)
+    sys.exit(0)
+
 if "--login" in args:
     print("Please visit the following URL to authorize the application:", flush=True)
     print("https://accounts.google.com/o/oauth2/auth?response_type=code&state=s935&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback", flush=True)
@@ -4955,6 +4985,25 @@ for line in sys.stdin:
                     ]
                 }}
             }})
+    elif method == "session/set_mode":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": []}}}})
+    elif method == "session/prompt":
+        with open(PID_LOG_FILE, "a") as fh:
+            fh.write(f"{{os.getpid()}}\n")
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": req.get("params", {{}}).get("sessionId", "agy-probe-s1"),
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": "ok"}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
 "#
         ),
     )
@@ -5097,6 +5146,26 @@ for line in sys.stdin:
         discovered_model_ids(&models_deg, AGY_DEFAULT_AGENT_ID),
         vec!["gemini-3-pro"]
     );
+    let codex_deg_model = models_deg
+        .as_array()
+        .expect("models array")
+        .iter()
+        .find(|m| m["configJson"]["runtime"] == CODEX_AGENT_ID)
+        .expect("retained codex model");
+    assert_eq!(
+        codex_deg_model["configJson"]["reasoningEfforts"],
+        json!(["medium", "high"])
+    );
+    let agy_deg_model = models_deg
+        .as_array()
+        .expect("models array")
+        .iter()
+        .find(|m| m["configJson"]["runtime"] == AGY_DEFAULT_AGENT_ID)
+        .expect("retained agy model");
+    assert_eq!(
+        agy_deg_model["configJson"]["reasoningEfforts"],
+        json!(["low", "high"])
+    );
     assert!(registry.is_agent_ready(CODEX_AGENT_ID).is_ok());
     assert!(registry.is_agent_ready(AGY_DEFAULT_AGENT_ID).is_ok());
     assert!(registry.runner_for(CODEX_AGENT_ID).is_ok());
@@ -5197,8 +5266,48 @@ for line in sys.stdin:
     seed_host_agy_credentials(&host_gemini_dir, "bob@example.com", "bob-tok");
     fs::write(&codex_mode, "ready").expect("codex ready");
     fs::write(&agy_mode, "ready").expect("agy ready");
-    let (short_registry, short_app) = build_app(Duration::from_millis(800));
+    let (short_registry, short_app) = build_app(Duration::from_secs(3));
     short_registry.probe_all().await;
+
+    // Warm an idle agy subprocess under bob@example.com before entering fallback.
+    let agy_runner = short_registry
+        .runner_for(AGY_DEFAULT_AGENT_ID)
+        .expect("agy runner ready");
+    let run_agy_turn = |seq: i64, msg_id: &str| {
+        let runner = Arc::clone(&agy_runner);
+        let ws_path = workspace.to_string_lossy().to_string();
+        let msg_id = msg_id.to_string();
+        async move {
+            let mut payload = serde_json::Map::new();
+            payload.insert("text".to_string(), json!("ping"));
+            payload.insert("agentId".to_string(), json!(AGY_DEFAULT_AGENT_ID));
+            payload.insert("skipHistoryPersist".to_string(), json!(true));
+            let turn = LaneTurn {
+                kind: LaneTurnKind::UserPrompt,
+                key: LaneTurnKey::PromptQueue(seq),
+                client_message_id: msg_id,
+                auth_user_id: "user-1".to_string(),
+                user_id: 1,
+                session_id: "proj-935".to_string(),
+                chat_session_id: "acopilot".to_string(),
+                history_key: "user-1::proj-935::acopilot".to_string(),
+                logical_history_key: "user-1::proj-935::acopilot".to_string(),
+                lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+                lane_generation: 1,
+                workspace_root: ws_path,
+                payload,
+                history_display_text: None,
+                created_at: 1_000,
+                started_at: None,
+            };
+            let outcome = runner
+                .run_lane_turn(turn, PromptRunContext::new(Arc::new(|_| {})))
+                .await
+                .expect("run agy turn");
+            assert!(outcome.ok, "expected agy turn success: {outcome:?}");
+        }
+    };
+    run_agy_turn(9351, "cm-935-before").await;
 
     fs::write(&codex_mode, "error").expect("codex error");
     fs::write(&agy_mode, "error").expect("agy error");
@@ -5215,7 +5324,7 @@ for line in sys.stdin:
         json!(true)
     );
 
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    tokio::time::sleep(Duration::from_millis(3200)).await;
 
     let (_, rt_after_expiry) =
         authed_request(&short_app, "GET", "/api/runtimes", &cookie, None).await;
@@ -5236,6 +5345,38 @@ for line in sys.stdin:
         authed_request(&short_app, "GET", "/api/models", &cookie, None).await;
     assert!(discovered_model_ids(&models_after_expiry, CODEX_AGENT_ID).is_empty());
     assert!(discovered_model_ids(&models_after_expiry, AGY_DEFAULT_AGENT_ID).is_empty());
+
+    // 7b. External host account switch after passive fallback expiry followed by /usage must
+    //     detect switched_from_cached, recycle the idle agy subprocess, and refresh to Carol.
+    seed_host_agy_credentials(&host_gemini_dir, "carol@example.com", "carol-tok");
+    fs::write(&agy_mode, "ready").expect("agy ready for carol");
+    let (status, usage_switched) = authed_request(
+        &short_app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{usage_switched}");
+    assert_eq!(usage_switched["ready"], json!(true));
+    assert_eq!(usage_switched["accountEmail"], json!("carol@example.com"));
+    assert_eq!(usage_switched["modelCount"], json!(1));
+    assert!(usage_switched.get("stale").is_none());
+
+    run_agy_turn(9352, "cm-935-after").await;
+    let pids: Vec<String> = fs::read_to_string(&agy_pid_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    assert_eq!(pids.len(), 2, "expected two agy prompt runs: {pids:?}");
+    assert_ne!(
+        pids[0], pids[1],
+        "external account switch after passive fallback expiry must recycle idle agy subprocess"
+    );
 
     // 8. BinaryNotFound immediately invalidates a retained Ready snapshot.
     fs::write(&codex_mode, "ready").expect("codex ready");
