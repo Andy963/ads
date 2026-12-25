@@ -689,6 +689,8 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(wrapper.find('[data-testid="agy-usage-query-active"]').exists()).toBe(false);
     const quotaBox = wrapper.get('[data-testid="agy-usage-quota-default"]');
     expect(quotaBox.text()).toContain("Gemini Models");
+    expect(quotaBox.find(".agyUsageGroupDesc").exists()).toBe(false);
+    expect(quotaBox.text()).not.toContain("Gemini 4 Hydrogen");
     expect(quotaBox.text()).toContain("5h remaining");
     expect(quotaBox.text()).toContain("63%");
     expect(quotaBox.text()).toContain("Weekly remaining");
@@ -696,6 +698,9 @@ describe("AntigravityAccountsPanel inside ModelManager Runtimes tab", () => {
     expect(quotaBox.text()).toContain("Last checked");
     expect(quotaBox.text().toLowerCase()).not.toContain("token");
     expect(quotaBox.text()).not.toContain("$");
+    expect(wrapper.get('[data-testid="agy-accounts-note"]').text().trim()).toBe(
+      "Host Antigravity OAuth session.",
+    );
 
     await wrapper.get('[data-testid="agy-account-actions-default"]').trigger("click");
     await flushPromises();
