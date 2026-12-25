@@ -1582,5 +1582,66 @@ mod tests {
             .await;
         assert_eq!(missing.status, CodexProbeStatus::BinaryNotFound);
         assert!(missing.models.is_empty());
+
+        // 5. Concurrent invalidation is isolated per key: invalidating "other" while "default"
+        //    is mid-probe must not disrupt "default"'s fallback retention or caching, while
+        //    invalidating "default" mid-probe must prevent resurrecting stale state.
+        let t_iso = t_ready4 + Duration::from_secs(605);
+        let _ = cache
+            .get_or_probe_at("default", ttl, t_iso, Some("bob@example.com"), || {
+                sample_codex_ready("gpt-5.4", Some("bob@example.com"))
+            })
+            .await;
+        let _ = cache
+            .get_or_probe_at("other", ttl, t_iso, Some("other@example.com"), || {
+                sample_codex_ready("gpt-5.3-codex", Some("other@example.com"))
+            })
+            .await;
+        let t_iso_probe = t_iso + Duration::from_secs(301);
+        let captured_default_epoch = cache
+            .inner
+            .lookup_cached_or_epoch("default", ttl, t_iso_probe, Some("bob@example.com"))
+            .await
+            .expect_err("positive ttl expired");
+        cache.invalidate("other").await;
+        let retained_after_other_inv = cache
+            .inner
+            .commit_probe_result(
+                "default",
+                ttl,
+                t_iso_probe,
+                captured_default_epoch,
+                sample_codex_status(CodexProbeStatus::Error, "transient while other invalidated"),
+                Some("bob@example.com"),
+            )
+            .await;
+        assert_eq!(retained_after_other_inv.status, CodexProbeStatus::Ready);
+        assert_eq!(retained_after_other_inv.models[0].value, "gpt-5.4");
+        assert!(cache.cached_at("other", t_iso_probe).await.is_none());
+
+        // Invalidating the same key mid-probe must prevent caching or resurrecting fallback.
+        let t_same_inv = t_iso_probe + Duration::from_secs(35);
+        let captured_same_epoch = cache
+            .inner
+            .lookup_cached_or_epoch("default", ttl, t_same_inv, Some("bob@example.com"))
+            .await
+            .expect_err("backoff elapsed");
+        cache.invalidate("default").await;
+        let raw_err = cache
+            .inner
+            .commit_probe_result(
+                "default",
+                ttl,
+                t_same_inv,
+                captured_same_epoch,
+                sample_codex_status(
+                    CodexProbeStatus::Error,
+                    "transient while default invalidated",
+                ),
+                Some("bob@example.com"),
+            )
+            .await;
+        assert_eq!(raw_err.status, CodexProbeStatus::Error);
+        assert!(cache.cached_at("default", t_same_inv).await.is_none());
     }
 }

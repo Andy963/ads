@@ -5197,7 +5197,7 @@ for line in sys.stdin:
     seed_host_agy_credentials(&host_gemini_dir, "bob@example.com", "bob-tok");
     fs::write(&codex_mode, "ready").expect("codex ready");
     fs::write(&agy_mode, "ready").expect("agy ready");
-    let (short_registry, short_app) = build_app(Duration::from_millis(80));
+    let (short_registry, short_app) = build_app(Duration::from_millis(800));
     short_registry.probe_all().await;
 
     fs::write(&codex_mode, "error").expect("codex error");
@@ -5215,7 +5215,7 @@ for line in sys.stdin:
         json!(true)
     );
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
 
     let (_, rt_after_expiry) =
         authed_request(&short_app, "GET", "/api/runtimes", &cookie, None).await;

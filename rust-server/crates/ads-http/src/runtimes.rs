@@ -788,11 +788,7 @@ impl RuntimeRegistry {
         let disk_email = if probe.status == CodexProbeStatus::Error {
             let prev_has_email = {
                 let managed = self.codex_probe.read().expect("codex probe lock");
-                managed
-                    .effective_at(Instant::now(), self.probe_stale_ttl)
-                    .probe
-                    .account_email
-                    .is_some()
+                managed.probe.account_email.is_some()
             };
             if prev_has_email {
                 let cfg = self.codex_driver_config.clone();
@@ -809,11 +805,7 @@ impl RuntimeRegistry {
 
         let mut managed = self.codex_probe.write().expect("codex probe lock");
         let now = Instant::now();
-        let prev_email = managed
-            .effective_at(now, self.probe_stale_ttl)
-            .probe
-            .account_email
-            .clone();
+        let prev_email = managed.probe.account_email.clone();
         let probe_email = probe.account_email.as_deref().or(disk_email.as_deref());
         let account_switched = emails_differ(prev_email.as_deref(), probe_email);
         match managed.apply_probe_at(probe, now, self.probe_stale_ttl, account_switched) {
@@ -852,13 +844,14 @@ impl RuntimeRegistry {
 
         let _mutation = self.mutation_lock.lock().await;
         let (still_valid, prev_email, prev_status) = {
-            let now = Instant::now();
             let state = self.agy_state.read().expect("agy state read lock");
-            let prev = state.probe.effective_at(now, self.probe_stale_ttl);
+            // Use the underlying last-known probe identity so an external account switch or
+            // sign-out arriving after passive fallback expiry still triggers runner recycling
+            // and cached usage-quota cleanup.
             (
                 state.generation == captured_generation,
-                prev.probe.account_email.clone(),
-                prev.probe.status,
+                state.probe.probe.account_email.clone(),
+                state.probe.probe.status,
             )
         };
         if !still_valid {

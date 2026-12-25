@@ -25,14 +25,14 @@ struct CachedProbeEntry<T> {
 }
 
 struct ProbeCacheState<T> {
-    invalidation_epoch: u64,
+    invalidation_epochs: HashMap<String, u64>,
     entries: HashMap<String, CachedProbeEntry<T>>,
 }
 
 impl<T> Default for ProbeCacheState<T> {
     fn default() -> Self {
         Self {
-            invalidation_epoch: 0,
+            invalidation_epochs: HashMap::new(),
             entries: HashMap::new(),
         }
     }
@@ -89,7 +89,11 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
 
     pub(crate) async fn invalidate(&self, cache_key: &str) {
         let mut state = self.state.lock().await;
-        state.invalidation_epoch = state.invalidation_epoch.wrapping_add(1);
+        let epoch = state
+            .invalidation_epochs
+            .entry(cache_key.to_string())
+            .or_insert(0);
+        *epoch = epoch.wrapping_add(1);
         state.entries.remove(cache_key);
     }
 
@@ -137,7 +141,11 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
                 }
             }
         }
-        Err(state.invalidation_epoch)
+        Err(state
+            .invalidation_epochs
+            .get(cache_key)
+            .copied()
+            .unwrap_or(0))
     }
 
     pub(crate) async fn commit_probe_result(
@@ -151,7 +159,12 @@ impl<T: ProbeCacheValue> ProbeCache<T> {
     ) -> T {
         let backoff = self.effective_error_backoff(ttl);
         let mut state = self.state.lock().await;
-        if state.invalidation_epoch != captured_epoch {
+        let current_epoch = state
+            .invalidation_epochs
+            .get(cache_key)
+            .copied()
+            .unwrap_or(0);
+        if current_epoch != captured_epoch {
             return fresh;
         }
 
