@@ -4704,3 +4704,548 @@ for raw in sys.stdin:
     server.abort();
     registry.shutdown_all().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_registry_retains_codex_and_agy_catalogs_across_transient_probe_failures_and_honors_ttl_and_invalidation()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    insert_user(
+        &db,
+        "user-1",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let host_gemini_dir = dir.path().join("host-gemini");
+    seed_host_agy_credentials(&host_gemini_dir, "alice@example.com", "alice-tok");
+    let codex_home = dir.path().join("codex-home");
+    fs::create_dir_all(&codex_home).expect("codex home");
+    fs::write(
+        codex_home.join("auth.json"),
+        r#"{"auth_mode":"chatgpt","account_email":"codex-alice@example.com"}"#,
+    )
+    .expect("write codex auth");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
+
+    let codex_mode = dir.path().join("codex-mode.txt");
+    let agy_mode = dir.path().join("agy-mode.txt");
+    fs::write(&codex_mode, "error").expect("write codex mode");
+    fs::write(&agy_mode, "error").expect("write agy mode");
+
+    let codex_script = dir.path().join("mock-codex-flaky.py");
+    let codex_mode_escaped = codex_mode.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        &codex_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+MODE_FILE = "{codex_mode_escaped}"
+
+def current_mode():
+    try:
+        return open(MODE_FILE).read().strip()
+    except OSError:
+        return "ready"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    mode = current_mode()
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "codex-acp", "version": "0.9.9"}},
+                "agentCapabilities": {{}},
+                "authMethods": []
+            }}
+        }})
+    elif method == "session/new":
+        if mode == "error":
+            send({{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {{"code": -32603, "message": "temporary codex backend glitch"}}
+            }})
+        elif mode == "auth":
+            send({{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {{"code": -32000, "message": "Authentication required: run codex login"}}
+            }})
+        else:
+            send({{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {{
+                    "sessionId": "codex-probe-s1",
+                    "configOptions": [
+                        {{
+                            "id": "model",
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "gpt-5.3-codex",
+                            "options": [
+                                {{"value": "gpt-5.3-codex", "name": "GPT-5.3 Codex"}}
+                            ]
+                        }},
+                        {{
+                            "id": "thought_level",
+                            "name": "Reasoning",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": "high",
+                            "options": [
+                                {{"value": "medium", "name": "Medium"}},
+                                {{"value": "high", "name": "High"}}
+                            ]
+                        }}
+                    ]
+                }}
+            }})
+"#
+        ),
+    )
+    .expect("write mock codex script");
+    fs::set_permissions(&codex_script, fs::Permissions::from_mode(0o755)).expect("chmod codex");
+
+    let agy_script = dir.path().join("mock-agy-flaky.py");
+    let agy_mode_escaped = agy_mode.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        &agy_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+MODE_FILE = "{agy_mode_escaped}"
+
+def current_mode():
+    try:
+        return open(MODE_FILE).read().strip()
+    except OSError:
+        return "ready"
+
+args = sys.argv[1:]
+if "--login" in args:
+    print("Please visit the following URL to authorize the application:", flush=True)
+    print("https://accounts.google.com/o/oauth2/auth?response_type=code&state=s935&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback", flush=True)
+    code = sys.stdin.readline().strip()
+    if code == "switch-code":
+        home = os.environ.get("GEMINI_HOME")
+        if home:
+            cli_dir = os.path.join(home, "antigravity-cli")
+            os.makedirs(cli_dir, exist_ok=True)
+            with open(os.path.join(cli_dir, "antigravity-oauth-token"), "w") as fh:
+                json.dump({{"token": "bob-tok", "id_token_email": "bob@example.com"}}, fh)
+        print("Authenticated successfully.", flush=True)
+        sys.exit(0)
+    sys.exit(1)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    mode = current_mode()
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {{
+                "protocolVersion": 1,
+                "agentInfo": {{"name": "antigravity-acp", "version": "1.5.24"}},
+                "agentCapabilities": {{}},
+                "authMethods": [{{"id": "oauth-personal", "name": "Google OAuth"}}]
+            }}
+        }})
+    elif method == "session/new":
+        if mode == "error":
+            send({{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {{"code": -32603, "message": "temporary agy rpc timeout"}}
+            }})
+        elif mode == "auth":
+            send({{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {{"code": -32000, "message": "Authentication required"}}
+            }})
+        elif mode == "verify":
+            send({{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {{
+                    "code": -32000,
+                    "message": "VALIDATION_REQUIRED",
+                    "data": {{
+                        "validation_url": "https://accounts.google.com/v3/signin/continue?plt=flakyVerify1",
+                        "validation_error_message": "Verify your account to continue."
+                    }}
+                }}
+            }})
+        else:
+            send({{
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {{
+                    "sessionId": "agy-probe-s1",
+                    "_meta": {{"antigravity": {{"tier": {{"id": "g1-pro-tier", "name": "Google AI Pro"}}}}}},
+                    "configOptions": [
+                        {{
+                            "id": "model",
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "gemini-3-pro",
+                            "options": [
+                                {{"value": "gemini-3-pro", "name": "Gemini 3 Pro"}}
+                            ]
+                        }},
+                        {{
+                            "id": "thought_level",
+                            "name": "Reasoning",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": "high",
+                            "options": [
+                                {{"value": "low", "name": "Low"}},
+                                {{"value": "high", "name": "High"}}
+                            ]
+                        }}
+                    ]
+                }}
+            }})
+"#
+        ),
+    )
+    .expect("write mock agy script");
+    fs::set_permissions(&agy_script, fs::Permissions::from_mode(0o755)).expect("chmod agy");
+
+    let build_app = |stale_ttl: Duration| {
+        let mut reg_cfg =
+            RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+        reg_cfg.preferred_default_agent_id = NATIVE_AGENT_ID.to_string();
+        reg_cfg.native_runner = Some(Arc::new(RecordingNativeRunner::new()));
+        reg_cfg.codex_acp_binary = codex_script.to_string_lossy().to_string();
+        reg_cfg.codex_home = Some(codex_home.clone());
+        reg_cfg.codex_probe_timeout = Duration::from_secs(10);
+        reg_cfg.agy_binary = agy_script.to_string_lossy().to_string();
+        reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+        reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir.clone());
+        reg_cfg.probe_stale_ttl = stale_ttl;
+        let registry = RuntimeRegistry::new(reg_cfg);
+        let mut origins = HashSet::new();
+        origins.insert("http://localhost".to_string());
+        let router_cfg = RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![workspace.clone()],
+            origins,
+            Arc::clone(&workspace_db),
+            workspace.clone(),
+        )
+        .with_workspace_state_dir(state_dir.clone())
+        .with_runtime_registry(Arc::clone(&registry));
+        let app = build_router(Arc::clone(&auth), router_cfg);
+        (registry, app)
+    };
+
+    let (registry, app) = build_app(Duration::from_secs(60));
+    let cookie = login_cookie(&app).await;
+
+    let find_agent = |body: &Value, id: &str| -> Value {
+        body["agents"]
+            .as_array()
+            .expect("agents array")
+            .iter()
+            .find(|agent| agent["id"] == id)
+            .cloned()
+            .expect("agent entry")
+    };
+    let discovered_model_ids = |models: &Value, runtime: &str| -> Vec<String> {
+        models
+            .as_array()
+            .expect("models array")
+            .iter()
+            .filter(|m| m["configJson"]["runtime"] == runtime)
+            .filter_map(|m| m["modelId"].as_str().map(str::to_string))
+            .collect()
+    };
+
+    // 1. Cold start with transient errors keeps both runtimes non-ready with empty discovered catalogs.
+    registry.probe_all().await;
+    let (_, rt_cold) = authed_request(&app, "GET", "/api/runtimes", &cookie, None).await;
+    assert_eq!(find_agent(&rt_cold, CODEX_AGENT_ID)["ready"], json!(false));
+    assert_eq!(
+        find_agent(&rt_cold, AGY_DEFAULT_AGENT_ID)["ready"],
+        json!(false)
+    );
+    let (_, models_cold) = authed_request(&app, "GET", "/api/models", &cookie, None).await;
+    assert!(discovered_model_ids(&models_cold, CODEX_AGENT_ID).is_empty());
+    assert!(discovered_model_ids(&models_cold, AGY_DEFAULT_AGENT_ID).is_empty());
+
+    // 2. Successful refresh discovers models and marks both Ready.
+    fs::write(&codex_mode, "ready").expect("codex ready");
+    fs::write(&agy_mode, "ready").expect("agy ready");
+    let (status, rt_ready) =
+        authed_request(&app, "POST", "/api/runtimes/refresh", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let codex_ready = find_agent(&rt_ready, CODEX_AGENT_ID);
+    let agy_ready = find_agent(&rt_ready, AGY_DEFAULT_AGENT_ID);
+    assert_eq!(codex_ready["ready"], json!(true));
+    assert!(codex_ready.get("stale").is_none());
+    assert_eq!(agy_ready["ready"], json!(true));
+    assert!(agy_ready.get("stale").is_none());
+
+    let (_, models_ready) = authed_request(&app, "GET", "/api/models", &cookie, None).await;
+    assert_eq!(
+        discovered_model_ids(&models_ready, CODEX_AGENT_ID),
+        vec!["gpt-5.3-codex"]
+    );
+    assert_eq!(
+        discovered_model_ids(&models_ready, AGY_DEFAULT_AGENT_ID),
+        vec!["gemini-3-pro"]
+    );
+
+    // 3. Subsequent transient probe failures retain discovered models, thought levels, and readiness.
+    fs::write(&codex_mode, "error").expect("codex error");
+    fs::write(&agy_mode, "error").expect("agy error");
+    let (status, rt_degraded) =
+        authed_request(&app, "POST", "/api/runtimes/refresh", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let codex_deg = find_agent(&rt_degraded, CODEX_AGENT_ID);
+    let agy_deg = find_agent(&rt_degraded, AGY_DEFAULT_AGENT_ID);
+    assert_eq!(codex_deg["ready"], json!(true));
+    assert_eq!(codex_deg["stale"], json!(true));
+    assert!(
+        codex_deg["refreshError"]
+            .as_str()
+            .is_some_and(|m| m.contains("temporary codex backend glitch")),
+        "expected codex refreshError: {codex_deg}"
+    );
+    assert_eq!(agy_deg["ready"], json!(true));
+    assert_eq!(agy_deg["stale"], json!(true));
+    assert_eq!(agy_deg["accountEmail"], json!("alice@example.com"));
+    assert_eq!(agy_deg["tier"], json!("Pro"));
+    assert!(
+        agy_deg["refreshError"]
+            .as_str()
+            .is_some_and(|m| m.contains("temporary agy rpc timeout")),
+        "expected agy refreshError: {agy_deg}"
+    );
+
+    // Account-specific refresh endpoint also retains Ready catalog on transient error.
+    let (status, acct_deg) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/refresh",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(acct_deg["ready"], json!(true));
+    assert_eq!(acct_deg["status"], json!("ready"));
+    assert_eq!(acct_deg["modelCount"], json!(1));
+    assert_eq!(acct_deg["stale"], json!(true));
+
+    let (_, models_deg) = authed_request(&app, "GET", "/api/models", &cookie, None).await;
+    assert_eq!(
+        discovered_model_ids(&models_deg, CODEX_AGENT_ID),
+        vec!["gpt-5.3-codex"]
+    );
+    assert_eq!(
+        discovered_model_ids(&models_deg, AGY_DEFAULT_AGENT_ID),
+        vec!["gemini-3-pro"]
+    );
+    assert!(registry.is_agent_ready(CODEX_AGENT_ID).is_ok());
+    assert!(registry.is_agent_ready(AGY_DEFAULT_AGENT_ID).is_ok());
+    assert!(registry.runner_for(CODEX_AGENT_ID).is_ok());
+    assert!(registry.runner_for(AGY_DEFAULT_AGENT_ID).is_ok());
+
+    // 4. Deterministic failures immediately invalidate retained fallback snapshots.
+    fs::write(&codex_mode, "auth").expect("codex auth");
+    fs::write(&agy_mode, "verify").expect("agy verify");
+    let (status, rt_det) =
+        authed_request(&app, "POST", "/api/runtimes/refresh", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(find_agent(&rt_det, CODEX_AGENT_ID)["ready"], json!(false));
+    assert_eq!(
+        find_agent(&rt_det, AGY_DEFAULT_AGENT_ID)["ready"],
+        json!(false)
+    );
+    let (_, models_det) = authed_request(&app, "GET", "/api/models", &cookie, None).await;
+    assert!(discovered_model_ids(&models_det, CODEX_AGENT_ID).is_empty());
+    assert!(discovered_model_ids(&models_det, AGY_DEFAULT_AGENT_ID).is_empty());
+
+    // 5. Re-authenticating (account switch via login/complete) invalidates prior Ready snapshot
+    //    even if the post-login probe encounters a transient error.
+    fs::write(&agy_mode, "ready").expect("agy ready");
+    let _ = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/refresh",
+        &cookie,
+        None,
+    )
+    .await;
+    let (_, login_start) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/start",
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert!(login_start["authorizationUrl"].as_str().is_some());
+    fs::write(&agy_mode, "error").expect("agy transient error after login");
+    let (status, login_done) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/login/complete",
+        &cookie,
+        Some(json!({ "code": "switch-code" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{login_done}");
+    assert_eq!(
+        login_done["ready"],
+        json!(false),
+        "re-auth must invalidate previous account catalog before post-login probe: {login_done}"
+    );
+    assert_eq!(login_done["modelCount"], json!(0));
+
+    // 6. Sign-out immediately invalidates a retained fallback snapshot.
+    fs::write(&agy_mode, "ready").expect("agy ready");
+    let _ = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/refresh",
+        &cookie,
+        None,
+    )
+    .await;
+    fs::write(&agy_mode, "error").expect("agy transient error");
+    let (_, acct_retained) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/refresh",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(acct_retained["ready"], json!(true));
+    assert_eq!(acct_retained["stale"], json!(true));
+
+    let (status, logged_out) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/logout",
+        &cookie,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logged_out["ready"], json!(false));
+    assert_eq!(logged_out["status"], json!("authentication_required"));
+    assert_eq!(logged_out["modelCount"], json!(0));
+    let (_, models_after_logout) = authed_request(&app, "GET", "/api/models", &cookie, None).await;
+    assert!(discovered_model_ids(&models_after_logout, AGY_DEFAULT_AGENT_ID).is_empty());
+
+    registry.shutdown_all().await;
+
+    // 7. Bounded staleness TTL expiry clears retained catalogs automatically without serving stale state indefinitely.
+    seed_host_agy_credentials(&host_gemini_dir, "bob@example.com", "bob-tok");
+    fs::write(&codex_mode, "ready").expect("codex ready");
+    fs::write(&agy_mode, "ready").expect("agy ready");
+    let (short_registry, short_app) = build_app(Duration::from_millis(80));
+    short_registry.probe_all().await;
+
+    fs::write(&codex_mode, "error").expect("codex error");
+    fs::write(&agy_mode, "error").expect("agy error");
+    short_registry.probe_all().await;
+
+    let (_, rt_before_expiry) =
+        authed_request(&short_app, "GET", "/api/runtimes", &cookie, None).await;
+    assert_eq!(
+        find_agent(&rt_before_expiry, CODEX_AGENT_ID)["ready"],
+        json!(true)
+    );
+    assert_eq!(
+        find_agent(&rt_before_expiry, AGY_DEFAULT_AGENT_ID)["ready"],
+        json!(true)
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (_, rt_after_expiry) =
+        authed_request(&short_app, "GET", "/api/runtimes", &cookie, None).await;
+    assert_eq!(
+        find_agent(&rt_after_expiry, CODEX_AGENT_ID)["ready"],
+        json!(false)
+    );
+    assert_eq!(
+        find_agent(&rt_after_expiry, AGY_DEFAULT_AGENT_ID)["ready"],
+        json!(false)
+    );
+    assert!(
+        find_agent(&rt_after_expiry, AGY_DEFAULT_AGENT_ID)
+            .get("stale")
+            .is_none()
+    );
+    let (_, models_after_expiry) =
+        authed_request(&short_app, "GET", "/api/models", &cookie, None).await;
+    assert!(discovered_model_ids(&models_after_expiry, CODEX_AGENT_ID).is_empty());
+    assert!(discovered_model_ids(&models_after_expiry, AGY_DEFAULT_AGENT_ID).is_empty());
+
+    // 8. BinaryNotFound immediately invalidates a retained Ready snapshot.
+    fs::write(&codex_mode, "ready").expect("codex ready");
+    short_registry.probe_all().await;
+    assert!(short_registry.is_codex_ready());
+    fs::remove_file(&codex_script).expect("remove codex script");
+    short_registry.probe_all().await;
+    assert!(!short_registry.is_codex_ready());
+    let (_, models_missing) = authed_request(&short_app, "GET", "/api/models", &cookie, None).await;
+    assert!(discovered_model_ids(&models_missing, CODEX_AGENT_ID).is_empty());
+
+    short_registry.shutdown_all().await;
+}

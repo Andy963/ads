@@ -82,6 +82,8 @@ pub(super) async fn list_runtimes(
             tier: None,
             verification: None,
             usage_quota: None,
+            stale: false,
+            refresh_error: None,
         }],
     }))
 }

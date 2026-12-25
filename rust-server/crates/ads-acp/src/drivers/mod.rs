@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod codex;
+pub(crate) mod probe_cache;
 
 pub use agy::{
     ACP_PROBE_TIMEOUT_ENV, AGENT_PROBE_TIMEOUT_ENV, AGY_ADS_HOST_SYSTEM_PROMPT_APPEND,
@@ -10,7 +11,8 @@ pub use agy::{
     AGY_QUOTA_RESUME_BUFFER_MS_ENV, AgyAuthUrlKind, AgyAuthorizationUrl, AgyDriver,
     AgyDriverConfig, AgyLoginHandle, AgyProbeCache, AgyProbeResult, AgyProbeStatus,
     AgyUsageQuotaBucket, AgyUsageQuotaError, AgyUsageQuotaGroup, AgyUsageQuotaSnapshot,
-    AgyVerificationChallenge, DEFAULT_ACP_PROBE_TIMEOUT, DEFAULT_AGY_BINARY, DEFAULT_AGY_PROBE_TTL,
+    AgyVerificationChallenge, DEFAULT_ACP_PROBE_TIMEOUT, DEFAULT_AGY_BINARY,
+    DEFAULT_AGY_PROBE_ERROR_BACKOFF, DEFAULT_AGY_PROBE_STALE_TTL, DEFAULT_AGY_PROBE_TTL,
     build_agy_launch_spec, check_agy_usage_quota_blocked_until_ms,
     clear_host_agy_oauth_credentials, earliest_agy_five_hour_reset_ms,
     extract_agy_quota_exhausted_from_pid_log, extract_agy_quota_exhausted_from_text,
@@ -25,7 +27,8 @@ pub use agy::{
 };
 pub use codex::{
     CODEX_ACP_BINARY_ENV, CODEX_DRIVER_ID, CodexDriver, CodexDriverConfig, CodexProbeCache,
-    CodexProbeResult, CodexProbeStatus, DEFAULT_CODEX_ACP_BINARY, DEFAULT_CODEX_PROBE_TTL,
+    CodexProbeResult, CodexProbeStatus, DEFAULT_CODEX_ACP_BINARY,
+    DEFAULT_CODEX_PROBE_ERROR_BACKOFF, DEFAULT_CODEX_PROBE_STALE_TTL, DEFAULT_CODEX_PROBE_TTL,
     build_codex_launch_spec, probe_codex_runtime, read_codex_auth_metadata,
     resolve_codex_acp_binary, resolve_codex_home_dir,
 };
