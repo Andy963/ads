@@ -9,7 +9,7 @@ use ads_acp::{
     AcpSessionSupervisor, AcpStreamEvent, AcpSupervisorConfig, AcpTransportConfig,
     AutoApprovePermissionHandler, ContentBlock, DesiredConfigAlignment, GenericAcpDriver,
     InteractivePermissionBroker, PermissionDecision, SessionAttachMode, SessionMode, StopReason,
-    SupervisedSessionRequest,
+    SupervisedSessionRequest, build_acp_session_storage_key, load_acp_session_id,
 };
 use ads_runtime::{LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueRunner, PromptRunContext};
 use ads_state::StateDb;
@@ -1234,5 +1234,335 @@ for raw in sys.stdin:
         "turn after persisted session clear must allocate a fresh session"
     );
 
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn fresh_acp_session_failure_before_first_turn_does_not_retain_or_persist_session_id() {
+    let temp = TempDir::new().expect("temp dir");
+    let rpc_log = temp.path().join("fresh-fail-rpc.jsonl");
+    let counter_file = temp.path().join("session-counter.txt");
+    let script_path = temp.path().join("mock-fresh-cleanup.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+rpc_log = os.environ["MOCK_RPC_LOG"]
+counter_file = os.environ["MOCK_COUNTER_FILE"]
+
+def record(obj):
+    with open(rpc_log, "a") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+def next_session_id():
+    n = 0
+    if os.path.exists(counter_file):
+        with open(counter_file, "r") as fh:
+            raw = fh.read().strip()
+            if raw.isdigit():
+                n = int(raw)
+    n += 1
+    with open(counter_file, "w") as fh:
+        fh.write(str(n))
+    return f"fresh-sess-{n}"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+active_sid = None
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    record({"method": method, "params": params})
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-fresh-cleanup", "version": "1.0.0"},
+                "agentCapabilities": {
+                    "loadSession": False,
+                    "sessionCapabilities": {"resume": {}, "close": {}}
+                },
+                "authMethods": []
+            }
+        })
+    elif method == "session/new":
+        active_sid = next_session_id()
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": active_sid,
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [{"id": "default", "name": "Default"}]
+                },
+                "configOptions": [{
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "good-model",
+                    "options": [
+                        {"value": "good-model", "name": "Good Model"},
+                        {"value": "reject-model", "name": "Reject Model"}
+                    ]
+                }]
+            }
+        })
+    elif method == "session/resume":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32001, "message": "Session not found"}
+        })
+    elif method == "session/set_mode":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/set_config_option":
+        if params.get("value") == "reject-model":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Model rejected before prompt"}
+            })
+        else:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId") or active_sid or "unknown"
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if "fail_immediately" in text:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32000, "message": "Immediate prompt rejection"}
+            })
+        elif "quota_immediately" in text:
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3m."
+                }
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"ok:{sid}:{text}"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    elif req_id is not None:
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#;
+    fs::write(&script_path, script).expect("write mock cleanup script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod");
+    }
+
+    let read_log = || -> Vec<Value> {
+        fs::read_to_string(&rpc_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).expect("json"))
+            .collect()
+    };
+
+    let driver: Arc<dyn AcpDriver> = Arc::new(
+        GenericAcpDriver::new("mock-fresh", script_path.to_string_lossy().to_string())
+            .with_env("MOCK_RPC_LOG", rpc_log.to_string_lossy().to_string())
+            .with_env(
+                "MOCK_COUNTER_FILE",
+                counter_file.to_string_lossy().to_string(),
+            ),
+    );
+    let supervisor = AcpSessionSupervisor::new(
+        Arc::clone(&driver),
+        Arc::new(AutoApprovePermissionHandler),
+        AcpSupervisorConfig::default(),
+    );
+
+    // 1. CreatedNew failing during align_config (before session/prompt) must neither retain
+    //    acp_session_id nor leave the subprocess cached, and must send best-effort session/close.
+    let err_align = supervisor
+        .run_turn(
+            SupervisedSessionRequest::new("lane-align-fail", temp.path()),
+            AcpPromptRequest::text("m1", "hello").with_alignment(DesiredConfigAlignment {
+                model: Some("reject-model".to_string()),
+                ..DesiredConfigAlignment::default()
+            }),
+        )
+        .await
+        .expect_err("align_config error must fail turn");
+    assert!(
+        matches!(err_align, AcpError::Rpc { .. }),
+        "got {err_align:?}"
+    );
+    assert_eq!(supervisor.known_session_id("lane-align-fail"), None);
+    assert_eq!(supervisor.active_process_count(), 0);
+    assert!(
+        read_log().iter().any(|e| {
+            e["method"] == "session/close" && e["params"]["sessionId"] == "fresh-sess-1"
+        }),
+        "unused session from align_config failure must receive session/close"
+    );
+
+    // 2. CreatedNew cancelled before session/prompt executes must drop unused session ID.
+    let (_cancel_tx, cancel_rx) = watch::channel(true);
+    let err_cancel = supervisor
+        .run_turn(
+            SupervisedSessionRequest::new("lane-cancel-fail", temp.path()),
+            AcpPromptRequest::text("m2", "hello").with_cancel(cancel_rx),
+        )
+        .await
+        .expect_err("pre-cancelled turn must fail");
+    assert!(matches!(err_cancel, AcpError::Cancelled));
+    assert_eq!(supervisor.known_session_id("lane-cancel-fail"), None);
+    assert_eq!(supervisor.active_process_count(), 0);
+    assert!(
+        read_log().iter().any(|e| {
+            e["method"] == "session/close" && e["params"]["sessionId"] == "fresh-sess-2"
+        }),
+        "pre-cancelled fresh session must receive session/close"
+    );
+
+    // 3. CreatedAfterResumeFallback failing immediately on session/prompt with zero updates
+    //    must neither retain the fallback session ID nor keep the subprocess cached.
+    let err_fallback = supervisor
+        .run_turn(
+            SupervisedSessionRequest::new("lane-fallback-fail", temp.path())
+                .with_preferred_session_id("stale-missing-id"),
+            AcpPromptRequest::text("m3", "fail_immediately"),
+        )
+        .await
+        .expect_err("immediate RPC failure must fail turn");
+    assert!(
+        matches!(err_fallback, AcpError::Rpc { .. }),
+        "got {err_fallback:?}"
+    );
+    assert_eq!(supervisor.known_session_id("lane-fallback-fail"), None);
+    assert_eq!(supervisor.active_process_count(), 0);
+    assert!(
+        read_log().iter().any(|e| {
+            e["method"] == "session/close" && e["params"]["sessionId"] == "fresh-sess-3"
+        }),
+        "unused CreatedAfterResumeFallback session must receive session/close"
+    );
+
+    // 4. Positive control: a turn that succeeds commits `known_session_id`, and a later failure
+    //    on that established session preserves its `known_session_id`.
+    let ok_turn = supervisor
+        .run_turn(
+            SupervisedSessionRequest::new("lane-established", temp.path()),
+            AcpPromptRequest::text("m4", "normal_turn"),
+        )
+        .await
+        .expect("normal turn");
+    assert_eq!(ok_turn.attach_mode, SessionAttachMode::CreatedNew);
+    assert_eq!(
+        supervisor.known_session_id("lane-established").as_deref(),
+        Some("fresh-sess-4")
+    );
+    let _ = supervisor
+        .run_turn(
+            SupervisedSessionRequest::new("lane-established", temp.path()),
+            AcpPromptRequest::text("m5", "fail_immediately"),
+        )
+        .await
+        .expect_err("second turn failure");
+    assert_eq!(
+        supervisor.known_session_id("lane-established").as_deref(),
+        Some("fresh-sess-4"),
+        "established session ID must remain retained when a subsequent turn fails"
+    );
+    supervisor.shutdown_all().await;
+
+    // 5. End-to-end via AcpPromptRunner: immediate RPC QuotaExhausted on a fresh session with
+    //    zero turn progress must NOT persist the unused session ID into SQLite kv_state.
+    let db = StateDb::open(temp.path().join("state-fresh-quota.db")).expect("state db");
+    let agy_cfg = ads_acp::AgyDriverConfig::default()
+        .with_binary(script_path.to_string_lossy().as_ref())
+        .with_host_gemini_dir(temp.path().join("gemini"))
+        .with_env("MOCK_RPC_LOG", rpc_log.to_string_lossy().to_string())
+        .with_env(
+            "MOCK_COUNTER_FILE",
+            counter_file.to_string_lossy().to_string(),
+        );
+    let agy_driver: Arc<dyn AcpDriver> = Arc::new(ads_acp::AgyDriver::new(agy_cfg));
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(agy_driver).with_agent_id("agy"),
+    );
+    let mut payload = serde_json::Map::new();
+    payload.insert("text".to_string(), json!("quota_immediately"));
+    payload.insert("images".to_string(), json!([]));
+    let turn = LaneTurn {
+        kind: LaneTurnKind::UserPrompt,
+        key: LaneTurnKey::PromptQueue(99),
+        client_message_id: "cm-immediate-quota".to_string(),
+        auth_user_id: "user-1".to_string(),
+        user_id: 1,
+        session_id: "proj-1".to_string(),
+        chat_session_id: "acopilot".to_string(),
+        history_key: "user-1::proj-1::acopilot:generation:1".to_string(),
+        logical_history_key: "user-1::proj-1::acopilot".to_string(),
+        lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+        lane_generation: 1,
+        workspace_root: temp.path().to_string_lossy().to_string(),
+        payload,
+        history_display_text: None,
+        created_at: 2_000,
+        started_at: None,
+    };
+    let outcome = runner
+        .run_lane_turn(turn, PromptRunContext::new(Arc::new(|_| {})))
+        .await
+        .expect("runner immediate quota");
+    assert!(outcome.ok);
+    assert!(
+        outcome.deferred_resume.is_some(),
+        "immediate quota exhaustion should schedule retry_original"
+    );
+    let storage_key = build_acp_session_storage_key(
+        "user-1::proj-1::acopilot:generation:1",
+        &temp.path().to_string_lossy(),
+        "agy",
+        None,
+        ads_state::WEB_ACOPILOT_NAMESPACE,
+    );
+    assert_eq!(
+        load_acp_session_id(&db, &storage_key).expect("load kv"),
+        None,
+        "unused fresh session failing immediately with zero turn progress must not persist acp_session_id"
+    );
+    assert!(
+        read_log().iter().any(|e| {
+            e["method"] == "session/close" && e["params"]["sessionId"] == "fresh-sess-5"
+        }),
+        "unused fresh session from immediate RPC quota error must receive session/close"
+    );
     runner.shutdown().await;
 }

@@ -15,17 +15,19 @@ use crate::protocol::{
     ACP_PROTOCOL_VERSION, AgentCapabilities, AvailableCommand, ClientCapabilities, ConfigOption,
     ConfigOptionsState, ContentBlock, ImplementationInfo, InitializeRequest, InitializeResponse,
     PermissionOptionKind, PermissionOutcome, RequestPermissionParams, RequestPermissionResponse,
-    SessionCancelParams, SessionLoadRequest, SessionLoadResponse, SessionMode, SessionModeState,
-    SessionNewRequest, SessionNewResponse, SessionPromptRequest, SessionPromptResponse,
-    SessionResumeRequest, SessionResumeResponse, SessionSetConfigOptionRequest,
-    SessionSetConfigOptionResponse, SessionSetModeRequest, SessionSetModeResponse, SessionUpdate,
-    SessionUpdateNotification, StopReason, TOOL_EXTRA_SCHEDULE_CANCELLED,
-    TOOL_EXTRA_SCHEDULE_WAIT_SECONDS, UsageUpdateInfo, is_terminal_tool_call_status,
-    strip_reserved_ads_extras_from_update,
+    SessionCancelParams, SessionCloseParams, SessionLoadRequest, SessionLoadResponse, SessionMode,
+    SessionModeState, SessionNewRequest, SessionNewResponse, SessionPromptRequest,
+    SessionPromptResponse, SessionResumeRequest, SessionResumeResponse,
+    SessionSetConfigOptionRequest, SessionSetConfigOptionResponse, SessionSetModeRequest,
+    SessionSetModeResponse, SessionUpdate, SessionUpdateNotification, StopReason,
+    TOOL_EXTRA_SCHEDULE_CANCELLED, TOOL_EXTRA_SCHEDULE_WAIT_SECONDS, UsageUpdateInfo,
+    is_terminal_tool_call_status, strip_reserved_ads_extras_from_update,
 };
 use crate::transport::{AcpTransport, AcpTransportConfig, StdoutLineInterceptor, Subscription};
 
 pub const DEFAULT_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded timeout for best-effort `session/close` cleanup on throwaway or unused sessions.
+pub const DEFAULT_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Upper bound for bounded watchdog grace granted to a non-daemon one-shot `schedule` timer.
 pub const MAX_SCHEDULE_WAIT_GRACE: Duration = Duration::from_secs(30 * 60);
 const MAX_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -984,6 +986,7 @@ struct SessionRuntimeState {
     lifecycle: AcpSessionLifecycle,
     initialize_response: Option<InitializeResponse>,
     session_id: Option<String>,
+    has_executed_prompt: bool,
     modes: Option<SessionModeState>,
     config_options: ConfigOptionsState,
     available_commands: Vec<AvailableCommand>,
@@ -1120,6 +1123,7 @@ impl AcpSession {
             },
             initialize_response: None,
             session_id: None,
+            has_executed_prompt: false,
             modes: None,
             config_options: ConfigOptionsState::default(),
             available_commands: Vec::new(),
@@ -1202,7 +1206,13 @@ impl AcpSession {
                         PermissionOutcome::Cancelled => false,
                     };
                     if approved {
-                        let guard = state.lock().expect("session state lock");
+                        let mut guard = state.lock().expect("session state lock");
+                        if matches!(
+                            guard.lifecycle,
+                            AcpSessionLifecycle::Prompting | AcpSessionLifecycle::Cancelling
+                        ) {
+                            guard.has_executed_prompt = true;
+                        }
                         if let Some(bridge) = guard.active_bridge.as_ref() {
                             bridge.lock().expect("turn bridge lock").mark_retry_unsafe();
                         }
@@ -1281,6 +1291,15 @@ impl AcpSession {
             .expect("session state lock")
             .session_id
             .clone()
+    }
+
+    /// Returns true once this session was resumed/loaded or has executed (or observed turn
+    /// progress during) at least one `session/prompt` turn.
+    pub fn has_executed_prompt(&self) -> bool {
+        self.state
+            .lock()
+            .expect("session state lock")
+            .has_executed_prompt
     }
 
     pub fn initialize_response(&self) -> Option<InitializeResponse> {
@@ -1437,6 +1456,7 @@ impl AcpSession {
         {
             let mut guard = self.state.lock().expect("session state lock");
             guard.session_id = Some(response.session_id.clone());
+            guard.has_executed_prompt = false;
             if response.modes.is_some() {
                 guard.modes = response.modes.clone();
             }
@@ -1497,6 +1517,7 @@ impl AcpSession {
         {
             let mut guard = self.state.lock().expect("session state lock");
             guard.session_id = Some(resolved_session_id);
+            guard.has_executed_prompt = true;
             if response.modes.is_some() {
                 guard.modes = response.modes.clone();
             }
@@ -1573,6 +1594,7 @@ impl AcpSession {
         {
             let mut guard = self.state.lock().expect("session state lock");
             guard.session_id = Some(resolved_session_id);
+            guard.has_executed_prompt = true;
             if response.modes.is_some() {
                 guard.modes = response.modes.clone();
             }
@@ -1979,6 +2001,13 @@ impl AcpSession {
                 None
             };
 
+        if !matches!(response.stop_reason, crate::protocol::StopReason::Cancelled) {
+            self.state
+                .lock()
+                .expect("session state lock")
+                .has_executed_prompt = true;
+        }
+
         Ok(AcpTurnResult {
             session_id,
             stop_reason: response.stop_reason,
@@ -1993,6 +2022,33 @@ impl AcpSession {
             available_commands,
             quota_exhausted,
         })
+    }
+
+    /// Best-effort invokes ACP `session/close` when the agent advertises `session/close`
+    /// capability and a `session_id` is attached, using a short bounded timeout so shutdown
+    /// never stalls on unresponsive subprocesses.
+    pub async fn close_session_best_effort(&self, timeout: Duration) -> bool {
+        if self.is_closed() || !self.agent_capabilities().supports_close() {
+            return false;
+        }
+        let Some(session_id) = self.session_id() else {
+            return false;
+        };
+        let params = SessionCloseParams { session_id };
+        let result = self
+            .rpc_request(
+                "session/close",
+                serde_json::to_value(params).unwrap(),
+                Some(timeout),
+            )
+            .await;
+        if result.is_ok() {
+            let mut guard = self.state.lock().expect("session state lock");
+            guard.session_id = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -2171,6 +2227,18 @@ fn handle_session_update(
             .session_id
             .as_deref()
             .is_some_and(|active_session_id| active_session_id != notification.session_id);
+        if matches!(
+            guard.lifecycle,
+            AcpSessionLifecycle::Prompting | AcpSessionLifecycle::Cancelling
+        ) && !matches!(
+            &notification.update,
+            SessionUpdate::ConfigOptionUpdate { .. }
+                | SessionUpdate::AvailableCommandsUpdate { .. }
+                | SessionUpdate::CurrentModeUpdate { .. }
+                | SessionUpdate::SessionInfoUpdate(_)
+        ) {
+            guard.has_executed_prompt = true;
+        }
         if !is_child_session {
             match &notification.update {
                 SessionUpdate::ConfigOptionUpdate { config_options } => {
@@ -2689,6 +2757,7 @@ mod tests {
             lifecycle: AcpSessionLifecycle::Prompting,
             initialize_response: None,
             session_id: Some("sess-generic".to_string()),
+            has_executed_prompt: false,
             modes: None,
             config_options: ConfigOptionsState::default(),
             available_commands: Vec::new(),

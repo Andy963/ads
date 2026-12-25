@@ -248,7 +248,7 @@ pub fn list_native_sessions(
         "SELECT transcript_id, auth_user_id, project_id, chat_session_id, cwd,
                 title, preview, turn_count, created_at, updated_at, archived_at
          FROM native_sessions
-         WHERE auth_user_id = ?1
+         WHERE auth_user_id = ?1 AND turn_count > 0
          ORDER BY updated_at DESC, created_at DESC
          LIMIT ?2",
     )?;
@@ -443,5 +443,55 @@ mod tests {
                 .expect("gone")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn list_native_sessions_excludes_zero_turn_rows_and_preserves_limit() {
+        let dir = tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("open db");
+        let conn = db.connect().expect("connect");
+
+        for idx in 0..5 {
+            upsert_native_session(
+                &conn,
+                &UpsertNativeSessionInput {
+                    transcript_id: format!("tx-empty-{idx}"),
+                    auth_user_id: "user-a".to_string(),
+                    project_id: "proj-1".to_string(),
+                    chat_session_id: "acopilot".to_string(),
+                    cwd: "/repo/ads".to_string(),
+                    title: format!("Empty {idx}"),
+                    preview: String::new(),
+                    turn_count: 0,
+                    created_at: 500 + idx,
+                    updated_at: 500 + idx,
+                    archived_at: None,
+                },
+            )
+            .expect("upsert empty");
+        }
+        for (idx, id) in ["tx-real-1", "tx-real-2"].iter().enumerate() {
+            upsert_native_session(
+                &conn,
+                &UpsertNativeSessionInput {
+                    transcript_id: (*id).to_string(),
+                    auth_user_id: "user-a".to_string(),
+                    project_id: "proj-1".to_string(),
+                    chat_session_id: "acopilot".to_string(),
+                    cwd: "/repo/ads".to_string(),
+                    title: format!("Real {idx}"),
+                    preview: format!("Preview {idx}"),
+                    turn_count: (idx as i64) + 1,
+                    created_at: 100 + idx as i64,
+                    updated_at: 200 + idx as i64,
+                    archived_at: None,
+                },
+            )
+            .expect("upsert real");
+        }
+
+        let listed = list_native_sessions(&conn, "user-a", 2).expect("list");
+        let ids: Vec<&str> = listed.iter().map(|r| r.transcript_id.as_str()).collect();
+        assert_eq!(ids, vec!["tx-real-2", "tx-real-1"]);
     }
 }

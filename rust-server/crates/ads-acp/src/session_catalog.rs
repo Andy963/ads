@@ -137,9 +137,10 @@ pub fn compact_snippet(raw: &str, max_chars: usize) -> String {
     truncate_text_chars(&single_line, max_chars)
 }
 
-/// Scans `$CODEX_HOME/sessions` for `rollout-*.jsonl` files (newest `max_files` by mtime),
-/// skipping child subagent rollouts and non-matching workspaces (when `workspace_filter` is
-/// supplied) after reading only the header `session_meta`, and bounding per-file scan work.
+/// Scans `$CODEX_HOME/sessions` for `rollout-*.jsonl` files (newest first, up to `max_files`
+/// resumable sessions within a bounded file inspection cap), skipping child subagent rollouts,
+/// never-used zero-turn rollouts, and non-matching workspaces (when `workspace_filter` is
+/// supplied).
 pub fn list_codex_resumable_sessions(
     codex_home: &Path,
     max_files: usize,
@@ -152,16 +153,21 @@ pub fn list_codex_resumable_sessions(
     let mut files = Vec::new();
     collect_rollout_files(&sessions_root, &mut files)?;
     files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-    if max_files > 0 && files.len() > max_files {
-        files.truncate(max_files);
-    }
+    let max_inspect = if max_files > 0 {
+        max_files.saturating_mul(16).max(4_096)
+    } else {
+        usize::MAX
+    };
 
     let filter_paths = workspace_filter.map(normalize_workspace_filter);
 
     let mut sessions = Vec::new();
-    for (path, mtime_ms) in files {
+    for (path, mtime_ms) in files.into_iter().take(max_inspect) {
         if let Some(session) = summarize_codex_rollout(&path, mtime_ms, filter_paths.as_ref()) {
             sessions.push(session);
+            if max_files > 0 && sessions.len() >= max_files {
+                break;
+            }
         }
     }
     sessions.sort_by(|a, b| {
@@ -585,6 +591,9 @@ fn summarize_codex_rollout(
             return None;
         }
     }
+    if reached_eof && user_turns == 0 && message_count == 0 {
+        return None;
+    }
     Some(CodexResumableSession {
         session_id,
         rollout_path: path.to_path_buf(),
@@ -838,5 +847,129 @@ mod tests {
         assert_eq!(messages[0].text, "Investigate session resume");
         assert_eq!(messages[1].role, "assistant");
         assert_eq!(messages[1].text, "Found missing WS handler in ws.rs.");
+    }
+
+    #[test]
+    fn list_codex_resumable_sessions_drops_zero_turn_rollouts_and_preserves_scan_budget() {
+        let dir = tempdir().expect("tempdir");
+        let day_dir = dir.path().join("sessions/2026/12/25");
+        fs::create_dir_all(&day_dir).expect("mkdir");
+
+        // Write 2 real multi-message rollouts and 1 single-turn rollout FIRST (older mtime + lower filename).
+        let write_rollout = |name: &str, lines: &[Value]| {
+            fs::write(
+                day_dir.join(name),
+                lines
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .expect("write rollout");
+        };
+
+        write_rollout(
+            "rollout-2026-12-25T08-00-01-codex-real-1.jsonl",
+            &[
+                serde_json::json!({
+                    "timestamp": "2026-12-25T08:00:01Z",
+                    "type": "session_meta",
+                    "payload": { "id": "codex-real-1", "cwd": "/repo/ads", "source": "vscode", "timestamp": "2026-12-25T08:00:01Z" }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-12-25T08:00:02Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "user", "content": [{"type": "input_text", "text": "First real task"}] }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-12-25T08:00:03Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done first"}] }
+                }),
+            ],
+        );
+
+        write_rollout(
+            "rollout-2026-12-25T08-00-02-codex-single-1.jsonl",
+            &[
+                serde_json::json!({
+                    "timestamp": "2026-12-25T08:00:02Z",
+                    "type": "session_meta",
+                    "payload": { "id": "codex-single-1", "cwd": "/repo/ads", "source": "vscode", "timestamp": "2026-12-25T08:00:02Z" }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-12-25T08:00:03Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Single turn user question"}] }
+                }),
+            ],
+        );
+
+        write_rollout(
+            "rollout-2026-12-25T08-00-03-codex-real-2.jsonl",
+            &[
+                serde_json::json!({
+                    "timestamp": "2026-12-25T08:00:03Z",
+                    "type": "session_meta",
+                    "payload": { "id": "codex-real-2", "cwd": "/repo/ads", "source": "vscode", "timestamp": "2026-12-25T08:00:03Z" }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-12-25T08:00:04Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Second real task"}] }
+                }),
+                serde_json::json!({
+                    "timestamp": "2026-12-25T08:00:05Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done second"}] }
+                }),
+            ],
+        );
+
+        // Write 20 newer zero-turn rollouts (header-only and boilerplate-only) that must be dropped
+        // without displacing the 3 older sessions when `max_files == 3`.
+        for idx in 0..20 {
+            let sid = format!("codex-empty-{idx:02}");
+            let mut lines = vec![serde_json::json!({
+                "timestamp": "2026-12-25T09:00:00Z",
+                "type": "session_meta",
+                "payload": { "id": sid, "cwd": "/repo/ads", "source": "vscode", "timestamp": "2026-12-25T09:00:00Z" }
+            })];
+            if idx % 2 == 1 {
+                lines.push(serde_json::json!({
+                    "timestamp": "2026-12-25T09:00:01Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions\n<INSTRUCTIONS>boilerplate</INSTRUCTIONS>"}] }
+                }));
+                lines.push(serde_json::json!({
+                    "timestamp": "2026-12-25T09:00:02Z",
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "developer", "content": [{"type": "input_text", "text": "System instructions"}] }
+                }));
+            }
+            write_rollout(
+                &format!("rollout-2026-12-25T09-00-{idx:02}-codex-empty-{idx:02}.jsonl"),
+                &lines,
+            );
+        }
+
+        let sessions = list_codex_resumable_sessions(dir.path(), 3, Some(Path::new("/repo/ads")))
+            .expect("list");
+        let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(sessions.len(), 3, "got {ids:?}");
+        assert!(ids.contains(&"codex-real-1"), "got {ids:?}");
+        assert!(ids.contains(&"codex-real-2"), "got {ids:?}");
+        assert!(ids.contains(&"codex-single-1"), "got {ids:?}");
+        assert!(
+            !ids.iter().any(|id| id.starts_with("codex-empty-")),
+            "zero-turn rollouts must never be returned: {ids:?}"
+        );
+        let single = sessions
+            .iter()
+            .find(|s| s.session_id == "codex-single-1")
+            .expect("single-turn session");
+        assert_eq!(single.user_turns, 1);
+        assert_eq!(single.message_count, 1);
+        assert!(single.scan_complete);
     }
 }

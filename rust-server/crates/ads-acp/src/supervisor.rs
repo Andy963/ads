@@ -10,7 +10,9 @@ use tokio::sync::{Mutex, watch};
 use crate::bridge::{AcpStreamEvent, PermissionHandler};
 use crate::driver::{AcpDriver, AcpLaunchContext, AcpSessionContext};
 use crate::error::{AcpError, AcpResult};
-use crate::session::{AcpPromptRequest, AcpSession, AcpSessionConfig, AcpTurnResult};
+use crate::session::{
+    AcpPromptRequest, AcpSession, AcpSessionConfig, AcpTurnResult, DEFAULT_SESSION_CLOSE_TIMEOUT,
+};
 
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_REAP_INTERVAL: Duration = Duration::from_secs(30);
@@ -162,25 +164,57 @@ impl ManagedSessionEntry {
 
 struct InFlightGuard<'a> {
     entries: &'a StdMutex<HashMap<String, ManagedSessionEntry>>,
+    epoch: &'a AtomicU64,
+    turn_epoch: u64,
     session_key: String,
     session: Option<Arc<AcpSession>>,
+    fresh_uncommitted: bool,
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        let mut entries = self.entries.lock().expect("supervisor entries lock");
-        if let Some(entry) = entries.get_mut(&self.session_key) {
-            entry.in_flight = false;
-            entry.last_active_at = Instant::now();
-            if let Some(session) = self.session.as_ref()
-                && session.is_closed()
-                && entry
-                    .session
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, session))
-            {
-                entry.session = None;
+        let mut cleanup_unused: Option<Arc<AcpSession>> = None;
+        {
+            let mut entries = self.entries.lock().expect("supervisor entries lock");
+            if let Some(entry) = entries.get_mut(&self.session_key) {
+                entry.in_flight = false;
+                entry.last_active_at = Instant::now();
+                if let Some(session) = self.session.as_ref() {
+                    let is_same = entry
+                        .session
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, session));
+                    if self.fresh_uncommitted && is_same {
+                        if session.has_executed_prompt()
+                            && self.epoch.load(Ordering::Acquire) == self.turn_epoch
+                        {
+                            entry.acp_session_id = session.session_id();
+                        } else {
+                            entry.session = None;
+                            entry.acp_session_id = None;
+                            cleanup_unused = Some(Arc::clone(session));
+                        }
+                    }
+                    if session.is_closed()
+                        && entry
+                            .session
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, session))
+                    {
+                        entry.session = None;
+                    }
+                }
             }
+        }
+        if let Some(session) = cleanup_unused
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = session
+                    .close_session_best_effort(DEFAULT_SESSION_CLOSE_TIMEOUT)
+                    .await;
+                session.shutdown().await;
+            });
         }
     }
 }
@@ -357,8 +391,11 @@ impl AcpSessionSupervisor {
         // RAII guard ensures `in_flight` is cleared even if this future is cancelled/dropped.
         let mut in_flight_guard = InFlightGuard {
             entries: &self.entries,
+            epoch: &self.epoch,
+            turn_epoch,
             session_key: session_key.clone(),
             session: existing_live.clone(),
+            fresh_uncommitted: false,
         };
 
         let (session, attach_mode, replayed_events) = match existing_live {
@@ -369,6 +406,7 @@ impl AcpSessionSupervisor {
             }
         };
 
+        let is_fresh = attach_mode.is_fresh_session();
         // Verify neither terminal shutdown nor a concurrent `recycle_all` occurred while
         // spawning/attaching, under the same `entries` lock that `recycle_all` / `shutdown_all`
         // use to advance state and drain sessions.
@@ -378,7 +416,13 @@ impl AcpSessionSupervisor {
                 true
             } else {
                 if let Some(entry) = entries.get_mut(&session_key) {
-                    entry.acp_session_id = session.session_id();
+                    if is_fresh {
+                        // Never expose a newly created `acp_session_id` until its first turn
+                        // actually executes or completes.
+                        entry.acp_session_id = None;
+                    } else {
+                        entry.acp_session_id = session.session_id();
+                    }
                     entry.session = Some(Arc::clone(&session));
                 }
                 false
@@ -386,16 +430,59 @@ impl AcpSessionSupervisor {
         };
 
         if cancelled_during_attach {
+            if is_fresh {
+                let _ = session
+                    .close_session_best_effort(DEFAULT_SESSION_CLOSE_TIMEOUT)
+                    .await;
+            }
             session.shutdown().await;
             return Err(AcpError::Cancelled);
         }
 
         in_flight_guard.session = Some(Arc::clone(&session));
+        in_flight_guard.fresh_uncommitted = is_fresh;
 
         let prompt_request = build_prompt(attach_mode);
-        let turn = session.prompt(prompt_request).await?;
+        let turn_result = session.prompt(prompt_request).await;
+        if is_fresh {
+            if session.has_executed_prompt() {
+                let mut entries = self.entries.lock().expect("supervisor entries lock");
+                if self.epoch.load(Ordering::Acquire) == turn_epoch
+                    && let Some(entry) = entries.get_mut(&session_key)
+                    && entry
+                        .session
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &session))
+                {
+                    entry.acp_session_id = session.session_id();
+                }
+                in_flight_guard.fresh_uncommitted = false;
+            } else {
+                // A freshly created session failed or cancelled before any turn progress:
+                // drop it from supervisor state without retaining its unused ID, send
+                // best-effort `session/close`, and tear down the subprocess.
+                {
+                    let mut entries = self.entries.lock().expect("supervisor entries lock");
+                    if let Some(entry) = entries.get_mut(&session_key)
+                        && entry
+                            .session
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &session))
+                    {
+                        entry.session = None;
+                        entry.acp_session_id = None;
+                    }
+                }
+                in_flight_guard.fresh_uncommitted = false;
+                let _ = session
+                    .close_session_best_effort(DEFAULT_SESSION_CLOSE_TIMEOUT)
+                    .await;
+                session.shutdown().await;
+            }
+        }
         drop(in_flight_guard);
 
+        let turn = turn_result?;
         Ok(SupervisedTurnResult {
             attach_mode,
             replayed_events,
