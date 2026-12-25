@@ -370,6 +370,7 @@
 
 html,
 body {
+  height: 100%;
   touch-action: manipulation;
 }
 
