@@ -13,14 +13,18 @@ use ads_runtime::scheduler::{
     ScheduleExecuteFuture, ScheduleExecutor, SchedulerExecutionInput, normalize_workspace_root,
 };
 use ads_runtime::{
-    LaneTurn, LaneTurnKey, LaneTurnKind, PromptEventEmitter, PromptQueueDeferredResume,
-    PromptQueueFuture, PromptQueueRunOutcome, PromptQueueRunner, PromptRunContext,
+    ContextHandoffBuildInput, LaneTurn, LaneTurnKey, LaneTurnKind, PromptEventEmitter,
+    PromptQueueDeferredResume, PromptQueueFuture, PromptQueueRunOutcome, PromptQueueRunner,
+    PromptRunContext, build_context_handoff, compose_prompt_with_handoff, decide_handoff_mode,
+    resolve_handoff_token_cap,
 };
 use ads_state::{
-    DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
-    HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult,
-    assistant_phase_client_message_id, build_client_message_history_kind,
+    ContextHandoffWatermark, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+    DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome, HistoryStore, PromptExecutionMetadata,
+    StateDb, StateError, StateResult, build_client_message_history_kind,
+    clear_context_handoff_watermark, clear_context_handoff_watermarks_matching,
     history_client_message_id, is_intermediate_assistant_history_kind,
+    load_context_handoff_watermark, save_context_handoff_watermark,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -54,8 +58,6 @@ pub const DEFAULT_POST_OUTPUT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const ACP_POST_OUTPUT_IDLE_TIMEOUT_ENV: &str = "ADS_ACP_POST_OUTPUT_IDLE_TIMEOUT_MS";
 const DEFAULT_MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 50 * 1024 * 1024;
-const MAX_INJECTED_HISTORY_ENTRIES: usize = 16;
-const MAX_INJECTED_HISTORY_CHARS: usize = 12_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnSuccessMetrics {
@@ -351,6 +353,57 @@ impl AcpPromptRunner {
         for cancel_tx in active_cancels {
             let _ = cancel_tx.send(true);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_turn_watermark(
+        &self,
+        storage_key: &str,
+        turn_epoch: u64,
+        session_id: &str,
+        history: &HistoryStore,
+        history_key: &str,
+        usage: Option<&crate::protocol::UsageUpdateInfo>,
+        model: Option<&str>,
+        updated_at: i64,
+    ) -> StateResult<()> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Ok(());
+        }
+        let _persist = self
+            .session_persist_lock
+            .lock()
+            .expect("acp session persist lock");
+        if self.workspace_supervisor.epoch() != turn_epoch {
+            return Ok(());
+        }
+        let connection = self.db.connect()?;
+        let latest_history_id = history
+            .latest_entry_id(&connection, history_key)?
+            .unwrap_or(0);
+        let prev = load_context_handoff_watermark(&connection, storage_key)?;
+        let last_context_used = usage
+            .and_then(|u| u.used)
+            .or_else(|| prev.as_ref().and_then(|wm| wm.last_context_used));
+        let last_context_size = usage
+            .and_then(|u| u.size)
+            .or_else(|| prev.as_ref().and_then(|wm| wm.last_context_size));
+        save_context_handoff_watermark(
+            &connection,
+            storage_key,
+            &ContextHandoffWatermark {
+                session_id: session_id.to_string(),
+                last_seen_history_id: latest_history_id,
+                last_context_used,
+                last_context_size,
+                last_model: model
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string),
+                updated_at,
+            },
+        )
     }
 
     fn history(&self, namespace: &str) -> HistoryStore {
@@ -876,11 +929,13 @@ impl AcpPromptRunner {
         );
 
         let history = self.history(&entry.lane_namespace);
-        let prior_entries = {
+        let prior_indexed = {
             let connection = self.db.connect()?;
-            let existing = history.get(&connection, &entry.history_key)?;
+            let existing = history.get_indexed(&connection, &entry.history_key)?;
+            let existing_entries: Vec<HistoryEntry> =
+                existing.iter().map(|item| item.entry.clone()).collect();
             if !skip_history_persist {
-                if !has_persisted_prompt(&existing, &entry.client_message_id) {
+                if !has_persisted_prompt(&existing_entries, &entry.client_message_id) {
                     let entry_ts = entry.created_at.max(1);
                     let outcome = history.add(
                         &connection,
@@ -947,14 +1002,16 @@ impl AcpPromptRunner {
             self.config.driver.id(),
             self.config.account_id.as_deref(),
         );
-        let (saved_acp_session_id, turn_epoch) = {
+        let (saved_acp_session_id, saved_watermark, turn_epoch) = {
             let _persist = self
                 .session_persist_lock
                 .lock()
                 .expect("acp session persist lock");
             let epoch = supervisor.epoch();
             let saved = load_acp_session_id(&self.db, &storage_key)?;
-            (saved, epoch)
+            let connection = self.db.connect()?;
+            let watermark = load_context_handoff_watermark(&connection, &storage_key)?;
+            (saved, watermark, epoch)
         };
         let desired_mode = SessionMode::AcceptEdits;
 
@@ -968,19 +1025,38 @@ impl AcpPromptRunner {
         }
 
         let saw_fresh_attach = AtomicBool::new(false);
+        let handoff_token_cap = resolve_handoff_token_cap();
         let build_round_blocks = |attach_mode: SessionAttachMode| -> Vec<ContentBlock> {
             if attach_mode.is_fresh_session() {
                 saw_fresh_attach.store(true, Ordering::Release);
             }
             let attached_fresh =
                 attach_mode.is_fresh_session() || saw_fresh_attach.load(Ordering::Acquire);
-            let include_bootstrap = saved_acp_session_id.is_none() || attached_fresh;
-            let prompt_text_for_acp = compose_acp_prompt_text(
-                &user_text,
-                include_bootstrap,
-                &prior_entries,
+            let is_fresh = saved_acp_session_id.is_none() || attached_fresh;
+            let active_session_id = (!is_fresh)
+                .then_some(saved_acp_session_id.as_deref())
+                .flatten();
+            let decision = decide_handoff_mode(
+                is_fresh,
+                active_session_id,
+                saved_watermark.as_ref(),
+                &prior_indexed,
                 &entry.client_message_id,
+                &self.config.agent_id,
             );
+            let handoff_plan = build_context_handoff(&ContextHandoffBuildInput {
+                decision,
+                entries: &prior_indexed,
+                current_client_message_id: &entry.client_message_id,
+                current_user_text: &user_text,
+                current_image_count: images.len(),
+                target_runtime_id: &self.config.agent_id,
+                token_cap: handoff_token_cap,
+                target_context_window: None,
+                omitted_snapshot_path: None,
+            });
+            let prompt_text_for_acp =
+                compose_prompt_with_handoff(&user_text, handoff_plan.as_ref());
             let mut blocks = images.clone();
             if !prompt_text_for_acp.is_empty() || blocks.is_empty() {
                 blocks.push(ContentBlock::text(prompt_text_for_acp));
@@ -1179,6 +1255,16 @@ impl AcpPromptRunner {
                             )?;
                         }
                     }
+                    self.save_turn_watermark(
+                        &storage_key,
+                        turn_epoch,
+                        &supervised.turn.session_id,
+                        &history,
+                        &entry.history_key,
+                        supervised.turn.usage.as_ref(),
+                        (!effective_model.is_empty()).then_some(effective_model.as_str()),
+                        completed_at,
+                    )?;
                     let last_phase_idx = assistant_phases.len().saturating_sub(1);
                     for (idx, (item_id, item_text)) in assistant_phases.iter().enumerate() {
                         if emitted_mid_turn
@@ -1337,6 +1423,16 @@ impl AcpPromptRunner {
                 )?;
             }
         }
+        self.save_turn_watermark(
+            &storage_key,
+            turn_epoch,
+            &supervised.turn.session_id,
+            &history,
+            &entry.history_key,
+            supervised.turn.usage.as_ref(),
+            (!effective_model.is_empty()).then_some(effective_model.as_str()),
+            completed_at,
+        )?;
 
         let ts = completed_at;
         let last_phase_idx = assistant_phases.len().saturating_sub(1);
@@ -1628,16 +1724,16 @@ impl AcpPromptRunner {
                         && !is_cancelled
                         && let Some(quota_details) = error.quota_exhausted_details().cloned()
                     {
-                        if let Some(known_session_id) = supervisor
+                        let persisted_known_session_id = supervisor
                             .known_session_id(storage_key)
-                            .filter(|value| !value.trim().is_empty())
-                        {
+                            .filter(|value| !value.trim().is_empty());
+                        if let Some(known_session_id) = persisted_known_session_id.as_deref() {
                             let _persist = self
                                 .session_persist_lock
                                 .lock()
                                 .expect("acp session persist lock");
                             if supervisor.epoch() == turn_epoch {
-                                save_acp_session_id(&self.db, storage_key, &known_session_id)?;
+                                save_acp_session_id(&self.db, storage_key, known_session_id)?;
                             }
                         }
                         supervisor.shutdown_session(storage_key).await;
@@ -1663,29 +1759,40 @@ impl AcpPromptRunner {
                             } => {
                                 let completed_at = now_unix_millis().max(turn_started_at);
                                 let elapsed_ms = completed_at.saturating_sub(turn_started_at);
+                                let history = self.history(&entry.lane_namespace);
                                 if entry.payload.get("skipHistoryPersist")
                                     != Some(&Value::Bool(true))
                                 {
                                     let connection = self.db.connect()?;
-                                    self.history(&entry.lane_namespace)
-                                        .update_prompt_execution_metadata(
-                                            &connection,
-                                            &entry.history_key,
-                                            &entry.client_message_id,
-                                            &PromptExecutionMetadata {
-                                                effective_agent_id: Some(
-                                                    self.config.agent_id.clone(),
-                                                ),
-                                                effective_model: requested_model
-                                                    .map(str::to_string),
-                                                effective_model_reasoning_effort: requested_thought
-                                                    .map(str::to_string),
-                                                turn_started_at: Some(turn_started_at),
-                                                turn_completed_at: Some(completed_at),
-                                                turn_outcome: Some("completed".to_string()),
-                                                ..PromptExecutionMetadata::default()
-                                            },
-                                        )?;
+                                    history.update_prompt_execution_metadata(
+                                        &connection,
+                                        &entry.history_key,
+                                        &entry.client_message_id,
+                                        &PromptExecutionMetadata {
+                                            effective_agent_id: Some(self.config.agent_id.clone()),
+                                            effective_model: requested_model.map(str::to_string),
+                                            effective_model_reasoning_effort: requested_thought
+                                                .map(str::to_string),
+                                            turn_started_at: Some(turn_started_at),
+                                            turn_completed_at: Some(completed_at),
+                                            turn_outcome: Some("completed".to_string()),
+                                            ..PromptExecutionMetadata::default()
+                                        },
+                                    )?;
+                                }
+                                if let Some(known_session_id) =
+                                    persisted_known_session_id.as_deref()
+                                {
+                                    self.save_turn_watermark(
+                                        storage_key,
+                                        turn_epoch,
+                                        known_session_id,
+                                        &history,
+                                        &entry.history_key,
+                                        None,
+                                        requested_model,
+                                        completed_at,
+                                    )?;
                                 }
                                 context.emit(json!({
                                     "type": "result",
@@ -2322,6 +2429,7 @@ pub fn clear_acp_session_state(db: &StateDb, key: &str) -> StateResult<()> {
         "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
         params![ACP_THREAD_NAMESPACE, key],
     )?;
+    let _ = clear_context_handoff_watermark(&connection, key);
     Ok(())
 }
 
@@ -2359,6 +2467,9 @@ fn clear_acp_runner_session_states(
         )?;
     }
     tx.commit()?;
+    let _ = clear_context_handoff_watermarks_matching(&mut connection, |key| {
+        storage_key_matches_runner(key, driver_id, account_id)
+    });
     Ok(deleted)
 }
 
@@ -2397,66 +2508,6 @@ fn resolve_acp_post_output_idle_timeout() -> Option<Duration> {
         .map_or(Some(DEFAULT_POST_OUTPUT_IDLE_TIMEOUT), |milliseconds| {
             (milliseconds > 0).then(|| Duration::from_millis(milliseconds))
         })
-}
-
-fn compose_acp_prompt_text(
-    user_text: &str,
-    include_bootstrap: bool,
-    prior_entries: &[HistoryEntry],
-    current_client_message_id: &str,
-) -> String {
-    let mut sections = Vec::new();
-    if include_bootstrap
-        && let Some(history_block) = format_prior_history(prior_entries, current_client_message_id)
-    {
-        sections.push(format!("[Recent Conversation History]\n{history_block}"));
-    }
-    if sections.is_empty() {
-        return user_text.to_string();
-    }
-    if !user_text.is_empty() {
-        sections.push(user_text.to_string());
-    }
-    sections.join("\n\n")
-}
-
-fn format_prior_history(
-    entries: &[HistoryEntry],
-    current_client_message_id: &str,
-) -> Option<String> {
-    let mut lines = Vec::new();
-    let mut total_chars = 0usize;
-    for entry in entries.iter().rev() {
-        if !matches!(entry.role.as_str(), "user" | "ai" | "assistant") {
-            continue;
-        }
-        let text = entry.text.trim();
-        if text.is_empty()
-            || history_client_message_id(entry.kind.as_deref()) == current_client_message_id
-            || assistant_phase_client_message_id(entry.kind.as_deref()).as_deref()
-                == Some(current_client_message_id)
-        {
-            continue;
-        }
-        let speaker = if entry.role == "user" {
-            "User"
-        } else {
-            "Assistant"
-        };
-        let line = format!("{speaker}: {text}");
-        if lines.len() >= MAX_INJECTED_HISTORY_ENTRIES
-            || (total_chars + line.len() > MAX_INJECTED_HISTORY_CHARS && !lines.is_empty())
-        {
-            break;
-        }
-        total_chars += line.len();
-        lines.push(line);
-    }
-    if lines.is_empty() {
-        return None;
-    }
-    lines.reverse();
-    Some(lines.join("\n"))
 }
 
 fn prompt_text(payload: &Map<String, Value>) -> Option<String> {

@@ -55,8 +55,9 @@ pub fn is_safe_session_id(session_id: &str) -> bool {
 }
 
 /// Strips Antigravity `<USER_REQUEST>...</USER_REQUEST>` envelopes (ignoring trailing
-/// `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` tags) and ADS's
-/// `[Recent Conversation History]` bootstrap block so titles, previews, and
+/// `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` tags), ADR 0089
+/// `<ads_context_handoff>...</ads_context_handoff>` envelopes, and legacy
+/// `[Recent Conversation History]` bootstrap blocks so titles, previews, and
 /// backfilled chat items reflect only the actual user message.
 pub fn strip_ads_bootstrap_history_prefix(raw: &str) -> String {
     let mut text = raw.trim();
@@ -72,6 +73,9 @@ pub fn strip_ads_bootstrap_history_prefix(raw: &str) -> String {
                 text = text[..idx].trim();
             }
         }
+    }
+    if text.starts_with(ads_runtime::HANDOFF_ENVELOPE_OPEN_PREFIX) {
+        return ads_runtime::strip_context_handoff_prefix(text);
     }
     if text.starts_with("[Recent Conversation History]\n")
         || text.starts_with("[Recent Conversation History]\r\n")
@@ -721,6 +725,18 @@ mod tests {
         assert_eq!(
             strip_ads_bootstrap_history_prefix(multi_para_history),
             "Analyze cf-mem necessity"
+        );
+
+        let handoff_wrapped = "<USER_REQUEST>\n<ads_context_handoff mode=\"full\" target=\"agy\">\n[Context Handoff: prior conversation in this project lane]\nUser [via codex]: Fix parser\nAssistant [via codex]: Fixed parser.\n</ads_context_handoff>\n\nShip the PR now\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-26T08:00:00+08:00.\n</ADDITIONAL_METADATA>";
+        assert_eq!(
+            strip_ads_bootstrap_history_prefix(handoff_wrapped),
+            "Ship the PR now"
+        );
+
+        let delta_direct = "<ads_context_handoff mode=\"delta\" target=\"codex\">\n[Context Delta: updates in this project lane since your last turn]\nUser [via agy]: Review diff\n</ads_context_handoff>\n\nApply requested fixes";
+        assert_eq!(
+            strip_ads_bootstrap_history_prefix(delta_direct),
+            "Apply requested fixes"
         );
     }
 

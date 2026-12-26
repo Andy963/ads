@@ -423,7 +423,8 @@ fn extract_messages_from_native_turn(
             continue;
         }
         let cleaned = if role == "user" {
-            strip_recalled_memory_prefix(&raw_text)
+            let no_memory = strip_recalled_memory_prefix(&raw_text);
+            ads_runtime::strip_context_handoff_prefix(&no_memory)
         } else {
             raw_text
         };
