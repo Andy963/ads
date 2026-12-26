@@ -3,6 +3,7 @@ mod agent_message_store;
 mod attachment_store;
 mod auth_store;
 mod cwd_store;
+mod handoff_watermark_store;
 mod history_store;
 mod lane_generation_store;
 mod migrations;
@@ -65,6 +66,12 @@ pub use auth_store::{
     touch_session,
 };
 pub use cwd_store::{WEB_CWD_NAMESPACE, get_user_cwd, set_user_cwd};
+pub use handoff_watermark_store::{
+    CONTEXT_HANDOFF_WATERMARK_NAMESPACE, ContextHandoffWatermark,
+    build_native_handoff_watermark_key, clear_context_handoff_watermark,
+    clear_context_handoff_watermarks_for_prefix, clear_context_handoff_watermarks_matching,
+    load_context_handoff_watermark, save_context_handoff_watermark,
+};
 pub use history_store::{
     ASSISTANT_ITEM_HISTORY_PREFIX, ASSISTANT_PHASE_HISTORY_PREFIX,
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,

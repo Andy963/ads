@@ -90,6 +90,36 @@ impl HistoryStore {
         self.get_by_key(connection, &active_key)
     }
 
+    pub fn get_indexed(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> StateResult<Vec<IndexedHistoryEntry>> {
+        let Some(active_key) = self.resolve_active_key(connection, session_id)? else {
+            return Ok(Vec::new());
+        };
+        self.get_indexed_by_key(connection, &active_key)
+    }
+
+    pub fn latest_entry_id(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> StateResult<Option<i64>> {
+        let Some(active_key) = self.resolve_active_key(connection, session_id)? else {
+            return Ok(None);
+        };
+        connection
+            .query_row(
+                "SELECT MAX(id)
+                 FROM history_entries
+                 WHERE namespace = ?1 AND session_id = ?2",
+                params![&self.namespace, &active_key],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(Into::into)
+    }
+
     pub fn has_entries(&self, connection: &Connection, session_id: &str) -> StateResult<bool> {
         Ok(self.resolve_active_key(connection, session_id)?.is_some())
     }
@@ -717,18 +747,33 @@ impl HistoryStore {
         connection: &Connection,
         session_id: &str,
     ) -> StateResult<Vec<HistoryEntry>> {
+        Ok(self
+            .get_indexed_by_key(connection, session_id)?
+            .into_iter()
+            .map(|item| item.entry)
+            .collect())
+    }
+
+    fn get_indexed_by_key(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> StateResult<Vec<IndexedHistoryEntry>> {
         let mut statement = connection.prepare(
-            "SELECT role, text, ts, kind
+            "SELECT id, role, text, ts, kind
              FROM history_entries
              WHERE namespace = ?1 AND session_id = ?2
              ORDER BY id ASC",
         )?;
         let rows = statement.query_map(params![&self.namespace, session_id], |row| {
-            Ok(HistoryEntry {
-                role: row.get(0)?,
-                text: row.get(1)?,
-                ts: row.get(2)?,
-                kind: row.get(3)?,
+            Ok(IndexedHistoryEntry {
+                id: row.get(0)?,
+                entry: HistoryEntry {
+                    role: row.get(1)?,
+                    text: row.get(2)?,
+                    ts: row.get(3)?,
+                    kind: row.get(4)?,
+                },
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)

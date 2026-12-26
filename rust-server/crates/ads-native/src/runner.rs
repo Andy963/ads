@@ -210,43 +210,46 @@ impl NativePromptRunner {
             }),
         );
         let history = self.history(&entry.lane_namespace);
-        let persisted_user_ts = retry_sqlite_busy_cancellable(&cancellation, None, || {
-            let connection = self.options.db.connect()?;
-            if !has_persisted_prompt(
-                &history.get(&connection, &entry.history_key)?,
-                &entry.client_message_id,
-            ) {
-                let entry_ts = entry.created_at.max(1);
-                let outcome = history.add(
-                    &connection,
-                    &entry.history_key,
-                    HistoryEntry {
-                        role: "user".to_string(),
-                        text: history_text.clone(),
-                        ts: entry_ts,
-                        kind: Some(history_kind.clone()),
-                    },
-                )?;
-                if outcome == HistoryAddOutcome::Invalid {
-                    return Err(NativeError::Configuration(
-                        "Queued prompt history could not be persisted".to_string(),
-                    ));
+        let (persisted_user_ts, prior_indexed) =
+            retry_sqlite_busy_cancellable(&cancellation, None, || {
+                let connection = self.options.db.connect()?;
+                let existing_indexed = history.get_indexed(&connection, &entry.history_key)?;
+                let existing_entries: Vec<HistoryEntry> = existing_indexed
+                    .iter()
+                    .map(|item| item.entry.clone())
+                    .collect();
+                if !has_persisted_prompt(&existing_entries, &entry.client_message_id) {
+                    let entry_ts = entry.created_at.max(1);
+                    let outcome = history.add(
+                        &connection,
+                        &entry.history_key,
+                        HistoryEntry {
+                            role: "user".to_string(),
+                            text: history_text.clone(),
+                            ts: entry_ts,
+                            kind: Some(history_kind.clone()),
+                        },
+                    )?;
+                    if outcome == HistoryAddOutcome::Invalid {
+                        return Err(NativeError::Configuration(
+                            "Queued prompt history could not be persisted".to_string(),
+                        ));
+                    }
+                    Ok((Some(entry_ts), existing_indexed))
+                } else {
+                    history.update_prompt_execution_metadata(
+                        &connection,
+                        &entry.history_key,
+                        &entry.client_message_id,
+                        &PromptExecutionMetadata {
+                            turn_started_at: Some(turn_started_at),
+                            ..PromptExecutionMetadata::default()
+                        },
+                    )?;
+                    Ok((None, existing_indexed))
                 }
-                Ok(Some(entry_ts))
-            } else {
-                history.update_prompt_execution_metadata(
-                    &connection,
-                    &entry.history_key,
-                    &entry.client_message_id,
-                    &PromptExecutionMetadata {
-                        turn_started_at: Some(turn_started_at),
-                        ..PromptExecutionMetadata::default()
-                    },
-                )?;
-                Ok(None)
-            }
-        })
-        .await?;
+            })
+            .await?;
         if let Some(entry_ts) = persisted_user_ts {
             context.emit(json!({
                 "type": "user",
@@ -363,18 +366,55 @@ impl NativePromptRunner {
             .await?;
         let required_recent_turns = continuation.pending_turns.saturating_add(1);
         let system_prompt = self.system_prompt(&entry)?;
-        let user_message = NativeChatMessage::user(if images.is_empty() {
-            NativeMessageContent::Text(user_text.clone())
-        } else {
-            let mut parts = Vec::new();
-            if !user_text.is_empty() {
-                parts.push(NativeContentPart::Text {
-                    text: user_text.clone(),
-                });
-            }
-            parts.extend(images);
-            NativeMessageContent::Parts(parts)
-        });
+        let native_wm_key =
+            ads_state::build_native_handoff_watermark_key(&entry.history_key, &transcript_id);
+        let saved_watermark = retry_sqlite_busy_cancellable(&cancellation, None, || {
+            let connection = self.options.db.connect()?;
+            Ok(ads_state::load_context_handoff_watermark(
+                &connection,
+                &native_wm_key,
+            )?)
+        })
+        .await?;
+        let is_fresh_native = continuation.messages.is_empty();
+        let handoff_decision = ads_runtime::decide_handoff_mode(
+            is_fresh_native,
+            Some(&transcript_id),
+            saved_watermark.as_ref(),
+            &prior_indexed,
+            &entry.client_message_id,
+            &self.options.agent_id,
+        );
+        let handoff_plan =
+            ads_runtime::build_context_handoff(&ads_runtime::ContextHandoffBuildInput {
+                decision: handoff_decision,
+                entries: &prior_indexed,
+                current_client_message_id: &entry.client_message_id,
+                current_user_text: &user_text,
+                current_image_count: images.len(),
+                target_runtime_id: &self.options.agent_id,
+                token_cap: ads_runtime::resolve_handoff_token_cap(),
+                target_context_window: Some(budget.input_budget()),
+                omitted_snapshot_path: None,
+            });
+        let llm_user_text =
+            ads_runtime::compose_prompt_with_handoff(&user_text, handoff_plan.as_ref());
+        let build_user_msg = |text: &str, imgs: &[NativeContentPart]| {
+            NativeChatMessage::user(if imgs.is_empty() {
+                NativeMessageContent::Text(text.to_string())
+            } else {
+                let mut parts = Vec::new();
+                if !text.is_empty() {
+                    parts.push(NativeContentPart::Text {
+                        text: text.to_string(),
+                    });
+                }
+                parts.extend(imgs.iter().cloned());
+                NativeMessageContent::Parts(parts)
+            })
+        };
+        let clean_user_message = build_user_msg(&user_text, &images);
+        let user_message = build_user_msg(&llm_user_text, &images);
         let mut current_messages = Vec::new();
         if let Some(system_prompt) = system_prompt {
             current_messages.push(NativeChatMessage::system(system_prompt));
@@ -398,7 +438,7 @@ impl NativePromptRunner {
             }
         }
         let mut turn_messages = vec![user_message.clone()];
-        let mut turn_entries = vec![json!({ "kind": "message", "message": user_message })];
+        let mut turn_entries = vec![json!({ "kind": "message", "message": clean_user_message })];
         self.begin_turn(
             &transcript_id,
             &turn_id,
@@ -1192,6 +1232,25 @@ impl NativePromptRunner {
                     },
                 )?;
             }
+            let latest_history_id = history
+                .latest_entry_id(&connection, &entry.history_key)?
+                .unwrap_or(0);
+            let input_tokens = usage
+                .as_ref()
+                .and_then(|u| u.get("inputTokens").or_else(|| u.get("input_tokens")))
+                .and_then(Value::as_u64);
+            ads_state::save_context_handoff_watermark(
+                &connection,
+                &native_wm_key,
+                &ads_state::ContextHandoffWatermark {
+                    session_id: transcript_id.clone(),
+                    last_seen_history_id: latest_history_id,
+                    last_context_used: input_tokens,
+                    last_context_size: Some(budget.context_window),
+                    last_model: Some(model.model.clone()),
+                    updated_at: turn_completed_at,
+                },
+            )?;
             Ok(())
         })
         .await?;

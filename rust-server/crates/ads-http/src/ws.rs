@@ -7259,14 +7259,18 @@ async fn handle_task_resume(
         )?;
 
         let mut db_conn = db.connect()?;
+        let history_store = HistoryStore::new(
+            &next_lane.namespace,
+            history_config.max_entries_per_session,
+            history_config.max_text_length,
+        );
         if !backfill_entries.is_empty() {
-            let history_store = HistoryStore::new(
-                &next_lane.namespace,
-                history_config.max_entries_per_session,
-                history_config.max_text_length,
-            );
             history_store.replace_entries(&db_conn, &next_lane.history_key, &backfill_entries)?;
         }
+        let resumed_tip_id = history_store
+            .latest_entry_id(&db_conn, &next_lane.history_key)?
+            .unwrap_or(0);
+        let watermark_now = ads_contract::time::now_unix_millis();
 
         if let Some(driver_id) = acp_driver_id.as_deref() {
             let new_storage_key = ads_acp::build_acp_session_storage_key(
@@ -7284,13 +7288,40 @@ async fn handle_task_resume(
             } else {
                 ads_acp::save_acp_session_id(&db, &new_storage_key, &target_session_id)?;
             }
+            ads_state::save_context_handoff_watermark(
+                &db_conn,
+                &new_storage_key,
+                &ads_state::ContextHandoffWatermark {
+                    session_id: target_session_id.clone(),
+                    last_seen_history_id: resumed_tip_id,
+                    last_context_used: None,
+                    last_context_size: None,
+                    last_model: None,
+                    updated_at: watermark_now,
+                },
+            )?;
         } else if agent_id == crate::runtimes::NATIVE_AGENT_ID {
-            let now = ads_contract::time::now_unix_millis();
             ads_state::save_native_transcript_override(
                 &db_conn,
                 &next_lane.history_key,
                 &target_session_id,
-                now,
+                watermark_now,
+            )?;
+            let native_wm_key = ads_state::build_native_handoff_watermark_key(
+                &next_lane.history_key,
+                &target_session_id,
+            );
+            ads_state::save_context_handoff_watermark(
+                &db_conn,
+                &native_wm_key,
+                &ads_state::ContextHandoffWatermark {
+                    session_id: target_session_id.clone(),
+                    last_seen_history_id: resumed_tip_id,
+                    last_context_used: None,
+                    last_context_size: None,
+                    last_model: None,
+                    updated_at: watermark_now,
+                },
             )?;
         }
 

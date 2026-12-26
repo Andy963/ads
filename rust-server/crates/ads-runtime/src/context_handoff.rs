@@ -1,0 +1,1064 @@
+use std::collections::HashSet;
+
+use ads_state::{
+    ContextHandoffWatermark, IndexedHistoryEntry, assistant_phase_client_message_id,
+    history_client_message_id, is_intermediate_assistant_history_kind,
+    parse_prompt_execution_metadata,
+};
+use serde_json::Value;
+
+pub const CONTEXT_HANDOFF_TOKEN_CAP_ENV: &str = "ADS_CONTEXT_HANDOFF_TOKEN_CAP";
+pub const DEFAULT_HANDOFF_TOKEN_CAP: usize = 16_000;
+pub const MIN_HANDOFF_TOKEN_CAP: usize = 1_024;
+pub const MAX_HANDOFF_TOKEN_CAP: usize = 64_000;
+pub const HANDOFF_MAX_BYTES: usize = 64 * 1024;
+
+pub const HANDOFF_ENVELOPE_OPEN_PREFIX: &str = "<ads_context_handoff";
+pub const HANDOFF_ENVELOPE_CLOSE: &str = "</ads_context_handoff>";
+
+const BYTES_PER_TOKEN_ESTIMATE: usize = 4;
+const IMAGE_TOKEN_ALLOWANCE: usize = 8_192;
+const MIN_WINDOW_HEADROOM_TOKENS: usize = 16_000;
+const ENVELOPE_OVERHEAD_BYTES: usize = 320;
+const MAX_P1_GOAL_BYTES: usize = 4_096;
+const MAX_ERROR_FACT_CHARS: usize = 400;
+const MAX_SUBAGENT_FACT_CHARS: usize = 600;
+const MAX_COMMAND_FACT_CHARS: usize = 500;
+const MAX_GENERIC_STATUS_CHARS: usize = 300;
+const P3_RESERVE_NUMERATOR: usize = 1;
+const P3_RESERVE_DENOMINATOR: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextHandoffMode {
+    Full,
+    Delta,
+}
+
+impl ContextHandoffMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Delta => "delta",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextHandoffDecision {
+    None,
+    Full,
+    Delta { after_history_id: i64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextHandoffBuildInput<'a> {
+    pub decision: ContextHandoffDecision,
+    pub entries: &'a [IndexedHistoryEntry],
+    pub current_client_message_id: &'a str,
+    pub current_user_text: &'a str,
+    pub current_image_count: usize,
+    pub target_runtime_id: &'a str,
+    pub token_cap: usize,
+    pub target_context_window: Option<u64>,
+    pub omitted_snapshot_path: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextHandoffPlan {
+    pub mode: ContextHandoffMode,
+    pub rendered: String,
+    pub included_entries: usize,
+    pub omitted_entries: usize,
+    pub estimated_tokens: usize,
+    pub highest_history_id: Option<i64>,
+}
+
+pub fn resolve_handoff_token_cap() -> usize {
+    std::env::var(CONTEXT_HANDOFF_TOKEN_CAP_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map(|value| value.clamp(MIN_HANDOFF_TOKEN_CAP, MAX_HANDOFF_TOKEN_CAP))
+        .unwrap_or(DEFAULT_HANDOFF_TOKEN_CAP)
+}
+
+/// Estimates token count conservatively (~4 UTF-8 bytes per token).
+pub fn estimate_handoff_tokens(text: &str) -> usize {
+    text.len().div_ceil(BYTES_PER_TOKEN_ESTIMATE)
+}
+
+/// Decides whether the upcoming turn requires no handoff, a full budgeted handoff, or an
+/// incremental delta handoff since the runtime session's last consumed `history_entries.id`.
+pub fn decide_handoff_mode(
+    is_fresh_session: bool,
+    active_session_id: Option<&str>,
+    watermark: Option<&ContextHandoffWatermark>,
+    prior_entries: &[IndexedHistoryEntry],
+    current_client_message_id: &str,
+    target_agent_id: &str,
+) -> ContextHandoffDecision {
+    let candidates: Vec<&IndexedHistoryEntry> = prior_entries
+        .iter()
+        .filter(|item| !belongs_to_current_turn(item, current_client_message_id))
+        .collect();
+    let Some(latest_prior_id) = candidates.last().map(|item| item.id) else {
+        return ContextHandoffDecision::None;
+    };
+
+    if is_fresh_session {
+        return ContextHandoffDecision::Full;
+    }
+
+    if let Some(wm) = watermark
+        && active_session_id.is_some_and(|sid| {
+            let trimmed = sid.trim();
+            !trimmed.is_empty() && trimmed == wm.session_id.trim()
+        })
+    {
+        if wm.last_seen_history_id >= latest_prior_id {
+            return ContextHandoffDecision::None;
+        }
+        return ContextHandoffDecision::Delta {
+            after_history_id: wm.last_seen_history_id,
+        };
+    }
+
+    // Pre-upgrade resumed session without a watermark yet: inspect attributed user turns so
+    // existing single-runtime sessions do not receive redundant full dumps, while still
+    // injecting a Delta if a different runtime executed turns after `target_agent_id`'s last turn.
+    let target_norm = normalize_agent_id(target_agent_id);
+    if target_norm.is_empty() {
+        return ContextHandoffDecision::None;
+    }
+
+    let mut last_own_user_idx: Option<usize> = None;
+    let mut saw_other_after_own = false;
+    for (idx, item) in candidates.iter().enumerate() {
+        if item.entry.role != "user" {
+            continue;
+        }
+        let turn_agent = attributed_agent_id(item.entry.kind.as_deref());
+        if let Some(agent) = turn_agent {
+            if agent == target_norm {
+                last_own_user_idx = Some(idx);
+                saw_other_after_own = false;
+            } else if last_own_user_idx.is_some() {
+                saw_other_after_own = true;
+            }
+        }
+    }
+
+    if let Some(own_idx) = last_own_user_idx
+        && saw_other_after_own
+    {
+        // End of `target_agent_id`'s last turn is the entry immediately preceding the next user row.
+        let mut own_turn_end_id = candidates[own_idx].id;
+        for item in &candidates[(own_idx + 1)..] {
+            if item.entry.role == "user" {
+                break;
+            }
+            own_turn_end_id = item.id;
+        }
+        if own_turn_end_id < latest_prior_id {
+            return ContextHandoffDecision::Delta {
+                after_history_id: own_turn_end_id,
+            };
+        }
+    }
+
+    ContextHandoffDecision::None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoffTier {
+    P1Goal,
+    P2Prose,
+    P3Fact,
+}
+
+#[derive(Debug, Clone)]
+struct RenderedCandidate {
+    id: i64,
+    tier: HandoffTier,
+    text: String,
+}
+
+/// Builds a priority-tiered, token-budgeted handoff envelope for ACP and Native runtimes.
+///
+/// Priority order:
+/// - **P0**: Current user prompt & attachments (protected; never truncated by handoff).
+/// - **P1**: Initial user goal of the lane (on `Full` handoffs, capped individually).
+/// - **P2**: Recent user/assistant prose (including partial interrupted phases and error notices).
+/// - **P3**: Compact execution facts (subagent verdicts/summaries and command outcomes).
+pub fn build_context_handoff(input: &ContextHandoffBuildInput<'_>) -> Option<ContextHandoffPlan> {
+    let (mode, min_id_exclusive) = match input.decision {
+        ContextHandoffDecision::None => return None,
+        ContextHandoffDecision::Full => (ContextHandoffMode::Full, None),
+        ContextHandoffDecision::Delta { after_history_id } => {
+            (ContextHandoffMode::Delta, Some(after_history_id))
+        }
+    };
+
+    let raw_candidates = collect_rendered_candidates(
+        input.entries,
+        input.current_client_message_id,
+        min_id_exclusive,
+        mode == ContextHandoffMode::Full,
+    );
+    if raw_candidates.is_empty() {
+        return None;
+    }
+    let highest_history_id = raw_candidates.last().map(|c| c.id);
+
+    let effective_body_budget = compute_body_byte_budget(
+        input.token_cap,
+        input.target_context_window,
+        input.current_user_text,
+        input.current_image_count,
+    );
+    if effective_body_budget < 128 {
+        return None;
+    }
+
+    let mut selected_ids: HashSet<i64> = HashSet::new();
+    let mut overrides: Vec<(i64, String)> = Vec::new();
+    let mut used_bytes = 0usize;
+
+    // 1. Pack P1 (initial lane goal on Full handoffs), capped so it cannot crowd out recent turns.
+    if let Some(p1) = raw_candidates
+        .iter()
+        .find(|c| c.tier == HandoffTier::P1Goal)
+    {
+        let p1_cap = (effective_body_budget / 4)
+            .clamp(256, MAX_P1_GOAL_BYTES)
+            .min(effective_body_budget);
+        let fitted = truncate_bytes_with_marker(&p1.text, p1_cap);
+        let cost = fitted.len() + 1;
+        if cost <= effective_body_budget {
+            used_bytes += cost;
+            selected_ids.insert(p1.id);
+            if fitted != p1.text {
+                overrides.push((p1.id, fitted));
+            }
+        }
+    }
+
+    let p2_candidates: Vec<&RenderedCandidate> = raw_candidates
+        .iter()
+        .filter(|c| c.tier == HandoffTier::P2Prose)
+        .collect();
+    let p3_candidates: Vec<&RenderedCandidate> = raw_candidates
+        .iter()
+        .filter(|c| c.tier == HandoffTier::P3Fact)
+        .collect();
+
+    let remaining_after_p1 = effective_body_budget.saturating_sub(used_bytes);
+    let total_p3_bytes: usize = p3_candidates.iter().map(|c| c.text.len() + 1).sum();
+    let p3_reserve = if p3_candidates.is_empty() {
+        0
+    } else {
+        (remaining_after_p1 * P3_RESERVE_NUMERATOR / P3_RESERVE_DENOMINATOR).min(total_p3_bytes)
+    };
+    let p2_initial_limit = effective_body_budget.saturating_sub(p3_reserve);
+
+    // 2. Pack P2 from newest to oldest within initial budget (ensuring at least the newest P2
+    //    entry fits via clean truncation if it alone exceeds the budget).
+    let mut picked_any_p2 = false;
+    for candidate in p2_candidates.iter().rev() {
+        let cost = candidate.text.len() + 1;
+        if used_bytes + cost <= p2_initial_limit {
+            used_bytes += cost;
+            selected_ids.insert(candidate.id);
+            picked_any_p2 = true;
+        } else if !picked_any_p2 {
+            let avail = p2_initial_limit.saturating_sub(used_bytes);
+            if avail >= 64 {
+                let fitted = truncate_bytes_with_marker(&candidate.text, avail.saturating_sub(1));
+                used_bytes += fitted.len() + 1;
+                selected_ids.insert(candidate.id);
+                overrides.push((candidate.id, fitted));
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+
+    // 3. Pack P3 (subagent outcomes and command facts) from newest to oldest.
+    for candidate in p3_candidates.iter().rev() {
+        let cost = candidate.text.len() + 1;
+        if used_bytes + cost <= effective_body_budget {
+            used_bytes += cost;
+            selected_ids.insert(candidate.id);
+        }
+    }
+
+    // 4. Reclaim any unused P3 reserve for older unselected P2 entries (newest to oldest).
+    for candidate in p2_candidates.iter().rev() {
+        if selected_ids.contains(&candidate.id) {
+            continue;
+        }
+        let cost = candidate.text.len() + 1;
+        if used_bytes + cost <= effective_body_budget {
+            used_bytes += cost;
+            selected_ids.insert(candidate.id);
+        } else {
+            break;
+        }
+    }
+
+    if selected_ids.is_empty() {
+        return None;
+    }
+
+    // Restore chronological order (`id ASC`) and emit accurate per-gap omission markers.
+    let mut lines: Vec<String> = Vec::with_capacity(selected_ids.len() + 2);
+    let mut total_omitted = 0usize;
+    let mut gap_omitted = 0usize;
+
+    for candidate in &raw_candidates {
+        if !selected_ids.contains(&candidate.id) {
+            total_omitted += 1;
+            gap_omitted += 1;
+            continue;
+        }
+        if gap_omitted > 0 {
+            lines.push(format!(
+                "... [{gap_omitted} earlier entries omitted for budget] ..."
+            ));
+            gap_omitted = 0;
+        }
+        let text = overrides
+            .iter()
+            .find(|(id, _)| *id == candidate.id)
+            .map(|(_, text)| text.clone())
+            .unwrap_or_else(|| candidate.text.clone());
+        lines.push(text);
+    }
+    if gap_omitted > 0 {
+        lines.push(format!(
+            "... [{gap_omitted} entries omitted for budget] ..."
+        ));
+    }
+    let omitted_entries = total_omitted;
+
+    let header = match mode {
+        ContextHandoffMode::Full => format!(
+            "{HANDOFF_ENVELOPE_OPEN_PREFIX} mode=\"full\" target=\"{}\">\n[Context Handoff: prior conversation in this project lane]",
+            sanitize_attr(input.target_runtime_id)
+        ),
+        ContextHandoffMode::Delta => format!(
+            "{HANDOFF_ENVELOPE_OPEN_PREFIX} mode=\"delta\" target=\"{}\">\n[Context Delta: updates in this project lane since your last turn]",
+            sanitize_attr(input.target_runtime_id)
+        ),
+    };
+
+    let mut body = lines.join("\n");
+    if omitted_entries > 0
+        && let Some(snapshot_path) = input
+            .omitted_snapshot_path
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    {
+        body.push_str(&format!(
+            "\n[Note: {omitted_entries} earlier entries were omitted for budget. Read {snapshot_path} if earlier details are needed.]"
+        ));
+    }
+
+    let rendered = format!("{header}\n{body}\n{HANDOFF_ENVELOPE_CLOSE}");
+    let estimated_tokens = estimate_handoff_tokens(&rendered);
+
+    Some(ContextHandoffPlan {
+        mode,
+        rendered,
+        included_entries: selected_ids.len(),
+        omitted_entries,
+        estimated_tokens,
+        highest_history_id,
+    })
+}
+
+pub fn compose_prompt_with_handoff(
+    user_text: &str,
+    handoff: Option<&ContextHandoffPlan>,
+) -> String {
+    let Some(plan) = handoff else {
+        return user_text.to_string();
+    };
+    if user_text.is_empty() {
+        plan.rendered.clone()
+    } else {
+        format!("{}\n\n{user_text}", plan.rendered)
+    }
+}
+
+/// Strips a leading `<ads_context_handoff ...>...</ads_context_handoff>` envelope so titles,
+/// previews, and backfilled UI transcripts contain only the actual user message.
+pub fn strip_context_handoff_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with(HANDOFF_ENVELOPE_OPEN_PREFIX) {
+        return trimmed.to_string();
+    }
+    if let Some(close_idx) = trimmed.find(HANDOFF_ENVELOPE_CLOSE) {
+        let after = &trimmed[(close_idx + HANDOFF_ENVELOPE_CLOSE.len())..];
+        after.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn compute_body_byte_budget(
+    token_cap: usize,
+    target_context_window: Option<u64>,
+    current_user_text: &str,
+    current_image_count: usize,
+) -> usize {
+    let clamped_cap = token_cap.clamp(MIN_HANDOFF_TOKEN_CAP, MAX_HANDOFF_TOKEN_CAP);
+    let mut allowed_tokens = clamped_cap;
+
+    if let Some(window) = target_context_window.filter(|w| *w > 0) {
+        let window_usize = usize::try_from(window).unwrap_or(usize::MAX);
+        let headroom = (window_usize / 4).max(MIN_WINDOW_HEADROOM_TOKENS.min(window_usize / 2));
+        let current_tokens = estimate_handoff_tokens(current_user_text)
+            .saturating_add(current_image_count.saturating_mul(IMAGE_TOKEN_ALLOWANCE));
+        let available_for_handoff = window_usize
+            .saturating_sub(headroom)
+            .saturating_sub(current_tokens);
+        allowed_tokens = allowed_tokens.min(available_for_handoff);
+    }
+
+    let total_bytes = allowed_tokens
+        .saturating_mul(BYTES_PER_TOKEN_ESTIMATE)
+        .min(HANDOFF_MAX_BYTES);
+    total_bytes.saturating_sub(ENVELOPE_OVERHEAD_BYTES)
+}
+
+fn collect_rendered_candidates(
+    entries: &[IndexedHistoryEntry],
+    current_client_message_id: &str,
+    min_id_exclusive: Option<i64>,
+    mark_first_user_as_p1: bool,
+) -> Vec<RenderedCandidate> {
+    let mut out = Vec::new();
+    let mut current_agent: Option<String> = None;
+    let mut saw_p1_user = false;
+
+    for item in entries {
+        if belongs_to_current_turn(item, current_client_message_id) {
+            continue;
+        }
+        // Track runtime attribution across the entire slice even before `min_id_exclusive`
+        // so delta entries inherit the active turn's runtime attribution accurately.
+        if item.entry.role == "user" {
+            current_agent = attributed_agent_id(item.entry.kind.as_deref());
+        }
+        if min_id_exclusive.is_some_and(|cutoff| item.id <= cutoff) {
+            continue;
+        }
+
+        match item.entry.role.as_str() {
+            "user" => {
+                let cleaned = strip_context_handoff_prefix(&item.entry.text);
+                let text = cleaned.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let meta = parse_prompt_execution_metadata(item.entry.kind.as_deref());
+                let mut tags = Vec::new();
+                if let Some(agent) = current_agent.as_deref() {
+                    tags.push(format!("via {agent}"));
+                }
+                if let Some(outcome) = meta
+                    .turn_outcome
+                    .as_deref()
+                    .filter(|v| *v == "failed" || *v == "stopped")
+                {
+                    tags.push(format!("outcome={outcome}"));
+                }
+                let prefix = if tags.is_empty() {
+                    "User".to_string()
+                } else {
+                    format!("User [{}]", tags.join(", "))
+                };
+                let tier = if mark_first_user_as_p1 && !saw_p1_user {
+                    saw_p1_user = true;
+                    HandoffTier::P1Goal
+                } else {
+                    HandoffTier::P2Prose
+                };
+                out.push(RenderedCandidate {
+                    id: item.id,
+                    tier,
+                    text: format!("{prefix}: {text}"),
+                });
+            }
+            "ai" | "assistant" => {
+                let text = item.entry.text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let partial = is_intermediate_assistant_history_kind(item.entry.kind.as_deref());
+                let label = match (partial, current_agent.as_deref()) {
+                    (true, Some(agent)) => format!("Assistant (partial) [via {agent}]"),
+                    (true, None) => "Assistant (partial)".to_string(),
+                    (false, Some(agent)) => format!("Assistant [via {agent}]"),
+                    (false, None) => "Assistant".to_string(),
+                };
+                out.push(RenderedCandidate {
+                    id: item.id,
+                    tier: HandoffTier::P2Prose,
+                    text: format!("{label}: {text}"),
+                });
+            }
+            "status" => {
+                if let Some(candidate) = format_status_candidate(item) {
+                    out.push(candidate);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+fn format_status_candidate(item: &IndexedHistoryEntry) -> Option<RenderedCandidate> {
+    let kind = item.entry.kind.as_deref().map(str::trim).unwrap_or("");
+    let raw = item.entry.text.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    if kind == "error" {
+        let concise = truncate_chars(raw, MAX_ERROR_FACT_CHARS);
+        return Some(RenderedCandidate {
+            id: item.id,
+            tier: HandoffTier::P2Prose,
+            text: format!("Turn Error: {concise}"),
+        });
+    }
+
+    if kind.starts_with("subagent:") {
+        return format_subagent_status_fact(item.id, raw);
+    }
+
+    if kind == "command" || raw.starts_with("$ ") {
+        let concise = compact_command_text(raw, MAX_COMMAND_FACT_CHARS);
+        return Some(RenderedCandidate {
+            id: item.id,
+            tier: HandoffTier::P3Fact,
+            text: format!("Command: {concise}"),
+        });
+    }
+
+    // Try structured JSON command snapshot if stored under status.
+    if raw.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<Value>(raw)
+        && let Some(obj) = val.as_object()
+        && (obj.contains_key("command") || obj.contains_key("exitCode"))
+    {
+        let cmd = obj
+            .get("command")
+            .or_else(|| obj.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("command");
+        let status = obj
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .map(|code| format!("exit={code}"))
+            .or_else(|| {
+                obj.get("status")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_else(|| "done".to_string());
+        let output = obj
+            .get("output")
+            .or_else(|| obj.get("aggregatedOutput"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let line = if output.is_empty() {
+            format!("Command [{status}] {cmd}")
+        } else {
+            format!(
+                "Command [{status}] {cmd}: {}",
+                compact_tail(
+                    output,
+                    MAX_COMMAND_FACT_CHARS.saturating_sub(cmd.len() + 24)
+                )
+            )
+        };
+        return Some(RenderedCandidate {
+            id: item.id,
+            tier: HandoffTier::P3Fact,
+            text: truncate_chars(&line, MAX_COMMAND_FACT_CHARS),
+        });
+    }
+
+    // Skip unstructured raw JSON blobs we do not recognize.
+    if raw.starts_with('{') || raw.starts_with('[') {
+        return None;
+    }
+
+    Some(RenderedCandidate {
+        id: item.id,
+        tier: HandoffTier::P3Fact,
+        text: format!("Status: {}", truncate_chars(raw, MAX_GENERIC_STATUS_CHARS)),
+    })
+}
+
+fn format_subagent_status_fact(id: i64, raw: &str) -> Option<RenderedCandidate> {
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    let obj = val.as_object()?;
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("unknown");
+    let role = obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("subagent");
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("");
+    let body = obj
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            obj.get("output")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or("");
+    if status == "running" && title.is_empty() && body.is_empty() {
+        return None;
+    }
+    let header = if title.is_empty() {
+        format!("Subagent [{role}, {status}]")
+    } else {
+        format!("Subagent [{role}, {status}] {}", truncate_chars(title, 120))
+    };
+    let rendered = if body.is_empty() {
+        header
+    } else {
+        format!(
+            "{header}: {}",
+            compact_tail(
+                body,
+                MAX_SUBAGENT_FACT_CHARS.saturating_sub(header.len() + 4)
+            )
+        )
+    };
+    Some(RenderedCandidate {
+        id,
+        tier: HandoffTier::P3Fact,
+        text: truncate_chars(&rendered, MAX_SUBAGENT_FACT_CHARS),
+    })
+}
+
+fn belongs_to_current_turn(item: &IndexedHistoryEntry, current_client_message_id: &str) -> bool {
+    let cmid = current_client_message_id.trim();
+    if cmid.is_empty() {
+        return false;
+    }
+    history_client_message_id(item.entry.kind.as_deref()) == cmid
+        || assistant_phase_client_message_id(item.entry.kind.as_deref()).as_deref() == Some(cmid)
+}
+
+fn attributed_agent_id(kind: Option<&str>) -> Option<String> {
+    let meta = parse_prompt_execution_metadata(kind);
+    meta.effective_agent_id
+        .or(meta.agent_id)
+        .map(|v| normalize_agent_id(&v))
+        .filter(|v| !v.is_empty())
+}
+
+fn normalize_agent_id(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn sanitize_attr(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+        .collect()
+}
+
+fn compact_command_text(raw: &str, max_chars: usize) -> String {
+    let mut lines = raw.lines();
+    let first = lines.next().unwrap_or("").trim();
+    let rest: Vec<&str> = lines
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if rest.is_empty() {
+        return truncate_chars(first, max_chars);
+    }
+    let combined_rest = rest.join(" | ");
+    let avail_rest = max_chars.saturating_sub(first.chars().count() + 4);
+    if avail_rest < 24 {
+        return truncate_chars(first, max_chars);
+    }
+    format!("{first} => {}", compact_tail(&combined_rest, avail_rest))
+}
+
+fn compact_tail(raw: &str, max_chars: usize) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let total = single_line.chars().count();
+    if total <= max_chars || max_chars == 0 {
+        return single_line;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail: String = single_line
+        .chars()
+        .skip(total.saturating_sub(keep))
+        .collect();
+    format!("…{tail}")
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn truncate_bytes_with_marker(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    const MARKER: &str = "…[truncated]";
+    if max_bytes <= MARKER.len() {
+        let mut end = max_bytes;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        return raw[..end].to_string();
+    }
+    let mut end = max_bytes - MARKER.len();
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{MARKER}", &raw[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ads_contract::ws::HistoryEntry;
+    use ads_state::{
+        PromptExecutionMetadata, build_assistant_phase_history_kind,
+        build_client_message_history_kind,
+    };
+    use serde_json::json;
+
+    fn user_entry(
+        id: i64,
+        cmid: &str,
+        agent: &str,
+        outcome: Option<&str>,
+        text: &str,
+    ) -> IndexedHistoryEntry {
+        IndexedHistoryEntry {
+            id,
+            entry: HistoryEntry {
+                role: "user".to_string(),
+                text: text.to_string(),
+                ts: id * 1_000,
+                kind: Some(build_client_message_history_kind(
+                    cmid,
+                    Some(&PromptExecutionMetadata {
+                        agent_id: Some(agent.to_string()),
+                        effective_agent_id: Some(agent.to_string()),
+                        turn_outcome: outcome.map(str::to_string),
+                        ..PromptExecutionMetadata::default()
+                    }),
+                )),
+            },
+        }
+    }
+
+    fn ai_entry(id: i64, cmid: &str, partial: bool, text: &str) -> IndexedHistoryEntry {
+        IndexedHistoryEntry {
+            id,
+            entry: HistoryEntry {
+                role: "ai".to_string(),
+                text: text.to_string(),
+                ts: id * 1_000,
+                kind: Some(build_assistant_phase_history_kind(
+                    cmid,
+                    &format!("phase-{id}"),
+                    !partial,
+                )),
+            },
+        }
+    }
+
+    fn status_entry(id: i64, kind: &str, text: &str) -> IndexedHistoryEntry {
+        IndexedHistoryEntry {
+            id,
+            entry: HistoryEntry {
+                role: "status".to_string(),
+                text: text.to_string(),
+                ts: id * 1_000,
+                kind: Some(kind.to_string()),
+            },
+        }
+    }
+
+    #[test]
+    fn decide_handoff_mode_handles_fresh_round_trip_delta_and_same_runtime_none() {
+        let history = vec![
+            user_entry(1, "m1", "agy", Some("completed"), "Initial goal"),
+            ai_entry(2, "m1", false, "AGY reply 1"),
+            user_entry(3, "m2", "codex", Some("completed"), "Fix bug in Codex"),
+            ai_entry(4, "m2", false, "Codex reply 2"),
+        ];
+
+        // Fresh session always gets Full handoff.
+        assert_eq!(
+            decide_handoff_mode(true, None, None, &history, "m3", "codex"),
+            ContextHandoffDecision::Full
+        );
+
+        // Returning to AGY whose watermark was at id=2 -> Delta after 2 (only Codex turns 3..4).
+        let agy_wm = ContextHandoffWatermark {
+            session_id: "agy-sess-1".to_string(),
+            last_seen_history_id: 2,
+            last_context_used: None,
+            last_context_size: None,
+            last_model: None,
+            updated_at: 2_000,
+        };
+        assert_eq!(
+            decide_handoff_mode(
+                false,
+                Some("agy-sess-1"),
+                Some(&agy_wm),
+                &history,
+                "m3",
+                "agy"
+            ),
+            ContextHandoffDecision::Delta {
+                after_history_id: 2
+            }
+        );
+
+        // Staying on Codex whose watermark is already at id=4 -> None (zero overhead).
+        let codex_wm = ContextHandoffWatermark {
+            session_id: "codex-sess-1".to_string(),
+            last_seen_history_id: 4,
+            last_context_used: None,
+            last_context_size: None,
+            last_model: None,
+            updated_at: 4_000,
+        };
+        assert_eq!(
+            decide_handoff_mode(
+                false,
+                Some("codex-sess-1"),
+                Some(&codex_wm),
+                &history,
+                "m3",
+                "codex"
+            ),
+            ContextHandoffDecision::None
+        );
+
+        // Legacy pre-upgrade session without watermark:
+        // - Staying on Codex (latest turn is Codex) -> None (no redundant dump).
+        // - Returning to AGY (Codex ran after AGY's turn 1..2) -> Delta after 2.
+        assert_eq!(
+            decide_handoff_mode(false, Some("codex-sess-1"), None, &history, "m3", "codex"),
+            ContextHandoffDecision::None
+        );
+        assert_eq!(
+            decide_handoff_mode(false, Some("agy-sess-1"), None, &history, "m3", "agy"),
+            ContextHandoffDecision::Delta {
+                after_history_id: 2
+            }
+        );
+    }
+
+    #[test]
+    fn build_context_handoff_packs_p1_goal_p2_recent_and_p3_facts_within_budget_in_order() {
+        let mut entries = vec![
+            user_entry(
+                1,
+                "m1",
+                "agy",
+                Some("completed"),
+                "ROOT GOAL: implement watermarked context handoff",
+            ),
+            ai_entry(2, "m1", false, "Understood, inspecting history store."),
+        ];
+        // Add bulky middle turns that must be omitted under tight budget.
+        for idx in 0..8 {
+            let base = 10 + idx * 2;
+            let cmid = format!("mid-{idx}");
+            entries.push(user_entry(
+                base,
+                &cmid,
+                "agy",
+                Some("completed"),
+                &format!("Middle question {idx}: {}", "x".repeat(600)),
+            ));
+            entries.push(ai_entry(
+                base + 1,
+                &cmid,
+                false,
+                &format!("Middle answer {idx}: {}", "y".repeat(600)),
+            ));
+        }
+        // Add recent subagent verdict, command outcome, and interrupted partial turn.
+        entries.push(status_entry(
+            50,
+            "subagent:review-1",
+            &json!({
+                "role": "PR Clean-Room Reviewer",
+                "title": "Audit PR #939",
+                "status": "pass",
+                "summary": "PASS: watermark logic and delta bounds verified."
+            })
+            .to_string(),
+        ));
+        entries.push(status_entry(
+            51,
+            "command",
+            "$ cargo test -p ads-runtime\ntest result: ok. 42 passed; 0 failed",
+        ));
+        entries.push(user_entry(
+            52,
+            "m-last",
+            "agy",
+            Some("failed"),
+            "Finish wiring NativePromptRunner",
+        ));
+        entries.push(ai_entry(
+            53,
+            "m-last",
+            true,
+            "Halfway through updating runner.rs before quota hit.",
+        ));
+        entries.push(status_entry(54, "error", "Individual quota reached."));
+
+        let plan = build_context_handoff(&ContextHandoffBuildInput {
+            decision: ContextHandoffDecision::Full,
+            entries: &entries,
+            current_client_message_id: "m-now",
+            current_user_text: "Take over in Codex and finish runner.rs",
+            current_image_count: 0,
+            target_runtime_id: "codex",
+            token_cap: 1_024, // 4096 bytes total -> forces omission of bulky middle turns
+            target_context_window: None,
+            omitted_snapshot_path: None,
+        })
+        .expect("handoff plan");
+
+        assert_eq!(plan.mode, ContextHandoffMode::Full);
+        assert!(plan.omitted_entries > 0, "must omit bulky middle turns");
+        assert!(
+            plan.rendered
+                .contains("ROOT GOAL: implement watermarked context handoff"),
+            "P1 initial goal must be preserved: {}",
+            plan.rendered
+        );
+        assert!(
+            plan.rendered.contains("Finish wiring NativePromptRunner"),
+            "P2 recent user turn must be preserved: {}",
+            plan.rendered
+        );
+        assert!(
+            plan.rendered
+                .contains("Assistant (partial) [via agy]: Halfway through"),
+            "P2 partial output must be preserved: {}",
+            plan.rendered
+        );
+        assert!(
+            plan.rendered
+                .contains("Turn Error: Individual quota reached."),
+            "P2 error notice must be preserved: {}",
+            plan.rendered
+        );
+        assert!(
+            plan.rendered
+                .contains("Subagent [PR Clean-Room Reviewer, pass]"),
+            "P3 subagent fact must be preserved: {}",
+            plan.rendered
+        );
+        assert!(
+            plan.rendered
+                .contains("Command: $ cargo test -p ads-runtime"),
+            "P3 command fact must be preserved: {}",
+            plan.rendered
+        );
+        // Verify chronological ordering: P1 goal appears before omission marker, which precedes recent turn.
+        let pos_goal = plan.rendered.find("ROOT GOAL:").unwrap();
+        let pos_omit = plan.rendered.find("earlier entries omitted").unwrap();
+        let pos_recent = plan
+            .rendered
+            .find("Finish wiring NativePromptRunner")
+            .unwrap();
+        assert!(pos_goal < pos_omit && pos_omit < pos_recent);
+
+        // Verify stripping recovers the exact current user prompt untouched.
+        let composed =
+            compose_prompt_with_handoff("Take over in Codex and finish runner.rs", Some(&plan));
+        assert_eq!(
+            strip_context_handoff_prefix(&composed),
+            "Take over in Codex and finish runner.rs"
+        );
+    }
+
+    #[test]
+    fn delta_handoff_includes_only_entries_strictly_after_watermark() {
+        let entries = vec![
+            user_entry(1, "m1", "agy", Some("completed"), "Old AGY prompt"),
+            ai_entry(2, "m1", false, "Old AGY reply"),
+            user_entry(3, "m2", "codex", Some("completed"), "New Codex prompt"),
+            ai_entry(4, "m2", false, "New Codex reply"),
+        ];
+
+        let plan = build_context_handoff(&ContextHandoffBuildInput {
+            decision: ContextHandoffDecision::Delta {
+                after_history_id: 2,
+            },
+            entries: &entries,
+            current_client_message_id: "m3",
+            current_user_text: "Continue in AGY",
+            current_image_count: 0,
+            target_runtime_id: "agy",
+            token_cap: DEFAULT_HANDOFF_TOKEN_CAP,
+            target_context_window: None,
+            omitted_snapshot_path: None,
+        })
+        .expect("delta plan");
+
+        assert_eq!(plan.mode, ContextHandoffMode::Delta);
+        assert_eq!(plan.included_entries, 2);
+        assert_eq!(plan.omitted_entries, 0);
+        assert!(!plan.rendered.contains("Old AGY prompt"));
+        assert!(plan.rendered.contains("User [via codex]: New Codex prompt"));
+        assert!(
+            plan.rendered
+                .contains("Assistant [via codex]: New Codex reply")
+        );
+    }
+}
