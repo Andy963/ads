@@ -59,7 +59,6 @@ const emit = defineEmits<{
 }>();
 
 const pickerOpen = ref(false);
-const lastAutoSwitchedAgentId = ref<string | null>(null);
 const agentOptions = computed(() => (Array.isArray(props.agents) ? props.agents : []));
 const readyAgentIds = computed(() =>
   agentOptions.value
@@ -70,47 +69,28 @@ const readyAgentIds = computed(() =>
 
 const selectedAgentId = computed(() => {
   const active = String(props.activeAgentId ?? "").trim();
-  if (active && readyAgentIds.value.includes(active)) return active;
-  return readyAgentIds.value[0] ?? "";
+  if (active && agentOptions.value.some((agent) => String(agent?.id ?? "").trim() === active)) {
+    return active;
+  }
+  return readyAgentIds.value[0] ?? active;
 });
+
+const activeAgent = computed(() =>
+  agentOptions.value.find((agent) => String(agent?.id ?? "").trim() === selectedAgentId.value) ?? null,
+);
+const activeAgentReady = computed(() => {
+  if (!selectedAgentId.value) return false;
+  return readyAgentIds.value.includes(selectedAgentId.value);
+});
+const activeAgentUnavailable = computed(() => Boolean(activeAgent.value && !activeAgent.value.ready));
 
 // Passive model/effort normalization must only fire once props.activeAgentId matches
-// the ready selectedAgentId so a transient local fallback never emits a cross-runtime
-// model_override or pollutes another agent's saved preferences.
+// a ready selectedAgentId so an unavailable runtime never emits cross-runtime
+// model_override frames or pollutes another agent's saved preferences.
 const activeAgentSynced = computed(() => {
   const active = String(props.activeAgentId ?? "").trim();
-  return Boolean(selectedAgentId.value) && active === selectedAgentId.value;
+  return Boolean(selectedAgentId.value) && active === selectedAgentId.value && activeAgentReady.value;
 });
-
-watch(
-  () => [
-    Boolean(props.connected),
-    Boolean(props.busy),
-    Boolean(props.inputLocked),
-    String(props.activeAgentId ?? "").trim(),
-    readyAgentIds.value.join("\n"),
-  ],
-  () => {
-    if (!props.connected || props.busy || props.inputLocked) {
-      lastAutoSwitchedAgentId.value = null;
-      return;
-    }
-    if (readyAgentIds.value.length === 0) {
-      lastAutoSwitchedAgentId.value = null;
-      return;
-    }
-    const active = String(props.activeAgentId ?? "").trim();
-    if (active && readyAgentIds.value.includes(active)) {
-      lastAutoSwitchedAgentId.value = null;
-      return;
-    }
-    const next = selectedAgentId.value;
-    if (!next || next === active || lastAutoSwitchedAgentId.value === next) return;
-    lastAutoSwitchedAgentId.value = next;
-    emit("switchAgent", next);
-  },
-  { immediate: true },
-);
 
 const modelOptions = computed(() =>
   (Array.isArray(props.models) ? props.models : []).filter((model) => model?.isEnabled !== false),
@@ -162,7 +142,7 @@ function preferredModel(options: readonly ModelConfig[]): ModelConfig | null {
 
 const compatibleModelOptions = computed(() => {
   const agentId = selectedAgentId.value;
-  if (!agentId) return [];
+  if (!agentId || !activeAgentReady.value) return [];
   return modelOptions.value.filter((model) => supportsAgentModel({ agentId, model }));
 });
 
@@ -246,14 +226,15 @@ watch(
 );
 
 const selectedModelLabel = computed(() => selectedModel.value ? formatModelLabel(selectedModel.value) : effectiveModelId.value || "Model");
-const activeAgent = computed(() =>
-  agentOptions.value.find((agent) => String(agent?.id ?? "").trim() === selectedAgentId.value) ?? null,
-);
 const hasMultipleAgents = computed(() => agentOptions.value.length > 1);
 const canChange = computed(() => props.connected && !props.busy && !props.inputLocked);
 const canOpenPicker = computed(() =>
   canChange.value && (compatibleModelOptions.value.length > 0 || hasMultipleAgents.value),
 );
+const activeAgentUnavailableLabel = computed(() => {
+  if (!activeAgentUnavailable.value || !activeAgent.value) return "";
+  return `${runtimeBadgeLabel(activeAgent.value)} · 不可用`;
+});
 
 const activeProviderLabel = computed(() => {
   const modelProvider = String(selectedModel.value?.provider ?? "").trim();
@@ -298,6 +279,11 @@ const activeModelSummary = computed(() => {
 
 const capsuleLabel = computed(() => {
   if (activeModelSummary.value) return activeModelSummary.value;
+  if (activeAgentUnavailable.value && activeAgent.value) {
+    const label = runtimeBadgeLabel(activeAgent.value);
+    const reason = String(activeAgent.value.error ?? "").trim();
+    return reason ? `${label} · Unavailable (${reason})` : `${label} · Unavailable`;
+  }
   const agentPrefix = hasMultipleAgents.value && activeAgent.value ? `${runtimeBadgeLabel(activeAgent.value)} · ` : "";
   return `${agentPrefix}No models`;
 });
@@ -348,9 +334,12 @@ defineExpose({
   activeModelBrand,
   activeModelCompactSummary,
   activeModelSummary,
+  activeAgentUnavailable,
+  activeAgentUnavailableLabel,
   reasoningEffortValue,
   capsuleLabel,
   canChange,
+  canOpenPicker,
   compatibleModelOptions,
   selectedAgentId,
 });
@@ -369,7 +358,7 @@ defineExpose({
       @click="togglePicker"
     >
       <span v-if="hasMultipleAgents && activeAgent" class="modelCapsuleAgent" data-testid="chat-capsule-agent">{{ runtimeBadgeLabel(activeAgent) }}</span>
-      <span class="modelCapsuleText" data-testid="chat-capsule-text">{{ compatibleModelOptions.length ? selectedModelLabel : "No models" }}</span>
+      <span class="modelCapsuleText" data-testid="chat-capsule-text">{{ compatibleModelOptions.length ? selectedModelLabel : activeAgentUnavailable ? "Unavailable" : "No models" }}</span>
       <span v-if="compatibleModelOptions.length" class="modelCapsuleEffort" data-testid="chat-capsule-effort">{{ REASONING_EFFORT_SHORT_LABELS[reasoningEffortValue] || reasoningEffortValue }}</span>
       <span class="modelCapsuleChevron" aria-hidden="true">▾</span>
     </button>
@@ -480,7 +469,9 @@ defineExpose({
             <span class="settingsCheckmark" aria-hidden="true">{{ modelKey(model) === effectiveModelId ? '✓' : '' }}</span>
           </button>
         </div>
-        <p v-if="!compatibleModelOptions.length" class="settingsNote">Enable conversation models in Models → Chat first.</p>
+        <p v-if="!compatibleModelOptions.length" class="settingsNote">
+          {{ activeAgentUnavailable ? (activeAgent?.error || "Selected runtime is unavailable. Sign in or choose another runtime above.") : "Enable conversation models in Models → Chat first." }}
+        </p>
       </div>
       <div v-if="selectedModel" class="settingsBlock">
         <div class="settingsList">

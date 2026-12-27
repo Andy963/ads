@@ -358,7 +358,7 @@ describe("wsMessage applyEffectiveState model preference guard", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("syncs set_agent and restores fallback model preference when an agents broadcast omits activeAgentId", () => {
+  it("preserves the pinned activeAgentId and never sends set_agent when an agents broadcast omits activeAgentId", () => {
     const { rt, handler, send } = setup();
     rt.activeAgentId.value = "agy";
     rt.modelId.value = "gemini-4-hydrogen";
@@ -374,10 +374,10 @@ describe("wsMessage applyEffectiveState model preference guard", () => {
       ],
     });
 
-    expect(rt.activeAgentId.value).toBe("native");
-    expect(rt.modelId.value).toBe("model-native-saved");
-    expect(rt.modelReasoningEffort.value).toBe("low");
-    expect(send).toHaveBeenCalledWith("set_agent", { agentId: "native" });
+    expect(rt.activeAgentId.value).toBe("agy");
+    expect(rt.modelId.value).toBe("gemini-4-hydrogen");
+    expect(rt.modelReasoningEffort.value).toBe("xhigh");
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("welcome scopes the stored preference lookup to the payload's active agent", () => {
