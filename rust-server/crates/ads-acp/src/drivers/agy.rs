@@ -2448,6 +2448,9 @@ pub fn agy_supports_system_prompt_append(initialize: &InitializeResponse) -> boo
 
 fn is_agy_auth_error(code: i64, message: &str, data: Option<&Value>) -> bool {
     if code == -32000 {
+        if crate::error::is_context_overflow_rpc_payload(code, message, data) {
+            return false;
+        }
         let is_transient_upstream = data
             .and_then(ads_native::is_transient_upstream_payload)
             .unwrap_or(false)
@@ -5059,5 +5062,28 @@ for raw in sys.stdin:
                 .any(|entry| entry["method"] == "session/close"),
             "probe_agy_runtime must skip session/close when unsupported: {logged_no_close:?}"
         );
+    }
+
+    #[test]
+    fn agy_map_rpc_error_keeps_context_overflow_separate_from_auth_required() {
+        let driver = AgyDriver::new(AgyDriverConfig::default());
+
+        let overflow = driver.map_rpc_error(
+            "session/prompt",
+            -32000,
+            "This model's maximum context length is 128000 tokens.",
+            Some(json!({ "status": 400, "error": { "code": "context_length_exceeded" } })),
+        );
+        assert!(overflow.is_context_overflow());
+        assert!(!overflow.is_auth_required());
+
+        let auth = driver.map_rpc_error(
+            "session/prompt",
+            -32000,
+            "Authentication required",
+            Some(json!({ "authMethods": [{ "id": "google" }] })),
+        );
+        assert!(auth.is_auth_required());
+        assert!(!auth.is_context_overflow());
     }
 }

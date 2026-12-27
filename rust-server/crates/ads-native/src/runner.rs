@@ -124,6 +124,7 @@ impl NativePromptRunner {
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf()
         });
+        let workspace_state_dir_for_images = workspace_state_dir.clone();
         let workspaces_db_path = self
             .options
             .workspaces_db_path
@@ -135,7 +136,7 @@ impl NativePromptRunner {
             decode_images(
                 &payload_for_images,
                 &workspace_root_for_images,
-                &workspace_state_dir,
+                &workspace_state_dir_for_images,
                 &workspaces_db_path,
             )
         })
@@ -385,18 +386,22 @@ impl NativePromptRunner {
             &entry.client_message_id,
             &self.options.agent_id,
         );
-        let handoff_plan =
-            ads_runtime::build_context_handoff(&ads_runtime::ContextHandoffBuildInput {
-                decision: handoff_decision,
-                entries: &prior_indexed,
-                current_client_message_id: &entry.client_message_id,
-                current_user_text: &user_text,
-                current_image_count: images.len(),
-                target_runtime_id: &self.options.agent_id,
-                token_cap: ads_runtime::resolve_handoff_token_cap(),
-                target_context_window: Some(budget.input_budget()),
-                omitted_snapshot_path: None,
-            });
+        let (handoff_plan, handoff_snapshot_path) =
+            ads_runtime::build_context_handoff_with_snapshot(
+                &ads_runtime::ContextHandoffBuildInput {
+                    decision: handoff_decision,
+                    entries: &prior_indexed,
+                    current_client_message_id: &entry.client_message_id,
+                    current_user_text: &user_text,
+                    current_image_count: images.len(),
+                    target_runtime_id: &self.options.agent_id,
+                    token_cap: ads_runtime::resolve_handoff_token_cap(),
+                    target_context_window: Some(budget.input_budget()),
+                    omitted_snapshot_path: None,
+                },
+                Some(workspace_state_dir.as_path()),
+                &entry.history_key,
+            );
         let llm_user_text =
             ads_runtime::compose_prompt_with_handoff(&user_text, handoff_plan.as_ref());
         let build_user_msg = |text: &str, imgs: &[NativeContentPart]| {
@@ -497,7 +502,10 @@ impl NativePromptRunner {
             read_history,
         ) {
             Ok(executor) => {
-                let executor = executor.with_subagent(subagent_context);
+                let mut executor = executor.with_subagent(subagent_context);
+                if let Some(snapshot_path) = handoff_snapshot_path.as_ref() {
+                    executor = executor.with_allowed_readonly_file(snapshot_path.clone());
+                }
                 let executor = match (self.options.middleware.clone(), middleware_context.clone()) {
                     (Some(pipeline), Some(context)) => executor.with_middleware(pipeline, context),
                     _ => executor,

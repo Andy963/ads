@@ -6475,6 +6475,7 @@ async fn reset_shared_and_reply(
     let registry_for_db = state.runtime_registry.clone();
     let source_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
+    let workspace_state_dir = state.workspace_state_dir.as_ref().clone();
     let history_config = connection.history_config;
     let archive_native =
         is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
@@ -6487,6 +6488,7 @@ async fn reset_shared_and_reply(
             &chat_session_ids,
             history_config,
             &workspace_root,
+            &workspace_state_dir,
         )
     })
     .await;
@@ -6618,6 +6620,7 @@ async fn reset_lane_and_reply(
     let registry_for_db = state.runtime_registry.clone();
     let current_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
+    let workspace_state_dir = state.workspace_state_dir.as_ref().clone();
     let history_config = connection.history_config;
     let archive_native =
         is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
@@ -6629,6 +6632,7 @@ async fn reset_lane_and_reply(
             &current_lane,
             history_config,
             &workspace_root,
+            &workspace_state_dir,
         )
     })
     .await;
@@ -7239,6 +7243,7 @@ async fn handle_task_resume(
     let registry_for_db = state.runtime_registry.clone();
     let current_lane = connection.lane.clone();
     let workspace_root = connection.current_cwd.clone();
+    let workspace_state_dir = state.workspace_state_dir.as_ref().clone();
     let target_session_id = prepared.target_session_id.clone();
     let target_title = prepared.target_title.clone();
     let backfill_entries = prepared.backfill_entries;
@@ -7259,6 +7264,7 @@ async fn handle_task_resume(
             &current_lane,
             history_config,
             &workspace_root,
+            &workspace_state_dir,
         )?;
 
         let mut db_conn = db.connect()?;
@@ -7448,6 +7454,7 @@ fn reset_shared_state(
     chat_session_ids: &[String],
     history_config: HistoryConfig,
     workspace_root: &Path,
+    workspace_state_dir: &Path,
 ) -> Result<SharedResetResult, StateError> {
     let mut connection = db.connect()?;
     let now = ads_contract::time::now_unix_millis();
@@ -7472,6 +7479,13 @@ fn reset_shared_state(
         history_store.clear_logical_lane(&connection, &logical_history_key)?;
         let sync_keys = lane_history_keys(&logical_history_key, current_generation);
         SyncEventStore::default().clear_lanes(&mut connection, namespace, &sync_keys)?;
+        let _ = ads_state::clear_context_handoff_watermarks_matching(&mut connection, |key| {
+            sync_keys.iter().any(|lane_key| {
+                key.starts_with(&format!("{lane_key}::"))
+                    || key.starts_with(&format!("native::{lane_key}::"))
+            })
+        });
+        ads_runtime::cleanup_lane_handoff_snapshots(workspace_state_dir, &sync_keys);
         cleared_sync_lanes.push((namespace, sync_keys));
         let deleted = delete_subagent_sessions_for_parent(
             &connection,
@@ -7514,6 +7528,7 @@ fn reset_lane_state(
     lane: &LaneBinding,
     history_config: HistoryConfig,
     workspace_root: &Path,
+    workspace_state_dir: &Path,
 ) -> Result<LaneResetResult, StateError> {
     let mut connection = db.connect()?;
     let now = ads_contract::time::now_unix_millis();
@@ -7544,6 +7559,7 @@ fn reset_lane_state(
                 || key.starts_with(&format!("native::{lane_key}::"))
         })
     });
+    ads_runtime::cleanup_lane_handoff_snapshots(workspace_state_dir, &sync_keys);
     let deleted_subagent_keys = delete_subagent_sessions_for_parent(
         &connection,
         &lane.auth_user_id,
@@ -10314,5 +10330,142 @@ mod tests {
             ws.cached_lane_sync_seq(SUBAGENT_NAMESPACE, &child_history_key),
             None
         );
+    }
+
+    #[test]
+    fn reset_lane_and_shared_state_clean_up_handoff_snapshots_and_watermarks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let db = StateDb::open(state_dir.join("state.db")).expect("state db");
+        let history_config = HistoryConfig {
+            max_entries_per_session: 100,
+            max_text_length: 8_192,
+            bootstrap_limit: 50,
+        };
+
+        let lane_a = LaneBinding::new(
+            "user-1".to_string(),
+            "session-1".to_string(),
+            "acopilot".to_string(),
+            "user-1::session-1::acopilot".to_string(),
+            1,
+        );
+        let other_history_key = "user-1::session-2::acopilot::gen1".to_string();
+
+        // Seed snapshot + watermark for `lane_a` and an unrelated lane.
+        let sample_entries = vec![ads_state::IndexedHistoryEntry {
+            id: 1,
+            entry: ads_contract::ws::HistoryEntry {
+                role: "user".to_string(),
+                text: "Prior message".to_string(),
+                ts: 1_000,
+                kind: None,
+            },
+        }];
+        let snap_a = ads_runtime::write_omitted_history_snapshot(
+            &state_dir,
+            &lane_a.history_key,
+            &sample_entries,
+            "cm-cur",
+        )
+        .expect("write snap a");
+        let snap_other = ads_runtime::write_omitted_history_snapshot(
+            &state_dir,
+            &other_history_key,
+            &sample_entries,
+            "cm-cur",
+        )
+        .expect("write snap other");
+        let wm_a_key = format!("{}::codex::default::acopilot", lane_a.history_key);
+        let wm_other_key = format!("{other_history_key}::codex::default::acopilot");
+        {
+            let conn = db.connect().expect("conn");
+            for key in [&wm_a_key, &wm_other_key] {
+                ads_state::save_context_handoff_watermark(
+                    &conn,
+                    key,
+                    &ads_state::ContextHandoffWatermark {
+                        session_id: "sess-1".to_string(),
+                        last_seen_history_id: 1,
+                        last_context_used: None,
+                        last_context_size: None,
+                        last_model: None,
+                        updated_at: 1_000,
+                    },
+                )
+                .expect("save wm");
+            }
+        }
+
+        // 1. `reset_lane_state` deletes lane_a snapshot + watermark while preserving unrelated lane.
+        let reset1 = reset_lane_state(&db, None, &lane_a, history_config, dir.path(), &state_dir)
+            .expect("reset lane");
+        assert!(!snap_a.exists());
+        assert!(snap_other.exists());
+        {
+            let conn = db.connect().expect("conn");
+            assert!(
+                ads_state::load_context_handoff_watermark(&conn, &wm_a_key)
+                    .expect("load wm a")
+                    .is_none()
+            );
+            assert!(
+                ads_state::load_context_handoff_watermark(&conn, &wm_other_key)
+                    .expect("load wm other")
+                    .is_some()
+            );
+        }
+
+        // 2. Re-seed on next generation and verify `reset_shared_state` also cleans both.
+        let snap_a2 = ads_runtime::write_omitted_history_snapshot(
+            &state_dir,
+            &reset1.next_lane.history_key,
+            &sample_entries,
+            "cm-cur2",
+        )
+        .expect("write snap a2");
+        let wm_a2_key = format!("native::{}::tx-1", reset1.next_lane.history_key);
+        {
+            let conn = db.connect().expect("conn");
+            ads_state::save_context_handoff_watermark(
+                &conn,
+                &wm_a2_key,
+                &ads_state::ContextHandoffWatermark {
+                    session_id: "tx-1".to_string(),
+                    last_seen_history_id: 1,
+                    last_context_used: None,
+                    last_context_size: None,
+                    last_model: None,
+                    updated_at: 2_000,
+                },
+            )
+            .expect("save wm a2");
+        }
+        let _reset2 = reset_shared_state(
+            &db,
+            None,
+            &reset1.next_lane,
+            &["acopilot".to_string()],
+            history_config,
+            dir.path(),
+            &state_dir,
+        )
+        .expect("reset shared");
+        assert!(!snap_a2.exists());
+        assert!(snap_other.exists());
+        {
+            let conn = db.connect().expect("conn");
+            assert!(
+                ads_state::load_context_handoff_watermark(&conn, &wm_a2_key)
+                    .expect("load wm a2")
+                    .is_none()
+            );
+            assert!(
+                ads_state::load_context_handoff_watermark(&conn, &wm_other_key)
+                    .expect("load wm other 2")
+                    .is_some()
+            );
+        }
     }
 }

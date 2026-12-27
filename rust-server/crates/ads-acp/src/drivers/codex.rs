@@ -506,6 +506,9 @@ impl AcpDriver for CodexDriver {
 
 fn is_codex_auth_error(code: i64, message: &str, data: Option<&Value>) -> bool {
     if code == -32000 {
+        if crate::error::is_context_overflow_rpc_payload(code, message, data) {
+            return false;
+        }
         let is_transient_upstream = data
             .and_then(ads_native::is_transient_upstream_payload)
             .unwrap_or(false)
@@ -1666,5 +1669,34 @@ mod tests {
             )
             .await;
         assert_eq!(retried_with_small_ttl.status, CodexProbeStatus::Ready);
+    }
+
+    #[test]
+    fn codex_map_rpc_error_keeps_context_overflow_separate_from_auth_and_nested_401() {
+        let driver = CodexDriver::new(CodexDriverConfig::default());
+
+        let overflow = driver.map_rpc_error(
+            "session/prompt",
+            -32000,
+            "turn failed",
+            Some(json!({ "codexErrorInfo": { "ContextWindowExceeded": {} } })),
+        );
+        assert!(overflow.is_context_overflow());
+        assert!(!overflow.is_auth_required());
+
+        let nested_401 = driver.map_rpc_error(
+            "session/prompt",
+            -32000,
+            "context window exceeded",
+            Some(json!({
+                "error": {
+                    "codexErrorInfo": {
+                        "unauthorized": { "httpStatusCode": 401 }
+                    }
+                }
+            })),
+        );
+        assert!(nested_401.is_auth_required());
+        assert!(!nested_401.is_context_overflow());
     }
 }

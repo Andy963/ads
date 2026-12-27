@@ -34,8 +34,11 @@ Accepted (Evolves ADR 0028)
 4. **Clean transcript stripping and Native integration**:
    - Extend `strip_ads_bootstrap_history_prefix` (and Native transcript backfill extraction) to strip `<ads_context_handoff>...</ads_context_handoff>` envelopes alongside legacy `[Recent Conversation History]` blocks so session titles, previews, and UI history backfills stay clean.
    - In `NativePromptRunner`, prepend the handoff envelope to the current turn's LLM `user` message (preserving provider role-alternation rules and keeping `turn_messages` self-contained for continuation) while storing the unprefixed user message in `turn_entries` for clean UI backfill.
-5. **Follow-up Phase 2 extension**:
-   - Context-overflow automatic rollover on ACP sessions and read-only omitted-history snapshot files build directly on the watermark usage fields and `omitted_snapshot_path` hook defined here.
+5. **ACP context-overflow auto-rollover and read-only omitted history snapshots**:
+   - Classify upstream context-window errors via `AcpError::is_context_overflow()` (excluded from ordinary transient retries and guarded against quota/auth/rate-limit/5xx false positives).
+   - **Proactive rollover**: When a persisted ACP session's matching watermark reports `last_context_size > 0` and `last_context_used + estimated_next_input >= 92%` of `last_context_size`, discard the full session, clear its session/watermark binding, emit a `type: "context"` notice event, and attach a fresh session receiving a `Full` budgeted handoff.
+   - **Reactive rollover**: When an existing non-fresh ACP session fails with `is_context_overflow()` before any side effects (`!unsafe_to_retry`), perform at most one bounded rollover to a fresh session with `Full` budgeted handoff (independent of `upstream_retry_count`); surface unrecoverable overflows as `acp_context_overflow`.
+   - **Read-only omitted snapshots**: Only when `omitted_entries > 0`, atomically write a bounded (256 KiB), secret/base64-sanitized Markdown transcript snapshot to `<workspace_state_dir>/handoff-snapshots/lane-<sha1(history_key)>.md` (`0o700` dir / `0o600` file), reference it in the handoff envelope footer, allow-list only that exact canonical file for Native `read_file` without loosening workspace sandboxing for other paths or writes, and delete snapshots on lane/shared resets.
 
 ## Consequences
 

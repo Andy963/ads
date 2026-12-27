@@ -2224,3 +2224,446 @@ for raw in sys.stdin:
     );
     runner2.shutdown().await;
 }
+
+#[tokio::test]
+async fn acp_context_overflow_reactive_and_proactive_rollover_and_snapshot() {
+    use ads_acp::prompt_runner::{
+        AcpPromptRunner, AcpPromptRunnerConfig, build_acp_session_storage_key,
+    };
+    use ads_runtime::{
+        LaneTurn, LaneTurnKey, LaneTurnKind, PromptQueueRunner, PromptRunContext,
+        strip_context_handoff_prefix,
+    };
+    use ads_state::{
+        ContextHandoffWatermark, HistoryStore, StateDb, load_context_handoff_watermark,
+        save_context_handoff_watermark,
+    };
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    let state_dir = temp.path().join("state");
+    fs::create_dir_all(&workspace).expect("workspace dir");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let db = StateDb::open(state_dir.join("state.db")).expect("state db");
+    let prompt_log = temp.path().join("overflow_prompts.jsonl");
+    let mode_file = temp.path().join("overflow_mode.txt");
+    let counter_file = temp.path().join("overflow_counter.txt");
+
+    let script_path = temp.path().join("mock_overflow_acp.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["ADS_TEST_PROMPT_LOG"]
+mode_path = os.environ["ADS_TEST_MODE_FILE"]
+counter_path = os.environ["ADS_TEST_COUNTER_FILE"]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def next_sid():
+    n = 0
+    if os.path.exists(counter_path):
+        raw = open(counter_path, "r", encoding="utf-8").read().strip()
+        if raw.isdigit():
+            n = int(raw)
+    n += 1
+    with open(counter_path, "w", encoding="utf-8") as f:
+        f.write(str(n))
+    return f"sess-ovf-{n}"
+
+def cur_mode():
+    if os.path.exists(mode_path):
+        return open(mode_path, "r", encoding="utf-8").read().strip()
+    return "normal"
+
+current_sid = None
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}}},
+                "agentInfo": {"name": "mock-overflow", "version": "1.0"}
+            }
+        })
+    elif method == "session/new":
+        current_sid = next_sid()
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": current_sid}})
+    elif method in ("session/resume", "session/load"):
+        current_sid = params.get("sessionId") or next_sid()
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": current_sid}})
+    elif method in ("session/set_mode", "session/set_config_option", "session/close"):
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/prompt":
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        mode = cur_mode()
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"sid": current_sid, "mode": mode, "text": text}) + "\n")
+
+        if mode == "overflow_on_sess_1" and current_sid == "sess-ovf-1":
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {
+                    "code": -32000,
+                    "message": "This model's maximum context length is 128000 tokens.",
+                    "data": {"status": 400, "error": {"code": "context_length_exceeded"}}
+                }
+            })
+            continue
+
+        if mode == "always_overflow":
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {
+                    "code": -32000,
+                    "message": "prompt is too long: 250000 tokens > 200000 maximum"
+                }
+            })
+            continue
+
+        if mode == "partial_then_overflow":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": current_sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Partial work started..."}
+                    }
+                }
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {
+                    "code": -32000,
+                    "message": "context_length_exceeded after partial output"
+                }
+            })
+            continue
+
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": current_sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"OK_FROM_{current_sid}"}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": current_sid,
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 12000,
+                    "size": 200000
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    else:
+        if mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+"#;
+    fs::write(&script_path, script).expect("write mock script");
+    let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script_path, perms).expect("chmod");
+
+    let make_runner = || {
+        let driver_cfg = ads_acp::AgyDriverConfig::default()
+            .with_binary(script_path.to_string_lossy().as_ref())
+            .with_host_gemini_dir(temp.path().join("gemini"))
+            .with_env("ADS_TEST_PROMPT_LOG", prompt_log.to_string_lossy().as_ref())
+            .with_env("ADS_TEST_MODE_FILE", mode_file.to_string_lossy().as_ref())
+            .with_env(
+                "ADS_TEST_COUNTER_FILE",
+                counter_file.to_string_lossy().as_ref(),
+            );
+        let driver: Arc<dyn AcpDriver> = Arc::new(ads_acp::AgyDriver::new(driver_cfg));
+        let mut cfg = AcpPromptRunnerConfig::new(driver)
+            .with_agent_id("codex")
+            .with_workspace_state_dir(state_dir.clone());
+        // Zero transient retries to verify reactive rollover works independently of retry count.
+        cfg.upstream_retry_count = 0;
+        AcpPromptRunner::new(db.clone(), cfg)
+    };
+
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let make_turn = |id: i64, history_key: &str, cmid: &str, text: &str| {
+        let mut payload = serde_json::Map::new();
+        payload.insert("text".to_string(), json!(text));
+        payload.insert("images".to_string(), json!([]));
+        LaneTurn {
+            kind: LaneTurnKind::UserPrompt,
+            key: LaneTurnKey::PromptQueue(id),
+            client_message_id: cmid.to_string(),
+            auth_user_id: "u-ovf".to_string(),
+            user_id: 1,
+            session_id: "s-ovf".to_string(),
+            chat_session_id: "acopilot".to_string(),
+            history_key: history_key.to_string(),
+            logical_history_key: history_key.to_string(),
+            lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+            lane_generation: 1,
+            workspace_root: workspace_str.clone(),
+            payload,
+            history_display_text: None,
+            created_at: 1000 + id * 100,
+            started_at: Some(1000 + id * 100),
+        }
+    };
+
+    let history_key = "u-ovf::s-ovf::acopilot::gen1";
+    let storage_key = build_acp_session_storage_key(
+        history_key,
+        &workspace_str,
+        "agy",
+        None,
+        ads_state::WEB_ACOPILOT_NAMESPACE,
+    );
+
+    // 1. Turn 1 establishes existing session `sess-ovf-1`.
+    fs::write(&mode_file, "normal").expect("mode normal");
+    let runner = make_runner();
+    let out1 = runner
+        .run_lane_turn(
+            make_turn(1, history_key, "cm-ovf-1", "PRIMARY_GOAL_TURN_1"),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 1");
+    assert!(out1.ok);
+
+    // 2. Turn 2 hits context_length_exceeded on existing `sess-ovf-1` -> reactive rollover
+    //    discards `sess-ovf-1`, emits `type: "context"` notice, opens `sess-ovf-2` with Full handoff!
+    fs::write(&mode_file, "overflow_on_sess_1").expect("mode overflow");
+    let events2 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events2_ref = Arc::clone(&events2);
+    let out2 = runner
+        .run_lane_turn(
+            make_turn(2, history_key, "cm-ovf-2", "TRIGGER_REACTIVE_ROLLOVER"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events2_ref.lock().expect("ev").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 2");
+    assert!(
+        out2.ok,
+        "reactive rollover must recover turn 2: {:?}",
+        out2.error
+    );
+    assert!(
+        events2
+            .lock()
+            .expect("ev2")
+            .iter()
+            .any(|ev| ev["type"] == "context" && ev["id"] == "cm-ovf-2-rollover-reactive"),
+        "expected reactive rollover context notice event"
+    );
+    let logged: Vec<serde_json::Value> = fs::read_to_string(&prompt_log)
+        .expect("log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    assert_eq!(logged.len(), 3, "turn1 + overflow attempt + fresh retry");
+    assert_eq!(logged[1]["sid"], "sess-ovf-1");
+    assert_eq!(logged[2]["sid"], "sess-ovf-2");
+    let rollover_text = logged[2]["text"].as_str().expect("rollover text");
+    assert!(
+        rollover_text.contains("<ads_context_handoff mode=\"full\" target=\"codex\">")
+            && rollover_text.contains("PRIMARY_GOAL_TURN_1")
+            && rollover_text.ends_with("TRIGGER_REACTIVE_ROLLOVER"),
+        "fresh session after reactive rollover must receive Full handoff: {rollover_text}"
+    );
+
+    // 3. Mid-turn partial output before context overflow (`unsafe_to_retry`) must NOT roll over.
+    fs::write(&mode_file, "partial_then_overflow").expect("mode partial");
+    let events3 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events3_ref = Arc::clone(&events3);
+    let out3 = runner
+        .run_lane_turn(
+            make_turn(3, history_key, "cm-ovf-3", "MID_TURN_OVERFLOW"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events3_ref.lock().expect("ev").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 3");
+    assert!(!out3.ok, "partial-output overflow must fail without replay");
+    assert!(
+        events3
+            .lock()
+            .expect("ev3")
+            .iter()
+            .any(|ev| ev["type"] == "error" && ev["errorInfo"]["code"] == "acp_context_overflow"),
+        "expected acp_context_overflow error code"
+    );
+    let count_after_3 = fs::read_to_string(&prompt_log)
+        .expect("log")
+        .lines()
+        .count();
+    assert_eq!(
+        count_after_3, 4,
+        "must not retry or roll over once output streamed"
+    );
+
+    // 4. Fresh lane overflowing on its very first attempt must NOT loop.
+    fs::write(&mode_file, "always_overflow").expect("mode always");
+    let events4 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events4_ref = Arc::clone(&events4);
+    let out4 = runner
+        .run_lane_turn(
+            make_turn(
+                4,
+                "u-ovf::s-ovf::acopilot::fresh-lane",
+                "cm-ovf-4",
+                "HUGE_SINGLE_TURN",
+            ),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events4_ref.lock().expect("ev").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 4");
+    assert!(!out4.ok);
+    assert!(
+        events4
+            .lock()
+            .expect("ev4")
+            .iter()
+            .any(|ev| ev["type"] == "error" && ev["errorInfo"]["code"] == "acp_context_overflow"),
+        "fresh-session overflow must report acp_context_overflow"
+    );
+    let count_after_4 = fs::read_to_string(&prompt_log)
+        .expect("log")
+        .lines()
+        .count();
+    assert_eq!(
+        count_after_4, 5,
+        "fresh session overflow must attempt once only"
+    );
+
+    // 5. Proactive rollover at >= 92% projected context usage + omitted history snapshot file.
+    fs::write(&mode_file, "normal").expect("mode normal");
+    {
+        let conn = db.connect().expect("conn");
+        let history = HistoryStore::new(ads_state::WEB_ACOPILOT_NAMESPACE, 200, 32_768);
+        for idx in 0..160 {
+            history
+                .add(
+                    &conn,
+                    history_key,
+                    ads_contract::ws::HistoryEntry {
+                        role: "ai".to_string(),
+                        text: format!("HISTORY_PADDING_{idx}: {}", "p".repeat(600)),
+                        ts: 20_000 + idx,
+                        kind: None,
+                    },
+                )
+                .expect("seed history");
+        }
+        let latest_id = history
+            .latest_entry_id(&conn, history_key)
+            .expect("latest")
+            .unwrap_or(0);
+        // Set watermark near full (186k / 200k = 93% >= 92%) for currently active `sess-ovf-2`.
+        save_context_handoff_watermark(
+            &conn,
+            &storage_key,
+            &ContextHandoffWatermark {
+                session_id: "sess-ovf-2".to_string(),
+                last_seen_history_id: latest_id,
+                last_context_used: Some(186_000),
+                last_context_size: Some(200_000),
+                last_model: Some("gpt-5".to_string()),
+                updated_at: 30_000,
+            },
+        )
+        .expect("seed near-full watermark");
+    }
+    let events5 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events5_ref = Arc::clone(&events5);
+    let out5 = runner
+        .run_lane_turn(
+            make_turn(5, history_key, "cm-ovf-5", "PROACTIVE_TURN_5"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events5_ref.lock().expect("ev").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 5");
+    assert!(
+        out5.ok,
+        "proactive rollover turn must succeed: {:?}",
+        out5.error
+    );
+    assert!(
+        events5
+            .lock()
+            .expect("ev5")
+            .iter()
+            .any(|ev| ev["type"] == "context" && ev["id"] == "cm-ovf-5-rollover-proactive"),
+        "expected proactive rollover context notice event"
+    );
+
+    let logged_final: Vec<serde_json::Value> = fs::read_to_string(&prompt_log)
+        .expect("log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    let last_entry = logged_final.last().expect("last prompt");
+    assert_ne!(
+        last_entry["sid"], "sess-ovf-2",
+        "proactive rollover must open a fresh ACP session without calling old session"
+    );
+    let proactive_text = last_entry["text"].as_str().expect("proactive prompt");
+    assert!(
+        proactive_text.contains("<ads_context_handoff mode=\"full\" target=\"codex\">"),
+        "{proactive_text}"
+    );
+    let expected_snap = ads_runtime::handoff_snapshot_path(&state_dir, history_key);
+    let canonical_snap = fs::canonicalize(&expected_snap).expect("snapshot file must exist");
+    assert!(
+        proactive_text.contains(&canonical_snap.to_string_lossy().to_string()),
+        "omitted handoff must cite snapshot path: {proactive_text}"
+    );
+    assert_eq!(
+        strip_context_handoff_prefix(proactive_text),
+        "PROACTIVE_TURN_5"
+    );
+    let wm_final = {
+        let conn = db.connect().expect("conn");
+        load_context_handoff_watermark(&conn, &storage_key)
+            .expect("load wm")
+            .expect("wm present")
+    };
+    assert_eq!(wm_final.session_id, last_entry["sid"].as_str().unwrap());
+    assert_eq!(wm_final.last_context_used, Some(12_000));
+
+    runner.shutdown().await;
+}

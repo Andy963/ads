@@ -24,9 +24,12 @@ pub mod scheduler;
 pub use context_handoff::{
     CONTEXT_HANDOFF_TOKEN_CAP_ENV, ContextHandoffBuildInput, ContextHandoffDecision,
     ContextHandoffMode, ContextHandoffPlan, DEFAULT_HANDOFF_TOKEN_CAP, HANDOFF_ENVELOPE_CLOSE,
-    HANDOFF_ENVELOPE_OPEN_PREFIX, HANDOFF_MAX_BYTES, MAX_HANDOFF_TOKEN_CAP, MIN_HANDOFF_TOKEN_CAP,
-    build_context_handoff, compose_prompt_with_handoff, decide_handoff_mode,
-    estimate_handoff_tokens, resolve_handoff_token_cap, strip_context_handoff_prefix,
+    HANDOFF_ENVELOPE_OPEN_PREFIX, HANDOFF_MAX_BYTES, HANDOFF_SNAPSHOT_MAX_BYTES,
+    HANDOFF_SNAPSHOTS_DIR_NAME, MAX_HANDOFF_TOKEN_CAP, MIN_HANDOFF_TOKEN_CAP,
+    build_context_handoff, build_context_handoff_with_snapshot, cleanup_lane_handoff_snapshots,
+    compose_prompt_with_handoff, decide_handoff_mode, estimate_handoff_tokens,
+    handoff_snapshot_path, resolve_handoff_token_cap, strip_context_handoff_prefix,
+    write_omitted_history_snapshot,
 };
 
 const DEFAULT_OWNERSHIP_LEASE_MS: i64 = 60_000;

@@ -163,7 +163,29 @@ impl AcpError {
         matches!(self, Self::Timeout { .. })
     }
 
+    pub fn is_context_overflow(&self) -> bool {
+        match self {
+            Self::Rpc(details) => is_context_overflow_rpc_error(details),
+            Self::Driver(details) => is_context_overflow_driver_error(details),
+            Self::Spawn(_)
+            | Self::Transport(_)
+            | Self::MalformedFrame { .. }
+            | Self::Timeout { .. }
+            | Self::AuthenticationRequired(_)
+            | Self::VerificationRequired(_)
+            | Self::QuotaExhausted(_)
+            | Self::Closed { .. }
+            | Self::InvalidResponse { .. }
+            | Self::UnsupportedCapability(_)
+            | Self::InvalidState(_)
+            | Self::Cancelled => false,
+        }
+    }
+
     pub fn is_retryable(&self) -> bool {
+        if self.is_context_overflow() {
+            return false;
+        }
         match self {
             Self::Transport(_) => true,
             Self::Closed { graceful, .. } => !graceful,
@@ -194,6 +216,332 @@ fn is_retryable_rpc_error(details: &RpcErrorDetails) -> bool {
         return decision;
     }
     ads_native::is_transient_upstream_model_error(&details.message)
+}
+
+const CONTEXT_OVERFLOW_CODES: &[&str] = &[
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "contextwindowexceeded",
+    "prompt_too_long",
+    "context_overflow",
+];
+
+const NON_OVERFLOW_STRUCTURED_CODES: &[&str] = &[
+    "rate_limit_exceeded",
+    "rate_limit_error",
+    "overloaded_error",
+    "service_unavailable",
+    "insufficient_quota",
+    "usage_limit_exceeded",
+    "usagelimitexceeded",
+    "unauthorized",
+    "authentication_error",
+    "forbidden",
+    "permission_denied",
+    "invalid_api_key",
+    "server_error",
+    "internal_error",
+    "internal_server_error",
+    "timeout",
+    "request_timeout",
+    "request_timeout_error",
+];
+
+fn is_non_overflow_http_status_code(status: i64) -> bool {
+    matches!(status, 401 | 403 | 408 | 425 | 429) || (500..=599).contains(&status)
+}
+
+fn is_context_overflow_rpc_error(details: &RpcErrorDetails) -> bool {
+    is_context_overflow_rpc_payload(details.code, &details.message, details.data.as_ref())
+}
+
+pub(crate) fn is_context_overflow_rpc_payload(
+    code: i64,
+    message: &str,
+    data: Option<&Value>,
+) -> bool {
+    // Standard JSON-RPC parse/request/method errors are never upstream context overflows.
+    if matches!(code, -32700 | -32600 | -32601) {
+        return false;
+    }
+    if let Some(data) = data {
+        if has_non_overflow_http_status(data, 0) || has_non_overflow_structured_signal(data, 0) {
+            return false;
+        }
+        if has_structured_context_overflow(data, 0) {
+            return true;
+        }
+    }
+    is_context_overflow_message(message)
+}
+
+fn is_context_overflow_driver_error(details: &DriverErrorDetails) -> bool {
+    let kind_norm = details.kind.trim().to_ascii_lowercase();
+    if CONTEXT_OVERFLOW_CODES.contains(&kind_norm.as_str()) {
+        return true;
+    }
+    if let Some(code) = details.code
+        && is_non_overflow_http_status_code(code)
+    {
+        return false;
+    }
+    if let Some(data) = details.data.as_ref() {
+        if has_non_overflow_http_status(data, 0) || has_non_overflow_structured_signal(data, 0) {
+            return false;
+        }
+        if has_structured_context_overflow(data, 0) {
+            return true;
+        }
+    }
+    is_context_overflow_message(&details.message)
+}
+
+fn has_non_overflow_http_status(value: &Value, depth: usize) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    for key in ["status", "httpStatusCode", "statusCode", "http_status_code"] {
+        if let Some(status) = obj.get(key).and_then(Value::as_i64)
+            && is_non_overflow_http_status_code(status)
+        {
+            return true;
+        }
+    }
+    for nested_key in ["error", "data", "additionalDetails"] {
+        if let Some(nested) = obj.get(nested_key)
+            && has_non_overflow_http_status(nested, depth + 1)
+        {
+            return true;
+        }
+    }
+    if let Some(info) = obj.get("codexErrorInfo") {
+        if has_non_overflow_http_status(info, depth + 1) {
+            return true;
+        }
+        if let Some(info_obj) = info.as_object() {
+            for variant_value in info_obj.values() {
+                if has_non_overflow_http_status(variant_value, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_non_overflow_structured_signal(value: &Value, depth: usize) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    if let Some(text) = value.as_str() {
+        let lower = text.trim().to_ascii_lowercase();
+        return NON_OVERFLOW_STRUCTURED_CODES.contains(&lower.as_str());
+    }
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.contains_key("authMethods") {
+        return true;
+    }
+    for key in ["code", "type", "reason"] {
+        if let Some(code) = obj.get(key).and_then(Value::as_str) {
+            let lower = code.trim().to_ascii_lowercase();
+            if NON_OVERFLOW_STRUCTURED_CODES.contains(&lower.as_str()) {
+                return true;
+            }
+        }
+    }
+    for nested_key in ["error", "data", "additionalDetails"] {
+        if let Some(nested) = obj.get(nested_key)
+            && has_non_overflow_structured_signal(nested, depth + 1)
+        {
+            return true;
+        }
+    }
+    if let Some(info) = obj.get("codexErrorInfo") {
+        if has_non_overflow_structured_signal(info, depth + 1) {
+            return true;
+        }
+        if let Some(info_obj) = info.as_object() {
+            for (variant_name, variant_value) in info_obj {
+                let lower = variant_name.trim().to_ascii_lowercase();
+                if NON_OVERFLOW_STRUCTURED_CODES.contains(&lower.as_str())
+                    || has_non_overflow_structured_signal(variant_value, depth + 1)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_structured_context_overflow(value: &Value, depth: usize) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    if let Some(text) = value.as_str() {
+        let lower = text.trim().to_ascii_lowercase();
+        return CONTEXT_OVERFLOW_CODES.contains(&lower.as_str())
+            || is_context_overflow_message(text);
+    }
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    for key in ["code", "type", "reason"] {
+        if let Some(code) = obj.get(key).and_then(Value::as_str) {
+            let lower = code.trim().to_ascii_lowercase();
+            if CONTEXT_OVERFLOW_CODES.contains(&lower.as_str()) {
+                return true;
+            }
+        }
+    }
+    if let Some(msg) = obj.get("message").and_then(Value::as_str)
+        && is_context_overflow_message(msg)
+    {
+        return true;
+    }
+    for nested_key in ["error", "data", "additionalDetails"] {
+        if let Some(nested) = obj.get(nested_key)
+            && has_structured_context_overflow(nested, depth + 1)
+        {
+            return true;
+        }
+    }
+    if let Some(info) = obj.get("codexErrorInfo") {
+        if has_structured_context_overflow(info, depth + 1) {
+            return true;
+        }
+        if let Some(info_obj) = info.as_object() {
+            for (variant_name, variant_value) in info_obj {
+                let lower = variant_name.trim().to_ascii_lowercase();
+                if CONTEXT_OVERFLOW_CODES.contains(&lower.as_str())
+                    || has_structured_context_overflow(variant_value, depth + 1)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_non_overflow_http_status_in_text(normalized: &str) -> bool {
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    for (idx, raw_token) in tokens.iter().enumerate() {
+        let clean =
+            raw_token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
+        if let Some((key, val)) = clean.split_once('=').or_else(|| clean.split_once(':'))
+            && matches!(
+                key,
+                "status" | "status_code" | "http_status" | "http_status_code"
+            )
+            && let Ok(code) = val.parse::<i64>()
+            && is_non_overflow_http_status_code(code)
+        {
+            return true;
+        }
+        let Ok(code) = clean.parse::<i64>() else {
+            continue;
+        };
+        if !is_non_overflow_http_status_code(code) {
+            continue;
+        }
+        let prev = idx
+            .checked_sub(1)
+            .map(|i| tokens[i].trim_matches(|c: char| matches!(c, '(' | '[' | ':' | '=')));
+        let prev2 = idx
+            .checked_sub(2)
+            .map(|i| tokens[i].trim_matches(|c: char| matches!(c, '(' | '[' | ':' | '=')));
+        let preceded_by_http_cue = prev.is_some_and(|p| {
+            p == "http"
+                || p.starts_with("http/")
+                || p == "status"
+                || p == "returned"
+                || p == "cloudflare"
+                || (p == "code" && prev2 == Some("status"))
+        });
+        if preceded_by_http_cue {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_context_overflow_message(message: &str) -> bool {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        if has_non_overflow_http_status(&parsed, 0)
+            || has_non_overflow_structured_signal(&parsed, 0)
+        {
+            return false;
+        }
+        if has_structured_context_overflow(&parsed, 0) {
+            return true;
+        }
+    }
+    let normalized = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if has_non_overflow_http_status_in_text(&normalized)
+        || normalized.contains("rate limit")
+        || normalized.contains("rate_limit")
+        || normalized.contains("too many requests")
+        || normalized.contains("tokens per minute")
+        || normalized.contains("per minute")
+        || normalized.contains("quota exceeded")
+        || normalized.contains("insufficient_quota")
+        || normalized.contains("unauthorized")
+        || normalized.contains("authentication")
+        || normalized.contains("invalid api key")
+        || normalized.contains("invalid_api_key")
+        || normalized.contains("forbidden")
+        || normalized.contains("permission_denied")
+        || normalized.contains("billing")
+        || normalized.contains("service unavailable")
+        || normalized.contains("temporarily unavailable")
+        || normalized.contains("overloaded")
+        || normalized.contains("bad gateway")
+        || normalized.contains("gateway timeout")
+        || normalized.contains("request timeout")
+        || normalized.contains("internal server error")
+    {
+        return false;
+    }
+    [
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "contextwindowexceeded",
+        "maximum context length",
+        "context window exceeded",
+        "exceeds the context window",
+        "exceeded the context window",
+        "exceeds the model's context",
+        "exceeds the maximum context",
+        "prompt is too long",
+        "prompt too long",
+        "input is too long",
+        "input token count exceeds",
+        "input tokens exceed",
+        "conversation is too long",
+        "maximum prompt length",
+        "exceeds maximum number of tokens",
+        "exceeds the maximum number of tokens",
+        "too many tokens",
+        "token limit exceeded",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
 }
 
 #[cfg(test)]
@@ -323,5 +671,207 @@ mod tests {
         assert!(!AcpError::Spawn("not found".to_string()).is_retryable());
         assert!(!AcpError::UnsupportedCapability("load".to_string()).is_retryable());
         assert!(!AcpError::InvalidState("closed".to_string()).is_retryable());
+    }
+
+    #[test]
+    fn classifies_context_overflow_errors_without_false_positives() {
+        // Structured RPC codes (OpenAI, Anthropic, Codex).
+        let openai_structured = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            "request failed",
+            Some(json!({ "status": 400, "error": { "code": "context_length_exceeded" } })),
+        );
+        assert!(openai_structured.is_context_overflow());
+        assert!(!openai_structured.is_retryable());
+
+        let codex_structured = AcpError::rpc(
+            "session/prompt",
+            -32603,
+            "turn failed",
+            Some(json!({ "codexErrorInfo": { "ContextWindowExceeded": {} } })),
+        );
+        assert!(codex_structured.is_context_overflow());
+        assert!(!codex_structured.is_retryable());
+
+        // Provider message patterns (Anthropic, Gemini, OpenAI).
+        for msg in [
+            "This model's maximum context length is 128000 tokens. However, your messages resulted in 135000 tokens.",
+            "prompt is too long: 210432 tokens > 200000 maximum",
+            "The input token count exceeds the maximum number of tokens allowed (1048576).",
+            "bad_response_status_code: bad response status code 400 (context window exceeded)",
+        ] {
+            let err = AcpError::rpc("session/prompt", -32000, msg, None);
+            assert!(err.is_context_overflow(), "expected overflow for: {msg}");
+            assert!(!err.is_retryable(), "overflow must not be retryable: {msg}");
+        }
+
+        // Driver error with explicit context_overflow kind or message.
+        let driver_overflow = AcpError::driver(DriverErrorDetails {
+            driver_id: "codex".to_string(),
+            kind: "context_overflow".to_string(),
+            code: Some(400),
+            message: "session full".to_string(),
+            retryable: true,
+            data: None,
+        });
+        assert!(driver_overflow.is_context_overflow());
+        assert!(!driver_overflow.is_retryable());
+
+        // False-positive guards: rate limits (429/TPM), quota, auth, 5xx, timeouts, cancellation.
+        assert!(
+            !AcpError::rpc(
+                "session/prompt",
+                -32000,
+                "Rate limit reached for tokens per minute (TPM): token limit exceeded",
+                Some(json!({ "status": 429 })),
+            )
+            .is_context_overflow()
+        );
+        assert!(
+            !AcpError::rpc(
+                "session/prompt",
+                -32000,
+                "HTTP 429 Too Many Requests: too many tokens per minute",
+                None,
+            )
+            .is_context_overflow()
+        );
+        assert!(
+            !AcpError::rpc(
+                "session/prompt",
+                -32000,
+                "context length exceeded on upstream proxy",
+                Some(json!({ "status": 503 })),
+            )
+            .is_context_overflow()
+        );
+        assert!(
+            !AcpError::rpc("session/prompt", -32601, "context_length_exceeded", None,)
+                .is_context_overflow()
+        );
+        assert!(
+            !AcpError::quota_exhausted(QuotaExhaustedDetails {
+                method: "session/prompt".to_string(),
+                code: Some(429),
+                message: "Token limit exceeded for this quota window".to_string(),
+                reset_after_ms: Some(60_000),
+                reset_at_ms: None,
+                detected_at: None,
+            })
+            .is_context_overflow()
+        );
+        assert!(
+            !AcpError::authentication_required(
+                "session/prompt",
+                -32000,
+                "unauthorized token limit exceeded",
+                None,
+            )
+            .is_context_overflow()
+        );
+        assert!(!AcpError::Cancelled.is_context_overflow());
+        assert!(!AcpError::Transport("prompt is too long".to_string()).is_context_overflow());
+
+        // Regression guards: externally-tagged Codex error payloads, structured non-overflow codes,
+        // DriverErrorDetails HTTP status codes, and plaintext HTTP 401/403/429/5xx messages.
+        let codex_nested_429 = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            "token limit exceeded",
+            Some(json!({
+                "error": {
+                    "codexErrorInfo": {
+                        "responseStreamFailed": { "httpStatusCode": 429 }
+                    }
+                }
+            })),
+        );
+        assert!(!codex_nested_429.is_context_overflow());
+        assert!(codex_nested_429.is_retryable());
+
+        let codex_nested_401 = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            "context window exceeded",
+            Some(json!({
+                "error": {
+                    "codexErrorInfo": {
+                        "unauthorized": { "httpStatusCode": 401 }
+                    }
+                }
+            })),
+        );
+        assert!(!codex_nested_401.is_context_overflow());
+        assert!(!codex_nested_401.is_retryable());
+
+        for structured_non_overflow in [
+            json!({ "error": { "code": "rate_limit_exceeded" } }),
+            json!({ "error": { "type": "overloaded_error" } }),
+            json!({ "error": { "code": "insufficient_quota" } }),
+            json!({ "codexErrorInfo": "usageLimitExceeded" }),
+            json!({ "error": { "code": "authentication_error" } }),
+            json!({ "authMethods": [{ "id": "oauth" }] }),
+        ] {
+            let err = AcpError::rpc(
+                "session/prompt",
+                -32000,
+                "token limit exceeded",
+                Some(structured_non_overflow.clone()),
+            );
+            assert!(
+                !err.is_context_overflow(),
+                "structured non-overflow must not classify as overflow: {structured_non_overflow}"
+            );
+        }
+
+        // OpenAI/Anthropic pair `type: "invalid_request_error"` with `code: "context_length_exceeded"`.
+        let paired_invalid_request = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            "prompt is too long",
+            Some(json!({
+                "status": 400,
+                "error": { "type": "invalid_request_error", "code": "context_length_exceeded" }
+            })),
+        );
+        assert!(paired_invalid_request.is_context_overflow());
+        assert!(!paired_invalid_request.is_retryable());
+
+        let driver_429 = AcpError::driver(DriverErrorDetails {
+            driver_id: "codex".to_string(),
+            kind: "transient".to_string(),
+            code: Some(429),
+            message: "token limit exceeded".to_string(),
+            retryable: true,
+            data: None,
+        });
+        assert!(!driver_429.is_context_overflow());
+        assert!(driver_429.is_retryable());
+
+        for plaintext_non_overflow in [
+            "HTTP 429: token limit exceeded",
+            "HTTP/1.1 503 Service Unavailable: context window exceeded",
+            "status code 502: maximum context length",
+            "status=401 prompt is too long",
+            "403 forbidden: prompt is too long",
+            "upstream overloaded: too many tokens",
+        ] {
+            let err = AcpError::rpc("session/prompt", -32000, plaintext_non_overflow, None);
+            assert!(
+                !err.is_context_overflow(),
+                "plaintext non-overflow status must not classify as overflow: {plaintext_non_overflow}"
+            );
+        }
+
+        // Ensure trace IDs with 5xx digits do not suppress genuine context overflows.
+        let overflow_with_trace = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            "prompt is too long (request_id=trace-503)",
+            None,
+        );
+        assert!(overflow_with_trace.is_context_overflow());
+        assert!(!overflow_with_trace.is_retryable());
     }
 }
