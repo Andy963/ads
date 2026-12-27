@@ -790,10 +790,11 @@ fn extract_json_error_detail(value: &Value) -> Option<String> {
 fn redact_http_error_detail(input: &str, api_key: &str) -> String {
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
-    let mut text = if api_key.trim().is_empty() {
+    let trimmed_key = api_key.trim();
+    let mut text = if trimmed_key.len() < 4 {
         input.to_string()
     } else {
-        input.replace(api_key.trim(), "[redacted]")
+        input.replace(trimmed_key, "[redacted]")
     };
     let bearer_re = BEARER_RE.get_or_init(|| {
         Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}").expect("bearer regex")

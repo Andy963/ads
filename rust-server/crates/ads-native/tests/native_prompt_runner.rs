@@ -1139,6 +1139,33 @@ async fn surfaces_redacted_upstream_400_details_for_chat_and_responses() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolves_auto_model_placeholder_to_default_saved_native_model() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let harness = Harness::start_with_wire(
+        chat_stream_router_captured(Arc::clone(&requests)),
+        "chat",
+        Arc::clone(&requests),
+    )
+    .await;
+    let mut entry = harness.enqueue("cm-auto-model", "hello with auto");
+    entry.payload.insert("model".to_string(), json!("auto"));
+    let outcome = harness
+        .runner
+        .run_prompt(entry, harness.context())
+        .await
+        .expect("run prompt");
+    assert!(outcome.ok, "auto model must succeed: {:?}", outcome.error);
+    let bodies = harness.request_bodies();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["model"], json!("fake-model"));
+    let history = harness.history();
+    let meta = ads_state::parse_prompt_execution_metadata(history[0].kind.as_deref());
+    assert_eq!(meta.model, None);
+    assert_eq!(meta.effective_model.as_deref(), Some("fake-model"));
+    harness.drain().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_records_interrupted_turn_and_error_history() {
     let harness = Harness::start(chat_hanging_router()).await;
     let entry = harness.enqueue("cm-cancel", "hang");

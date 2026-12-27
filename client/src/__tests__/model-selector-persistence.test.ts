@@ -530,7 +530,7 @@ describe("Model selector persistence", () => {
       expect(lastSendPromptPayload).toMatchObject({
         text: "hello",
         agentId: "claude",
-        model: "gpt-4.1",
+        model: "auto",
       });
 
       wrapper.unmount();

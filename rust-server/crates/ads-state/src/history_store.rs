@@ -855,19 +855,18 @@ impl PromptExecutionMetadata {
             )
         };
         let next_agent_id = prefer(&other.agent_id, &self.agent_id);
-        let agent_changed = restarting_attempt
-            && other
-                .agent_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .zip(
-                    self.agent_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty()),
-                )
-                .is_some_and(|(next, prev)| next != prev);
+        let incoming_agent = other
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let existing_agent = self
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let agent_changed =
+            restarting_attempt && incoming_agent.is_some_and(|next| existing_agent != Some(next));
         let next_model = if agent_changed {
             other
                 .model
@@ -1455,6 +1454,21 @@ mod tests {
         assert_eq!(parsed_cross.model, None);
         assert_eq!(parsed_cross.turn_started_at, Some(1_700_000_060_000));
         assert_eq!(parsed_cross.turn_outcome, None);
+
+        // Legacy row with a model but no recorded agent_id also clears stale model when
+        // retried on an explicit runtime without an explicit model.
+        let legacy_no_agent = "client_message_id:legacy-rt;prompt_meta:model=old-native-model";
+        let retried_legacy = merge_prompt_execution_metadata_into_kind(
+            legacy_no_agent,
+            &PromptExecutionMetadata {
+                agent_id: Some("agy".to_string()),
+                turn_started_at: Some(1_700_000_070_000),
+                ..PromptExecutionMetadata::default()
+            },
+        );
+        let parsed_retried_legacy = parse_prompt_execution_metadata(Some(&retried_legacy));
+        assert_eq!(parsed_retried_legacy.agent_id.as_deref(), Some("agy"));
+        assert_eq!(parsed_retried_legacy.model, None);
 
         // Legacy entries without timing fields parse cleanly as None.
         let legacy = parse_prompt_execution_metadata(Some(

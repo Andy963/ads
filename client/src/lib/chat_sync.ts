@@ -248,7 +248,7 @@ function hydrateOverlappingMessageMetadata(local: ChatItem[], localIdx: number, 
     JSON.stringify(mergedTiming) !== JSON.stringify(localItem.turnTiming);
   const mergedExecution =
     serverItem.execution
-      ? { ...(localItem.execution ?? {}), ...serverItem.execution }
+      ? { ...serverItem.execution }
       : localItem.execution;
   const executionChanged =
     mergedExecution !== localItem.execution &&

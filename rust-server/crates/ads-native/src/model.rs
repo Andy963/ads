@@ -80,8 +80,13 @@ impl ModelResolver {
             .model
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
             .unwrap_or("default");
+        let requested = if requested.eq_ignore_ascii_case("default") {
+            "default"
+        } else {
+            requested
+        };
         if is_foreign_acp_model_id(requested) {
             return Err(NativeError::Configuration(format!(
                 "Model \"{requested}\" belongs to an ACP runtime and cannot be used with the Native runtime"
@@ -619,5 +624,38 @@ mod tests {
             err.to_string().contains("not configured"),
             "unexpected error: {err}"
         );
+
+        // `"auto"` and `"default"` (case-insensitive) must resolve to the default saved Native model
+        // rather than being rejected as unregistered models.
+        {
+            let conn = db.connect().expect("conn");
+            ads_state::UpstreamCredentialStore::with_pepper("test-pepper")
+                .save(
+                    &conn,
+                    "user-1",
+                    &ads_state::UpstreamCredentials {
+                        base_url: "https://native.example.com/v1".to_string(),
+                        provider: "NativeProvider".to_string(),
+                        api_key: "native-test-key".to_string(),
+                    },
+                    Some("prov-1"),
+                )
+                .expect("credentials");
+        }
+        let resolver_with_creds = resolver.with_credential_store(
+            ads_state::UpstreamCredentialStore::with_pepper("test-pepper"),
+        );
+        for auto_alias in ["auto", "AUTO", "default", "DEFAULT"] {
+            let resolved = resolver_with_creds
+                .resolve(&ResolveOptions {
+                    owner: "user-1".to_string(),
+                    model: Some(auto_alias.to_string()),
+                    require_owner_credentials: false,
+                })
+                .unwrap_or_else(|err| panic!("{auto_alias} should resolve default model: {err}"));
+            assert_eq!(resolved.model, "gemini-4-neon");
+            assert_eq!(resolved.provider, "NativeProvider");
+            assert_eq!(resolved.base_url, "https://native.example.com/v1");
+        }
     }
 }

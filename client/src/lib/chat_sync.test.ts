@@ -27,6 +27,7 @@ function msg(overrides: Partial<ChatItem>): ChatItem {
     ts: overrides.ts,
     streaming: overrides.streaming,
     plan: overrides.plan,
+    execution: overrides.execution,
   };
 }
 
@@ -925,5 +926,40 @@ describe("chat_sync.normalizeTurnSemanticOrder", () => {
     const out = normalizeTurnSemanticOrder(raw);
     expect(out.map((m) => m.id)).toEqual(["u1", "live-step", "e1"]);
     expect(out.find((m) => m.id === "live-step")?.content).toBe("new");
+  });
+
+  it("replaces stale local execution metadata with authoritative server execution on cross-runtime retry", () => {
+    const local: ChatItem[] = [
+      msg({
+        id: "u-retry",
+        role: "user",
+        content: "deploy please",
+        execution: {
+          agentId: "native",
+          model: "model-native-1",
+          modelReasoningEffort: "high",
+          effectiveAgentId: "native",
+          effectiveModel: "gemini-4-neon",
+        },
+      }),
+    ];
+    const server: ChatItem[] = [
+      msg({
+        id: "u-retry",
+        role: "user",
+        content: "deploy please",
+        execution: {
+          agentId: "agy",
+          modelReasoningEffort: "xhigh",
+        },
+      }),
+    ];
+    const merged = mergeHistoryFromServer(local, server);
+    expect(merged[0]?.execution).toEqual({
+      agentId: "agy",
+      modelReasoningEffort: "xhigh",
+    });
+    expect(merged[0]?.execution?.model).toBeUndefined();
+    expect(merged[0]?.execution?.effectiveModel).toBeUndefined();
   });
 });

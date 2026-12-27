@@ -168,7 +168,7 @@ export function createChatActions(ctx: AppContext) {
     rt: ProjectRuntime,
     clientMessageId: string,
     deliveryState: ChatItem["deliveryState"],
-    options?: { clearExecution?: boolean; execution?: ChatItem["execution"] },
+    options?: { clearExecution?: boolean; execution?: ChatItem["execution"]; replaceExecution?: boolean },
   ): void => {
     const id = String(clientMessageId ?? "").trim();
     if (!id) return;
@@ -177,11 +177,16 @@ export function createChatActions(ctx: AppContext) {
     if (index < 0) return;
     const current = existing[index]!;
     const shouldClearExecution = options?.clearExecution === true && current.execution !== undefined;
+    const shouldReplaceExecution = !shouldClearExecution
+      && options?.replaceExecution === true
+      && options?.execution !== undefined
+      && JSON.stringify(current.execution ?? null) !== JSON.stringify(options.execution);
     const shouldSetExecution = !shouldClearExecution
+      && !shouldReplaceExecution
       && options?.execution !== undefined
       && Object.keys(options.execution).length > 0
       && current.execution === undefined;
-    if (current.deliveryState === deliveryState && !shouldClearExecution && !shouldSetExecution) return;
+    if (current.deliveryState === deliveryState && !shouldClearExecution && !shouldReplaceExecution && !shouldSetExecution) return;
     const next = existing.slice();
     const updated: ChatItem = { ...current };
     if (deliveryState === undefined) {
@@ -191,8 +196,8 @@ export function createChatActions(ctx: AppContext) {
     }
     if (shouldClearExecution) {
       delete updated.execution;
-    } else if (shouldSetExecution) {
-      updated.execution = options!.execution;
+    } else if (shouldReplaceExecution || shouldSetExecution) {
+      updated.execution = { ...options!.execution! };
     }
     next[index] = updated;
     setMessages(next, rt);
@@ -1416,6 +1421,7 @@ export function createChatActions(ctx: AppContext) {
       const switchedRuntime = Boolean(
         retryOriginal && previousAgentId && agentId && previousAgentId !== agentId,
       );
+      const sameAgentAsActive = !agentId || !activeAgentId || agentId === activeAgentId;
       const model = retryOriginal
         ? (normalizeExplicitRetryModel(state.modelId.value)
           || (switchedRuntime
@@ -1424,7 +1430,7 @@ export function createChatActions(ctx: AppContext) {
               || normalizeExplicitRetryModel(execution.model))))
         : (String(originalSent?.model ?? "").trim()
           || String(execution.model ?? "").trim()
-          || String(state.modelId.value ?? "").trim());
+          || (sameAgentAsActive ? String(state.modelId.value ?? "").trim() : ""));
       const modelReasoningEffort = retryOriginal
         ? (String(state.modelReasoningEffort.value ?? "").trim()
           || (switchedRuntime
@@ -1433,7 +1439,7 @@ export function createChatActions(ctx: AppContext) {
               || String(execution.modelReasoningEffort ?? "").trim())))
         : (String(originalSent?.modelReasoningEffort ?? "").trim()
           || String(execution.modelReasoningEffort ?? "").trim()
-          || String(state.modelReasoningEffort.value ?? "").trim());
+          || (sameAgentAsActive ? String(state.modelReasoningEffort.value ?? "").trim() : ""));
       state.queuedPrompts.value = [
         ...state.queuedPrompts.value,
         {
@@ -1647,13 +1653,13 @@ export function createChatActions(ctx: AppContext) {
       const sameAgentAsActive = !agentId || !activeAgentId || agentId === activeAgentId;
       const queuedEffort = String(next.modelReasoningEffort ?? "").trim();
       const effort = next.preparedPayload?.model_reasoning_effort
-        ?? (queuedEffort || String(state.modelReasoningEffort.value ?? "").trim() || "high");
+        ?? (queuedEffort || (sameAgentAsActive ? String(state.modelReasoningEffort.value ?? "").trim() : "") || "high");
       const queuedModel = String(next.model ?? "").trim();
       const model = next.retryOriginal
         ? normalizeExplicitRetryModel(next.preparedPayload?.model)
           || normalizeExplicitRetryModel(next.model)
           || (sameAgentAsActive ? normalizeExplicitRetryModel(state.modelId.value) : "")
-        : next.preparedPayload?.model ?? (queuedModel || String(state.modelId.value ?? "").trim() || "auto");
+        : next.preparedPayload?.model ?? (queuedModel || (sameAgentAsActive ? String(state.modelId.value ?? "").trim() : "") || "auto");
       const shouldIncludeInlineImages = next.images.length > 0 && !allCanonicalServerAttachments;
       const defaultPayload: PreparedPromptPayload = {
         text: promptText, model_reasoning_effort: effort, agentId,
