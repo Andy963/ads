@@ -216,7 +216,14 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      const sessionId = resolveStorageSessionId(rt);
      if (!sessionId) return;
      const modelId = normalizeModelId(rt.modelId.value);
-     writeModelPreference(sessionId, rt.chatSessionId, rt.activeAgentId.value, { modelId });
+     const agentId = String(rt.activeAgentId.value ?? "").trim();
+     if (agentId && modelId && modelId !== "auto") {
+       const matched = models.value.find((item) => String(item.id).trim() === modelId);
+       if (matched && !supportsAgentModel({ agentId, model: matched })) {
+         return;
+       }
+     }
+     writeModelPreference(sessionId, rt.chatSessionId, agentId, { modelId });
    };
 
   const sendModelOverride = (rt: ProjectRuntime, options: { passive?: boolean } = {}): void => {

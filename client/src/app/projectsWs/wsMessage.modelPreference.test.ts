@@ -238,6 +238,78 @@ describe("wsMessage applyEffectiveState model preference guard", () => {
     });
   });
 
+  it("silently reconciles passive sync model_override failures using server activeAgentId without an error banner", async () => {
+    const observedAgents: string[] = [];
+    const refreshModelPreferences = vi.fn(async (targetRt: typeof rt) => {
+      observedAgents.push(targetRt.activeAgentId.value);
+      return {
+        modelId: "agy:claude-sonnet-4",
+        label: "Claude Sonnet 4",
+      };
+    });
+    const { rt, handler } = setup({ refreshModelPreferences });
+    rt.activeAgentId.value = "native";
+    rt.modelId.value = "model-7dca5c6a-73c9-40fc-8c5c-ef2897103660";
+    rt.laneStatus.value = { kind: "progress", message: "Switching model: gemini-4-neon…" };
+
+    handler({
+      type: "result",
+      ok: false,
+      kind: "model_override",
+      source: "sync",
+      activeAgentId: "agy",
+      output: "Model 'model-7dca5c6a-73c9-40fc-8c5c-ef2897103660' is not available for runtime 'agy'.",
+      errorInfo: {
+        code: "conversation_model_unavailable",
+        retryable: false,
+        needsReset: false,
+        requestedModel: "model-7dca5c6a-73c9-40fc-8c5c-ef2897103660",
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(refreshModelPreferences).toHaveBeenCalledWith(rt);
+      expect(observedAgents).toEqual(["agy"]);
+      expect(rt.activeAgentId.value).toBe("agy");
+      expect(rt.laneStatus.value).toBeNull();
+    });
+  });
+
+  it("syncs server activeAgentId on explicit model_override failure and suppresses contradictory same-model fallback", async () => {
+    const observedAgents: string[] = [];
+    const refreshModelPreferences = vi.fn(async (targetRt: typeof rt) => {
+      observedAgents.push(targetRt.activeAgentId.value);
+      return {
+        modelId: "model-7dca5c6a-73c9-40fc-8c5c-ef2897103660",
+        label: "gemini-4-neon",
+      };
+    });
+    const { rt, handler } = setup({ refreshModelPreferences });
+    rt.activeAgentId.value = "native";
+
+    handler({
+      type: "result",
+      ok: false,
+      kind: "model_override",
+      activeAgentId: "agy",
+      output: "Model 'model-7dca5c6a-73c9-40fc-8c5c-ef2897103660' is not available for runtime 'agy'.",
+      errorInfo: {
+        code: "conversation_model_unavailable",
+        retryable: false,
+        needsReset: false,
+        requestedModel: "model-7dca5c6a-73c9-40fc-8c5c-ef2897103660",
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(refreshModelPreferences).toHaveBeenCalledWith(rt);
+      expect(observedAgents).toEqual(["agy"]);
+      expect(rt.activeAgentId.value).toBe("agy");
+      expect(rt.laneStatus.value?.kind).toBe("error");
+      expect(rt.laneStatus.value?.message).not.toContain("已切换到可用模型：gemini-4-neon");
+    });
+  });
+
   it("applies server-reconciled fallback agent and effective model on agents broadcast without error status", () => {
     const { rt, handler, send } = setup();
     rt.activeAgentId.value = "agy";
