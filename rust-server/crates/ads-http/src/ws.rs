@@ -6899,6 +6899,9 @@ fn finalize_native_session_before_reset(
         let _ = store.clear(&transcript_id, None);
         let _ = ads_state::delete_native_session(&conn, &lane.auth_user_id, &transcript_id);
         let _ = ads_state::clear_native_transcript_override(&conn, &lane.history_key);
+        let native_wm_key =
+            ads_state::build_native_handoff_watermark_key(&lane.history_key, &transcript_id);
+        let _ = ads_state::clear_context_handoff_watermark(&conn, &native_wm_key);
     }
 }
 
@@ -7259,14 +7262,18 @@ async fn handle_task_resume(
         )?;
 
         let mut db_conn = db.connect()?;
+        let history_store = HistoryStore::new(
+            &next_lane.namespace,
+            history_config.max_entries_per_session,
+            history_config.max_text_length,
+        );
         if !backfill_entries.is_empty() {
-            let history_store = HistoryStore::new(
-                &next_lane.namespace,
-                history_config.max_entries_per_session,
-                history_config.max_text_length,
-            );
             history_store.replace_entries(&db_conn, &next_lane.history_key, &backfill_entries)?;
         }
+        let resumed_tip_id = history_store
+            .latest_entry_id(&db_conn, &next_lane.history_key)?
+            .unwrap_or(0);
+        let watermark_now = ads_contract::time::now_unix_millis();
 
         if let Some(driver_id) = acp_driver_id.as_deref() {
             let new_storage_key = ads_acp::build_acp_session_storage_key(
@@ -7284,13 +7291,40 @@ async fn handle_task_resume(
             } else {
                 ads_acp::save_acp_session_id(&db, &new_storage_key, &target_session_id)?;
             }
+            ads_state::save_context_handoff_watermark(
+                &db_conn,
+                &new_storage_key,
+                &ads_state::ContextHandoffWatermark {
+                    session_id: target_session_id.clone(),
+                    last_seen_history_id: resumed_tip_id,
+                    last_context_used: None,
+                    last_context_size: None,
+                    last_model: None,
+                    updated_at: watermark_now,
+                },
+            )?;
         } else if agent_id == crate::runtimes::NATIVE_AGENT_ID {
-            let now = ads_contract::time::now_unix_millis();
             ads_state::save_native_transcript_override(
                 &db_conn,
                 &next_lane.history_key,
                 &target_session_id,
-                now,
+                watermark_now,
+            )?;
+            let native_wm_key = ads_state::build_native_handoff_watermark_key(
+                &next_lane.history_key,
+                &target_session_id,
+            );
+            ads_state::save_context_handoff_watermark(
+                &db_conn,
+                &native_wm_key,
+                &ads_state::ContextHandoffWatermark {
+                    session_id: target_session_id.clone(),
+                    last_seen_history_id: resumed_tip_id,
+                    last_context_used: None,
+                    last_context_size: None,
+                    last_model: None,
+                    updated_at: watermark_now,
+                },
             )?;
         }
 
@@ -7504,6 +7538,12 @@ fn reset_lane_state(
     history_store.clear_logical_lane(&connection, &lane.logical_history_key)?;
     let sync_keys = lane_history_keys(&lane.logical_history_key, current_generation);
     SyncEventStore::default().clear_lanes(&mut connection, &lane.namespace, &sync_keys)?;
+    let _ = ads_state::clear_context_handoff_watermarks_matching(&mut connection, |key| {
+        sync_keys.iter().any(|lane_key| {
+            key.starts_with(&format!("{lane_key}::"))
+                || key.starts_with(&format!("native::{lane_key}::"))
+        })
+    });
     let deleted_subagent_keys = delete_subagent_sessions_for_parent(
         &connection,
         &lane.auth_user_id,

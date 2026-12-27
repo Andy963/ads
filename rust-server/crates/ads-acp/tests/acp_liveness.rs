@@ -726,9 +726,9 @@ for raw in sys.stdin:
         "legacy role instructions must not be injected: {second_prompt_text}"
     );
     assert!(
-        second_prompt_text.contains("[Recent Conversation History]")
-            && second_prompt_text.contains("User: wait_cancel"),
-        "turn following cancelled first turn must still inject [Recent Conversation History]: {second_prompt_text}"
+        second_prompt_text.contains("<ads_context_handoff mode=\"full\"")
+            && second_prompt_text.contains("wait_cancel"),
+        "turn following cancelled first turn must still inject full context handoff: {second_prompt_text}"
     );
 
     // 2. Subsequent turn cancelled on an established session must preserve existing kv_state value.
@@ -808,9 +808,9 @@ for raw in sys.stdin:
         "legacy role instructions must not be injected: {recovery_prompt_text}"
     );
     assert!(
-        recovery_prompt_text.contains("[Recent Conversation History]")
-            && recovery_prompt_text.contains("User: wait_timeout"),
-        "turn following timed-out first turn must still inject [Recent Conversation History]: {recovery_prompt_text}"
+        recovery_prompt_text.contains("<ads_context_handoff mode=\"full\"")
+            && recovery_prompt_text.contains("wait_timeout"),
+        "turn following timed-out first turn must still inject full context handoff: {recovery_prompt_text}"
     );
 
     runner.shutdown().await;
@@ -1079,10 +1079,10 @@ for raw in sys.stdin:
         "legacy role instructions must not be injected: {fallback_prompt}"
     );
     assert!(
-        fallback_prompt.contains("[Recent Conversation History]")
-            && fallback_prompt.contains("User: prior user question")
-            && fallback_prompt.contains("Assistant: prior assistant answer"),
-        "CreatedAfterResumeFallback (resume) must inject [Recent Conversation History]: {fallback_prompt}"
+        fallback_prompt.contains("<ads_context_handoff mode=\"full\"")
+            && fallback_prompt.contains("prior user question")
+            && fallback_prompt.contains("prior assistant answer"),
+        "CreatedAfterResumeFallback (resume) must inject full context handoff: {fallback_prompt}"
     );
     assert!(fallback_prompt.ends_with("after stale resume"));
 
@@ -1197,10 +1197,10 @@ for raw in sys.stdin:
         "legacy role instructions must not be injected: {load_fallback_prompt}"
     );
     assert!(
-        load_fallback_prompt.contains("[Recent Conversation History]")
-            && load_fallback_prompt.contains("User: prior user question")
-            && load_fallback_prompt.contains("Assistant: prior assistant answer"),
-        "CreatedAfterResumeFallback (load) must inject [Recent Conversation History]: {load_fallback_prompt}"
+        load_fallback_prompt.contains("<ads_context_handoff mode=\"full\"")
+            && load_fallback_prompt.contains("prior user question")
+            && load_fallback_prompt.contains("prior assistant answer"),
+        "CreatedAfterResumeFallback (load) must inject full context handoff: {load_fallback_prompt}"
     );
     assert!(load_fallback_prompt.ends_with("after stale load"));
     load_runner.shutdown().await;

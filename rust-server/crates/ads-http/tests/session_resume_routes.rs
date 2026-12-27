@@ -381,6 +381,14 @@ async fn agy_session_list_and_task_resume_backfills_history_binds_kv_and_syncs_p
     let saved = load_acp_session_id(&harness.db, &storage_key).expect("load kv");
     assert_eq!(saved.as_deref(), Some("agy-main-1"));
     assert_eq!(ACP_THREAD_NAMESPACE, "web_acp_thread");
+    {
+        let conn = harness.db.connect().expect("conn");
+        let wm = ads_state::load_context_handoff_watermark(&conn, &storage_key)
+            .expect("load agy resume watermark")
+            .expect("task_resume must seed AGY handoff watermark");
+        assert_eq!(wm.session_id, "agy-main-1");
+        assert!(wm.last_seen_history_id > 0);
+    }
 
     // 5. Subsequent session_list marks the resumed session as `isCurrent: true` and honors search filter.
     ws_primary
@@ -719,6 +727,13 @@ async fn native_session_archive_resume_isolation_and_clear_lifecycle() {
                 .as_deref(),
             Some("native-tx-1")
         );
+        let native_wm_key =
+            ads_state::build_native_handoff_watermark_key(&resumed_history_key, "native-tx-1");
+        let wm = ads_state::load_context_handoff_watermark(&conn, &native_wm_key)
+            .expect("load native resume watermark")
+            .expect("task_resume must seed Native handoff watermark");
+        assert_eq!(wm.session_id, "native-tx-1");
+        assert!(wm.last_seen_history_id > 0);
     }
 
     // 4. `clear_history` with mode="new_session" archives native-tx-1 instead of deleting it.

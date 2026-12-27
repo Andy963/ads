@@ -423,7 +423,7 @@ fn extract_messages_from_native_turn(
             continue;
         }
         let cleaned = if role == "user" {
-            strip_recalled_memory_prefix(&raw_text)
+            strip_native_user_envelopes(&raw_text)
         } else {
             raw_text
         };
@@ -870,4 +870,61 @@ fn convert_backfill_messages_to_history_entries(
         });
     }
     entries
+}
+
+fn strip_native_user_envelopes(raw: &str) -> String {
+    let mut current = raw.trim().to_string();
+    loop {
+        let stripped_handoff = ads_runtime::strip_context_handoff_prefix(&current);
+        let stripped_memory = strip_recalled_memory_prefix(&stripped_handoff);
+        let next = stripped_memory.trim().to_string();
+        if next == current {
+            return next;
+        }
+        current = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ads_contract::native_transcript::{NativeTranscriptTurnRecord, NativeTranscriptTurnStatus};
+    use serde_json::json;
+
+    #[test]
+    fn extract_messages_from_native_turn_strips_nested_handoff_and_recalled_memory_on_fallback() {
+        let turn = NativeTranscriptTurnRecord {
+            turn_id: "turn-1".to_string(),
+            status: NativeTranscriptTurnStatus::Completed,
+            messages: json!([
+                {
+                    "role": "user",
+                    "content": "<ads_context_handoff mode=\"full\" target=\"native\">\n[Context Handoff]\nUser [via agy]: Prior goal\n</ads_context_handoff>\n\n<recalled_memory>\n- memo item\n</recalled_memory>\n\nReal user prompt after compaction"
+                },
+                {
+                    "role": "assistant",
+                    "content": "Completed answer."
+                }
+            ]),
+            entries: json!([]),
+            provider: Some(json!({})),
+            usage: None,
+            error_message: None,
+            created_at: 100,
+            updated_at: 200,
+        };
+
+        let messages = extract_messages_from_native_turn(&turn, 4000);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].text, "Real user prompt after compaction");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].text, "Completed answer.");
+
+        // Also verify reverse nesting (<recalled_memory> outside <ads_context_handoff>).
+        let reverse = strip_native_user_envelopes(
+            "<recalled_memory>\n- memo\n</recalled_memory>\n\n<ads_context_handoff mode=\"delta\" target=\"native\">\nUser [via codex]: Update\n</ads_context_handoff>\n\nClean prompt",
+        );
+        assert_eq!(reverse, "Clean prompt");
+    }
 }

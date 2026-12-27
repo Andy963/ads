@@ -3052,3 +3052,228 @@ async fn preserves_intermediate_assistant_prose_around_subagent_and_on_mid_turn_
     );
     harness.drain().await;
 }
+
+#[tokio::test]
+async fn native_cross_runtime_handoff_injects_full_and_delta_without_polluting_ui_or_backfill() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let harness = Harness::start_with_wire(
+        chat_stream_router_captured(Arc::clone(&requests)),
+        "chat",
+        Arc::clone(&requests),
+    )
+    .await;
+
+    // Seed prior AGY turn + subagent summary in HistoryStore before switching to Native.
+    {
+        let conn = harness.db.connect().expect("conn");
+        let history = HistoryStore::new(
+            NAMESPACE,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        history
+            .add(
+                &conn,
+                HISTORY_KEY,
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "AGY_INITIAL_TASK".to_string(),
+                    ts: 1_000,
+                    kind: Some(ads_state::build_client_message_history_kind(
+                        "cm-agy-1",
+                        Some(&ads_state::PromptExecutionMetadata {
+                            agent_id: Some("agy".to_string()),
+                            effective_agent_id: Some("agy".to_string()),
+                            turn_outcome: Some("completed".to_string()),
+                            ..ads_state::PromptExecutionMetadata::default()
+                        }),
+                    )),
+                },
+            )
+            .expect("seed agy user");
+        history
+            .upsert_status_by_kind(
+                &conn,
+                HISTORY_KEY,
+                "subagent:reviewer-939",
+                &json!({
+                    "role": "PR Clean-Room Reviewer",
+                    "title": "Review diff",
+                    "status": "pass",
+                    "summary": "AGY subagent verified schema migration."
+                })
+                .to_string(),
+                1_500,
+            )
+            .expect("seed subagent");
+        history
+            .add(
+                &conn,
+                HISTORY_KEY,
+                ads_contract::ws::HistoryEntry {
+                    role: "ai".to_string(),
+                    text: "AGY_COMPLETED_STEP_1".to_string(),
+                    ts: 2_000,
+                    kind: None,
+                },
+            )
+            .expect("seed agy ai");
+    }
+
+    // Turn 1 on Native: fresh Native transcript receives FULL handoff from AGY.
+    let entry1 = harness.enqueue("cm-native-1", "Continue work in Native");
+    let out1 = harness
+        .runner
+        .run_prompt(entry1, harness.context())
+        .await
+        .expect("native turn 1");
+    assert!(out1.ok);
+
+    let req1 = requests.lock().expect("reqs")[0].clone();
+    let req1_last_user = req1["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .expect("last user content");
+    assert!(
+        req1_last_user.contains("<ads_context_handoff mode=\"full\""),
+        "expected full handoff in Native request 1: {req1_last_user}"
+    );
+    assert!(
+        req1_last_user.contains("AGY_INITIAL_TASK"),
+        "{req1_last_user}"
+    );
+    assert!(
+        req1_last_user.contains("AGY subagent verified schema migration."),
+        "{req1_last_user}"
+    );
+    assert!(
+        req1_last_user.contains("AGY_COMPLETED_STEP_1"),
+        "{req1_last_user}"
+    );
+    assert!(
+        req1_last_user.ends_with("Continue work in Native"),
+        "{req1_last_user}"
+    );
+
+    // UI history and transcript `entries_json` (used for backfill) must store clean user text only.
+    let ui_user = harness
+        .history()
+        .into_iter()
+        .find(|e| {
+            e.role == "user"
+                && ads_state::history_client_message_id(e.kind.as_deref()) == "cm-native-1"
+        })
+        .expect("ui user row");
+    assert_eq!(ui_user.text, "Continue work in Native");
+    let transcript_entries = harness.transcript_entries();
+    assert_eq!(
+        transcript_entries[0]["message"]["content"],
+        json!("Continue work in Native"),
+        "native transcript entries_json must stay clean for UI backfill"
+    );
+
+    // Turn 2 on Native (consecutive): watermark is current -> ZERO handoff injection.
+    let entry2 = harness.enqueue("cm-native-2", "Native follow-up question");
+    let out2 = harness
+        .runner
+        .run_prompt(entry2, harness.context())
+        .await
+        .expect("native turn 2");
+    assert!(out2.ok);
+    let req2 = requests.lock().expect("reqs")[1].clone();
+    let req2_last_user = req2["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .expect("last user content");
+    assert_eq!(
+        req2_last_user, "Native follow-up question",
+        "consecutive Native turn must not inject handoff"
+    );
+
+    // Simulate an intervening Codex turn written to HistoryStore, then return to Native.
+    {
+        let conn = harness.db.connect().expect("conn");
+        let history = HistoryStore::new(
+            NAMESPACE,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        history
+            .add(
+                &conn,
+                HISTORY_KEY,
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "INTERVENING_CODEX_PROMPT".to_string(),
+                    ts: 50_000,
+                    kind: Some(ads_state::build_client_message_history_kind(
+                        "cm-codex-mid",
+                        Some(&ads_state::PromptExecutionMetadata {
+                            agent_id: Some("codex".to_string()),
+                            effective_agent_id: Some("codex".to_string()),
+                            turn_outcome: Some("completed".to_string()),
+                            ..ads_state::PromptExecutionMetadata::default()
+                        }),
+                    )),
+                },
+            )
+            .expect("seed codex user");
+        history
+            .add(
+                &conn,
+                HISTORY_KEY,
+                ads_contract::ws::HistoryEntry {
+                    role: "ai".to_string(),
+                    text: "INTERVENING_CODEX_RESULT".to_string(),
+                    ts: 51_000,
+                    kind: None,
+                },
+            )
+            .expect("seed codex ai");
+    }
+
+    // Turn 3 back on Native: receives DELTA handoff containing ONLY the intervening Codex turn.
+    let entry3 = harness.enqueue("cm-native-3", "Resume in Native after Codex");
+    let out3 = harness
+        .runner
+        .run_prompt(entry3, harness.context())
+        .await
+        .expect("native turn 3");
+    assert!(out3.ok);
+    let req3 = requests.lock().expect("reqs")[2].clone();
+    let req3_last_user = req3["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .expect("last user content");
+    assert!(
+        req3_last_user.contains("<ads_context_handoff mode=\"delta\""),
+        "expected delta handoff on return to Native: {req3_last_user}"
+    );
+    assert!(
+        req3_last_user.contains("INTERVENING_CODEX_PROMPT")
+            && req3_last_user.contains("INTERVENING_CODEX_RESULT"),
+        "{req3_last_user}"
+    );
+    assert!(
+        !req3_last_user.contains("AGY_INITIAL_TASK"),
+        "delta handoff must not repeat earlier already-seen AGY turns: {req3_last_user}"
+    );
+    assert!(
+        req3_last_user.ends_with("Resume in Native after Codex"),
+        "{req3_last_user}"
+    );
+
+    harness.drain().await;
+}

@@ -18,7 +18,16 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+pub mod context_handoff;
 pub mod scheduler;
+
+pub use context_handoff::{
+    CONTEXT_HANDOFF_TOKEN_CAP_ENV, ContextHandoffBuildInput, ContextHandoffDecision,
+    ContextHandoffMode, ContextHandoffPlan, DEFAULT_HANDOFF_TOKEN_CAP, HANDOFF_ENVELOPE_CLOSE,
+    HANDOFF_ENVELOPE_OPEN_PREFIX, HANDOFF_MAX_BYTES, MAX_HANDOFF_TOKEN_CAP, MIN_HANDOFF_TOKEN_CAP,
+    build_context_handoff, compose_prompt_with_handoff, decide_handoff_mode,
+    estimate_handoff_tokens, resolve_handoff_token_cap, strip_context_handoff_prefix,
+};
 
 const DEFAULT_OWNERSHIP_LEASE_MS: i64 = 60_000;
 const DEFAULT_RENEWAL_INTERVAL: Duration = Duration::from_secs(20);
