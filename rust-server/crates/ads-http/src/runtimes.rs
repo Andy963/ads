@@ -991,10 +991,21 @@ impl RuntimeRegistry {
         preferred
     }
 
+    fn is_registered_agent(&self, agent_id: &str) -> bool {
+        let target = agent_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        if target == NATIVE_AGENT_ID {
+            return self.native_runner.is_some();
+        }
+        target == CODEX_AGENT_ID || target == AGY_DEFAULT_AGENT_ID
+    }
+
     pub fn resolve_active_agent_for_lane(&self, logical_history_key: &str) -> String {
         if let Ok(Some(saved)) = load_lane_agent(&self.db, logical_history_key)
             && let Some(resolved) = self.resolve_runtime_agent_id(&saved)
-            && self.is_agent_ready(&resolved).is_ok()
+            && self.is_registered_agent(&resolved)
         {
             return resolved;
         }

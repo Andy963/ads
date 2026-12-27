@@ -544,14 +544,16 @@ watch(
 
 const canChangeModel = computed(() => {
   if (props.inputLocked || !props.connected || props.busy) return false;
-  return Boolean(modelSelectorsRef.value?.compatibleModelOptions?.length);
+  return Boolean(modelSelectorsRef.value?.canOpenPicker);
 });
 
 const modelActionSummary = computed(() => {
   if (!props.connected) return "未连接";
   const summary = modelSelectorsRef.value?.activeModelSummary;
-  if (!summary) return "无可用模型";
-  return summary;
+  if (summary) return summary;
+  const unavailable = modelSelectorsRef.value?.activeAgentUnavailableLabel;
+  if (unavailable) return unavailable;
+  return "无可用模型";
 });
 
 const sendBrand = computed(() => {
@@ -583,7 +585,11 @@ const composerPlaceholder = computed(() => {
   if (sendBrand.value !== "generic") {
     return modelSelectorsRef.value?.activeModelCompactSummary || "Message...";
   }
-  return modelSelectorsRef.value?.activeModelSummary || "Message...";
+  return (
+    modelSelectorsRef.value?.activeModelSummary ||
+    modelSelectorsRef.value?.activeAgentUnavailableLabel ||
+    "Message..."
+  );
 });
 
 function openModelPickerFromActionMenu(): void {

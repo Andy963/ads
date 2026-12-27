@@ -3690,7 +3690,7 @@ async fn agy_usage_and_refresh_sync_external_host_credential_drift() {
 }
 
 #[tokio::test]
-async fn agy_logout_reconciles_active_ws_agent_and_model_override_to_ready_fallback() {
+async fn agy_logout_keeps_active_ws_agent_pinned_and_rejects_requests_without_auto_fallback() {
     let fixture = build_runtime_fixture();
     fixture.registry.probe_all().await;
     let cookie = login_cookie(&fixture.app).await;
@@ -3839,11 +3839,13 @@ async fn agy_logout_reconciles_active_ws_agent_and_model_override_to_ready_fallb
     }
 
     let actions_frame = actions_broadcast.expect("actions lane must receive logout agents frame");
-    assert_eq!(actions_frame["activeAgentId"], json!(NATIVE_AGENT_ID));
-    assert_eq!(actions_frame["effectiveModel"], json!(native_model_id));
-    assert_eq!(
-        actions_frame["effectiveModelReasoningEffort"],
-        json!("high")
+    assert!(
+        actions_frame.get("activeAgentId").is_none(),
+        "logout must NOT auto-switch actions lane away from pinned agy: {actions_frame}"
+    );
+    assert!(
+        actions_frame.get("effectiveModel").is_none(),
+        "logout must NOT inject a fallback native model onto pinned agy lane: {actions_frame}"
     );
     let actions_agy = actions_frame["agents"]
         .as_array()
@@ -3860,7 +3862,16 @@ async fn agy_logout_reconciles_active_ws_agent_and_model_override_to_ready_fallb
         "lane already on ready native must keep omitting activeAgentId: {acopilot_frame}"
     );
 
-    // Sending model_override for the Native model on `actions` without an explicit set_agent must succeed.
+    assert_eq!(
+        fixture
+            .registry
+            .resolve_active_agent_for_lane("user-1::agy-logout-mux::main"),
+        AGY_DEFAULT_AGENT_ID,
+        "persisted lane runtime must remain pinned to agy even while signed out"
+    );
+
+    // Sending model_override on `actions` while pinned `agy` is signed out must fail with
+    // runtime_unavailable instead of silently falling back to native.
     mux_ws
         .send(Message::Text(
             json!({
@@ -3887,9 +3898,108 @@ async fn agy_logout_reconciles_active_ws_agent_and_model_override_to_ready_fallb
         }
     }
     let override_result = override_result.expect("expected model_override result frame");
-    assert_eq!(override_result["ok"], json!(true), "{override_result}");
-    assert_eq!(override_result["activeAgentId"], json!(NATIVE_AGENT_ID));
-    assert_eq!(override_result["model"], json!(native_model_id));
+    assert_eq!(override_result["ok"], json!(false), "{override_result}");
+    assert_eq!(
+        override_result["errorInfo"]["code"],
+        json!("runtime_unavailable"),
+        "{override_result}"
+    );
+    assert_eq!(
+        override_result["activeAgentId"],
+        json!(AGY_DEFAULT_AGENT_ID)
+    );
+
+    // Sending a prompt on `actions` without explicit agentId must be rejected instead of
+    // silently dispatching to native.
+    mux_ws
+        .send(Message::Text(
+            json!({
+                "lane": "actions",
+                "type": "prompt",
+                "client_message_id": "cm-prompt-after-logout",
+                "payload": {
+                    "text": "should not auto-switch to native"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send prompt after logout");
+
+    let mut prompt_rejection: Option<Value> = None;
+    for _ in 0..10 {
+        let frame = recv_json_frame(&mut mux_ws).await;
+        if frame["type"] == "error" && frame["clientMessageId"] == "cm-prompt-after-logout" {
+            prompt_rejection = Some(frame);
+            break;
+        }
+    }
+    let prompt_rejection = prompt_rejection.expect("expected prompt rejection error frame");
+    assert_eq!(prompt_rejection["rejectedBeforeAck"], json!(true));
+    assert!(
+        fixture.native_runner.calls().is_empty(),
+        "signed-out agy prompt must never silently execute on native"
+    );
+
+    // Explicitly switching `actions` to `native` via set_agent allows model_override to succeed.
+    mux_ws
+        .send(Message::Text(
+            json!({
+                "lane": "actions",
+                "type": "set_agent",
+                "payload": { "agentId": NATIVE_AGENT_ID }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("explicit set_agent native");
+    let mut switched_to_native = false;
+    for _ in 0..10 {
+        let frame = recv_json_frame(&mut mux_ws).await;
+        if frame["type"] == "agents"
+            && frame["lane"] == "actions"
+            && frame["activeAgentId"] == NATIVE_AGENT_ID
+        {
+            switched_to_native = true;
+            break;
+        }
+    }
+    assert!(
+        switched_to_native,
+        "explicit set_agent must switch lane to native"
+    );
+
+    mux_ws
+        .send(Message::Text(
+            json!({
+                "lane": "actions",
+                "type": "model_override",
+                "client_message_id": "cm-override-after-explicit-switch",
+                "payload": {
+                    "model": native_model_id,
+                    "model_reasoning_effort": "high"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send model_override after explicit switch");
+
+    let mut explicit_override: Option<Value> = None;
+    for _ in 0..10 {
+        let frame = recv_json_frame(&mut mux_ws).await;
+        if frame["type"] == "result" && frame["kind"] == "model_override" {
+            explicit_override = Some(frame);
+            break;
+        }
+    }
+    let explicit_override = explicit_override.expect("expected model_override result after switch");
+    assert_eq!(explicit_override["ok"], json!(true), "{explicit_override}");
+    assert_eq!(explicit_override["activeAgentId"], json!(NATIVE_AGENT_ID));
+    assert_eq!(explicit_override["model"], json!(native_model_id));
 
     drop(mux_ws);
     server.abort();
@@ -3897,12 +4007,11 @@ async fn agy_logout_reconciles_active_ws_agent_and_model_override_to_ready_fallb
 }
 
 #[tokio::test]
-async fn cold_start_probe_completion_and_passive_model_override_reconcile_persisted_agy_lane() {
-    // 1. Passive `model_override` race: client reconnects while AGY is still cold-start probing,
-    //    receives fallback `activeAgentId: "native"`, and sends a passive `model_override` for a
-    //    Native `model-<uuid>`. Once `handle_model_override` awaits `ensure_probed()`, the server
-    //    must emit an updated `agents` frame restoring persisted `agy` AND include `activeAgentId`
-    //    and `source: "sync"` on the `conversation_model_unavailable` result frame.
+async fn cold_start_keeps_persisted_agy_lane_pinned_until_probe_completes() {
+    // 1. Cold-start WS connection with persisted `agy` must immediately report `activeAgentId: "agy"`
+    //    (with `agy.ready: false`) instead of temporarily switching to `native`. A passive
+    //    `model_override` with a stale Native model awaits `ensure_probed()` and rejects cleanly
+    //    with `conversation_model_unavailable`, `activeAgentId: "agy"`, and `source: "sync"`.
     let fixture = build_runtime_fixture();
     let cookie = login_cookie(&fixture.app).await;
 
@@ -3999,8 +4108,8 @@ async fn cold_start_probe_completion_and_passive_model_override_reconcile_persis
     }
     assert_eq!(
         welcome_agent.as_deref(),
-        Some(NATIVE_AGENT_ID),
-        "cold-start WS before probe completion falls back temporarily to native"
+        Some(AGY_DEFAULT_AGENT_ID),
+        "cold-start WS before probe completion must keep persisted agy pinned"
     );
 
     ws.send(Message::Text(
@@ -4019,32 +4128,14 @@ async fn cold_start_probe_completion_and_passive_model_override_reconcile_persis
     .await
     .expect("send passive model_override");
 
-    let mut reconciled_agents: Option<Value> = None;
     let mut override_failure: Option<Value> = None;
     for _ in 0..12 {
         let frame = recv_json_frame(&mut ws).await;
-        if frame["type"] == "agents" && frame["activeAgentId"] == json!(AGY_DEFAULT_AGENT_ID) {
-            reconciled_agents = Some(frame);
-        } else if frame["type"] == "result" && frame["kind"] == "model_override" {
+        if frame["type"] == "result" && frame["kind"] == "model_override" {
             override_failure = Some(frame);
             break;
         }
     }
-
-    let reconciled_agents =
-        reconciled_agents.expect("server must emit updated agents frame restoring persisted agy");
-    let agy_entry = reconciled_agents["agents"]
-        .as_array()
-        .expect("agents array")
-        .iter()
-        .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
-        .expect("agy entry");
-    assert_eq!(agy_entry["ready"], json!(true));
-    assert_eq!(
-        reconciled_agents["effectiveModel"],
-        json!("gemini-2.5-pro"),
-        "reconciled agents frame should carry an agy effectiveModel: {reconciled_agents}"
-    );
 
     let failure = override_failure.expect("expected passive model_override result");
     assert_eq!(failure["ok"], json!(false), "{failure}");
@@ -4067,8 +4158,8 @@ async fn cold_start_probe_completion_and_passive_model_override_reconcile_persis
     server.abort();
     fixture.registry.shutdown_all().await;
 
-    // 2. Broadcast reconciliation without any model_override: completing `probe_all()` reconciles
-    //    a cold-started WS connection back to its persisted `agy` lane agent automatically.
+    // 2. Completing `probe_all()` broadcasts live `agy.ready = true` on a cold-started WS
+    //    connection that stayed pinned on `agy` throughout cold start.
     let fixture2 = build_runtime_fixture();
     let cookie2 = login_cookie(&fixture2.app).await;
     fixture2
@@ -4110,7 +4201,14 @@ async fn cold_start_probe_completion_and_passive_model_override_reconcile_persis
     for _ in 0..8 {
         let frame = recv_json_frame(&mut ws2).await;
         if frame["type"] == "agents" {
-            assert_eq!(frame["activeAgentId"], json!(NATIVE_AGENT_ID));
+            assert_eq!(frame["activeAgentId"], json!(AGY_DEFAULT_AGENT_ID));
+            let initial_agy = frame["agents"]
+                .as_array()
+                .expect("initial agents array")
+                .iter()
+                .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
+                .expect("initial agy entry");
+            assert_eq!(initial_agy["ready"], json!(false));
             saw_initial_agents = true;
             break;
         }
@@ -4119,25 +4217,26 @@ async fn cold_start_probe_completion_and_passive_model_override_reconcile_persis
 
     fixture2.registry.probe_all().await;
 
-    let mut restored_broadcast: Option<Value> = None;
+    let mut ready_broadcast: Option<Value> = None;
     for _ in 0..8 {
         let frame = recv_json_frame(&mut ws2).await;
         if frame["type"] == "agents" {
-            restored_broadcast = Some(frame);
+            ready_broadcast = Some(frame);
             break;
         }
     }
-    let restored = restored_broadcast.expect("probe_all broadcast must reach connected WS");
-    assert_eq!(
-        restored["activeAgentId"],
-        json!(AGY_DEFAULT_AGENT_ID),
-        "probe_all broadcast must restore persisted agy activeAgentId: {restored}"
+    let ready_frame = ready_broadcast.expect("probe_all broadcast must reach connected WS");
+    assert!(
+        ready_frame.get("activeAgentId").is_none(),
+        "pinned agy lane must remain unchanged across probe completion: {ready_frame}"
     );
-    assert_eq!(
-        restored["effectiveModel"],
-        json!("gemini-2.5-pro"),
-        "restored broadcast must supply agy effectiveModel: {restored}"
-    );
+    let agy_ready = ready_frame["agents"]
+        .as_array()
+        .expect("ready agents array")
+        .iter()
+        .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
+        .expect("ready agy entry");
+    assert_eq!(agy_ready["ready"], json!(true));
 
     drop(ws2);
     server2.abort();

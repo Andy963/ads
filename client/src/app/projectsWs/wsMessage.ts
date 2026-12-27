@@ -1911,15 +1911,12 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
 
       const previousActiveAgentId = String(rt.activeAgentId.value ?? "").trim();
       rt.availableAgents.value = agents;
-      let fellBackLocally = false;
       if (activeAgentId) {
         rt.activeAgentId.value = activeAgentId;
-      } else {
-        const currentReady = Boolean(previousActiveAgentId) && agents.some((agent) => agent.id === previousActiveAgentId && agent.ready);
+      } else if (!previousActiveAgentId) {
         const readyFallback = agents.find((agent) => agent.ready)?.id ?? "";
-        if (readyFallback && !currentReady) {
+        if (readyFallback) {
           rt.activeAgentId.value = readyFallback;
-          fellBackLocally = Boolean(previousActiveAgentId) && readyFallback !== previousActiveAgentId;
         }
       }
 
@@ -1929,11 +1926,6 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         rt.activeThreadId.value = threadId || null;
       }
       const nextActiveAgentId = String(rt.activeAgentId.value ?? "").trim();
-      if (fellBackLocally && nextActiveAgentId) {
-        // Keep the server connection's active runtime aligned before any
-        // downstream selector watcher issues a model_override for the fallback.
-        wsInstance.send("set_agent", { agentId: nextActiveAgentId });
-      }
       if (
         String(rec.effectiveModel ?? "").trim() ||
         String(rec.effectiveModelReasoningEffort ?? "").trim()

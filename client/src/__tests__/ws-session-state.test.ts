@@ -130,8 +130,8 @@ describe("ws session state", () => {
         ],
       });
 
-      expect(rt.activeAgentId.value).toBe("claude");
-      expect(send).toHaveBeenCalledWith("set_agent", { agentId: "claude" });
+      expect(rt.activeAgentId.value).toBe("codex");
+      expect(send).not.toHaveBeenCalled();
     });
 
     it("ignores persisted agent snapshots replayed from the sync log", () => {

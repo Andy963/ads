@@ -4829,35 +4829,31 @@ async fn handle_prompt_message(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string);
-        let effective_agent_id = if let Some(explicit) = explicit_agent_id {
-            if let Err(message) = registry.is_agent_dispatchable(&explicit) {
-                return send_json(
-                    socket,
-                    build_prompt_rejection_error_frame(client_message_id, retry_original, &message),
+        let requested_agent_id = match explicit_agent_id {
+            Some(explicit) => explicit,
+            None => {
+                connection.active_agent_id = resolve_lane_active_agent_async(
+                    connection.state,
+                    &connection.lane.namespace,
+                    &connection.lane.logical_history_key,
                 )
                 .await;
+                connection.active_agent_id.clone()
             }
-            registry
-                .resolve_runtime_agent_id(&explicit)
-                .unwrap_or(explicit)
-        } else if registry
-            .is_agent_dispatchable(&connection.active_agent_id)
-            .is_ok()
-        {
-            registry
-                .resolve_runtime_agent_id(&connection.active_agent_id)
-                .unwrap_or_else(|| connection.active_agent_id.clone())
-        } else {
-            let fallback = registry.default_active_agent_id();
-            if let Err(message) = registry.is_agent_dispatchable(&fallback) {
-                return send_json(
-                    socket,
-                    build_prompt_rejection_error_frame(client_message_id, retry_original, &message),
-                )
-                .await;
-            }
-            fallback
         };
+        if registry.is_agent_dispatchable(&requested_agent_id).is_err() {
+            registry.ensure_probed().await;
+            if let Err(message) = registry.is_agent_dispatchable(&requested_agent_id) {
+                return send_json(
+                    socket,
+                    build_prompt_rejection_error_frame(client_message_id, retry_original, &message),
+                )
+                .await;
+            }
+        }
+        let effective_agent_id = registry
+            .resolve_runtime_agent_id(&requested_agent_id)
+            .unwrap_or(requested_agent_id);
         if !replay_incomplete
             && !retry_original
             && effective_agent_id != connection.active_agent_id
@@ -5146,26 +5142,21 @@ async fn handle_model_override(
     }
 
     let agent_id = if let Some(registry) = connection.state.runtime_registry.as_ref() {
-        if registry.is_agent_ready(&connection.active_agent_id).is_ok() {
-            registry
-                .resolve_runtime_agent_id(&connection.active_agent_id)
-                .unwrap_or_else(|| connection.active_agent_id.clone())
-        } else {
-            let fallback = registry.default_active_agent_id();
-            if let Err(message) = registry.is_agent_ready(&fallback) {
-                return send_json(
-                    socket,
-                    build_failure(
-                        "runtime_unavailable",
-                        message,
-                        &requested_model,
-                        &connection.active_agent_id,
-                    ),
-                )
-                .await;
-            }
-            fallback
+        if let Err(message) = registry.is_agent_ready(&connection.active_agent_id) {
+            return send_json(
+                socket,
+                build_failure(
+                    "runtime_unavailable",
+                    message,
+                    &requested_model,
+                    &connection.active_agent_id,
+                ),
+            )
+            .await;
         }
+        registry
+            .resolve_runtime_agent_id(&connection.active_agent_id)
+            .unwrap_or_else(|| connection.active_agent_id.clone())
     } else {
         connection.active_agent_id.clone()
     };
@@ -5354,29 +5345,22 @@ async fn reconcile_agents_broadcast_for_connection(
         &connection.lane.logical_history_key,
     )
     .await;
-    let target = if registry.is_agent_ready(&desired).is_ok() {
-        desired
-    } else {
-        let fallback = registry.default_active_agent_id();
-        if registry.is_agent_ready(&fallback).is_err() {
-            return frame;
-        }
-        fallback
-    };
-    if target == connection.active_agent_id {
-        return frame;
+    let agent_changed = desired != connection.active_agent_id;
+    if agent_changed {
+        connection.active_agent_id = desired.clone();
     }
-    connection.active_agent_id = target.clone();
-    let default_model =
-        default_catalog_model_for_agent_async(connection.state, registry, &target).await;
     if let Some(map) = frame.as_object_mut() {
-        // Refresh the `agents` array from live registry state so a queued pre-probe snapshot
-        // cannot advertise `activeAgentId` alongside a stale `ready: false` entry.
+        // Refresh the `agents` array from live registry state so queued snapshots never
+        // advertise stale readiness alongside the lane's pinned active runtime.
         map.insert("agents".to_string(), json!(registry.list_agents()));
-        map.insert("activeAgentId".to_string(), json!(target));
-        if let Some(model_id) = default_model {
-            map.insert("effectiveModel".to_string(), json!(model_id));
-            map.insert("effectiveModelReasoningEffort".to_string(), json!("high"));
+        if agent_changed {
+            map.insert("activeAgentId".to_string(), json!(desired));
+            if let Some(model_id) =
+                default_catalog_model_for_agent_async(connection.state, registry, &desired).await
+            {
+                map.insert("effectiveModel".to_string(), json!(model_id));
+                map.insert("effectiveModelReasoningEffort".to_string(), json!("high"));
+            }
         }
     }
     frame

@@ -128,6 +128,49 @@ describe("composer model controls", () => {
     document.body.innerHTML = "";
   });
 
+  it("keeps Model & reasoning actionable to switch runtimes manually when the active runtime is unavailable", async () => {
+    const wrapper = mount(MainChatComposerPanel, {
+      props: {
+        queuedPrompts: [],
+        pendingImages: [],
+        connected: true,
+        busy: false,
+        agents: [
+          { id: "native", name: "Native", ready: true },
+          { id: "agy", name: "Antigravity", ready: false, error: "Signed out." },
+        ],
+        activeAgentId: "agy",
+        models: [model()],
+        modelId: "agy:gemini-4-neon",
+      },
+      attachTo: document.body,
+    });
+    await wrapper.vm.$nextTick();
+
+    expect(wrapper.get("textarea.composer-input").attributes("placeholder")).toBe("Antigravity · 不可用");
+    expect(wrapper.emitted("switchAgent")).toBeUndefined();
+
+    await wrapper.get('[data-testid="composer-actions-toggle"]').trigger("click");
+    await wrapper.vm.$nextTick();
+
+    const modelAction = document.body.querySelector('[data-testid="action-model-settings"]') as HTMLButtonElement | null;
+    expect(modelAction).not.toBeNull();
+    expect(modelAction?.disabled).toBe(false);
+    expect(document.body.querySelector('[data-testid="action-model-summary"]')?.textContent).toBe("Antigravity · 不可用");
+
+    modelAction?.click();
+    await wrapper.vm.$nextTick();
+    expect(document.body.querySelector('[data-testid="model-picker-sheet"]')).not.toBeNull();
+    const nativeBtn = document.body.querySelector('[data-testid="agent-picker-item-native"]') as HTMLButtonElement | null;
+    expect(nativeBtn).not.toBeNull();
+    nativeBtn?.click();
+    await wrapper.vm.$nextTick();
+    expect(wrapper.emitted("switchAgent")).toEqual([["native"]]);
+
+    wrapper.unmount();
+    document.body.innerHTML = "";
+  });
+
   it("resolves provider brands for runtimes, providers, and model names", () => {
     expect(resolveModelBrand({ agentId: "agy", provider: "antigravity", modelId: "gemini-4-neon" })).toBe("antigravity");
     expect(resolveModelBrand({ agentId: "agy:work", provider: "google", modelId: "claude-4" })).toBe("antigravity");

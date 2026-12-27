@@ -383,7 +383,7 @@ describe("MainChat pending image viewer", () => {
 });
 
 describe("MainChat ready agents", () => {
-  it("hides the agent selector and auto-switches when the active agent is not ready", async () => {
+  it("hides the agent selector and keeps the active agent pinned without auto-switching when not ready", async () => {
     const wrapper = mount(MainChatModelSelectors, {
       props: {
         connected: true,
@@ -403,8 +403,11 @@ describe("MainChat ready agents", () => {
     const agentSelect = wrapper.find('select[aria-label="Select agent"]');
     expect(agentSelect.exists()).toBe(false);
 
-    expect(wrapper.emitted("switchAgent")?.[0]?.[0]).toBe("claude");
-    expect(wrapper.emitted("switchAgent")?.length).toBe(1);
+    expect(wrapper.emitted("switchAgent")).toBeUndefined();
+    expect(wrapper.vm.selectedAgentId).toBe("codex");
+    expect(wrapper.vm.activeAgentUnavailable).toBe(true);
+    expect(wrapper.vm.canOpenPicker).toBe(true);
+    expect(wrapper.get('[data-testid="chat-capsule-text"]').text()).toBe("Unavailable");
 
     wrapper.unmount();
   });
