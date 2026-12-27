@@ -5370,6 +5370,9 @@ async fn reconcile_agents_broadcast_for_connection(
     let default_model =
         default_catalog_model_for_agent_async(connection.state, registry, &target).await;
     if let Some(map) = frame.as_object_mut() {
+        // Refresh the `agents` array from live registry state so a queued pre-probe snapshot
+        // cannot advertise `activeAgentId` alongside a stale `ready: false` entry.
+        map.insert("agents".to_string(), json!(registry.list_agents()));
         map.insert("activeAgentId".to_string(), json!(target));
         if let Some(model_id) = default_model {
             map.insert("effectiveModel".to_string(), json!(model_id));

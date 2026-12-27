@@ -3779,6 +3779,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           code?: string;
           retryable?: boolean;
           needsReset?: boolean;
+          requestedModel?: string;
           verificationUrl?: string;
           verificationLinkText?: string;
           learnMoreUrl?: string;

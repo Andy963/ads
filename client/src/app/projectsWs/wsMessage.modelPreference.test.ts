@@ -273,6 +273,30 @@ describe("wsMessage applyEffectiveState model preference guard", () => {
       expect(rt.activeAgentId.value).toBe("agy");
       expect(rt.laneStatus.value).toBeNull();
     });
+
+    // Must preserve an active non-progress lane notice (e.g. quota auto-resume info).
+    rt.laneStatus.value = { kind: "info", message: "额度已耗尽，将于 14:30 自动恢复" };
+    handler({
+      type: "result",
+      ok: false,
+      kind: "model_override",
+      source: "sync",
+      activeAgentId: "agy",
+      output: "Model 'model-7dca5c6a-73c9-40fc-8c5c-ef2897103660' is not available for runtime 'agy'.",
+      errorInfo: {
+        code: "conversation_model_unavailable",
+        retryable: false,
+        needsReset: false,
+        requestedModel: "model-7dca5c6a-73c9-40fc-8c5c-ef2897103660",
+      },
+    });
+    await vi.waitFor(() => {
+      expect(refreshModelPreferences).toHaveBeenCalledTimes(2);
+      expect(rt.laneStatus.value).toEqual({
+        kind: "info",
+        message: "额度已耗尽，将于 14:30 自动恢复",
+      });
+    });
   });
 
   it("syncs server activeAgentId on explicit model_override failure and suppresses contradictory same-model fallback", async () => {
