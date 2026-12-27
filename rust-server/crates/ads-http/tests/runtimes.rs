@@ -3896,6 +3896,254 @@ async fn agy_logout_reconciles_active_ws_agent_and_model_override_to_ready_fallb
     fixture.registry.shutdown_all().await;
 }
 
+#[tokio::test]
+async fn cold_start_probe_completion_and_passive_model_override_reconcile_persisted_agy_lane() {
+    // 1. Passive `model_override` race: client reconnects while AGY is still cold-start probing,
+    //    receives fallback `activeAgentId: "native"`, and sends a passive `model_override` for a
+    //    Native `model-<uuid>`. Once `handle_model_override` awaits `ensure_probed()`, the server
+    //    must emit an updated `agents` frame restoring persisted `agy` AND include `activeAgentId`
+    //    and `source: "sync"` on the `conversation_model_unavailable` result frame.
+    let fixture = build_runtime_fixture();
+    let cookie = login_cookie(&fixture.app).await;
+
+    let (status, provider) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-providers",
+        &cookie,
+        Some(json!({
+            "name": "NativeOpenAI",
+            "baseUrl": "https://api.example.com/v1",
+            "wireApi": "responses",
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{provider}");
+    let provider_id = provider["id"].as_str().expect("provider id").to_string();
+
+    let (status, native_model) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-configs",
+        &cookie,
+        Some(json!({
+            "modelId": "gemini-4-neon",
+            "displayName": "gemini-4-neon",
+            "provider": "NativeOpenAI",
+            "providerId": provider_id,
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{native_model}");
+    let native_model_id = native_model["id"]
+        .as_str()
+        .expect("native model id")
+        .to_string();
+
+    let (status, service_res) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/model-services/conversation",
+        &cookie,
+        Some(json!({
+            "modelIds": [native_model_id],
+            "defaultModelId": native_model_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{service_res}");
+
+    // Seed persisted `web_lane_agent = "agy"` BEFORE initial probing completes.
+    let logical_key = "user-1::cold-start-override::acopilot";
+    fixture
+        .registry
+        .save_lane_agent(logical_key, AGY_DEFAULT_AGENT_ID)
+        .expect("seed persisted agy lane agent");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let app = fixture.app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("ws://{addr}/ws"))
+        .header(header::HOST, addr.to_string())
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "ads-session.cold-start-override, ads-chat.acopilot",
+        )
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, "http://localhost")
+        .body(())
+        .expect("ws req");
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect ws");
+
+    let mut welcome_agent = None;
+    for _ in 0..8 {
+        let frame = recv_json_frame(&mut ws).await;
+        if frame["type"] == "welcome" {
+            welcome_agent = frame["activeAgentId"].as_str().map(str::to_string);
+            break;
+        }
+    }
+    assert_eq!(
+        welcome_agent.as_deref(),
+        Some(NATIVE_AGENT_ID),
+        "cold-start WS before probe completion falls back temporarily to native"
+    );
+
+    ws.send(Message::Text(
+        json!({
+            "type": "model_override",
+            "client_message_id": "cm-cold-start-sync",
+            "payload": {
+                "model": native_model_id,
+                "model_reasoning_effort": "high",
+                "source": "sync"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send passive model_override");
+
+    let mut reconciled_agents: Option<Value> = None;
+    let mut override_failure: Option<Value> = None;
+    for _ in 0..12 {
+        let frame = recv_json_frame(&mut ws).await;
+        if frame["type"] == "agents" && frame["activeAgentId"] == json!(AGY_DEFAULT_AGENT_ID) {
+            reconciled_agents = Some(frame);
+        } else if frame["type"] == "result" && frame["kind"] == "model_override" {
+            override_failure = Some(frame);
+            break;
+        }
+    }
+
+    let reconciled_agents =
+        reconciled_agents.expect("server must emit updated agents frame restoring persisted agy");
+    let agy_entry = reconciled_agents["agents"]
+        .as_array()
+        .expect("agents array")
+        .iter()
+        .find(|entry| entry["id"] == AGY_DEFAULT_AGENT_ID)
+        .expect("agy entry");
+    assert_eq!(agy_entry["ready"], json!(true));
+    assert_eq!(
+        reconciled_agents["effectiveModel"],
+        json!("gemini-2.5-pro"),
+        "reconciled agents frame should carry an agy effectiveModel: {reconciled_agents}"
+    );
+
+    let failure = override_failure.expect("expected passive model_override result");
+    assert_eq!(failure["ok"], json!(false), "{failure}");
+    assert_eq!(failure["source"], json!("sync"), "{failure}");
+    assert_eq!(
+        failure["activeAgentId"],
+        json!(AGY_DEFAULT_AGENT_ID),
+        "{failure}"
+    );
+    assert_eq!(
+        failure["errorInfo"]["code"],
+        json!("conversation_model_unavailable")
+    );
+    assert_eq!(
+        failure["errorInfo"]["requestedModel"],
+        json!(native_model_id)
+    );
+
+    drop(ws);
+    server.abort();
+    fixture.registry.shutdown_all().await;
+
+    // 2. Broadcast reconciliation without any model_override: completing `probe_all()` reconciles
+    //    a cold-started WS connection back to its persisted `agy` lane agent automatically.
+    let fixture2 = build_runtime_fixture();
+    let cookie2 = login_cookie(&fixture2.app).await;
+    fixture2
+        .registry
+        .save_lane_agent(
+            "user-1::cold-start-broadcast::acopilot",
+            AGY_DEFAULT_AGENT_ID,
+        )
+        .expect("seed persisted agy lane agent 2");
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+    let addr2 = listener2.local_addr().expect("addr2");
+    let app2 = fixture2.app.clone();
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+
+    let req2 = Request::builder()
+        .method("GET")
+        .uri(format!("ws://{addr2}/ws"))
+        .header(header::HOST, addr2.to_string())
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "ads-session.cold-start-broadcast, ads-chat.acopilot",
+        )
+        .header(header::COOKIE, &cookie2)
+        .header(header::ORIGIN, "http://localhost")
+        .body(())
+        .expect("ws req2");
+    let (mut ws2, _) = tokio_tungstenite::connect_async(req2)
+        .await
+        .expect("connect ws2");
+
+    let mut saw_initial_agents = false;
+    for _ in 0..8 {
+        let frame = recv_json_frame(&mut ws2).await;
+        if frame["type"] == "agents" {
+            assert_eq!(frame["activeAgentId"], json!(NATIVE_AGENT_ID));
+            saw_initial_agents = true;
+            break;
+        }
+    }
+    assert!(saw_initial_agents);
+
+    fixture2.registry.probe_all().await;
+
+    let mut restored_broadcast: Option<Value> = None;
+    for _ in 0..8 {
+        let frame = recv_json_frame(&mut ws2).await;
+        if frame["type"] == "agents" {
+            restored_broadcast = Some(frame);
+            break;
+        }
+    }
+    let restored = restored_broadcast.expect("probe_all broadcast must reach connected WS");
+    assert_eq!(
+        restored["activeAgentId"],
+        json!(AGY_DEFAULT_AGENT_ID),
+        "probe_all broadcast must restore persisted agy activeAgentId: {restored}"
+    );
+    assert_eq!(
+        restored["effectiveModel"],
+        json!("gemini-2.5-pro"),
+        "restored broadcast must supply agy effectiveModel: {restored}"
+    );
+
+    drop(ws2);
+    server2.abort();
+    fixture2.registry.shutdown_all().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn agy_verification_challenge_propagates_across_usage_chat_and_clears_on_refresh() {

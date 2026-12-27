@@ -211,6 +211,48 @@ describe("MainChat model selector", () => {
     wrapper.unmount();
   });
 
+  it("does not emit passive setModel or setReasoningEffort while activeAgentId is not aligned with selectedAgentId", async () => {
+    const nativeModel: ModelConfig = {
+      id: "model-7dca5c6a-73c9-40fc-8c5c-ef2897103660",
+      modelId: "gemini-4-neon",
+      displayName: "gemini-4-neon",
+      provider: "NativeOpenAI",
+      providerId: "provider-native",
+      isEnabled: true,
+      isDefault: true,
+      configJson: { reasoningEfforts: ["medium", "high"] },
+    };
+    const wrapper = mount(MainChatModelSelectors, {
+      props: {
+        connected: false,
+        busy: false,
+        inputLocked: false,
+        agents: [
+          { id: "native", name: "Native", ready: true },
+          { id: "agy", name: "Antigravity", ready: false },
+        ],
+        activeAgentId: "agy",
+        models: [nativeModel],
+        modelId: "agy:claude-sonnet-4",
+        modelReasoningEffort: "low",
+      },
+    });
+
+    await wrapper.vm.$nextTick();
+    // Local fallback preview points to `native`, but props.activeAgentId is still `agy`:
+    // must NOT emit a Native model or effort under `agy`.
+    expect(wrapper.emitted("setModel")).toBeUndefined();
+    expect(wrapper.emitted("setReasoningEffort")).toBeUndefined();
+
+    // Once activeAgentId actually aligns to `native`, passive normalization runs cleanly.
+    await wrapper.setProps({ connected: true, activeAgentId: "native" });
+    await wrapper.vm.$nextTick();
+    expect(wrapper.emitted("setModel")?.at(-1)).toEqual(["model-7dca5c6a-73c9-40fc-8c5c-ef2897103660"]);
+    expect(wrapper.emitted("setReasoningEffort")?.at(-1)).toEqual(["high"]);
+
+    wrapper.unmount();
+  });
+
   it("shows only models supported by the active CLI and never switches CLI from model selection", async () => {
     const wrapper = mount(MainChatModelSelectors, {
       props: {

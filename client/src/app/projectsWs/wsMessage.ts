@@ -582,13 +582,22 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
   rt.retiredExecuteKeys ??= new Set<string>();
   const refreshUnavailableModel = (
     message: string,
-    options?: { retryPromptHint?: boolean },
+    options?: { retryPromptHint?: boolean; silent?: boolean; rejectedModelId?: string },
   ): void => {
     if (!refreshModelPreferences) return;
     const retrySuffix = options?.retryPromptHint === false ? "" : "请重新发送。";
+    const rejectedModelId = String(options?.rejectedModelId ?? "").trim();
     void refreshModelPreferences(rt)
       .then((next) => {
-        if (!next || rt.turnInFlight) return;
+        if (rt.turnInFlight) return;
+        if (options?.silent) {
+          if (rt.laneStatus.value?.kind === "progress") {
+            rt.laneStatus.value = null;
+          }
+          return;
+        }
+        if (!next) return;
+        if (rejectedModelId && next.modelId === rejectedModelId) return;
         rt.laneStatus.value = {
           kind: "error",
           message: `${message}\n\n已切换到可用模型：${next.label}。${retrySuffix}`,
@@ -1935,9 +1944,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         const chatSessionId = String(rt.chatSessionId ?? "").trim() || "main";
         if (sessionId && rt.modelId) {
           const storedModelId = readModelIdPreference(sessionId, chatSessionId, nextActiveAgentId);
-          if (storedModelId !== null) {
-            rt.modelId.value = normalizeModelId(storedModelId);
-          }
+          rt.modelId.value = storedModelId !== null ? normalizeModelId(storedModelId) : "auto";
         }
         if (sessionId && rt.modelReasoningEffort) {
           const storedEffort = readReasoningEffortPreference(sessionId, preferenceLane, nextActiveAgentId, chatSessionId);
@@ -3532,12 +3539,31 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
               : output || "Model switched.",
           };
         } else {
-          rt.laneStatus.value = { kind: "error", message: output || "Model switch failed." };
+          const serverActiveAgentId = String((msg as { activeAgentId?: unknown }).activeAgentId ?? "").trim();
+          if (serverActiveAgentId && serverActiveAgentId !== String(rt.activeAgentId.value ?? "").trim()) {
+            rt.activeAgentId.value = serverActiveAgentId;
+          }
+          const isPassiveSync = String((msg as { source?: unknown }).source ?? "").trim().toLowerCase() === "sync";
           const failureInfo = msg.errorInfo && typeof msg.errorInfo === "object"
-            ? (msg.errorInfo as { code?: string })
+            ? (msg.errorInfo as { code?: string; requestedModel?: string })
             : undefined;
+          if (isPassiveSync && failureInfo?.code === "conversation_model_unavailable") {
+            if (rt.laneStatus.value?.kind === "progress") {
+              rt.laneStatus.value = null;
+            }
+            refreshUnavailableModel(output || "Model switch failed.", {
+              retryPromptHint: false,
+              silent: true,
+              rejectedModelId: failureInfo.requestedModel,
+            });
+            return;
+          }
+          rt.laneStatus.value = { kind: "error", message: output || "Model switch failed." };
           if (failureInfo?.code === "conversation_model_unavailable") {
-            refreshUnavailableModel(output || "Model switch failed.", { retryPromptHint: false });
+            refreshUnavailableModel(output || "Model switch failed.", {
+              retryPromptHint: false,
+              rejectedModelId: failureInfo.requestedModel,
+            });
           }
         }
         return;
@@ -3753,6 +3779,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
           code?: string;
           retryable?: boolean;
           needsReset?: boolean;
+          requestedModel?: string;
           verificationUrl?: string;
           verificationLinkText?: string;
           learnMoreUrl?: string;
@@ -3850,7 +3877,13 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         }
       }
       if (isUserAbort) discardAbortedPromptCard(rt, removeQueuedPrompt);
-      if (errorInfo?.code === "conversation_model_unavailable") refreshUnavailableModel(userMessage);
+      if (errorInfo?.code === "conversation_model_unavailable") {
+        const serverActiveAgentId = String((msg as { activeAgentId?: unknown }).activeAgentId ?? "").trim();
+        if (serverActiveAgentId && serverActiveAgentId !== String(rt.activeAgentId.value ?? "").trim()) {
+          rt.activeAgentId.value = serverActiveAgentId;
+        }
+        refreshUnavailableModel(userMessage, { rejectedModelId: errorInfo.requestedModel });
+      }
       void flushQueuedPrompts(rt, { preserveErrorStatus: true });
       return;
     }

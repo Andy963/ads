@@ -74,6 +74,14 @@ const selectedAgentId = computed(() => {
   return readyAgentIds.value[0] ?? "";
 });
 
+// Passive model/effort normalization must only fire once props.activeAgentId matches
+// the ready selectedAgentId so a transient local fallback never emits a cross-runtime
+// model_override or pollutes another agent's saved preferences.
+const activeAgentSynced = computed(() => {
+  const active = String(props.activeAgentId ?? "").trim();
+  return Boolean(selectedAgentId.value) && active === selectedAgentId.value;
+});
+
 watch(
   () => [
     Boolean(props.connected),
@@ -171,6 +179,7 @@ const effectiveModelId = computed(() => {
 watch(
   () => [
     Boolean(props.inputLocked),
+    activeAgentSynced.value,
     selectedAgentId.value,
     props.modelId,
     compatibleModelOptions.value
@@ -178,7 +187,7 @@ watch(
       .join("\n"),
   ],
   () => {
-    if (props.inputLocked) return;
+    if (props.inputLocked || !activeAgentSynced.value) return;
     const options = compatibleModelOptions.value;
     if (options.length === 0) return;
     const desired = effectiveModelId.value;
@@ -221,13 +230,14 @@ const reasoningEffortValue = computed(() => {
 watch(
   () => [
     Boolean(props.inputLocked),
+    activeAgentSynced.value,
     selectedAgentId.value,
     effectiveModelId.value,
     String(props.modelReasoningEffort ?? "").trim().toLowerCase(),
     reasoningEffortOptions.value.join("\n"),
   ],
   () => {
-    if (props.inputLocked || reasoningEffortOptions.value.length === 0) return;
+    if (props.inputLocked || !activeAgentSynced.value || reasoningEffortOptions.value.length === 0) return;
     const current = String(props.modelReasoningEffort ?? "").trim().toLowerCase();
     if (!current || current === reasoningEffortValue.value) return;
     runPassiveModelSync(() => emit("setReasoningEffort", reasoningEffortValue.value));

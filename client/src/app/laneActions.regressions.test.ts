@@ -79,6 +79,27 @@ describe("laneActions regressions", () => {
       expect(runtime.laneStatus.value?.message).toBe("Switching model: Friendly alias…");
       expect(send).toHaveBeenCalledWith("model_override", expect.objectContaining({ model: "catalog-record" }), expect.any(Object));
     });
+
+    it("does not write a known-incompatible cross-runtime model into another agent's stored preference", () => {
+      const { actions, runtime, ctx } = createHarness("default");
+      runtime.activeAgentId.value = "agy";
+      runtime.ws = { send: vi.fn(() => true) };
+      ctx.models.value = [
+        {
+          id: "model-native-uuid",
+          modelId: "gemini-4-neon",
+          displayName: "gemini-4-neon",
+          provider: "NativeOpenAI",
+          providerId: "provider-1",
+          isEnabled: true,
+          isDefault: false,
+        },
+      ];
+
+      actions.setAcopilotModelId("model-native-uuid");
+
+      expect(readModelIdPreference("default", "advisor", "agy")).toBeNull();
+    });
   });
 
   describe("Acopilot queue dismissal", () => {
