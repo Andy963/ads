@@ -82,6 +82,11 @@ impl ModelResolver {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .unwrap_or("default");
+        if is_foreign_acp_model_id(requested) {
+            return Err(NativeError::Configuration(format!(
+                "Model \"{requested}\" belongs to an ACP runtime and cannot be used with the Native runtime"
+            )));
+        }
         let saved = self.find_saved_model(&connection, requested)?;
         if let Some(saved) = saved {
             return self.resolve_saved(&connection, owner, requested, saved, options);
@@ -90,6 +95,13 @@ impl ModelResolver {
             return Err(NativeError::Configuration(
                 "Reviewer requires a saved model and owner-scoped credentials".to_string(),
             ));
+        }
+        let has_saved_conversation_models =
+            !list_service_models(&connection, ads_state::CONVERSATION_SERVICE)?.is_empty();
+        if requested != "default" && has_saved_conversation_models {
+            return Err(NativeError::Configuration(format!(
+                "Native runtime model \"{requested}\" is not configured"
+            )));
         }
         let fallback = resolve_codex_config(&self.env)?;
         let mut options = request_options(None);
@@ -464,6 +476,16 @@ fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
+fn is_foreign_acp_model_id(requested: &str) -> bool {
+    let trimmed = requested.trim();
+    trimmed
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agy:"))
+        || trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("codex:"))
+}
+
 fn non_empty(value: Option<&String>) -> Option<String> {
     value
         .map(|value| value.trim())
@@ -505,6 +527,97 @@ mod tests {
             })))
             .parallel_tool_calls,
             None
+        );
+    }
+
+    #[test]
+    fn rejects_acp_prefixed_and_unregistered_models_instead_of_codex_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = ads_state::StateDb::open(dir.path().join("state.db")).expect("state db");
+        let mut env = HashMap::new();
+        env.insert(
+            "CODEX_API_KEY".to_string(),
+            "test-codex-fallback-key".to_string(),
+        );
+        env.insert(
+            "CODEX_BASE_URL".to_string(),
+            "https://cpa.example.com/v1".to_string(),
+        );
+        let resolver = ModelResolver::with_env(db.clone(), env);
+
+        // ACP-prefixed model IDs must be rejected even when no DB models exist.
+        for foreign in ["agy:gemini-4-neon", "AGY:claude-4", "codex:gpt-5.3-codex"] {
+            let err = resolver
+                .resolve(&ResolveOptions {
+                    owner: "user-1".to_string(),
+                    model: Some(foreign.to_string()),
+                    require_owner_credentials: false,
+                })
+                .expect_err("foreign ACP model must fail");
+            assert!(
+                matches!(err, NativeError::Configuration(_)),
+                "expected Configuration error for {foreign}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("ACP runtime"),
+                "unexpected error message for {foreign}: {err}"
+            );
+        }
+
+        // Seed a saved Native conversation model.
+        {
+            let mut conn = db.connect().expect("conn");
+            ads_state::upsert_model_provider(
+                &conn,
+                &ads_contract::models::ModelProvider {
+                    id: "prov-1".to_string(),
+                    name: "NativeProvider".to_string(),
+                    base_url: "https://native.example.com/v1".to_string(),
+                    credential_profile: None,
+                    wire_api: Some("chat".to_string()),
+                    is_enabled: true,
+                    updated_at: None,
+                },
+                1_700_000_000_000,
+            )
+            .expect("provider");
+            ads_state::upsert_model_config(
+                &mut conn,
+                &ModelConfig {
+                    id: "model-native-1".to_string(),
+                    model_id: "gemini-4-neon".to_string(),
+                    display_name: "Gemini 4 Neon".to_string(),
+                    provider: "NativeProvider".to_string(),
+                    provider_id: Some("prov-1".to_string()),
+                    is_enabled: true,
+                    is_default: true,
+                    config_json: None,
+                    updated_at: None,
+                },
+                1_700_000_000_000,
+            )
+            .expect("model");
+            ads_state::save_model_service(
+                &mut conn,
+                ads_state::CONVERSATION_SERVICE,
+                &["model-native-1".to_string()],
+                Some("model-native-1"),
+            )
+            .expect("service");
+        }
+
+        // Unregistered explicit models must fail with Configuration instead of hitting CODEX_BASE_URL.
+        let err = resolver
+            .resolve(&ResolveOptions {
+                owner: "user-1".to_string(),
+                model: Some("claude-sonnet-5-5".to_string()),
+                require_owner_credentials: false,
+            })
+            .expect_err("unregistered explicit model must fail when saved models exist");
+        assert!(matches!(err, NativeError::Configuration(_)));
+        assert!(
+            err.to_string().contains("not configured"),
+            "unexpected error: {err}"
         );
     }
 }

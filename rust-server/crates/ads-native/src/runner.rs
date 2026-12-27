@@ -243,6 +243,13 @@ impl NativePromptRunner {
                         &entry.history_key,
                         &entry.client_message_id,
                         &PromptExecutionMetadata {
+                            agent_id: payload
+                                .get("agentId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .or_else(|| Some(self.options.agent_id.clone())),
+                            model: saved_model.map(str::to_string),
+                            model_reasoning_effort: saved_effort.map(str::to_string),
                             turn_started_at: Some(turn_started_at),
                             ..PromptExecutionMetadata::default()
                         },

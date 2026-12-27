@@ -5,8 +5,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::completion::{
-    await_with_stream_idle_timeout, effective_stream_idle_timeout, http_error,
-    normalize_upstream_base_url, take_sse_event_bytes, upstream_http_client,
+    await_with_stream_idle_timeout, effective_stream_idle_timeout, normalize_upstream_base_url,
+    read_http_error, take_sse_event_bytes, upstream_http_client,
 };
 use crate::error::{NativeError, NativeProviderErrorKind, NativeResult};
 use crate::types::{
@@ -240,7 +240,7 @@ pub(crate) async fn complete_responses(
                 "Native Responses upstream redirect was not followed [redacted]",
             ));
         }
-        return Err(http_error(status.as_u16()));
+        return Err(read_http_error(response, status.as_u16(), request, cancellation).await);
     }
     let content_type = response
         .headers()

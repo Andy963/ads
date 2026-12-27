@@ -854,19 +854,72 @@ impl PromptExecutionMetadata {
                 next_outcome.or_else(|| normalize_turn_outcome(self.turn_outcome.as_deref())),
             )
         };
+        let next_agent_id = prefer(&other.agent_id, &self.agent_id);
+        let agent_changed = restarting_attempt
+            && other
+                .agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .zip(
+                    self.agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty()),
+                )
+                .is_some_and(|(next, prev)| next != prev);
+        let next_model = if agent_changed {
+            other
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        } else {
+            prefer(&other.model, &self.model)
+        };
+        let (effective_agent_id, effective_model, effective_model_reasoning_effort) =
+            if restarting_attempt {
+                (
+                    other
+                        .effective_agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                    other
+                        .effective_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                    other
+                        .effective_model_reasoning_effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                )
+            } else {
+                (
+                    prefer(&other.effective_agent_id, &self.effective_agent_id),
+                    prefer(&other.effective_model, &self.effective_model),
+                    prefer(
+                        &other.effective_model_reasoning_effort,
+                        &self.effective_model_reasoning_effort,
+                    ),
+                )
+            };
         Self {
-            agent_id: prefer(&other.agent_id, &self.agent_id),
-            model: prefer(&other.model, &self.model),
+            agent_id: next_agent_id,
+            model: next_model,
             model_reasoning_effort: prefer(
                 &other.model_reasoning_effort,
                 &self.model_reasoning_effort,
             ),
-            effective_agent_id: prefer(&other.effective_agent_id, &self.effective_agent_id),
-            effective_model: prefer(&other.effective_model, &self.effective_model),
-            effective_model_reasoning_effort: prefer(
-                &other.effective_model_reasoning_effort,
-                &self.effective_model_reasoning_effort,
-            ),
+            effective_agent_id,
+            effective_model,
+            effective_model_reasoning_effort,
             origin: prefer(&other.origin, &self.origin),
             turn_started_at,
             turn_completed_at,
@@ -1385,6 +1438,23 @@ mod tests {
         assert_eq!(parsed_restarted.turn_started_at, Some(1_700_000_050_000));
         assert_eq!(parsed_restarted.turn_completed_at, None);
         assert_eq!(parsed_restarted.turn_outcome, None);
+        assert_eq!(parsed_restarted.effective_agent_id, None);
+        assert_eq!(parsed_restarted.effective_model, None);
+
+        // Retrying on a different runtime with no explicit model clears the previous runtime's model.
+        let cross_runtime_retry = merge_prompt_execution_metadata_into_kind(
+            &completed,
+            &PromptExecutionMetadata {
+                agent_id: Some("agy".to_string()),
+                turn_started_at: Some(1_700_000_060_000),
+                ..PromptExecutionMetadata::default()
+            },
+        );
+        let parsed_cross = parse_prompt_execution_metadata(Some(&cross_runtime_retry));
+        assert_eq!(parsed_cross.agent_id.as_deref(), Some("agy"));
+        assert_eq!(parsed_cross.model, None);
+        assert_eq!(parsed_cross.turn_started_at, Some(1_700_000_060_000));
+        assert_eq!(parsed_cross.turn_outcome, None);
 
         // Legacy entries without timing fields parse cleanly as None.
         let legacy = parse_prompt_execution_metadata(Some(

@@ -70,6 +70,16 @@ impl PromptQueueRunner for RecordingNativeRunner {
                 .unwrap_or_default()
                 .to_string();
             self.calls.lock().expect("calls lock").push(text.clone());
+            if text.contains("[fail-native]") {
+                let message = "Native upstream request failed with status 400: simulated failure";
+                context.emit(json!({
+                    "type": "error",
+                    "clientMessageId": entry.client_message_id,
+                    "message": message,
+                    "outcome": "failed",
+                }));
+                return Ok(PromptQueueRunOutcome::failure(message.to_string()));
+            }
             let reply = format!("native-echo: {text}");
             context.emit(json!({
                 "type": "result",
@@ -5736,4 +5746,228 @@ for line in sys.stdin:
     assert!(discovered_model_ids(&models_missing, CODEX_AGENT_ID).is_empty());
 
     short_registry.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn ws_cross_runtime_retry_switches_agent_and_rejects_mismatched_models() {
+    let fixture = build_runtime_fixture();
+    fixture.registry.probe_all().await;
+    let cookie = login_cookie(&fixture.app).await;
+
+    // Seed a Native conversation model so catalog validation has an enabled Native model.
+    let (status, provider) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-providers",
+        &cookie,
+        Some(json!({
+            "name": "NativeOpenAI",
+            "baseUrl": "https://api.example.com/v1",
+            "wireApi": "chat",
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{provider}");
+    let provider_id = provider["id"].as_str().expect("provider id").to_string();
+    let (status, native_model) = authed_request(
+        &fixture.app,
+        "POST",
+        "/api/model-configs",
+        &cookie,
+        Some(json!({
+            "modelId": "gemini-4-neon",
+            "displayName": "gemini-4-neon",
+            "provider": "NativeOpenAI",
+            "providerId": provider_id,
+            "isEnabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{native_model}");
+    let native_model_id = native_model["id"]
+        .as_str()
+        .expect("native model id")
+        .to_string();
+    let (status, service_res) = authed_request(
+        &fixture.app,
+        "PUT",
+        "/api/model-services/conversation",
+        &cookie,
+        Some(json!({
+            "modelIds": [native_model_id],
+            "defaultModelId": native_model_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{service_res}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let app = fixture.app.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("ws://{addr}/ws"))
+        .header(header::HOST, addr.to_string())
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "ads-session.cross-rt-retry, ads-chat.acopilot",
+        )
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, "http://localhost")
+        .body(())
+        .expect("ws req");
+    let (mut ws, _) = connect_async(req).await.expect("ws connect");
+    let _ = recv_frame_of_type(&mut ws, "agents").await;
+
+    // 1. Cross-runtime mismatch (`agentId: "native"` with an AGY model) must be rejected before enqueueing.
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-cross-mismatch",
+            "payload": {
+                "text": "should be rejected",
+                "agentId": NATIVE_AGENT_ID,
+                "model": "gemini-2.5-pro"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send mismatched prompt");
+    let mut mismatch_error: Option<Value> = None;
+    for _ in 0..10 {
+        let frame = recv_json_frame(&mut ws).await;
+        if frame["type"] == "error" && frame["clientMessageId"] == "cm-cross-mismatch" {
+            mismatch_error = Some(frame);
+            break;
+        }
+    }
+    let mismatch_error = mismatch_error.expect("expected mismatch rejection");
+    assert_eq!(mismatch_error["rejectedBeforeAck"], json!(true));
+    assert!(
+        mismatch_error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("is not available for runtime 'native'"),
+        "{mismatch_error}"
+    );
+    assert!(fixture.native_runner.calls().is_empty());
+
+    // 2. Run a turn on `native` that fails.
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-cross-retry-1",
+            "payload": {
+                "text": "deploy please [fail-native]",
+                "agentId": NATIVE_AGENT_ID,
+                "model": native_model_id
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send failing native prompt");
+    let mut saw_native_fail = false;
+    for _ in 0..20 {
+        let frame = recv_json_frame(&mut ws).await;
+        if frame["type"] == "error" && frame["clientMessageId"] == "cm-cross-retry-1" {
+            saw_native_fail = true;
+            break;
+        }
+    }
+    assert!(saw_native_fail, "native turn must fail first");
+    assert_eq!(fixture.native_runner.calls().len(), 1);
+
+    // 3. Switch lane to `agy` and retry the failed turn with `retry_original: true`.
+    ws.send(Message::Text(
+        json!({
+            "type": "set_agent",
+            "payload": { "agentId": AGY_DEFAULT_AGENT_ID }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("switch to agy");
+    let mut switched_agy = false;
+    for _ in 0..10 {
+        let frame = recv_json_frame(&mut ws).await;
+        if frame["type"] == "agents" && frame["activeAgentId"] == AGY_DEFAULT_AGENT_ID {
+            switched_agy = true;
+            break;
+        }
+    }
+    assert!(switched_agy, "expected set_agent to switch lane to agy");
+
+    ws.send(Message::Text(
+        json!({
+            "type": "prompt",
+            "client_message_id": "cm-cross-retry-1",
+            "payload": {
+                "text": "deploy please [fail-native]",
+                "agentId": AGY_DEFAULT_AGENT_ID,
+                "model": "gemini-2.5-pro",
+                "model_reasoning_effort": "high",
+                "replay_incomplete": true,
+                "retry_original": true
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("retry failed turn on agy");
+
+    let mut agy_retry_output: Option<String> = None;
+    for _ in 0..40 {
+        let frame = recv_json_frame(&mut ws).await;
+        let id_ok = frame["clientMessageId"] == "cm-cross-retry-1"
+            || frame["client_message_id"] == "cm-cross-retry-1";
+        if frame["type"] == "result" && id_ok && frame["ok"] == json!(true) {
+            agy_retry_output = frame["output"].as_str().map(str::to_string);
+            break;
+        }
+    }
+    let output = agy_retry_output.expect("retry on agy must succeed");
+    assert!(
+        output.contains("[via-mock-agy]"),
+        "retry must execute on agy rather than native: {output}"
+    );
+    assert_eq!(
+        fixture.native_runner.calls().len(),
+        1,
+        "native runner must not be invoked again on agy retry"
+    );
+
+    // Verify history execution metadata updated to agy + gemini-2.5-pro upon retry completion.
+    let history_kind: String = fixture
+        .db
+        .connect()
+        .expect("conn")
+        .query_row(
+            "SELECT kind FROM history_entries WHERE kind LIKE 'client_message_id:cm-cross-retry-1%' ORDER BY id ASC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("history entry kind");
+    let meta = ads_state::parse_prompt_execution_metadata(Some(&history_kind));
+    assert_eq!(meta.agent_id.as_deref(), Some(AGY_DEFAULT_AGENT_ID));
+    assert_eq!(meta.model.as_deref(), Some("gemini-2.5-pro"));
+    assert_eq!(meta.turn_outcome.as_deref(), Some("completed"));
+
+    drop(ws);
+    server.abort();
+    fixture.registry.shutdown_all().await;
 }

@@ -3,6 +3,7 @@ use std::future::Future;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use regex::Regex;
 use reqwest::Client;
 use serde_json::{Map, Value, json};
 
@@ -16,6 +17,9 @@ pub const DEFAULT_NATIVE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const HTTP_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 8 * 1024;
+const MAX_HTTP_ERROR_DETAIL_CHARS: usize = 240;
 const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
 const SUPPORTED_FINISH_REASONS: [&str; 4] = ["stop", "length", "tool_calls", "content_filter"];
 
@@ -160,7 +164,7 @@ async fn complete_chat(
                 "Native upstream redirect was not followed [redacted]",
             ));
         }
-        return Err(http_error(status.as_u16()));
+        return Err(read_http_error(response, status.as_u16(), request, cancellation).await);
     }
     if request.streaming {
         parse_chat_stream(
@@ -689,8 +693,131 @@ pub(crate) fn parse_usage(value: Option<&Value>) -> Option<NativeUsage> {
     (!usage.is_empty()).then_some(usage)
 }
 
-pub(crate) fn http_error(status: u16) -> NativeError {
-    NativeError::ProviderHttp { status }
+pub(crate) async fn read_http_error(
+    mut response: reqwest::Response,
+    status: u16,
+    request: &NativeCompletionRequest,
+    cancellation: &Cancellation,
+) -> NativeError {
+    let mut bytes = Vec::new();
+    let deadline = tokio::time::Instant::now() + HTTP_ERROR_BODY_TIMEOUT;
+    while bytes.len() < MAX_HTTP_ERROR_BODY_BYTES {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let next = tokio::select! {
+            _ = cancellation.cancelled() => return NativeError::Cancelled,
+            chunk = tokio::time::timeout(remaining, response.chunk()) => chunk,
+        };
+        match next {
+            Ok(Ok(Some(chunk))) => {
+                let take = (MAX_HTTP_ERROR_BODY_BYTES - bytes.len()).min(chunk.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    let detail = extract_sanitized_http_error_detail(&bytes, &request.api_key);
+    eprintln!(
+        "[ads-native] upstream HTTP error status={status} wire_api={:?} model={} detail={}",
+        request.wire_api,
+        request.model,
+        detail.as_deref().unwrap_or("<empty body>")
+    );
+    NativeError::ProviderHttp { status, detail }
+}
+
+pub(crate) fn extract_sanitized_http_error_detail(bytes: &[u8], api_key: &str) -> Option<String> {
+    let raw = String::from_utf8_lossy(bytes);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let extracted = serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|value| extract_json_error_detail(&value))
+        .unwrap_or_else(|| trimmed.to_string());
+    let sanitized = redact_http_error_detail(&extracted, api_key);
+    let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&collapsed, MAX_HTTP_ERROR_DETAIL_CHARS))
+}
+
+fn extract_json_error_detail(value: &Value) -> Option<String> {
+    let root = value.as_object()?;
+    let read_non_empty = |obj: &Map<String, Value>, keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            obj.get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    };
+    if let Some(err) = root.get("error") {
+        if let Some(text) = err.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(text.to_string());
+        }
+        if let Some(err_obj) = err.as_object() {
+            let message = read_non_empty(err_obj, &["message", "detail", "reason"]);
+            let code = read_non_empty(err_obj, &["code", "type"]);
+            return match (code, message) {
+                (Some(code), Some(message)) => {
+                    if message
+                        .to_ascii_lowercase()
+                        .contains(&code.to_ascii_lowercase())
+                    {
+                        Some(message)
+                    } else {
+                        Some(format!("[{code}] {message}"))
+                    }
+                }
+                (None, Some(message)) => Some(message),
+                (Some(code), None) => Some(code),
+                (None, None) => None,
+            };
+        }
+    }
+    read_non_empty(root, &["message", "detail", "error_description"])
+}
+
+fn redact_http_error_detail(input: &str, api_key: &str) -> String {
+    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    let mut text = if api_key.trim().is_empty() {
+        input.to_string()
+    } else {
+        input.replace(api_key.trim(), "[redacted]")
+    };
+    let bearer_re = BEARER_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}").expect("bearer regex")
+    });
+    text = bearer_re
+        .replace_all(&text, "Bearer [redacted]")
+        .into_owned();
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|gh[pousr]_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AKIA[0-9A-Z]{16})\b",
+        )
+        .expect("token regex")
+    });
+    token_re.replace_all(&text, "[redacted]").into_owned()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
 }
 
 fn transport_error(error: reqwest::Error, cancellation: &Cancellation) -> NativeError {
@@ -757,6 +884,50 @@ mod tests {
         assert_eq!(
             extract_reasoning_str(preferred_case.as_object().unwrap()),
             Some("Primary thought")
+        );
+    }
+
+    #[test]
+    fn extracts_and_redacts_upstream_http_error_details() {
+        let synthetic_api_key = ["test", "-secret-", "key-1234567890"].concat();
+        let synthetic_sk = ["sk-", "live1234567890abcdef"].concat();
+        let body = json!({
+            "error": {
+                "code": "model_not_found",
+                "message": format!(
+                    "Model agy:gemini-4-neon not found for Bearer {} using {} and {}",
+                    "tok_abcdef1234567890", synthetic_api_key, synthetic_sk
+                )
+            }
+        })
+        .to_string();
+        let detail = extract_sanitized_http_error_detail(body.as_bytes(), &synthetic_api_key)
+            .expect("detail");
+        assert!(detail.starts_with("[model_not_found] "), "got {detail}");
+        assert!(detail.contains("agy:gemini-4-neon"), "got {detail}");
+        assert!(
+            !detail.contains(&synthetic_api_key),
+            "leaked api_key: {detail}"
+        );
+        assert!(!detail.contains(&synthetic_sk), "leaked sk token: {detail}");
+        assert!(
+            !detail.contains("tok_abcdef1234567890"),
+            "leaked bearer: {detail}"
+        );
+
+        let formatted = NativeError::ProviderHttp {
+            status: 400,
+            detail: Some(detail),
+        }
+        .to_string();
+        assert!(formatted.starts_with("Native upstream request failed with status 400: "));
+        assert_eq!(
+            NativeError::ProviderHttp {
+                status: 400,
+                detail: None
+            }
+            .to_string(),
+            "Native upstream request failed with status 400"
         );
     }
 }

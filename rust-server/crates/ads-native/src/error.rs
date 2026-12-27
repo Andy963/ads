@@ -27,8 +27,8 @@ pub enum NativeError {
     Context(String),
     #[error("{0}")]
     Storage(#[from] ads_state::StateError),
-    #[error("Native upstream request failed with status {status}")]
-    ProviderHttp { status: u16 },
+    #[error("{}", format_provider_http_error(*status, detail.as_deref()))]
+    ProviderHttp { status: u16, detail: Option<String> },
     #[error("{message}")]
     Provider {
         message: String,
@@ -41,6 +41,13 @@ pub enum NativeError {
     Io(String),
     #[error("{0}")]
     Tool(String),
+}
+
+fn format_provider_http_error(status: u16, detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(detail) => format!("Native upstream request failed with status {status}: {detail}"),
+        None => format!("Native upstream request failed with status {status}"),
+    }
 }
 
 impl NativeError {
@@ -63,7 +70,7 @@ impl NativeError {
                 status,
                 ..
             } => status.is_none_or(crate::is_retryable_http_status),
-            Self::ProviderHttp { status } => crate::is_retryable_http_status(*status),
+            Self::ProviderHttp { status, .. } => crate::is_retryable_http_status(*status),
             Self::Storage(error) => error.is_busy(),
             _ => false,
         }

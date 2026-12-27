@@ -56,7 +56,7 @@ pub fn max_attempts(retry_count: usize) -> usize {
 
 pub fn is_retryable_model_error(error: &NativeError) -> bool {
     match error {
-        NativeError::ProviderHttp { status } => is_retryable_http_status(*status),
+        NativeError::ProviderHttp { status, .. } => is_retryable_http_status(*status),
         NativeError::Provider { kind, status, .. } => match kind {
             NativeProviderErrorKind::Transient => status.is_none_or(is_retryable_http_status),
             NativeProviderErrorKind::Permanent | NativeProviderErrorKind::Malformed => false,
@@ -675,10 +675,12 @@ mod tests {
         assert!(!transient_with_401_status.is_transient());
 
         assert!(!is_retryable_model_error(&NativeError::ProviderHttp {
-            status: 401
+            status: 401,
+            detail: None,
         }));
         assert!(is_retryable_model_error(&NativeError::ProviderHttp {
-            status: 429
+            status: 429,
+            detail: Some("rate limited".to_string()),
         }));
         assert!(!is_retryable_model_error(&NativeError::Tool(
             "request_id=trace-429".to_string()

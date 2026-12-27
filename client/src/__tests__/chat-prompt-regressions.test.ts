@@ -746,6 +746,77 @@ describe("issue-478: turn failure retry", () => {
     });
   });
 
+  it("uses the current activeAgentId and current runtime model when retrying after switching runtimes", async () => {
+    const { chat, rt } = mountHarness();
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    rt.ws = { sendPrompt } as never;
+    rt.activeAgentId.value = "agy";
+    rt.modelId.value = "agy:gemini-4-neon";
+    rt.modelReasoningEffort.value = "xhigh";
+    const failure = { id: "failure-cross-rt", role: "system" as const, kind: "error" as const, content: "Native 400" };
+    rt.messages.value = [
+      {
+        id: "failed-native-turn",
+        role: "user",
+        kind: "text",
+        content: "Retry on agy",
+        execution: {
+          agentId: "native",
+          model: "model-7dca5c6a-73c9-40fc-8c5c-ef2897103660",
+          modelReasoningEffort: "high",
+        },
+      },
+      failure,
+    ];
+
+    chat.retryPrompt(failure, rt);
+    await settle();
+
+    expect(sendPrompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      agentId: "agy",
+      model: "agy:gemini-4-neon",
+      model_reasoning_effort: "xhigh",
+      replay_incomplete: true,
+      retry_original: true,
+    }), "failed-native-turn");
+  });
+
+  it("does not leak the previous runtime's model when retrying after switching runtimes with auto model", async () => {
+    const { chat, rt } = mountHarness();
+    const sendPrompt = vi.fn().mockReturnValue(true);
+    rt.ws = { sendPrompt } as never;
+    rt.activeAgentId.value = "agy";
+    rt.modelId.value = "auto";
+    rt.modelReasoningEffort.value = "xhigh";
+    const failure = { id: "failure-cross-rt-auto", role: "system" as const, kind: "error" as const, content: "Native 400" };
+    rt.messages.value = [
+      {
+        id: "failed-native-turn-auto",
+        role: "user",
+        kind: "text",
+        content: "Retry on agy with auto",
+        execution: {
+          agentId: "native",
+          model: "model-7dca5c6a-73c9-40fc-8c5c-ef2897103660",
+          modelReasoningEffort: "high",
+        },
+      },
+      failure,
+    ];
+
+    chat.retryPrompt(failure, rt);
+    await settle();
+
+    const payload = sendPrompt.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(payload).not.toHaveProperty("model");
+    expect(payload).toMatchObject({
+      agentId: "agy",
+      model_reasoning_effort: "xhigh",
+      replay_incomplete: true,
+      retry_original: true,
+    });
+  });
+
   it.each(["offline", "sync", "locked"])("queues a retry with feedback while %s and sends it once when ready", async (gate) => {
     const { chat, rt } = mountHarness();
     const sendPrompt = vi.fn().mockReturnValue(true);

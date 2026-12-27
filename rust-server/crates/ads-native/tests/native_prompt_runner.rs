@@ -1083,6 +1083,62 @@ async fn records_upstream_http_failure_in_history_and_transcript() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn surfaces_redacted_upstream_400_details_for_chat_and_responses() {
+    let synthetic_bearer = ["tok_", "secret9876543210"].concat();
+    for (wire_api, route_path) in [
+        ("chat", "/v1/chat/completions"),
+        ("responses", "/v1/responses"),
+    ] {
+        let bearer_for_route = synthetic_bearer.clone();
+        let router = Router::new().route(
+            route_path,
+            post(move || {
+                let bearer = bearer_for_route.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(json!({
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": format!(
+                                    "unsupported parameter reasoning_effort for Bearer {bearer}"
+                                )
+                            }
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let harness = Harness::start_with_wire(router, wire_api, requests).await;
+        let entry = harness.enqueue(&format!("cm-400-{wire_api}"), "trigger 400");
+        let outcome = harness
+            .runner
+            .run_prompt(entry, harness.context())
+            .await
+            .expect("run prompt");
+        assert!(!outcome.ok);
+        let err = outcome.error.as_deref().unwrap_or_default();
+        assert!(
+            err.contains(
+                "status 400: [invalid_request_error] unsupported parameter reasoning_effort"
+            ),
+            "wire_api={wire_api} unexpected error: {err}"
+        );
+        assert!(
+            !err.contains(&synthetic_bearer),
+            "wire_api={wire_api} leaked bearer token: {err}"
+        );
+        assert!(
+            err.contains("Bearer [redacted]"),
+            "wire_api={wire_api}: {err}"
+        );
+        harness.drain().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_records_interrupted_turn_and_error_history() {
     let harness = Harness::start(chat_hanging_router()).await;
     let entry = harness.enqueue("cm-cancel", "hang");

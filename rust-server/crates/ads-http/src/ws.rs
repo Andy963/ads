@@ -4854,6 +4854,69 @@ async fn handle_prompt_message(
         let effective_agent_id = registry
             .resolve_runtime_agent_id(&requested_agent_id)
             .unwrap_or(requested_agent_id);
+        let explicit_model = queue_payload
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+            .map(str::to_string);
+        if let Some(explicit_model) = explicit_model
+            && registry.is_agent_ready(&effective_agent_id).is_ok()
+        {
+            let db = connection.state.auth.db().clone();
+            let registry_for_model = Arc::clone(registry);
+            let agent_for_model = effective_agent_id.clone();
+            let model_for_lookup = explicit_model.clone();
+            let resolved_model = tokio::task::spawn_blocking(move || {
+                let conn = db.connect().map_err(|error| error.to_string())?;
+                initialize_model_services(&conn).map_err(|error| error.to_string())?;
+                registry_for_model
+                    .resolve_catalog_model_for_agent(&conn, &agent_for_model, &model_for_lookup)
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+            match resolved_model {
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => {
+                    let message = format!(
+                        "Model '{explicit_model}' is not available for runtime '{effective_agent_id}'."
+                    );
+                    return send_json(
+                        socket,
+                        build_prompt_rejection_error_frame(
+                            client_message_id,
+                            retry_original,
+                            &message,
+                        ),
+                    )
+                    .await;
+                }
+                Ok(Err(error)) => {
+                    let message = format!("Model validation failed: {error}");
+                    return send_json(
+                        socket,
+                        build_prompt_rejection_error_frame(
+                            client_message_id,
+                            retry_original,
+                            &message,
+                        ),
+                    )
+                    .await;
+                }
+                Err(error) => {
+                    let message = format!("Model validation failed: {error}");
+                    return send_json(
+                        socket,
+                        build_prompt_rejection_error_frame(
+                            client_message_id,
+                            retry_original,
+                            &message,
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
         if !replay_incomplete
             && !retry_original
             && effective_agent_id != connection.active_agent_id
