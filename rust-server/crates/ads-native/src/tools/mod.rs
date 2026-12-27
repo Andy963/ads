@@ -97,6 +97,7 @@ pub(crate) struct NativeToolExecutor {
     read_history: Option<ReadHistory>,
     subagent: Option<SubagentContext>,
     read_only: bool,
+    allowed_readonly_files: Vec<PathBuf>,
     middleware: Option<MiddlewarePipeline>,
     middleware_context: Option<TurnContext>,
     commands: CommandManager,
@@ -132,6 +133,7 @@ impl NativeToolExecutor {
             read_history,
             subagent: None,
             read_only: false,
+            allowed_readonly_files: Vec::new(),
             middleware: None,
             middleware_context: None,
             command_output: Mutex::new(HashMap::new()),
@@ -146,6 +148,17 @@ impl NativeToolExecutor {
 
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    /// Allow-lists a single exact external file path for `read_file` only (used for sanitized
+    /// omitted-history handoff snapshots stored in the ADS state directory). Write, patch,
+    /// search, list, and command tools remain strictly confined to `workspace_root`.
+    pub fn with_allowed_readonly_file(mut self, path: PathBuf) -> Self {
+        let canonical = fs::canonicalize(&path).unwrap_or(path);
+        if !self.allowed_readonly_files.contains(&canonical) {
+            self.allowed_readonly_files.push(canonical);
+        }
         self
     }
 
@@ -424,9 +437,22 @@ impl NativeToolExecutor {
         }
     }
 
+    fn resolve_readable_path(&self, file: &str) -> NativeResult<PathBuf> {
+        let trimmed = file.trim();
+        let raw = Path::new(trimmed);
+        if raw.is_absolute()
+            && !self.allowed_readonly_files.is_empty()
+            && let Ok(canonical) = fs::canonicalize(raw)
+            && self.allowed_readonly_files.contains(&canonical)
+        {
+            return Ok(canonical);
+        }
+        resolve_path(&self.workspace_root, file, false)
+    }
+
     fn read_file(&self, args: Map<String, Value>) -> NativeResult<NativeToolExecutionResult> {
         let file = string_argument(&args, "file", true)?;
-        let path = resolve_path(&self.workspace_root, &file, false)?;
+        let path = self.resolve_readable_path(&file)?;
         let metadata = fs::metadata(&path)
             .map_err(|error| NativeError::Tool(format!("failed to stat {file}: {error}")))?;
         if !metadata.is_file() {
@@ -1597,5 +1623,55 @@ mod tests {
         );
         assert!(!mw_res.output.contains(&"G".repeat(64)));
         mw_executor.dispose().await;
+    }
+
+    #[test]
+    fn allowed_readonly_file_permits_read_file_only_without_loosening_sandbox() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let external_dir = tempfile::tempdir().expect("external");
+        let allowed_snap = external_dir.path().join("lane-allowed.md");
+        let sibling_secret = external_dir.path().join("lane-other.md");
+        fs::write(&allowed_snap, "Snapshot line 1\nSnapshot line 2\n").expect("write allowed");
+        fs::write(&sibling_secret, "Other lane secret\n").expect("write sibling");
+
+        let executor = NativeToolExecutor::new(
+            workspace.path().to_path_buf(),
+            Vec::new(),
+            Cancellation::new(),
+            None,
+        )
+        .expect("executor")
+        .with_allowed_readonly_file(allowed_snap.clone());
+
+        // Exact allow-listed snapshot file is readable via `read_file`.
+        let mut read_args = Map::new();
+        read_args.insert(
+            "file".to_string(),
+            json!(allowed_snap.to_string_lossy().to_string()),
+        );
+        let ok = executor
+            .read_file(read_args)
+            .expect("read allowed snapshot");
+        assert!(ok.output.contains("Snapshot line 1"));
+
+        // Unrelated sibling file in the same external directory remains blocked.
+        let mut sibling_args = Map::new();
+        sibling_args.insert(
+            "file".to_string(),
+            json!(sibling_secret.to_string_lossy().to_string()),
+        );
+        let err = executor
+            .read_file(sibling_args)
+            .expect_err("sibling file must remain blocked");
+        assert!(err.to_string().contains("escapes the workspace root"));
+
+        // `resolve_path` used by write/patch/list/search still rejects the external snapshot.
+        let patch_err = resolve_path(
+            &executor.workspace_root,
+            &allowed_snap.to_string_lossy(),
+            false,
+        )
+        .expect_err("resolve_path must keep external snapshot outside workspace");
+        assert!(patch_err.to_string().contains("escapes the workspace root"));
     }
 }

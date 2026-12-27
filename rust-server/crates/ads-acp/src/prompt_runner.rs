@@ -13,16 +13,17 @@ use ads_runtime::scheduler::{
     ScheduleExecuteFuture, ScheduleExecutor, SchedulerExecutionInput, normalize_workspace_root,
 };
 use ads_runtime::{
-    ContextHandoffBuildInput, LaneTurn, LaneTurnKey, LaneTurnKind, PromptEventEmitter,
-    PromptQueueDeferredResume, PromptQueueFuture, PromptQueueRunOutcome, PromptQueueRunner,
-    PromptRunContext, build_context_handoff, compose_prompt_with_handoff, decide_handoff_mode,
-    resolve_handoff_token_cap,
+    ContextHandoffBuildInput, ContextHandoffDecision, LaneTurn, LaneTurnKey, LaneTurnKind,
+    PromptEventEmitter, PromptQueueDeferredResume, PromptQueueFuture, PromptQueueRunOutcome,
+    PromptQueueRunner, PromptRunContext, build_context_handoff,
+    build_context_handoff_with_snapshot, compose_prompt_with_handoff, decide_handoff_mode,
+    estimate_handoff_tokens, resolve_handoff_token_cap,
 };
 use ads_state::{
     CONTEXT_HANDOFF_WATERMARK_NAMESPACE, ContextHandoffWatermark,
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
-    HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult,
-    build_client_message_history_kind, clear_context_handoff_watermark, history_client_message_id,
+    HistoryStore, IndexedHistoryEntry, PromptExecutionMetadata, StateDb, StateError, StateResult,
+    build_client_message_history_kind, history_client_message_id,
     is_intermediate_assistant_history_kind, load_context_handoff_watermark,
     save_context_handoff_watermark,
 };
@@ -58,6 +59,9 @@ pub const DEFAULT_POST_OUTPUT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const ACP_POST_OUTPUT_IDLE_TIMEOUT_ENV: &str = "ADS_ACP_POST_OUTPUT_IDLE_TIMEOUT_MS";
 const DEFAULT_MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+const PROACTIVE_ROLLOVER_THRESHOLD_NUMERATOR: u128 = 92;
+const PROACTIVE_ROLLOVER_THRESHOLD_DENOMINATOR: u128 = 100;
+const PROACTIVE_ROLLOVER_IMAGE_TOKEN_ALLOWANCE: u64 = 8_192;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnSuccessMetrics {
@@ -757,6 +761,7 @@ impl AcpPromptRunner {
             .workspace_state_dir
             .clone()
             .unwrap_or_else(|| state_dir.to_path_buf());
+        let workspace_state_dir_for_images = workspace_state_dir.clone();
         let workspaces_db_path = self
             .config
             .workspaces_db_path
@@ -768,7 +773,7 @@ impl AcpPromptRunner {
             decode_image_blocks(
                 &payload_for_images,
                 &workspace_root_for_images,
-                &workspace_state_dir,
+                &workspace_state_dir_for_images,
                 &workspaces_db_path,
             )
         })
@@ -1005,7 +1010,7 @@ impl AcpPromptRunner {
             self.config.driver.id(),
             self.config.account_id.as_deref(),
         );
-        let (saved_acp_session_id, saved_watermark, turn_epoch) = {
+        let (mut saved_acp_session_id, mut saved_watermark, turn_epoch) = {
             let _persist = self
                 .session_persist_lock
                 .lock()
@@ -1017,6 +1022,55 @@ impl AcpPromptRunner {
             (saved, watermark, epoch)
         };
         let desired_mode = SessionMode::AcceptEdits;
+        let handoff_token_cap = resolve_handoff_token_cap();
+        let known_context_window = saved_acp_session_id
+            .as_deref()
+            .and_then(|saved_id| {
+                saved_watermark
+                    .as_ref()
+                    .filter(|wm| wm.session_id.trim() == saved_id.trim())
+            })
+            .and_then(|wm| wm.last_context_size)
+            .filter(|size| *size > 0);
+        let mut initial_rolled_over = false;
+
+        if !skip_history_persist
+            && let Some(proactive) = check_proactive_acp_rollover(
+                saved_acp_session_id.as_deref(),
+                saved_watermark.as_ref(),
+                &prior_indexed,
+                &entry.client_message_id,
+                &self.config.agent_id,
+                &user_text,
+                images.len(),
+                handoff_token_cap,
+            )
+        {
+            supervisor.discard_session(&storage_key).await;
+            {
+                let _persist = self
+                    .session_persist_lock
+                    .lock()
+                    .expect("acp session persist lock");
+                if supervisor.epoch() == turn_epoch {
+                    let _ = clear_acp_session_state(&self.db, &storage_key);
+                }
+            }
+            saved_acp_session_id = None;
+            saved_watermark = None;
+            initial_rolled_over = true;
+            context.emit(json!({
+                "type": "context",
+                "id": format!("{}-rollover-proactive", entry.client_message_id),
+                "text": format!(
+                    "ACP context window projected at {}% ({}/{} tokens used); started a fresh session with budgeted context handoff.",
+                    proactive.projected_pct,
+                    proactive.used,
+                    proactive.size
+                ),
+                "ts": now_unix_millis(),
+            }));
+        }
 
         let mut session_req = SupervisedSessionRequest::new(
             storage_key.clone(),
@@ -1028,44 +1082,49 @@ impl AcpPromptRunner {
         }
 
         let saw_fresh_attach = AtomicBool::new(false);
-        let handoff_token_cap = resolve_handoff_token_cap();
-        let build_round_blocks = |attach_mode: SessionAttachMode| -> Vec<ContentBlock> {
-            if attach_mode.is_fresh_session() {
-                saw_fresh_attach.store(true, Ordering::Release);
-            }
-            let attached_fresh =
-                attach_mode.is_fresh_session() || saw_fresh_attach.load(Ordering::Acquire);
-            let is_fresh = saved_acp_session_id.is_none() || attached_fresh;
-            let active_session_id = (!is_fresh)
-                .then_some(saved_acp_session_id.as_deref())
-                .flatten();
-            let decision = decide_handoff_mode(
-                is_fresh,
-                active_session_id,
-                saved_watermark.as_ref(),
-                &prior_indexed,
-                &entry.client_message_id,
-                &self.config.agent_id,
-            );
-            let handoff_plan = build_context_handoff(&ContextHandoffBuildInput {
-                decision,
-                entries: &prior_indexed,
-                current_client_message_id: &entry.client_message_id,
-                current_user_text: &user_text,
-                current_image_count: images.len(),
-                target_runtime_id: &self.config.agent_id,
-                token_cap: handoff_token_cap,
-                target_context_window: None,
-                omitted_snapshot_path: None,
-            });
-            let prompt_text_for_acp =
-                compose_prompt_with_handoff(&user_text, handoff_plan.as_ref());
-            let mut blocks = images.clone();
-            if !prompt_text_for_acp.is_empty() || blocks.is_empty() {
-                blocks.push(ContentBlock::text(prompt_text_for_acp));
-            }
-            blocks
-        };
+        let build_round_blocks =
+            |attach_mode: SessionAttachMode, force_fresh: bool| -> Vec<ContentBlock> {
+                if attach_mode.is_fresh_session() || force_fresh {
+                    saw_fresh_attach.store(true, Ordering::Release);
+                }
+                let attached_fresh = attach_mode.is_fresh_session()
+                    || force_fresh
+                    || saw_fresh_attach.load(Ordering::Acquire);
+                let is_fresh = saved_acp_session_id.is_none() || attached_fresh;
+                let active_session_id = (!is_fresh)
+                    .then_some(saved_acp_session_id.as_deref())
+                    .flatten();
+                let decision = decide_handoff_mode(
+                    is_fresh,
+                    active_session_id,
+                    saved_watermark.as_ref(),
+                    &prior_indexed,
+                    &entry.client_message_id,
+                    &self.config.agent_id,
+                );
+                let (handoff_plan, _) = build_context_handoff_with_snapshot(
+                    &ContextHandoffBuildInput {
+                        decision,
+                        entries: &prior_indexed,
+                        current_client_message_id: &entry.client_message_id,
+                        current_user_text: &user_text,
+                        current_image_count: images.len(),
+                        target_runtime_id: &self.config.agent_id,
+                        token_cap: handoff_token_cap,
+                        target_context_window: known_context_window,
+                        omitted_snapshot_path: None,
+                    },
+                    Some(workspace_state_dir.as_path()),
+                    &entry.history_key,
+                );
+                let prompt_text_for_acp =
+                    compose_prompt_with_handoff(&user_text, handoff_plan.as_ref());
+                let mut blocks = images.clone();
+                if !prompt_text_for_acp.is_empty() || blocks.is_empty() {
+                    blocks.push(ContentBlock::text(prompt_text_for_acp));
+                }
+                blocks
+            };
 
         let (supervised, emitted_mid_turn) = match self
             .execute_supervised_turn(
@@ -1081,6 +1140,7 @@ impl AcpPromptRunner {
                 requested_model.as_deref(),
                 requested_thought.as_deref(),
                 0,
+                initial_rolled_over,
                 &cancel_tx,
                 &cancel_rx,
             )
@@ -1503,11 +1563,12 @@ impl AcpPromptRunner {
         requested_model: Option<&str>,
         requested_thought: Option<&str>,
         phase_index_offset: usize,
+        initial_rolled_over: bool,
         cancel_tx: &watch::Sender<bool>,
         cancel_rx: &watch::Receiver<bool>,
     ) -> StateResult<Result<(SupervisedTurnResult, HashMap<String, String>), PromptQueueRunOutcome>>
     where
-        F: Fn(SessionAttachMode) -> Vec<ContentBlock>,
+        F: Fn(SessionAttachMode, bool) -> Vec<ContentBlock>,
     {
         let turn_generation = self
             .config
@@ -1539,8 +1600,10 @@ impl AcpPromptRunner {
             }
         };
 
-        let mut completed_turn = None;
-        for attempt in 1..=attempts {
+        let mut effective_session_req = session_req.clone();
+        let mut rolled_over_once = initial_rolled_over;
+        let mut attempt = 1usize;
+        let (supervised, emitted_assistant_items, is_timed_out, timeout_kind, is_signal_cancelled) = loop {
             if *turn_cancel_rx.borrow() {
                 return Ok(Err(self.fail_after_user_persisted(
                     entry,
@@ -1605,11 +1668,17 @@ impl AcpPromptRunner {
                 watchdog_stop_rx,
             );
 
+            let had_existing_session = effective_session_req.preferred_session_id.is_some()
+                || supervisor.known_session_id(storage_key).is_some();
+            let attempt_attached_fresh = AtomicBool::new(false);
             let turn_res = supervisor
-                .run_turn_with_prompt(session_req.clone(), |attach_mode| {
+                .run_turn_with_prompt(effective_session_req.clone(), |attach_mode| {
+                    if attach_mode.is_fresh_session() {
+                        attempt_attached_fresh.store(true, Ordering::Release);
+                    }
                     AcpPromptRequest::with_blocks(
                         entry.client_message_id.clone(),
-                        build_blocks(attach_mode),
+                        build_blocks(attach_mode, rolled_over_once),
                     )
                     .with_alignment(DesiredConfigAlignment {
                         mode: Some(desired_mode.clone()),
@@ -1648,16 +1717,43 @@ impl AcpPromptRunner {
                         .lock()
                         .expect("emitted assistant items")
                         .clone();
-                    completed_turn = Some((
+                    break (
                         supervised,
                         emitted,
                         is_timed_out,
                         timeout_kind,
                         is_signal_cancelled,
-                    ));
-                    break;
+                    );
                 }
                 Err(error) => {
+                    let can_rollover = had_existing_session
+                        && !rolled_over_once
+                        && !is_timed_out
+                        && !is_signal_cancelled
+                        && !unsafe_to_retry.load(Ordering::Acquire)
+                        && !attempt_attached_fresh.load(Ordering::Acquire)
+                        && error.is_context_overflow();
+                    if can_rollover {
+                        supervisor.discard_session(storage_key).await;
+                        {
+                            let _persist = self
+                                .session_persist_lock
+                                .lock()
+                                .expect("acp session persist lock");
+                            if supervisor.epoch() == turn_epoch {
+                                let _ = clear_acp_session_state(&self.db, storage_key);
+                            }
+                        }
+                        effective_session_req.preferred_session_id = None;
+                        rolled_over_once = true;
+                        context.emit(json!({
+                            "type": "context",
+                            "id": format!("{}-rollover-reactive", entry.client_message_id),
+                            "text": "ACP context window exceeded; started a fresh session with budgeted context handoff.",
+                            "ts": now_unix_millis(),
+                        }));
+                        continue;
+                    }
                     let can_retry = attempt < attempts
                         && !is_timed_out
                         && !is_signal_cancelled
@@ -1699,6 +1795,7 @@ impl AcpPromptRunner {
                                 _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                             }
                         }
+                        attempt += 1;
                         continue;
                     }
 
@@ -1854,6 +1951,8 @@ impl AcpPromptRunner {
                         "turn_cancelled"
                     } else if error.is_auth_required() {
                         "acp_auth_required"
+                    } else if error.is_context_overflow() {
+                        "acp_context_overflow"
                     } else if error.is_timeout() {
                         "acp_timeout"
                     } else {
@@ -1871,25 +1970,6 @@ impl AcpPromptRunner {
                     )?));
                 }
             }
-        }
-
-        let Some((
-            supervised,
-            emitted_assistant_items,
-            is_timed_out,
-            timeout_kind,
-            is_signal_cancelled,
-        )) = completed_turn
-        else {
-            return Ok(Err(self.fail_after_user_persisted(
-                entry,
-                context,
-                turn_started_at,
-                "ACP retry loop exhausted".to_string(),
-                "acp_runtime_error",
-                false,
-                true,
-            )?));
         };
 
         if is_timed_out
@@ -2430,13 +2510,102 @@ pub fn save_acp_session_id(db: &StateDb, key: &str, session_id: &str) -> StateRe
 }
 
 pub fn clear_acp_session_state(db: &StateDb, key: &str) -> StateResult<()> {
-    let connection = db.connect()?;
-    connection.execute(
+    let mut connection = db.connect()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
         "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
         params![ACP_THREAD_NAMESPACE, key],
     )?;
-    let _ = clear_context_handoff_watermark(&connection, key);
+    tx.execute(
+        "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+        params![CONTEXT_HANDOFF_WATERMARK_NAMESPACE, key],
+    )?;
+    tx.commit()?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProactiveRolloverTrigger {
+    used: u64,
+    size: u64,
+    projected_pct: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_proactive_acp_rollover(
+    saved_acp_session_id: Option<&str>,
+    saved_watermark: Option<&ContextHandoffWatermark>,
+    prior_indexed: &[IndexedHistoryEntry],
+    current_client_message_id: &str,
+    agent_id: &str,
+    user_text: &str,
+    image_count: usize,
+    handoff_token_cap: usize,
+) -> Option<ProactiveRolloverTrigger> {
+    let saved_id = saved_acp_session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let wm = saved_watermark?;
+    if wm.session_id.trim() != saved_id {
+        return None;
+    }
+    let used = wm.last_context_used?;
+    let size = wm.last_context_size.filter(|value| *value > 0)?;
+    if decide_handoff_mode(
+        true,
+        None,
+        None,
+        prior_indexed,
+        current_client_message_id,
+        agent_id,
+    ) != ContextHandoffDecision::Full
+    {
+        return None;
+    }
+
+    let delta_tokens = match decide_handoff_mode(
+        false,
+        Some(saved_id),
+        Some(wm),
+        prior_indexed,
+        current_client_message_id,
+        agent_id,
+    ) {
+        ContextHandoffDecision::Delta { after_history_id } => {
+            build_context_handoff(&ContextHandoffBuildInput {
+                decision: ContextHandoffDecision::Delta { after_history_id },
+                entries: prior_indexed,
+                current_client_message_id,
+                current_user_text: user_text,
+                current_image_count: image_count,
+                target_runtime_id: agent_id,
+                token_cap: handoff_token_cap,
+                target_context_window: Some(size),
+                omitted_snapshot_path: None,
+            })
+            .map_or(0, |plan| plan.estimated_tokens as u64)
+        }
+        ContextHandoffDecision::None | ContextHandoffDecision::Full => 0,
+    };
+
+    let estimated_input = (estimate_handoff_tokens(user_text) as u64)
+        .saturating_add(
+            (image_count as u64).saturating_mul(PROACTIVE_ROLLOVER_IMAGE_TOKEN_ALLOWANCE),
+        )
+        .saturating_add(delta_tokens);
+    let projected = u128::from(used).saturating_add(u128::from(estimated_input));
+    let size_u128 = u128::from(size);
+    if projected.saturating_mul(PROACTIVE_ROLLOVER_THRESHOLD_DENOMINATOR)
+        >= size_u128.saturating_mul(PROACTIVE_ROLLOVER_THRESHOLD_NUMERATOR)
+    {
+        let projected_pct = u64::try_from(projected.saturating_mul(100) / size_u128).unwrap_or(100);
+        return Some(ProactiveRolloverTrigger {
+            used,
+            size,
+            projected_pct,
+        });
+    }
+    None
 }
 
 fn storage_key_matches_runner(key: &str, driver_id: &str, account_id: Option<&str>) -> bool {

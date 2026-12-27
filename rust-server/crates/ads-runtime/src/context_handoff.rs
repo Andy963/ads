@@ -1,4 +1,7 @@
 use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use ads_state::{
     ContextHandoffWatermark, IndexedHistoryEntry, assistant_phase_client_message_id,
@@ -6,12 +9,16 @@ use ads_state::{
     parse_prompt_execution_metadata,
 };
 use serde_json::Value;
+use sha1::{Digest, Sha1};
+use uuid::Uuid;
 
 pub const CONTEXT_HANDOFF_TOKEN_CAP_ENV: &str = "ADS_CONTEXT_HANDOFF_TOKEN_CAP";
 pub const DEFAULT_HANDOFF_TOKEN_CAP: usize = 16_000;
 pub const MIN_HANDOFF_TOKEN_CAP: usize = 1_024;
 pub const MAX_HANDOFF_TOKEN_CAP: usize = 64_000;
 pub const HANDOFF_MAX_BYTES: usize = MAX_HANDOFF_TOKEN_CAP * BYTES_PER_TOKEN_ESTIMATE;
+pub const HANDOFF_SNAPSHOTS_DIR_NAME: &str = "handoff-snapshots";
+pub const HANDOFF_SNAPSHOT_MAX_BYTES: usize = 256 * 1024;
 
 pub const HANDOFF_ENVELOPE_OPEN_PREFIX: &str = "<ads_context_handoff";
 pub const HANDOFF_ENVELOPE_CLOSE: &str = "</ads_context_handoff>";
@@ -214,6 +221,7 @@ pub fn build_context_handoff(input: &ContextHandoffBuildInput<'_>) -> Option<Con
         input.target_context_window,
         input.current_user_text,
         input.current_image_count,
+        input.omitted_snapshot_path,
     );
     if effective_body_budget < 128 {
         return None;
@@ -377,6 +385,351 @@ pub fn build_context_handoff(input: &ContextHandoffBuildInput<'_>) -> Option<Con
     })
 }
 
+/// Builds a budgeted handoff envelope and, when entries are omitted and `state_dir` is provided,
+/// atomically writes a sanitized read-only snapshot file on disk and references its path in the
+/// envelope footer. Degrades gracefully without referencing a broken path if writing fails.
+pub fn build_context_handoff_with_snapshot(
+    input: &ContextHandoffBuildInput<'_>,
+    state_dir: Option<&Path>,
+    history_key: &str,
+) -> (Option<ContextHandoffPlan>, Option<PathBuf>) {
+    let initial = build_context_handoff(input);
+    let Some(plan) = initial else {
+        return (None, None);
+    };
+    if plan.omitted_entries == 0 {
+        return (Some(plan), None);
+    }
+    let Some(dir) = state_dir else {
+        return (Some(plan), None);
+    };
+    let Ok(snapshot_path) = write_omitted_history_snapshot(
+        dir,
+        history_key,
+        input.entries,
+        input.current_client_message_id,
+    ) else {
+        return (Some(plan), None);
+    };
+    let snapshot_display = snapshot_path.to_string_lossy().to_string();
+    let mut with_snapshot = input.clone();
+    with_snapshot.omitted_snapshot_path = Some(snapshot_display.as_str());
+    match build_context_handoff(&with_snapshot) {
+        Some(updated_plan) => (Some(updated_plan), Some(snapshot_path)),
+        None => {
+            let _ = fs::remove_file(&snapshot_path);
+            (Some(plan), None)
+        }
+    }
+}
+
+/// Deterministic per-lane snapshot file path under `<state_dir>/handoff-snapshots/`.
+pub fn handoff_snapshot_path(state_dir: &Path, history_key: &str) -> PathBuf {
+    let mut hasher = Sha1::new();
+    hasher.update(history_key.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    state_dir
+        .join(HANDOFF_SNAPSHOTS_DIR_NAME)
+        .join(format!("lane-{digest}.md"))
+}
+
+/// Removes persisted omitted-history snapshot files for any cleared lane history keys.
+pub fn cleanup_lane_handoff_snapshots(state_dir: &Path, history_keys: &[String]) {
+    for key in history_keys {
+        if key.trim().is_empty() {
+            continue;
+        }
+        let path = handoff_snapshot_path(state_dir, key);
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Writes a sanitized, bounded Markdown transcript snapshot for prior lane entries using an
+/// atomic temp-file + rename and restrictive Unix permissions (`0o700` dir, `0o600` file).
+pub fn write_omitted_history_snapshot(
+    state_dir: &Path,
+    history_key: &str,
+    entries: &[IndexedHistoryEntry],
+    current_client_message_id: &str,
+) -> std::io::Result<PathBuf> {
+    let target_path = handoff_snapshot_path(state_dir, history_key);
+    let snapshots_dir = target_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("snapshot path missing parent directory"))?;
+    fs::create_dir_all(snapshots_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(snapshots_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let markdown = render_omitted_history_snapshot(entries, current_client_message_id);
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("lane.md");
+    let tmp_path = snapshots_dir.join(format!(".{file_name}.tmp.{}", Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(markdown.as_bytes())?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_path, &target_path)?;
+        Ok(())
+    })();
+
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(fs::canonicalize(&target_path).unwrap_or(target_path))
+}
+
+fn render_omitted_history_snapshot(
+    entries: &[IndexedHistoryEntry],
+    current_client_message_id: &str,
+) -> String {
+    let candidates = collect_rendered_candidates(entries, current_client_message_id, None, true);
+    let header = "# ADS Context Handoff Snapshot (Read-Only)\n\n\
+This file contains sanitized prior conversation entries for the current project lane.\n\n";
+    let body_budget = HANDOFF_SNAPSHOT_MAX_BYTES.saturating_sub(header.len() + 128);
+
+    let sanitized: Vec<(i64, HandoffTier, String)> = candidates
+        .into_iter()
+        .map(|c| (c.id, c.tier, sanitize_snapshot_text(&c.text)))
+        .collect();
+
+    let mut selected_ids: HashSet<i64> = HashSet::new();
+    let mut used = 0usize;
+
+    // Preserve initial user goal first when available (individually capped so a giant paste
+    // cannot starve recent entries in the snapshot).
+    let mut p1_override: Option<(i64, String)> = None;
+    if let Some((id, _, text)) = sanitized
+        .iter()
+        .find(|(_, tier, _)| *tier == HandoffTier::P1Goal)
+    {
+        let p1_cap = (body_budget / 4).min(16 * 1024);
+        let fitted = truncate_bytes_with_marker(text, p1_cap);
+        let cost = fitted.len() + 2;
+        if cost <= body_budget {
+            used += cost;
+            selected_ids.insert(*id);
+            if fitted != *text {
+                p1_override = Some((*id, fitted));
+            }
+        }
+    }
+
+    // Pack newest-to-oldest within the snapshot byte cap.
+    for (id, _, text) in sanitized.iter().rev() {
+        if selected_ids.contains(id) {
+            continue;
+        }
+        let cost = text.len() + 2;
+        if used + cost <= body_budget {
+            used += cost;
+            selected_ids.insert(*id);
+        } else if selected_ids.is_empty() && body_budget >= 128 {
+            selected_ids.insert(*id);
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(header.len() + used + 64);
+    out.push_str(header);
+    let mut gap = 0usize;
+    for (id, _, text) in &sanitized {
+        if !selected_ids.contains(id) {
+            gap += 1;
+            continue;
+        }
+        if gap > 0 {
+            out.push_str(&format!(
+                "... [{gap} earlier entries omitted from snapshot cap] ...\n\n"
+            ));
+            gap = 0;
+        }
+        let source_text = p1_override
+            .as_ref()
+            .filter(|(oid, _)| oid == id)
+            .map(|(_, fitted)| fitted.as_str())
+            .unwrap_or(text.as_str());
+        let entry_text = if source_text.len() > body_budget {
+            truncate_bytes_with_marker(source_text, body_budget)
+        } else {
+            source_text.to_string()
+        };
+        out.push_str(&entry_text);
+        out.push_str("\n\n");
+    }
+    if gap > 0 {
+        out.push_str(&format!(
+            "... [{gap} entries omitted from snapshot cap] ...\n"
+        ));
+    }
+    out
+}
+
+fn sanitize_snapshot_text(raw: &str) -> String {
+    let step1 = redact_pem_private_keys(raw);
+    let step2 = redact_inline_base64_images(&step1);
+    let step3 = redact_bearer_tokens(&step2);
+    redact_known_secret_prefixes(&step3)
+}
+
+fn redact_pem_private_keys(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin..];
+        let header_line_end = after_begin.find('\n').unwrap_or(after_begin.len());
+        let header_line = &after_begin[..header_line_end];
+        let Some(begin_line_end) = header_line.find("PRIVATE KEY-----") else {
+            out.push_str(&rest[..(begin + "-----BEGIN ".len())]);
+            rest = &rest[(begin + "-----BEGIN ".len())..];
+            continue;
+        };
+        out.push_str(&rest[..begin]);
+        let search_end_from = begin_line_end + "PRIVATE KEY-----".len();
+        if let Some(end_rel) = after_begin[search_end_from..].find("-----END ")
+            && let Some(end_tail) = after_begin[(search_end_from + end_rel)..].find("-----")
+            && let Some(final_dashes) =
+                after_begin[(search_end_from + end_rel + end_tail + 5)..].find("-----")
+        {
+            out.push_str("[REDACTED PRIVATE KEY]");
+            let skip = search_end_from + end_rel + end_tail + 5 + final_dashes + 5;
+            rest = &after_begin[skip..];
+        } else {
+            out.push_str("[REDACTED PRIVATE KEY]");
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_inline_base64_images(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("data:image/") {
+        let start = cursor + rel;
+        let Some(b64_rel) = lower[start..].find(";base64,") else {
+            out.push_str(&input[cursor..(start + "data:image/".len())]);
+            cursor = start + "data:image/".len();
+            continue;
+        };
+        let payload_start = start + b64_rel + ";base64,".len();
+        let mut end = payload_start;
+        let bytes = input.as_bytes();
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || matches!(bytes[end], b'+' | b'/' | b'=' | b'-' | b'_'))
+        {
+            end += 1;
+        }
+        out.push_str(&input[cursor..start]);
+        out.push_str("[omitted inline image data]");
+        cursor = end;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find("bearer ") {
+        let start = cursor + rel;
+        let token_start = start + "bearer ".len();
+        let bytes = input.as_bytes();
+        let mut end = token_start;
+        while end < bytes.len()
+            && !bytes[end].is_ascii_whitespace()
+            && !matches!(bytes[end], b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+        {
+            end += 1;
+        }
+        if end.saturating_sub(token_start) >= 12 {
+            out.push_str(&input[cursor..token_start]);
+            out.push_str("[REDACTED]");
+            cursor = end;
+        } else {
+            out.push_str(&input[cursor..token_start]);
+            cursor = token_start;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_known_secret_prefixes(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "sk-ant-",
+        "sk-proj-",
+        "sk-",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "AIza",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let mut matched: Option<usize> = None;
+        let prev_is_token_char =
+            cursor > 0 && (bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_');
+        if !prev_is_token_char {
+            for prefix in PREFIXES {
+                if input[cursor..].starts_with(prefix) {
+                    let mut end = cursor + prefix.len();
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || matches!(bytes[end], b'-' | b'_' | b'.'))
+                    {
+                        end += 1;
+                    }
+                    if end.saturating_sub(cursor + prefix.len()) >= 16 {
+                        matched = Some(end);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(end) = matched {
+            out.push_str("[REDACTED_SECRET]");
+            cursor = end;
+        } else {
+            let ch = input[cursor..].chars().next().unwrap();
+            out.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+    out
+}
+
 pub fn compose_prompt_with_handoff(
     user_text: &str,
     handoff: Option<&ContextHandoffPlan>,
@@ -420,12 +773,14 @@ fn starts_with_handoff_open_tag(text: &str) -> bool {
 /// Neutralizes literal `<ads_context_handoff` / `</ads_context_handoff>` tags inside historical
 /// message text so embedded snippets or discussions cannot prematurely close the outer envelope.
 fn neutralize_handoff_tags(raw: &str) -> String {
+    // `to_ascii_lowercase` maps ASCII bytes 1-to-1 and preserves all UTF-8 byte offsets identically.
+    let lower = raw.to_ascii_lowercase();
     let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
-        let next_open = lower.find("<ads_context_handoff");
-        let next_close = lower.find("</ads_context_handoff>");
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let slice = &lower[cursor..];
+        let next_open = slice.find("<ads_context_handoff");
+        let next_close = slice.find("</ads_context_handoff>");
         let next = match (next_open, next_close) {
             (Some(a), Some(b)) if a <= b => Some((a, false)),
             (Some(_), Some(b)) => Some((b, true)),
@@ -433,19 +788,18 @@ fn neutralize_handoff_tags(raw: &str) -> String {
             (None, Some(b)) => Some((b, true)),
             (None, None) => None,
         };
-        let Some((idx, is_close)) = next else {
-            out.push_str(rest);
+        let Some((rel_idx, is_close)) = next else {
+            out.push_str(&raw[cursor..]);
             break;
         };
-        out.push_str(&rest[..idx]);
+        let idx = cursor + rel_idx;
+        out.push_str(&raw[cursor..idx]);
         if is_close {
-            let tag_len = "</ads_context_handoff>".len();
             out.push_str("&lt;/ads_context_handoff&gt;");
-            rest = &rest[(idx + tag_len)..];
+            cursor = idx + "</ads_context_handoff>".len();
         } else {
-            let tag_len = "<ads_context_handoff".len();
             out.push_str("&lt;ads_context_handoff");
-            rest = &rest[(idx + tag_len)..];
+            cursor = idx + "<ads_context_handoff".len();
         }
     }
     out
@@ -456,6 +810,7 @@ fn compute_body_byte_budget(
     target_context_window: Option<u64>,
     current_user_text: &str,
     current_image_count: usize,
+    omitted_snapshot_path: Option<&str>,
 ) -> usize {
     let clamped_cap = token_cap.clamp(MIN_HANDOFF_TOKEN_CAP, MAX_HANDOFF_TOKEN_CAP);
     let mut allowed_tokens = clamped_cap;
@@ -474,7 +829,11 @@ fn compute_body_byte_budget(
     let total_bytes = allowed_tokens
         .saturating_mul(BYTES_PER_TOKEN_ESTIMATE)
         .min(HANDOFF_MAX_BYTES);
-    total_bytes.saturating_sub(ENVELOPE_OVERHEAD_BYTES)
+    let snapshot_note_reserve = omitted_snapshot_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map_or(0, |p| p.len().saturating_add(140));
+    total_bytes.saturating_sub(ENVELOPE_OVERHEAD_BYTES.saturating_add(snapshot_note_reserve))
 }
 
 fn collect_rendered_candidates(
@@ -1206,5 +1565,125 @@ mod tests {
             tight.included_entries, 2,
             "must retain both truncated P1 and P2"
         );
+    }
+
+    #[test]
+    fn omitted_history_snapshot_writes_sanitized_0600_file_and_cleans_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history_key = "user-1::ws-1::acopilot::gen2";
+
+        // Small history without omissions must NOT write any snapshot file.
+        let small = vec![
+            user_entry(1, "m1", "agy", Some("completed"), "Short task"),
+            ai_entry(2, "m1", false, "Short answer"),
+        ];
+        let (small_plan, small_snap) = build_context_handoff_with_snapshot(
+            &ContextHandoffBuildInput {
+                decision: ContextHandoffDecision::Full,
+                entries: &small,
+                current_client_message_id: "m2",
+                current_user_text: "Next",
+                current_image_count: 0,
+                target_runtime_id: "codex",
+                token_cap: MIN_HANDOFF_TOKEN_CAP,
+                target_context_window: None,
+                omitted_snapshot_path: None,
+            },
+            Some(dir.path()),
+            history_key,
+        );
+        assert_eq!(small_plan.expect("small plan").omitted_entries, 0);
+        assert!(small_snap.is_none());
+        assert!(!handoff_snapshot_path(dir.path(), history_key).exists());
+
+        // Large history causing omissions writes a sanitized 0o600 snapshot file and cites it.
+        let mut large = vec![user_entry(
+            1,
+            "m1",
+            "agy",
+            Some("completed"),
+            "INITIAL_GOAL_WITH_SECRET Authorization: Bearer supersecretbearertoken12345 and sk-proj-abcd1234efgh5678ijkl9012",
+        )];
+        let fake_pem = format!(
+            "{}\nTOP_SECRET_PEM_BODY\n{}",
+            concat!("-----BEGIN ", "RSA ", "PRIVATE KEY-----"),
+            concat!("-----END ", "RSA ", "PRIVATE KEY-----"),
+        );
+        large.push(ai_entry(
+            2,
+            "m1",
+            false,
+            &format!(
+                "Inline image data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA and cert:\n-----BEGIN CERTIFICATE-----\nPUBLIC_CERT_OK\n-----END CERTIFICATE-----\n{fake_pem}\nend."
+            ),
+        ));
+        for i in 3..=24i64 {
+            large.push(ai_entry(
+                i,
+                &format!("m{i}"),
+                false,
+                &format!("Turn {i} detailed response {}", "x".repeat(450)),
+            ));
+        }
+
+        let (plan, snap_path) = build_context_handoff_with_snapshot(
+            &ContextHandoffBuildInput {
+                decision: ContextHandoffDecision::Full,
+                entries: &large,
+                current_client_message_id: "m99",
+                current_user_text: "Continue",
+                current_image_count: 0,
+                target_runtime_id: "codex",
+                token_cap: MIN_HANDOFF_TOKEN_CAP,
+                target_context_window: None,
+                omitted_snapshot_path: None,
+            },
+            Some(dir.path()),
+            history_key,
+        );
+        let plan = plan.expect("large plan");
+        assert!(plan.omitted_entries > 0);
+        let snap_path = snap_path.expect("snapshot path");
+        assert!(snap_path.exists());
+        assert!(
+            plan.rendered
+                .contains(&snap_path.to_string_lossy().to_string()),
+            "rendered handoff must reference snapshot path: {}",
+            plan.rendered
+        );
+        assert_eq!(
+            strip_context_handoff_prefix(&compose_prompt_with_handoff("Continue", Some(&plan))),
+            "Continue"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&snap_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = fs::metadata(snap_path.parent().unwrap())
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        let content = fs::read_to_string(&snap_path).expect("read snapshot");
+        assert!(content.len() <= HANDOFF_SNAPSHOT_MAX_BYTES + 256);
+        assert!(content.contains("INITIAL_GOAL_WITH_SECRET"));
+        assert!(content.contains("PUBLIC_CERT_OK"));
+        assert!(content.contains("Bearer [REDACTED]"));
+        assert!(content.contains("[REDACTED_SECRET]"));
+        assert!(content.contains("[omitted inline image data]"));
+        assert!(content.contains("[REDACTED PRIVATE KEY]"));
+        assert!(!content.contains("supersecretbearertoken12345"));
+        assert!(!content.contains("sk-proj-abcd1234efgh5678ijkl9012"));
+        assert!(!content.contains("iVBORw0KGgoAAAANSUhEUgAAAAUA"));
+        assert!(!content.contains("TOP_SECRET_PEM_BODY"));
+
+        // Cleanup removes the deterministic snapshot file.
+        cleanup_lane_handoff_snapshots(dir.path(), &[history_key.to_string()]);
+        assert!(!snap_path.exists());
     }
 }

@@ -3277,3 +3277,167 @@ async fn native_cross_runtime_handoff_injects_full_and_delta_without_polluting_u
 
     harness.drain().await;
 }
+
+#[tokio::test]
+async fn native_omitted_handoff_writes_sanitized_snapshot_readable_via_read_file_tool() {
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let requests_ref = Arc::clone(&requests);
+    let calls = Arc::new(Mutex::new(0usize));
+    let calls_ref = Arc::clone(&calls);
+
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let requests = Arc::clone(&requests_ref);
+            let calls = Arc::clone(&calls_ref);
+            async move {
+                let payload: Value = serde_json::from_str(&body).expect("request json");
+                requests.lock().expect("requests").push(payload.clone());
+                let round = {
+                    let mut guard = calls.lock().expect("calls");
+                    *guard += 1;
+                    *guard
+                };
+                if round == 1 {
+                    // Extract the snapshot path cited in the handoff envelope and call `read_file` on it!
+                    let user_content = payload["messages"]
+                        .as_array()
+                        .and_then(|msgs| {
+                            msgs.iter()
+                                .rev()
+                                .find(|m| m["role"] == "user")
+                                .and_then(|m| m["content"].as_str())
+                        })
+                        .expect("user content");
+                    let marker = "Read ";
+                    let start =
+                        user_content.find(marker).expect("snapshot note in handoff") + marker.len();
+                    let end = user_content[start..]
+                        .find(" if earlier details")
+                        .expect("snapshot path suffix")
+                        + start;
+                    let snapshot_path = user_content[start..end].to_string();
+                    let args = json!({ "file": snapshot_path }).to_string();
+                    let chunks = vec![
+                        json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call-read-snap",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": args
+                                        }
+                                    }]
+                                },
+                                "finish_reason": null
+                            }]
+                        }),
+                        json!({
+                            "choices": [{
+                                "delta": {},
+                                "finish_reason": "tool_calls"
+                            }]
+                        }),
+                    ];
+                    let mut sse = chunks
+                        .into_iter()
+                        .map(|chunk| format!("data: {chunk}\n\n"))
+                        .collect::<String>();
+                    sse.push_str("data: [DONE]\n\n");
+                    return ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response();
+                }
+
+                let chunks = vec![json!({
+                    "choices": [{
+                        "delta": { "content": "SNAPSHOT_READ_VERIFIED" },
+                        "finish_reason": "stop"
+                    }]
+                })];
+                let mut sse = chunks
+                    .into_iter()
+                    .map(|chunk| format!("data: {chunk}\n\n"))
+                    .collect::<String>();
+                sse.push_str("data: [DONE]\n\n");
+                ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+            }
+        }),
+    );
+
+    let harness = Harness::start(router).await;
+    {
+        let conn = harness.db.connect().expect("conn");
+        let history = HistoryStore::new(
+            NAMESPACE,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        history
+            .add(
+                &conn,
+                HISTORY_KEY,
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "NATIVE_SNAP_GOAL with sk-proj-secret1234567890abcdef".to_string(),
+                    ts: 1_000,
+                    kind: Some(ads_state::build_client_message_history_kind(
+                        "cm-agy-snap-0",
+                        Some(&ads_state::PromptExecutionMetadata {
+                            agent_id: Some("agy".to_string()),
+                            effective_agent_id: Some("agy".to_string()),
+                            turn_outcome: Some("completed".to_string()),
+                            ..ads_state::PromptExecutionMetadata::default()
+                        }),
+                    )),
+                },
+            )
+            .expect("seed goal");
+        for idx in 1..=160 {
+            history
+                .add(
+                    &conn,
+                    HISTORY_KEY,
+                    ads_contract::ws::HistoryEntry {
+                        role: "ai".to_string(),
+                        text: format!("OMITTED_HISTORY_ENTRY_{idx}: {}", "q".repeat(600)),
+                        ts: 1_000 + idx,
+                        kind: None,
+                    },
+                )
+                .expect("seed entry");
+        }
+    }
+
+    let entry = harness.enqueue("cm-native-snap-1", "Check omitted history via snapshot");
+    let out = harness
+        .runner
+        .run_prompt(entry, harness.context())
+        .await
+        .expect("native snapshot turn");
+    assert!(out.ok, "turn should succeed: {:?}", out.error);
+
+    // Round 2 request must contain the tool result from reading the allow-listed snapshot file!
+    {
+        let reqs = requests.lock().expect("reqs");
+        assert_eq!(reqs.len(), 2, "expected tool round + completion round");
+        let tool_msg = reqs[1]["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .and_then(|m| m["content"].as_str())
+            .expect("tool result");
+        assert!(
+            tool_msg.contains("NATIVE_SNAP_GOAL") && tool_msg.contains("[REDACTED_SECRET]"),
+            "read_file tool must read sanitized snapshot content: {tool_msg}"
+        );
+        assert!(
+            !tool_msg.contains("sk-proj-secret1234567890abcdef"),
+            "snapshot must never leak raw secrets: {tool_msg}"
+        );
+    }
+
+    harness.drain().await;
+}

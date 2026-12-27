@@ -2448,6 +2448,9 @@ pub fn agy_supports_system_prompt_append(initialize: &InitializeResponse) -> boo
 
 fn is_agy_auth_error(code: i64, message: &str, data: Option<&Value>) -> bool {
     if code == -32000 {
+        if crate::error::is_context_overflow_rpc_payload(code, message, data) {
+            return false;
+        }
         let is_transient_upstream = data
             .and_then(ads_native::is_transient_upstream_payload)
             .unwrap_or(false)
