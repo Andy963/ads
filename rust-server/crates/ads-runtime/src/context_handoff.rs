@@ -589,7 +589,7 @@ This file contains sanitized prior conversation entries for the current project 
 
 fn sanitize_snapshot_text(raw: &str) -> String {
     let step1 = redact_pem_private_keys(raw);
-    let step2 = redact_inline_base64_images(&step1);
+    let step2 = ads_contract::text_sanitize::strip_inline_image_data_urls(&step1);
     let step3 = redact_bearer_tokens(&step2);
     redact_known_secret_prefixes(&step3)
 }
@@ -609,12 +609,10 @@ fn redact_pem_private_keys(input: &str) -> String {
         out.push_str(&rest[..begin]);
         let search_end_from = begin_line_end + "PRIVATE KEY-----".len();
         if let Some(end_rel) = after_begin[search_end_from..].find("-----END ")
-            && let Some(end_tail) = after_begin[(search_end_from + end_rel)..].find("-----")
-            && let Some(final_dashes) =
-                after_begin[(search_end_from + end_rel + end_tail + 5)..].find("-----")
+            && let Some(final_dashes) = after_begin[(search_end_from + end_rel + 5)..].find("-----")
         {
             out.push_str("[REDACTED PRIVATE KEY]");
-            let skip = search_end_from + end_rel + end_tail + 5 + final_dashes + 5;
+            let skip = search_end_from + end_rel + 5 + final_dashes + 5;
             rest = &after_begin[skip..];
         } else {
             out.push_str("[REDACTED PRIVATE KEY]");
@@ -622,34 +620,6 @@ fn redact_pem_private_keys(input: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
-}
-
-fn redact_inline_base64_images(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find("data:image/") {
-        let start = cursor + rel;
-        let Some(b64_rel) = lower[start..].find(";base64,") else {
-            out.push_str(&input[cursor..(start + "data:image/".len())]);
-            cursor = start + "data:image/".len();
-            continue;
-        };
-        let payload_start = start + b64_rel + ";base64,".len();
-        let mut end = payload_start;
-        let bytes = input.as_bytes();
-        while end < bytes.len()
-            && (bytes[end].is_ascii_alphanumeric()
-                || matches!(bytes[end], b'+' | b'/' | b'=' | b'-' | b'_'))
-        {
-            end += 1;
-        }
-        out.push_str(&input[cursor..start]);
-        out.push_str("[omitted inline image data]");
-        cursor = end;
-    }
-    out.push_str(&input[cursor..]);
     out
 }
 
@@ -1614,7 +1584,7 @@ mod tests {
             "m1",
             false,
             &format!(
-                "Inline image data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA and cert:\n-----BEGIN CERTIFICATE-----\nPUBLIC_CERT_OK\n-----END CERTIFICATE-----\n{fake_pem}\nend."
+                "Prose note: check prefix \"data:image/\" first, keep middle text intact, then match \";base64,\" later. Inline image data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA and cert:\n-----BEGIN CERTIFICATE-----\nPUBLIC_CERT_OK\n-----END CERTIFICATE-----\n{fake_pem}\nend."
             ),
         ));
         for i in 3..=24i64 {
@@ -1675,7 +1645,13 @@ mod tests {
         assert!(content.contains("PUBLIC_CERT_OK"));
         assert!(content.contains("Bearer [REDACTED]"));
         assert!(content.contains("[REDACTED_SECRET]"));
-        assert!(content.contains("[omitted inline image data]"));
+        assert!(content.contains("[omitted data:image/png base64,"));
+        assert!(
+            content.contains(
+                "Prose note: check prefix \"data:image/\" first, keep middle text intact, then match \";base64,\" later."
+            ),
+            "unrelated prose mentioning data:image/ and ;base64, must be preserved intact: {content}"
+        );
         assert!(content.contains("[REDACTED PRIVATE KEY]"));
         assert!(!content.contains("supersecretbearertoken12345"));
         assert!(!content.contains("sk-proj-abcd1234efgh5678ijkl9012"));
