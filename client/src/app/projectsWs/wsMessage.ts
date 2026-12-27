@@ -1102,20 +1102,32 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     }
   };
 
-  const clearUserBubbleDeliveryState = (clientMessageId: string): void => {
+  const clearUserBubbleDeliveryState = (
+    clientMessageId: string,
+    options?: { execution?: ChatItem["execution"]; replaceExecution?: boolean },
+  ): void => {
     const id = String(clientMessageId ?? "").trim();
     if (!id) return;
     clearPendingAckTimer?.(rt, id);
     if (setUserMessageDeliveryState) {
-      setUserMessageDeliveryState(rt, id, undefined);
+      setUserMessageDeliveryState(rt, id, undefined, options);
       return;
     }
     const existing = rt.messages.value;
     const index = existing.findIndex((item) => item.role === "user" && item.id === id);
-    if (index < 0 || existing[index]?.deliveryState === undefined) return;
+    if (index < 0) return;
+    const current = existing[index]!;
+    const shouldReplaceExecution =
+      options?.replaceExecution === true &&
+      options?.execution !== undefined &&
+      JSON.stringify(current.execution ?? null) !== JSON.stringify(options.execution);
+    if (current.deliveryState === undefined && !shouldReplaceExecution) return;
     const next = existing.slice();
-    const updated = { ...existing[index]! };
+    const updated = { ...current };
     delete updated.deliveryState;
+    if (shouldReplaceExecution) {
+      updated.execution = { ...options!.execution! };
+    }
     next[index] = updated;
     rt.messages.value = next;
   };
@@ -1950,12 +1962,28 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
 
     if (type === "ack") {
       const id = String(msg.client_message_id ?? "").trim();
-      if (id) clearUserBubbleDeliveryState(id);
       const rawStatus = String(msg.queue_status ?? "queued");
       const rawError = String(msg.error ?? "");
       // Read the acknowledged prompt before any terminal mark: consumption
       // rewrites the outbox and would erase the replay evidence below.
       const acknowledged = id ? clearPendingPrompt(rt, id) : null;
+      if (id) {
+        if (acknowledged?.retryOriginal && msg.duplicate !== true) {
+          const refreshedExecution = {
+            ...(acknowledged.agentId ? { agentId: acknowledged.agentId } : {}),
+            ...(acknowledged.model ? { model: acknowledged.model } : {}),
+            ...(acknowledged.modelReasoningEffort
+              ? { modelReasoningEffort: acknowledged.modelReasoningEffort }
+              : {}),
+          };
+          clearUserBubbleDeliveryState(id, {
+            replaceExecution: true,
+            execution: refreshedExecution,
+          });
+        } else {
+          clearUserBubbleDeliveryState(id);
+        }
+      }
       // A replay the server refused arrives as a duplicate ack: explain the
       // rejection instead of letting the retried turn vanish silently.
       if (id && msg.duplicate === true && acknowledged?.replayIncomplete) {

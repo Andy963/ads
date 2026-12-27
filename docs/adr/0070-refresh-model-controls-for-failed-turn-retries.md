@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted — 2026-11-26. Supersedes the original-payload retry model-control decision in ADR 0034 while preserving its identity, scope, content, attachment, and deduplication decisions.
+Accepted — 2026-11-26 (amended 2026-12-27 via Issue #946 to refresh `agentId` alongside `model` and reasoning effort on explicit failed-turn retries). Supersedes the original-payload retry model-control decision in ADR 0034 while preserving its identity, scope, content, attachment, and deduplication decisions.
 
 ## Context
 
@@ -24,13 +24,15 @@ while allowing the currently selected lane controls to take effect.
   message identity or rebuild text, images, or attachments from the failure
   card.
 - The durable queue loads the failed row's original payload and preserves its
-  text, images, attachments, agent, and other immutable fields. It may merge
-  only non-empty string `model` and reasoning-effort controls supplied for the
-  explicit retry.
-- A lane model of `auto` is treated as no explicit override, so the failed
-  execution model remains effective. Missing, blank, or non-string retry
-  controls do not erase the saved controls. The payload hash is recalculated
-  after a valid control merge.
+  text, images, attachments, and other immutable fields. It refreshes
+  non-empty string runtime execution controls (`agentId`, `model`, and
+  reasoning effort) supplied for the explicit retry.
+- A lane model of `auto` is treated as no explicit override: on the same
+  runtime the failed execution model remains effective, while if `agentId`
+  changed without a new explicit model, the stale previous-runtime `model` is
+  removed so cross-runtime models cannot leak across runtimes. Missing, blank,
+  or non-string retry controls do not erase saved same-runtime controls. The
+  payload hash is recalculated after a valid control merge.
 - This override boundary applies only to an explicit retry of a failed turn.
   Reconnect recovery, unsent-frame resend, queued-prompt restoration, and
   automatic upstream retry continue to use the originally prepared wire
@@ -39,9 +41,10 @@ while allowing the currently selected lane controls to take effect.
   completed-payload scrubbing from ADR 0034 remain unchanged.
 
 The governing invariant is: **an explicit failed-turn retry may change only
-the execution model controls; it must retain the original durable identity and
-request content, while every non-explicit resend path must remain a replay of
-the originally prepared payload.**
+the runtime execution controls (`agentId`, `model`, and reasoning effort); it
+must retain the original durable identity and request content, while every
+non-explicit resend path must remain a replay of the originally prepared
+payload.**
 
 ## Consequences
 

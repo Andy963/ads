@@ -336,7 +336,7 @@ fn explicit_original_retry_refreshes_controls_without_replacing_immutable_payloa
     retry.payload = payload(json!({
         "text": "tampered prompt",
         "images": [{ "id": "tampered", "url": "/tampered.png" }],
-        "agentId": "tampered-agent",
+        "agentId": "agy",
         "model": "model-b",
         "model_reasoning_effort": "xhigh",
         "replay_incomplete": true,
@@ -353,7 +353,7 @@ fn explicit_original_retry_refreshes_controls_without_replacing_immutable_payloa
         retried.entry.payload["images"],
         json!([{ "id": "attachment-1", "url": "/image.png" }])
     );
-    assert_eq!(retried.entry.payload["agentId"], "codex");
+    assert_eq!(retried.entry.payload["agentId"], "agy");
     assert_eq!(
         retried.entry.payload["immutable"],
         json!({ "source": "original" })
@@ -387,19 +387,26 @@ fn explicit_original_retry_refreshes_controls_without_replacing_immutable_payloa
         .mark_failed(requeued.id, "temporary again", "owner-1", 160)
         .expect("failed again");
 
-    let mut second_retry = prompt_input("cm-controls", 1, "another tampered prompt", 170);
-    second_retry.payload = payload(json!({
+    // Switching agentId on retry without an explicit model clears the stale previous-runtime model.
+    let mut switched_auto_retry = prompt_input("cm-controls", 1, "another tampered prompt", 170);
+    switched_auto_retry.payload = payload(json!({
         "text": "another tampered prompt",
-        "model": "model-c",
+        "agentId": "native",
+        "model": "auto",
         "modelReasoningEffort": "high",
         "model_reasoning_effort": "stale-effort"
     }));
-    second_retry.retry_failed = true;
-    second_retry.retry_original = true;
+    switched_auto_retry.retry_failed = true;
+    switched_auto_retry.retry_original = true;
     let retried_again = store
-        .enqueue(second_retry, 170)
-        .expect("retry with canonical effort");
-    assert_eq!(retried_again.entry.payload["model"], "model-c");
+        .enqueue(switched_auto_retry, 170)
+        .expect("retry switching agentId with auto model");
+    assert_eq!(retried_again.entry.payload["agentId"], "native");
+    assert!(
+        retried_again.entry.payload.get("model").is_none(),
+        "switching agentId without explicit model must drop stale model: {:?}",
+        retried_again.entry.payload
+    );
     assert_eq!(retried_again.entry.payload["modelReasoningEffort"], "high");
     assert!(
         retried_again
@@ -422,6 +429,39 @@ fn explicit_original_retry_refreshes_controls_without_replacing_immutable_payloa
     store
         .mark_failed(requeued_again.id, "temporary third time", "owner-1", 200)
         .expect("failed third time");
+
+    // Omitting agentId preserves the last runtime and updates model + effort normally.
+    let mut same_runtime_retry = prompt_input("cm-controls", 1, "same runtime retry", 205);
+    same_runtime_retry.payload = payload(json!({
+        "text": "same runtime retry",
+        "model": "model-c",
+        "modelReasoningEffort": "medium"
+    }));
+    same_runtime_retry.retry_failed = true;
+    same_runtime_retry.retry_original = true;
+    let retried_same_runtime = store
+        .enqueue(same_runtime_retry, 205)
+        .expect("retry preserving agentId");
+    assert_eq!(retried_same_runtime.entry.payload["agentId"], "native");
+    assert_eq!(retried_same_runtime.entry.payload["model"], "model-c");
+    assert_eq!(
+        retried_same_runtime.entry.payload["modelReasoningEffort"],
+        "medium"
+    );
+
+    store
+        .claim_ownership("owner-1", 10, 206, 60_000, |_| true)
+        .expect("reclaim before invalid");
+    let requeued_same = store
+        .get_by_client_message_id("cm-controls")
+        .expect("get retried same")
+        .expect("retried same entry");
+    store
+        .mark_running(requeued_same.id, "owner-1", 207, 60_000)
+        .expect("running fourth attempt");
+    store
+        .mark_failed(requeued_same.id, "temporary fourth time", "owner-1", 208)
+        .expect("failed fourth time");
 
     let mut invalid_retry = prompt_input("cm-controls", 1, "invalid controls", 210);
     invalid_retry.payload = payload(json!({

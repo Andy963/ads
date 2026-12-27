@@ -988,6 +988,13 @@ impl AcpPromptRunner {
                         &entry.history_key,
                         &entry.client_message_id,
                         &PromptExecutionMetadata {
+                            agent_id: payload
+                                .get("agentId")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .or_else(|| Some(self.config.agent_id.clone())),
+                            model: requested_model.clone(),
+                            model_reasoning_effort: requested_thought.clone(),
                             turn_started_at: Some(turn_started_at),
                             ..PromptExecutionMetadata::default()
                         },
