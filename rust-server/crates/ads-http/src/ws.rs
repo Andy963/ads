@@ -6899,6 +6899,9 @@ fn finalize_native_session_before_reset(
         let _ = store.clear(&transcript_id, None);
         let _ = ads_state::delete_native_session(&conn, &lane.auth_user_id, &transcript_id);
         let _ = ads_state::clear_native_transcript_override(&conn, &lane.history_key);
+        let native_wm_key =
+            ads_state::build_native_handoff_watermark_key(&lane.history_key, &transcript_id);
+        let _ = ads_state::clear_context_handoff_watermark(&conn, &native_wm_key);
     }
 }
 
@@ -7535,6 +7538,12 @@ fn reset_lane_state(
     history_store.clear_logical_lane(&connection, &lane.logical_history_key)?;
     let sync_keys = lane_history_keys(&lane.logical_history_key, current_generation);
     SyncEventStore::default().clear_lanes(&mut connection, &lane.namespace, &sync_keys)?;
+    let _ = ads_state::clear_context_handoff_watermarks_matching(&mut connection, |key| {
+        sync_keys.iter().any(|lane_key| {
+            key.starts_with(&format!("{lane_key}::"))
+                || key.starts_with(&format!("native::{lane_key}::"))
+        })
+    });
     let deleted_subagent_keys = delete_subagent_sessions_for_parent(
         &connection,
         &lane.auth_user_id,

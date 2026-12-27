@@ -69,8 +69,8 @@ pub use cwd_store::{WEB_CWD_NAMESPACE, get_user_cwd, set_user_cwd};
 pub use handoff_watermark_store::{
     CONTEXT_HANDOFF_WATERMARK_NAMESPACE, ContextHandoffWatermark,
     build_native_handoff_watermark_key, clear_context_handoff_watermark,
-    clear_context_handoff_watermarks_for_prefix, clear_context_handoff_watermarks_matching,
-    load_context_handoff_watermark, save_context_handoff_watermark,
+    clear_context_handoff_watermarks_matching, load_context_handoff_watermark,
+    save_context_handoff_watermark,
 };
 pub use history_store::{
     ASSISTANT_ITEM_HISTORY_PREFIX, ASSISTANT_PHASE_HISTORY_PREFIX,

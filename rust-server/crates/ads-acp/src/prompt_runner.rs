@@ -19,12 +19,12 @@ use ads_runtime::{
     resolve_handoff_token_cap,
 };
 use ads_state::{
-    ContextHandoffWatermark, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
-    DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome, HistoryStore, PromptExecutionMetadata,
-    StateDb, StateError, StateResult, build_client_message_history_kind,
-    clear_context_handoff_watermark, clear_context_handoff_watermarks_matching,
-    history_client_message_id, is_intermediate_assistant_history_kind,
-    load_context_handoff_watermark, save_context_handoff_watermark,
+    CONTEXT_HANDOFF_WATERMARK_NAMESPACE, ContextHandoffWatermark,
+    DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
+    HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult,
+    build_client_message_history_kind, clear_context_handoff_watermark, history_client_message_id,
+    is_intermediate_assistant_history_kind, load_context_handoff_watermark,
+    save_context_handoff_watermark,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -383,12 +383,15 @@ impl AcpPromptRunner {
             .latest_entry_id(&connection, history_key)?
             .unwrap_or(0);
         let prev = load_context_handoff_watermark(&connection, storage_key)?;
+        let prev_same_session = prev
+            .as_ref()
+            .filter(|wm| wm.session_id.trim() == session_id);
         let last_context_used = usage
             .and_then(|u| u.used)
-            .or_else(|| prev.as_ref().and_then(|wm| wm.last_context_used));
+            .or_else(|| prev_same_session.and_then(|wm| wm.last_context_used));
         let last_context_size = usage
             .and_then(|u| u.size)
-            .or_else(|| prev.as_ref().and_then(|wm| wm.last_context_size));
+            .or_else(|| prev_same_session.and_then(|wm| wm.last_context_size));
         save_context_handoff_watermark(
             &connection,
             storage_key,
@@ -1255,16 +1258,18 @@ impl AcpPromptRunner {
                             )?;
                         }
                     }
-                    self.save_turn_watermark(
-                        &storage_key,
-                        turn_epoch,
-                        &supervised.turn.session_id,
-                        &history,
-                        &entry.history_key,
-                        supervised.turn.usage.as_ref(),
-                        (!effective_model.is_empty()).then_some(effective_model.as_str()),
-                        completed_at,
-                    )?;
+                    if is_mid_turn {
+                        self.save_turn_watermark(
+                            &storage_key,
+                            turn_epoch,
+                            &supervised.turn.session_id,
+                            &history,
+                            &entry.history_key,
+                            supervised.turn.usage.as_ref(),
+                            (!effective_model.is_empty()).then_some(effective_model.as_str()),
+                            completed_at,
+                        )?;
+                    }
                     let last_phase_idx = assistant_phases.len().saturating_sub(1);
                     for (idx, (item_id, item_text)) in assistant_phases.iter().enumerate() {
                         if emitted_mid_turn
@@ -1780,8 +1785,9 @@ impl AcpPromptRunner {
                                         },
                                     )?;
                                 }
-                                if let Some(known_session_id) =
-                                    persisted_known_session_id.as_deref()
+                                if is_mid_turn
+                                    && let Some(known_session_id) =
+                                        persisted_known_session_id.as_deref()
                                 {
                                     self.save_turn_watermark(
                                         storage_key,
@@ -2459,6 +2465,20 @@ fn clear_acp_runner_session_states(
         }
         keys
     };
+    let matching_watermark_keys: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT key FROM kv_state WHERE namespace = ?1")?;
+        let rows = stmt.query_map(params![CONTEXT_HANDOFF_WATERMARK_NAMESPACE], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut keys = Vec::new();
+        for row in rows {
+            let key = row?;
+            if storage_key_matches_runner(&key, driver_id, account_id) {
+                keys.push(key);
+            }
+        }
+        keys
+    };
     let mut deleted = 0usize;
     for key in &matching_keys {
         deleted += tx.execute(
@@ -2466,10 +2486,13 @@ fn clear_acp_runner_session_states(
             params![ACP_THREAD_NAMESPACE, key],
         )?;
     }
+    for key in &matching_watermark_keys {
+        tx.execute(
+            "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+            params![CONTEXT_HANDOFF_WATERMARK_NAMESPACE, key],
+        )?;
+    }
     tx.commit()?;
-    let _ = clear_context_handoff_watermarks_matching(&mut connection, |key| {
-        storage_key_matches_runner(key, driver_id, account_id)
-    });
     Ok(deleted)
 }
 

@@ -1885,3 +1885,342 @@ for raw in sys.stdin:
     agy_runner.shutdown().await;
     codex_runner.shutdown().await;
 }
+
+#[tokio::test]
+async fn pre_side_effect_quota_pause_preserves_watermark_and_rollover_resets_stale_usage() {
+    let temp = TempDir::new().expect("temp dir");
+    let db = StateDb::open(temp.path().join("state-quota-wm.db")).expect("state db");
+    let prompt_log = temp.path().join("quota-wm-prompts.jsonl");
+    let mode_file = temp.path().join("mock-mode.txt");
+    let script_path = temp.path().join("mock-quota-wm.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+prompt_log = os.environ["MOCK_PROMPT_LOG"]
+mode_file = os.environ["MOCK_MODE_FILE"]
+
+def read_mode():
+    if os.path.exists(mode_file):
+        with open(mode_file, "r") as fh:
+            return fh.read().strip()
+    return "normal"
+
+def record(obj):
+    with open(prompt_log, "a") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+active_sid = None
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    mode = read_mode()
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "mock-agy-wm", "version": "1.0.0"},
+                "agentCapabilities": {
+                    "loadSession": False,
+                    "sessionCapabilities": {"resume": {}, "close": {}}
+                },
+                "authMethods": []
+            }
+        })
+    elif method == "session/new":
+        active_sid = "agy-sess-rollover-2" if mode == "rollover_no_usage" else "agy-sess-1"
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": active_sid, "configOptions": []}
+        })
+    elif method == "session/resume":
+        if mode == "rollover_no_usage":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32001, "message": "Session expired"}
+            })
+        else:
+            active_sid = params.get("sessionId") or "agy-sess-1"
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"sessionId": active_sid, "configOptions": []}
+            })
+    elif method == "session/set_mode" or method == "session/close":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId") or active_sid or "unknown"
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        record({"mode": mode, "sessionId": sid, "text": text})
+        if mode == "pre_side_effect_rpc_quota":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3m."
+                }
+            })
+        elif mode == "rollover_no_usage":
+            # Emit reply WITHOUT usage_update to verify old session usage is NOT carried over.
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "fresh rollover ok"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 42000,
+                        "size": 200000
+                    }
+                }
+            })
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "agy ok"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    elif req_id is not None:
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#;
+    fs::write(&script_path, script).expect("write quota wm script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&script_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script_path, perms).expect("chmod");
+    }
+
+    let make_agy_runner = || {
+        let cfg = ads_acp::AgyDriverConfig::default()
+            .with_binary(script_path.to_string_lossy().as_ref())
+            .with_host_gemini_dir(temp.path().join("gemini"))
+            .with_env("MOCK_PROMPT_LOG", prompt_log.to_string_lossy().as_ref())
+            .with_env("MOCK_MODE_FILE", mode_file.to_string_lossy().as_ref());
+        let driver: Arc<dyn AcpDriver> = Arc::new(ads_acp::AgyDriver::new(cfg));
+        AcpPromptRunner::new(
+            db.clone(),
+            AcpPromptRunnerConfig::new(driver).with_agent_id("agy"),
+        )
+    };
+
+    let workspace_str = temp.path().to_string_lossy().to_string();
+    let history_key = "user-1::proj-qwm::acopilot:generation:1";
+    let storage_key = build_acp_session_storage_key(
+        history_key,
+        &workspace_str,
+        "agy",
+        None,
+        ads_state::WEB_ACOPILOT_NAMESPACE,
+    );
+
+    let make_turn = |id: i64, cmid: &str, payload: serde_json::Map<String, Value>| LaneTurn {
+        kind: LaneTurnKind::UserPrompt,
+        key: LaneTurnKey::PromptQueue(id),
+        client_message_id: cmid.to_string(),
+        auth_user_id: "user-1".to_string(),
+        user_id: 1,
+        session_id: "proj-qwm".to_string(),
+        chat_session_id: "acopilot".to_string(),
+        history_key: history_key.to_string(),
+        logical_history_key: "user-1::proj-qwm::acopilot".to_string(),
+        lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+        lane_generation: 1,
+        workspace_root: workspace_str.clone(),
+        payload,
+        history_display_text: None,
+        created_at: 20_000 + id,
+        started_at: None,
+    };
+
+    // 1. Establish AGY session with usage (used=42000, size=200000).
+    fs::write(&mode_file, "normal").expect("mode normal");
+    let runner1 = make_agy_runner();
+    let mut p1 = serde_json::Map::new();
+    p1.insert("text".to_string(), json!("INITIAL_AGY_TURN"));
+    p1.insert("images".to_string(), json!([]));
+    let out1 = runner1
+        .run_lane_turn(
+            make_turn(1, "cm-q1", p1),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 1");
+    assert!(out1.ok);
+    let wm_after_1 = {
+        let conn = db.connect().expect("conn");
+        ads_state::load_context_handoff_watermark(&conn, &storage_key)
+            .expect("load wm 1")
+            .expect("wm 1")
+    };
+    assert_eq!(wm_after_1.session_id, "agy-sess-1");
+    assert_eq!(wm_after_1.last_context_used, Some(42_000));
+    assert_eq!(wm_after_1.last_context_size, Some(200_000));
+
+    // 2. Seed an intervening Codex turn in HistoryStore so AGY has a pending cross-runtime Delta.
+    {
+        let conn = db.connect().expect("conn");
+        let history = ads_state::HistoryStore::new(
+            ads_state::WEB_ACOPILOT_NAMESPACE,
+            ads_state::DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+            ads_state::DEFAULT_HISTORY_MAX_TEXT_LENGTH,
+        );
+        history
+            .add(
+                &conn,
+                history_key,
+                ads_contract::ws::HistoryEntry {
+                    role: "user".to_string(),
+                    text: "CODEX_MIDDLE_CHANGE".to_string(),
+                    ts: 25_000,
+                    kind: Some(ads_state::build_client_message_history_kind(
+                        "cm-codex-mid",
+                        Some(&ads_state::PromptExecutionMetadata {
+                            agent_id: Some("codex".to_string()),
+                            effective_agent_id: Some("codex".to_string()),
+                            turn_outcome: Some("completed".to_string()),
+                            ..ads_state::PromptExecutionMetadata::default()
+                        }),
+                    )),
+                },
+            )
+            .expect("seed codex user");
+        history
+            .add(
+                &conn,
+                history_key,
+                ads_contract::ws::HistoryEntry {
+                    role: "ai".to_string(),
+                    text: "CODEX_MIDDLE_DONE".to_string(),
+                    ts: 26_000,
+                    kind: None,
+                },
+            )
+            .expect("seed codex ai");
+    }
+
+    // 3. Return to AGY and hit pre-side-effect RPC QuotaExhausted (is_mid_turn == false -> retry_original).
+    //    Watermark MUST NOT advance past `wm_after_1.last_seen_history_id`.
+    fs::write(&mode_file, "pre_side_effect_rpc_quota").expect("mode quota");
+    let mut p2 = serde_json::Map::new();
+    p2.insert("text".to_string(), json!("AGY_AFTER_CODEX_QUOTA"));
+    p2.insert("images".to_string(), json!([]));
+    let out2 = runner1
+        .run_lane_turn(
+            make_turn(2, "cm-q2", p2),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 2 quota");
+    assert!(out2.ok);
+    let deferred = out2.deferred_resume.expect("deferred retry_original");
+    assert_eq!(
+        deferred.payload.get("resumeMode").and_then(Value::as_str),
+        Some("retry_original")
+    );
+    let wm_after_quota = {
+        let conn = db.connect().expect("conn");
+        ads_state::load_context_handoff_watermark(&conn, &storage_key)
+            .expect("load wm quota")
+            .expect("wm quota")
+    };
+    assert_eq!(
+        wm_after_quota.last_seen_history_id, wm_after_1.last_seen_history_id,
+        "pre-side-effect quota pause must NOT advance last_seen_history_id"
+    );
+
+    // 4. Execute deferred retry_original once quota clears -> MUST still inject Delta with Codex turn!
+    fs::write(&mode_file, "normal").expect("mode normal");
+    let out3 = runner1
+        .run_lane_turn(
+            make_turn(3, "quota-resume:cm-q2", deferred.payload),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 3 retry");
+    assert!(out3.ok);
+    let logged: Vec<Value> = fs::read_to_string(&prompt_log)
+        .expect("read log")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("json"))
+        .collect();
+    let retry_text = logged
+        .last()
+        .and_then(|v| v["text"].as_str())
+        .expect("retry prompt text");
+    assert!(
+        retry_text.contains("<ads_context_handoff mode=\"delta\" target=\"agy\">")
+            && retry_text.contains("CODEX_MIDDLE_CHANGE")
+            && retry_text.contains("CODEX_MIDDLE_DONE"),
+        "deferred retry_original after pre-side-effect quota pause must preserve pending delta: {retry_text}"
+    );
+    runner1.shutdown().await;
+
+    // 5. Fresh runner where `session/resume` expires -> CreatedAfterResumeFallback to `agy-sess-rollover-2`
+    //    emitting NO usage_update -> old session's 42000/200000 usage must NOT carry over!
+    fs::write(&mode_file, "rollover_no_usage").expect("mode rollover");
+    let runner2 = make_agy_runner();
+    let mut p4 = serde_json::Map::new();
+    p4.insert("text".to_string(), json!("AFTER_ROLLOVER_NO_USAGE"));
+    p4.insert("images".to_string(), json!([]));
+    let out4 = runner2
+        .run_lane_turn(
+            make_turn(4, "cm-q4", p4),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 4 rollover");
+    assert!(out4.ok);
+    let wm_after_rollover = {
+        let conn = db.connect().expect("conn");
+        ads_state::load_context_handoff_watermark(&conn, &storage_key)
+            .expect("load wm rollover")
+            .expect("wm rollover")
+    };
+    assert_eq!(wm_after_rollover.session_id, "agy-sess-rollover-2");
+    assert_eq!(
+        wm_after_rollover.last_context_used, None,
+        "stale usage from old session must not carry over to rolled-over session"
+    );
+    assert_eq!(
+        wm_after_rollover.last_context_size, None,
+        "stale context size from old session must not carry over to rolled-over session"
+    );
+    runner2.shutdown().await;
+}

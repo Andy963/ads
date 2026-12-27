@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{StateResult, write_transaction};
+use crate::StateResult;
 
 pub const CONTEXT_HANDOFF_WATERMARK_NAMESPACE: &str = "web_context_handoff_watermark";
 
@@ -128,24 +128,6 @@ where
             params![CONTEXT_HANDOFF_WATERMARK_NAMESPACE, key],
         )?;
     }
-    tx.commit()?;
-    Ok(deleted)
-}
-
-pub fn clear_context_handoff_watermarks_for_prefix(
-    connection: &Connection,
-    prefix: &str,
-) -> StateResult<usize> {
-    let prefix = prefix.trim();
-    if prefix.is_empty() {
-        return Ok(0);
-    }
-    let tx = write_transaction(connection)?;
-    let like_pattern = format!("{prefix}%");
-    let deleted = tx.execute(
-        "DELETE FROM kv_state WHERE namespace = ?1 AND key LIKE ?2",
-        params![CONTEXT_HANDOFF_WATERMARK_NAMESPACE, like_pattern],
-    )?;
     tx.commit()?;
     Ok(deleted)
 }

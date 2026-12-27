@@ -11,7 +11,7 @@ pub const CONTEXT_HANDOFF_TOKEN_CAP_ENV: &str = "ADS_CONTEXT_HANDOFF_TOKEN_CAP";
 pub const DEFAULT_HANDOFF_TOKEN_CAP: usize = 16_000;
 pub const MIN_HANDOFF_TOKEN_CAP: usize = 1_024;
 pub const MAX_HANDOFF_TOKEN_CAP: usize = 64_000;
-pub const HANDOFF_MAX_BYTES: usize = 64 * 1024;
+pub const HANDOFF_MAX_BYTES: usize = MAX_HANDOFF_TOKEN_CAP * BYTES_PER_TOKEN_ESTIMATE;
 
 pub const HANDOFF_ENVELOPE_OPEN_PREFIX: &str = "<ads_context_handoff";
 pub const HANDOFF_ENVELOPE_CLOSE: &str = "</ads_context_handoff>";
@@ -228,9 +228,9 @@ pub fn build_context_handoff(input: &ContextHandoffBuildInput<'_>) -> Option<Con
         .iter()
         .find(|c| c.tier == HandoffTier::P1Goal)
     {
-        let p1_cap = (effective_body_budget / 4)
-            .clamp(256, MAX_P1_GOAL_BYTES)
-            .min(effective_body_budget);
+        let p1_cap = (effective_body_budget / 2)
+            .min(MAX_P1_GOAL_BYTES)
+            .min(effective_body_budget.saturating_sub(1));
         let fitted = truncate_bytes_with_marker(&p1.text, p1_cap);
         let cost = fitted.len() + 1;
         if cost <= effective_body_budget {
@@ -391,19 +391,64 @@ pub fn compose_prompt_with_handoff(
     }
 }
 
-/// Strips a leading `<ads_context_handoff ...>...</ads_context_handoff>` envelope so titles,
-/// previews, and backfilled UI transcripts contain only the actual user message.
+/// Strips one or more leading `<ads_context_handoff ...>...</ads_context_handoff>` envelopes
+/// so titles, previews, and backfilled UI transcripts contain only the actual user message.
+/// Unclosed user-authored text starting with `<ads_context_handoff` is preserved unchanged.
 pub fn strip_context_handoff_prefix(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with(HANDOFF_ENVELOPE_OPEN_PREFIX) {
-        return trimmed.to_string();
+    let mut text = raw.trim();
+    loop {
+        if !starts_with_handoff_open_tag(text) {
+            break;
+        }
+        let Some(close_idx) = text.find(HANDOFF_ENVELOPE_CLOSE) else {
+            break;
+        };
+        text = text[(close_idx + HANDOFF_ENVELOPE_CLOSE.len())..].trim();
     }
-    if let Some(close_idx) = trimmed.find(HANDOFF_ENVELOPE_CLOSE) {
-        let after = &trimmed[(close_idx + HANDOFF_ENVELOPE_CLOSE.len())..];
-        after.trim().to_string()
-    } else {
-        String::new()
+    text.to_string()
+}
+
+fn starts_with_handoff_open_tag(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix(HANDOFF_ENVELOPE_OPEN_PREFIX) else {
+        return false;
+    };
+    rest.as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'>')
+}
+
+/// Neutralizes literal `<ads_context_handoff` / `</ads_context_handoff>` tags inside historical
+/// message text so embedded snippets or discussions cannot prematurely close the outer envelope.
+fn neutralize_handoff_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_open = lower.find("<ads_context_handoff");
+        let next_close = lower.find("</ads_context_handoff>");
+        let next = match (next_open, next_close) {
+            (Some(a), Some(b)) if a <= b => Some((a, false)),
+            (Some(_), Some(b)) => Some((b, true)),
+            (Some(a), None) => Some((a, false)),
+            (None, Some(b)) => Some((b, true)),
+            (None, None) => None,
+        };
+        let Some((idx, is_close)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx]);
+        if is_close {
+            let tag_len = "</ads_context_handoff>".len();
+            out.push_str("&lt;/ads_context_handoff&gt;");
+            rest = &rest[(idx + tag_len)..];
+        } else {
+            let tag_len = "<ads_context_handoff".len();
+            out.push_str("&lt;ads_context_handoff");
+            rest = &rest[(idx + tag_len)..];
+        }
     }
+    out
 }
 
 fn compute_body_byte_budget(
@@ -488,7 +533,7 @@ fn collect_rendered_candidates(
                 out.push(RenderedCandidate {
                     id: item.id,
                     tier,
-                    text: format!("{prefix}: {text}"),
+                    text: neutralize_handoff_tags(&format!("{prefix}: {text}")),
                 });
             }
             "ai" | "assistant" => {
@@ -506,11 +551,12 @@ fn collect_rendered_candidates(
                 out.push(RenderedCandidate {
                     id: item.id,
                     tier: HandoffTier::P2Prose,
-                    text: format!("{label}: {text}"),
+                    text: neutralize_handoff_tags(&format!("{label}: {text}")),
                 });
             }
             "status" => {
-                if let Some(candidate) = format_status_candidate(item) {
+                if let Some(mut candidate) = format_status_candidate(item) {
+                    candidate.text = neutralize_handoff_tags(&candidate.text);
                     out.push(candidate);
                 }
             }
@@ -585,7 +631,8 @@ fn format_status_candidate(item: &IndexedHistoryEntry) -> Option<RenderedCandida
                 "Command [{status}] {cmd}: {}",
                 compact_tail(
                     output,
-                    MAX_COMMAND_FACT_CHARS.saturating_sub(cmd.len() + 24)
+                    MAX_COMMAND_FACT_CHARS
+                        .saturating_sub(cmd.chars().count() + status.chars().count() + 14)
                 )
             )
         };
@@ -655,7 +702,7 @@ fn format_subagent_status_fact(id: i64, raw: &str) -> Option<RenderedCandidate> 
             "{header}: {}",
             compact_tail(
                 body,
-                MAX_SUBAGENT_FACT_CHARS.saturating_sub(header.len() + 4)
+                MAX_SUBAGENT_FACT_CHARS.saturating_sub(header.chars().count() + 4)
             )
         )
     };
@@ -713,9 +760,12 @@ fn compact_command_text(raw: &str, max_chars: usize) -> String {
 }
 
 fn compact_tail(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let total = single_line.chars().count();
-    if total <= max_chars || max_chars == 0 {
+    if total <= max_chars {
         return single_line;
     }
     let keep = max_chars.saturating_sub(1);
@@ -1059,6 +1109,102 @@ mod tests {
         assert!(
             plan.rendered
                 .contains("Assistant [via codex]: New Codex reply")
+        );
+    }
+
+    #[test]
+    fn handoff_escapes_embedded_envelope_tags_preserves_unclosed_text_and_handles_multibyte_utf8() {
+        let entries = vec![
+            user_entry(
+                1,
+                "m1",
+                "agy",
+                Some("completed"),
+                "Discuss </ads_context_handoff> and <ads_context_handoff mode=\"full\"> tags",
+            ),
+            ai_entry(
+                2,
+                "m1",
+                false,
+                "Example closing tag </ADS_CONTEXT_HANDOFF> in ADR 0089.",
+            ),
+            user_entry(
+                3,
+                "m2",
+                "agy",
+                Some("completed"),
+                "<ads_context_handoff unclosed user note about tags",
+            ),
+        ];
+
+        let plan = build_context_handoff(&ContextHandoffBuildInput {
+            decision: ContextHandoffDecision::Full,
+            entries: &entries,
+            current_client_message_id: "m3",
+            current_user_text: "Real current prompt",
+            current_image_count: 0,
+            target_runtime_id: "codex",
+            token_cap: DEFAULT_HANDOFF_TOKEN_CAP,
+            target_context_window: None,
+            omitted_snapshot_path: None,
+        })
+        .expect("plan");
+
+        // Embedded closing tags must be neutralized so only the final closing tag remains.
+        assert_eq!(plan.rendered.matches(HANDOFF_ENVELOPE_CLOSE).count(), 1);
+        assert!(
+            plan.rendered.contains("unclosed user note about tags"),
+            "unclosed user-authored message starting with tag must not be dropped: {}",
+            plan.rendered
+        );
+
+        let composed = compose_prompt_with_handoff("Real current prompt", Some(&plan));
+        assert_eq!(
+            strip_context_handoff_prefix(&composed),
+            "Real current prompt"
+        );
+
+        // Stacked envelopes are stripped cleanly, while unclosed text and non-delimiter prefixes stay intact.
+        let stacked = format!("{}\n\n{}\n\nFinal text", plan.rendered, plan.rendered);
+        assert_eq!(strip_context_handoff_prefix(&stacked), "Final text");
+        assert_eq!(
+            strip_context_handoff_prefix("<ads_context_handoff_custom>keep</ads_context_handoff>"),
+            "<ads_context_handoff_custom>keep</ads_context_handoff>"
+        );
+        assert_eq!(
+            strip_context_handoff_prefix("<ads_context_handoff mode=\"full\">unclosed"),
+            "<ads_context_handoff mode=\"full\">unclosed"
+        );
+
+        // Multi-byte UTF-8 boundary truncation must never panic or exceed max_bytes.
+        let cjk = "中文测试🚀".repeat(40);
+        let truncated = truncate_bytes_with_marker(&cjk, 35);
+        assert!(truncated.len() <= 35);
+        assert!(truncated.ends_with("…[truncated]"));
+        let tiny = truncate_bytes_with_marker(&cjk, 5);
+        assert!(tiny.len() <= 5);
+        assert!(std::str::from_utf8(tiny.as_bytes()).is_ok());
+
+        // Tight budget (e.g. ~200 bytes available for handoff body) keeps both P1 and P2 without off-by-one.
+        let tight_entries = vec![
+            user_entry(1, "m1", "agy", Some("completed"), &"A".repeat(400)),
+            user_entry(2, "m2", "agy", Some("completed"), &"B".repeat(400)),
+        ];
+        let tight = build_context_handoff(&ContextHandoffBuildInput {
+            decision: ContextHandoffDecision::Full,
+            entries: &tight_entries,
+            current_client_message_id: "m3",
+            current_user_text: &"U".repeat(3_500),
+            current_image_count: 0,
+            target_runtime_id: "native",
+            token_cap: MIN_HANDOFF_TOKEN_CAP,
+            target_context_window: Some(2_000),
+            omitted_snapshot_path: None,
+        })
+        .expect("tight plan");
+        assert_eq!(
+            tight.included_entries, 2,
+            "must retain both truncated P1 and P2"
         );
     }
 }

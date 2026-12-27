@@ -24,7 +24,7 @@ Accepted (Evolves ADR 0028)
    - **`Full`**: Starting a fresh runtime session (first turn on a runtime, resume fallback, or context-overflow rollover); pack prior lane history across the whole generation.
    - For pre-upgrade existing sessions without a watermark row yet, inspect attributed `user` turns to avoid redundant full dumps when no other runtime intervened, while still emitting `Delta` if another runtime ran after the target runtime's last turn.
 3. **Shared priority-tiered, budgeted handoff builder (`ads-runtime`)**:
-   - Provide a deterministic `ContextHandoffBuilder` shared by `ads-acp` and `ads-native` with a configurable token cap (`ADS_CONTEXT_HANDOFF_TOKEN_CAP`, default `16,000` tokens, bounded to `1,024..=64,000`, `64 KiB` max rendered bytes) further bounded by the target model's context window when known.
+   - Provide a deterministic `ContextHandoffBuilder` shared by `ads-acp` and `ads-native` with a configurable token cap (`ADS_CONTEXT_HANDOFF_TOKEN_CAP`, default `16,000` tokens / `64 KiB`, bounded to `1,024..=64,000` tokens / up to `256 KiB`) further bounded by the target model's context window when known.
    - Priority tiers:
      - **P0 (Protected)**: Current user message and attachments are never truncated.
      - **P1 (Goal Anchor)**: Initial user request of the lane generation on `Full` handoffs (individually capped so large pastes cannot starve recent turns).
