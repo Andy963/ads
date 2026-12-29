@@ -615,7 +615,8 @@ async function saveEditor(): Promise<void> {
 
 async function deleteEditingRecord(): Promise<void> {
   const id = editingId.value;
-  if (!id || busy.value) return;
+  if (!id || busy.value || fillingAgy.value) return;
+  fillRequestSeq += 1;
   busy.value = true;
   editorError.value = "";
   clearFeedback();
@@ -1210,7 +1211,7 @@ onBeforeUnmount(() => {
             type="button"
             class="settingsRow destructive centered"
             data-testid="account-reset-editor-delete"
-            :disabled="busy"
+            :disabled="busy || fillingAgy"
             @click="deleteEditingRecord"
           >
             Delete account

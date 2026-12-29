@@ -110,6 +110,9 @@ describe("accountResetBoard pure helpers", () => {
       resetAt: null,
       exhausted: false,
     });
+    expect(toDateTimeLocalInput(0)).toBe("");
+    const legacyZeroRecord = makeRecord({ fiveHourResetAt: 0, fiveHourExhausted: false });
+    expect(evaluateAccountResetRecord(legacyZeroRecord, BASE_NOW).fiveHour.kind).toBe("idle");
   });
 
   it("auto-calculates live remaining duration previews from local datetime-local values", () => {

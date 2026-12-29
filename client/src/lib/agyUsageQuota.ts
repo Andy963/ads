@@ -63,6 +63,16 @@ function clampFraction(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
+function normalizeResetTime(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(trimmed);
+  // Antigravity emits 1970-01-01T00:00:00Z (0 ms) as a sentinel for unused buckets.
+  if (Number.isFinite(parsed) && parsed <= 0) return null;
+  return trimmed;
+}
+
 function normalizeQuotaBucket(raw: unknown): AgyUsageQuotaBucket | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -82,8 +92,7 @@ function normalizeQuotaBucket(raw: unknown): AgyUsageQuotaBucket | null {
       ? clampPercent(rawPercent)
       : clampPercent(remainingFraction * 100);
 
-  const resetRaw = obj.resetTime ?? obj.reset_time;
-  const resetTime = typeof resetRaw === "string" && resetRaw.trim() ? resetRaw.trim() : null;
+  const resetTime = normalizeResetTime(obj.resetTime ?? obj.reset_time);
   const id = String(obj.id ?? "").trim() || windowRaw;
   const name = String(obj.name ?? "").trim() || (windowRaw === "5h" ? "Five Hour Limit Remaining" : "Weekly Limit Remaining");
 
@@ -219,7 +228,7 @@ function buildWindowState(
 ): ComposerQuotaWindowState | null {
   if (!bucket) return null;
   const percent = clampPercent(bucket.remainingPercent);
-  const resetTime = bucket.resetTime ?? null;
+  const resetTime = normalizeResetTime(bucket.resetTime);
   const resetTimeMs = parseTimestampMs(resetTime);
   const stale = resetTimeMs !== null && nowMs >= resetTimeMs;
   const tone: ComposerQuotaTone = stale

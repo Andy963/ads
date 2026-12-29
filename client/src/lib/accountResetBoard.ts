@@ -113,7 +113,7 @@ export function projectDurationToMinuteCeil(nowMs: number, durationMs: number): 
 }
 
 export function toDateTimeLocalInput(timestampMs: number | null | undefined): string {
-  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return "";
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs) || timestampMs <= 0) return "";
   const date = new Date(timestampMs);
   if (Number.isNaN(date.getTime())) return "";
   const year = String(date.getFullYear()).padStart(4, "0");
@@ -208,7 +208,7 @@ export function evaluateWindowState(
   nowMs: number,
 ): AccountResetWindowState {
   const validResetAt =
-    typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt >= 0 ? resetAt : null;
+    typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt > 0 ? resetAt : null;
 
   if (exhausted) {
     if (validResetAt === null) {

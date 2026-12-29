@@ -10,6 +10,7 @@ import type { AgyUsageQuotaSnapshot, ModelConfig } from "../api/types";
 import {
   buildComposerQuotaBorderStyle,
   normalizeAgyUsageQuotaSnapshot,
+  resolveComposerQuotaBars,
 } from "../lib/agyUsageQuota";
 
 function makeModels(): ModelConfig[] {
@@ -225,6 +226,65 @@ describe("MainChatComposerPanel Antigravity quota top/bottom border bars", () =>
       ],
     });
     expect(normalized?.groups[0]?.buckets[0]?.remainingPercent).toBe(44);
+  });
+
+  it("ignores 1970-01-01T00:00:00Z sentinel reset timestamps without leaking raw text into tooltips", () => {
+    const fixedNow = Date.UTC(2026, 11, 29, 8, 0, 0);
+    const resolved = resolveComposerQuotaBars({
+      activeAgentId: "agy",
+      modelId: "m-claude",
+      modelDisplayName: "Claude Sonnet 4",
+      nowMs: fixedNow,
+      agents: [
+        {
+          id: "agy",
+          usageQuota: {
+            queriedAt: fixedNow - 10_000,
+            groups: [
+              {
+                name: "Claude and GPT models",
+                buckets: [
+                  {
+                    id: "3p-5h",
+                    name: "Five Hour Limit Remaining",
+                    window: "5h",
+                    remainingFraction: 1,
+                    remainingPercent: 100,
+                    resetTime: "1970-01-01T00:00:00Z",
+                  },
+                  {
+                    id: "3p-weekly",
+                    name: "Weekly Limit Remaining",
+                    window: "weekly",
+                    remainingFraction: 1,
+                    remainingPercent: 100,
+                    resetTime: "1970-01-01T00:00:00Z",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    expect(resolved).not.toBeNull();
+    expect(resolved?.fiveHour).toMatchObject({
+      percent: 100,
+      resetTime: null,
+      resetTimeMs: null,
+      stale: false,
+      tone: "healthy",
+    });
+    expect(resolved?.weekly).toMatchObject({
+      percent: 100,
+      resetTime: null,
+      resetTimeMs: null,
+      stale: false,
+      tone: "healthy",
+    });
+    expect(resolved?.tooltip).toBe("Claude and GPT models · 5h 100% · Weekly 100%");
+    expect(resolved?.tooltip).not.toContain("1970-01-01");
   });
 
   it("filters composer quota model matching by active agent compatibility", async () => {
