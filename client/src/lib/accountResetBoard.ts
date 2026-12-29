@@ -3,7 +3,6 @@ import { normalizeAgyUsageQuotaSnapshot } from "./agyUsageQuota";
 
 export const FIVE_HOURS_MS = 5 * 60 * 60 * 1_000;
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
-export const MAX_RELATIVE_DURATION_MS = 30 * 24 * 60 * 60 * 1_000;
 
 export const ACCOUNT_RESET_PROVIDERS = [
   { id: "agy", label: "Antigravity" },
@@ -60,43 +59,14 @@ export interface AccountResetBoardSummary {
   nextRecoveryName: string | null;
 }
 
-const DURATION_UNIT_MS: Record<string, number> = {
-  d: 24 * 60 * 60 * 1_000,
-  h: 60 * 60 * 1_000,
-  m: 60 * 1_000,
-  s: 1_000,
-};
+export interface AgyDerivedWindowSummary {
+  resetAt: number | null;
+  exhausted: boolean;
+}
 
-/**
- * Parses relative duration strings such as "2h30m", "45m", "3d 4h", or "2h27m41s"
- * into milliseconds. Rejects malformed, zero, or >30d durations.
- */
-export function parseRelativeDurationMs(raw: string): number | null {
-  const trimmed = String(raw ?? "").trim().toLowerCase();
-  if (!trimmed) return null;
-
-  const tokenRegex = /(\d+)\s*([dhms])/g;
-  let total = 0;
-  let lastIndex = 0;
-  let matched = false;
-
-  for (const match of trimmed.matchAll(tokenRegex)) {
-    const start = match.index ?? 0;
-    const between = trimmed.slice(lastIndex, start).trim();
-    if (between.length > 0) return null;
-
-    const amount = Number(match[1]);
-    const unit = match[2];
-    const multiplier = unit ? DURATION_UNIT_MS[unit] : undefined;
-    if (!Number.isSafeInteger(amount) || !multiplier) return null;
-    total += amount * multiplier;
-    if (!Number.isSafeInteger(total) || total > MAX_RELATIVE_DURATION_MS) return null;
-    lastIndex = start + match[0].length;
-    matched = true;
-  }
-
-  if (!matched || trimmed.slice(lastIndex).trim().length > 0) return null;
-  return total > 0 ? total : null;
+export interface EditorDateTimePreview {
+  text: string;
+  tone: "idle" | "cooling" | "tracking" | "elapsed" | "invalid";
 }
 
 export function formatCountdown(remainingMs: number): string {
@@ -143,7 +113,7 @@ export function projectDurationToMinuteCeil(nowMs: number, durationMs: number): 
 }
 
 export function toDateTimeLocalInput(timestampMs: number | null | undefined): string {
-  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return "";
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs) || timestampMs <= 0) return "";
   const date = new Date(timestampMs);
   if (Number.isNaN(date.getTime())) return "";
   const year = String(date.getFullYear()).padStart(4, "0");
@@ -179,6 +149,40 @@ export function parseDateTimeLocalInput(raw: string): number | null {
   return ts >= 0 ? ts : null;
 }
 
+export function formatEditorDateTimePreview(
+  localInput: string,
+  exhausted: boolean,
+  nowMs: number,
+): EditorDateTimePreview {
+  const trimmed = String(localInput ?? "").trim();
+  if (!trimmed) {
+    return {
+      text: "Pick a date & time to auto-calculate remaining time.",
+      tone: "idle",
+    };
+  }
+  const ts = parseDateTimeLocalInput(trimmed);
+  if (ts === null) {
+    return {
+      text: "Invalid reset date/time.",
+      tone: "invalid",
+    };
+  }
+  if (ts <= nowMs) {
+    return {
+      text: "Reset time already elapsed.",
+      tone: "elapsed",
+    };
+  }
+  const countdown = formatCountdown(ts - nowMs);
+  const localLabel = formatResetLocalTime(ts, nowMs);
+  const prefix = exhausted ? "Resets in" : "Refreshes in";
+  return {
+    text: `${prefix} ${countdown} (${localLabel})`,
+    tone: exhausted ? "cooling" : "tracking",
+  };
+}
+
 export function providerDisplayLabel(provider: string): string {
   const normalized = String(provider ?? "").trim().toLowerCase();
   const preset = ACCOUNT_RESET_PROVIDERS.find((item) => item.id === normalized);
@@ -204,7 +208,7 @@ export function evaluateWindowState(
   nowMs: number,
 ): AccountResetWindowState {
   const validResetAt =
-    typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt >= 0 ? resetAt : null;
+    typeof resetAt === "number" && Number.isFinite(resetAt) && resetAt > 0 ? resetAt : null;
 
   if (exhausted) {
     if (validResetAt === null) {
@@ -236,6 +240,71 @@ export function evaluateWindowState(
   return { kind: "idle", resetAt: null, remainingMs: null, exhausted: false };
 }
 
+function parsePositiveResetTimeMs(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const parsed = Date.parse(raw);
+  // Antigravity emits 1970-01-01T00:00:00Z (0 ms) as a sentinel for unused buckets.
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function deriveAgyWindowSummary(
+  snapshot: AgyUsageQuotaSnapshot | null | undefined,
+  window: "5h" | "weekly",
+  nowMs: number,
+): AgyDerivedWindowSummary {
+  const normalized = normalizeAgyUsageQuotaSnapshot(snapshot);
+  if (!normalized) {
+    return { resetAt: null, exhausted: false };
+  }
+
+  const exhaustedFutureResets: number[] = [];
+  const exhaustedAnyResets: number[] = [];
+  let anyExhausted = false;
+  const activeFutureResets: number[] = [];
+  const anyResets: number[] = [];
+
+  for (const group of normalized.groups) {
+    for (const bucket of group.buckets) {
+      if (bucket.window !== window) continue;
+      const resetMs = parsePositiveResetTimeMs(bucket.resetTime);
+      if (resetMs !== null) {
+        anyResets.push(resetMs);
+        if (resetMs > nowMs) {
+          activeFutureResets.push(resetMs);
+        }
+      }
+      const isExhausted = bucket.remainingPercent === 0 || bucket.remainingFraction <= 0.001;
+      if (isExhausted) {
+        anyExhausted = true;
+        if (resetMs !== null) {
+          exhaustedAnyResets.push(resetMs);
+          if (resetMs > nowMs) {
+            exhaustedFutureResets.push(resetMs);
+          }
+        }
+      }
+    }
+  }
+
+  if (anyExhausted) {
+    const resetAt =
+      exhaustedFutureResets.length > 0
+        ? Math.min(...exhaustedFutureResets)
+        : exhaustedAnyResets.length > 0
+          ? Math.max(...exhaustedAnyResets)
+          : null;
+    return { resetAt, exhausted: true };
+  }
+
+  const resetAt =
+    activeFutureResets.length > 0
+      ? Math.min(...activeFutureResets)
+      : anyResets.length > 0
+        ? Math.max(...anyResets)
+        : null;
+  return { resetAt, exhausted: false };
+}
+
 export function summarizeAgyQuotaGroups(
   snapshot: AgyUsageQuotaSnapshot | null | undefined,
   nowMs: number,
@@ -247,8 +316,7 @@ export function summarizeAgyQuotaGroups(
     const buckets: AgySyncedBucketSummary[] = [];
     for (const bucket of group.buckets) {
       if (bucket.window !== "5h" && bucket.window !== "weekly") continue;
-      const parsedMs = bucket.resetTime ? Date.parse(bucket.resetTime) : Number.NaN;
-      const resetTimeMs = Number.isFinite(parsedMs) ? parsedMs : null;
+      const resetTimeMs = parsePositiveResetTimeMs(bucket.resetTime);
       const resetElapsed = resetTimeMs !== null && nowMs >= resetTimeMs;
       const percent = Math.min(100, Math.max(0, Math.round(bucket.remainingPercent)));
       const tone: AgySyncedBucketSummary["tone"] = resetElapsed

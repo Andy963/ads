@@ -6053,6 +6053,8 @@ async fn agy_usage_refresh_syncs_only_matched_account_reset_records_and_survives
     assert_eq!(empty_board["records"], json!([]));
 
     // 2. Register 3 records: matched AGY alias, unmatched AGY, and Codex with the same email.
+    // Because usage was already queried for `host.usage@example.com` and no manual reset fields
+    // were provided, creating the matched AGY record immediately hydrates its cached quota.
     let (status, matched_agy) = authed_request(
         &app,
         "POST",
@@ -6067,7 +6069,96 @@ async fn agy_usage_refresh_syncs_only_matched_account_reset_records_and_survives
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        matched_agy["agyQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(63)
+    );
+    assert!(matched_agy["fiveHourResetAt"].as_i64().is_some());
+    assert!(matched_agy["lastSyncedAt"].as_i64().is_some());
     let matched_id = matched_agy["id"].as_str().expect("matched id").to_string();
+
+    // Creating a matched AGY record with explicit manual reset times and syncFromActiveAgy=false
+    // must preserve the manual timestamp instead of overwriting it with cached quota.
+    let manual_ts = 1_800_000_000_000_i64;
+    let (status, manual_agy) = authed_request(
+        &app,
+        "POST",
+        "/api/account-resets",
+        &cookie,
+        Some(json!({
+            "name": "Manual Override",
+            "provider": "agy",
+            "accountEmail": "host.usage@example.com",
+            "fiveHourResetAt": manual_ts,
+            "fiveHourExhausted": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(manual_agy["fiveHourResetAt"], json!(manual_ts));
+    assert_eq!(manual_agy["fiveHourExhausted"], json!(true));
+    assert!(manual_agy.get("agyQuota").is_none());
+    let manual_id = manual_agy["id"].as_str().expect("manual id").to_string();
+
+    // PATCH with syncFromActiveAgy=true explicitly hydrates that record from the verified cache.
+    let (status, hydrated_manual) = authed_request(
+        &app,
+        "PATCH",
+        &format!("/api/account-resets/{manual_id}"),
+        &cookie,
+        Some(json!({
+            "note": "Now synced",
+            "syncFromActiveAgy": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hydrated_manual["note"], json!("Now synced"));
+    assert_eq!(
+        hydrated_manual["agyQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(63)
+    );
+    assert!(hydrated_manual["lastSyncedAt"].as_i64().is_some());
+    let (status, _) = authed_request(
+        &app,
+        "DELETE",
+        &format!("/api/account-resets/{manual_id}"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // If on-disk credentials switch externally to another account, create-time hydration refuses
+    // cross-account attribution.
+    seed_host_agy_credentials(&host_gemini_dir, "switched@example.com", "switched-tok");
+    let (status, mismatched_disk) = authed_request(
+        &app,
+        "POST",
+        "/api/account-resets",
+        &cookie,
+        Some(json!({
+            "name": "Stale Race Check",
+            "provider": "agy",
+            "accountEmail": "host.usage@example.com",
+            "syncFromActiveAgy": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(mismatched_disk.get("agyQuota").is_none());
+    let mismatched_disk_id = mismatched_disk["id"].as_str().expect("id").to_string();
+    let (status, _) = authed_request(
+        &app,
+        "DELETE",
+        &format!("/api/account-resets/{mismatched_disk_id}"),
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Restore original host disk credentials for the remaining assertions.
+    seed_host_agy_credentials(&host_gemini_dir, "host.usage@example.com", "host-usage-tok");
 
     let (status, unmatched_agy) = authed_request(
         &app,

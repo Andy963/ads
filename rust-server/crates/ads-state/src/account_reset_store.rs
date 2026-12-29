@@ -324,16 +324,7 @@ pub fn sync_matched_agy_account_reset_records(
         Ok(value) if !value.is_empty() => value,
         _ => return Ok(0),
     };
-    let five_hour_reset_at = normalize_timestamp("fiveHourResetAt", update.five_hour_reset_at)?;
-    let weekly_reset_at = normalize_timestamp("weeklyResetAt", update.weekly_reset_at)?;
-    if update.agy_quota_json.len() > MAX_AGY_QUOTA_JSON_BYTES {
-        return Err(StateError::InvalidInput(
-            "AGY quota snapshot exceeds maximum allowed size".to_string(),
-        ));
-    }
-    serde_json::from_str::<Value>(&update.agy_quota_json).map_err(|error| {
-        StateError::InvalidInput(format!("Invalid AGY quota snapshot JSON: {error}"))
-    })?;
+    let (five_hour_reset_at, weekly_reset_at) = validate_agy_quota_sync_update(update)?;
 
     let updated = connection.execute(
         "UPDATE account_reset_records
@@ -360,6 +351,77 @@ pub fn sync_matched_agy_account_reset_records(
         ],
     )?;
     Ok(updated)
+}
+
+/// Applies an `AgyQuotaSyncUpdate` transactionally to a single record by `id`,
+/// verifying inside the write transaction that the record still belongs to
+/// `provider = 'agy'` and matches `expected_email`.
+pub fn apply_agy_quota_sync_to_record(
+    connection: &Connection,
+    id: &str,
+    expected_email: &str,
+    update: &AgyQuotaSyncUpdate,
+    now: i64,
+) -> StateResult<Option<AccountResetRecord>> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let normalized_email = match normalize_optional_email(Some(expected_email)) {
+        Ok(value) if !value.is_empty() => value,
+        _ => return Ok(None),
+    };
+    let (five_hour_reset_at, weekly_reset_at) = validate_agy_quota_sync_update(update)?;
+
+    let tx = crate::write_transaction(connection)?;
+    let updated = tx.execute(
+        "UPDATE account_reset_records
+         SET five_hour_reset_at = ?1,
+             five_hour_exhausted = ?2,
+             weekly_reset_at = ?3,
+             weekly_exhausted = ?4,
+             agy_quota_json = ?5,
+             last_synced_at = ?6,
+             updated_at = ?6
+         WHERE id = ?7
+           AND lower(trim(provider)) = 'agy'
+           AND (
+             lower(trim(account_email)) = ?8
+             OR (trim(account_email) = '' AND lower(trim(name)) = ?8)
+           )",
+        params![
+            five_hour_reset_at,
+            i64::from(update.five_hour_exhausted),
+            weekly_reset_at,
+            i64::from(update.weekly_exhausted),
+            &update.agy_quota_json,
+            now,
+            id,
+            &normalized_email,
+        ],
+    )?;
+    if updated == 0 {
+        return Ok(None);
+    }
+    let record = get_account_reset_record(&tx, id)?;
+    tx.commit()?;
+    Ok(record)
+}
+
+fn validate_agy_quota_sync_update(
+    update: &AgyQuotaSyncUpdate,
+) -> StateResult<(Option<i64>, Option<i64>)> {
+    let five_hour_reset_at = normalize_timestamp("fiveHourResetAt", update.five_hour_reset_at)?;
+    let weekly_reset_at = normalize_timestamp("weeklyResetAt", update.weekly_reset_at)?;
+    if update.agy_quota_json.len() > MAX_AGY_QUOTA_JSON_BYTES {
+        return Err(StateError::InvalidInput(
+            "AGY quota snapshot exceeds maximum allowed size".to_string(),
+        ));
+    }
+    serde_json::from_str::<Value>(&update.agy_quota_json).map_err(|error| {
+        StateError::InvalidInput(format!("Invalid AGY quota snapshot JSON: {error}"))
+    })?;
+    Ok((five_hour_reset_at, weekly_reset_at))
 }
 
 fn effective_agy_match_key(name: &str, account_email: &str) -> String {
@@ -761,5 +823,43 @@ mod tests {
         .expect("exists");
         assert!(email_changed.agy_quota.is_none());
         assert!(email_changed.last_synced_at.is_none());
+
+        // Single-record sync updates only the targeted matching AGY record.
+        let targeted = apply_agy_quota_sync_to_record(
+            &conn,
+            &alias_rec.id,
+            "alice@example.com",
+            &sync_update,
+            4_500,
+        )
+        .expect("targeted sync")
+        .expect("updated record");
+        assert_eq!(targeted.id, alias_rec.id);
+        assert_eq!(targeted.five_hour_reset_at, Some(50_000));
+        assert_eq!(targeted.last_synced_at, Some(4_500));
+
+        // Mismatched email or non-agy provider is rejected without mutating the row.
+        assert!(
+            apply_agy_quota_sync_to_record(
+                &conn,
+                &alias_rec.id,
+                "wrong@example.com",
+                &sync_update,
+                4_600,
+            )
+            .expect("wrong email")
+            .is_none()
+        );
+        assert!(
+            apply_agy_quota_sync_to_record(
+                &conn,
+                &codex_rec.id,
+                "alice@example.com",
+                &sync_update,
+                4_600,
+            )
+            .expect("codex target")
+            .is_none()
+        );
     }
 }
