@@ -42,9 +42,9 @@ use thiserror::Error;
 
 pub use account_reset_store::{
     AccountResetRecord, AgyQuotaSyncUpdate, CreateAccountResetInput, UpdateAccountResetInput,
-    create_account_reset_record, delete_account_reset_record, ensure_account_reset_tables,
-    get_account_reset_record, list_account_reset_records, sync_matched_agy_account_reset_records,
-    update_account_reset_record,
+    apply_agy_quota_sync_to_record, create_account_reset_record, delete_account_reset_record,
+    ensure_account_reset_tables, get_account_reset_record, list_account_reset_records,
+    sync_matched_agy_account_reset_records, update_account_reset_record,
 };
 pub use action_job_store::{
     ActionJobAdr, ActionJobIssueSnapshot, ActionJobKind, ActionJobPinnedTarget, ActionJobRecord,

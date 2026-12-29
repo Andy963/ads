@@ -2,8 +2,8 @@ use ads_contract::projects::SuccessResponse;
 use ads_contract::time::now_unix_millis;
 use ads_state::{
     AccountResetRecord, CreateAccountResetInput, UpdateAccountResetInput,
-    create_account_reset_record, delete_account_reset_record, list_account_reset_records,
-    update_account_reset_record,
+    apply_agy_quota_sync_to_record, create_account_reset_record, delete_account_reset_record,
+    list_account_reset_records, update_account_reset_record,
 };
 use axum::Json;
 use axum::extract::{Path, Request, State};
@@ -35,6 +35,8 @@ struct CreateAccountResetRequest {
     weekly_reset_at: Option<i64>,
     #[serde(default, rename = "weeklyExhausted", alias = "weekly_exhausted")]
     weekly_exhausted: bool,
+    #[serde(default, rename = "syncFromActiveAgy", alias = "sync_from_active_agy")]
+    sync_from_active_agy: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -65,6 +67,8 @@ struct UpdateAccountResetRequest {
     weekly_reset_at: Option<Option<i64>>,
     #[serde(default, rename = "weeklyExhausted", alias = "weekly_exhausted")]
     weekly_exhausted: Option<bool>,
+    #[serde(default, rename = "syncFromActiveAgy", alias = "sync_from_active_agy")]
+    sync_from_active_agy: bool,
 }
 
 fn deserialize_nullable_i64<'de, D>(deserializer: D) -> Result<Option<Option<i64>>, D::Error>
@@ -87,6 +91,48 @@ pub(super) async fn list(
     Ok(Json(AccountResetListResponse { records }))
 }
 
+fn record_matches_agy_email(record: &AccountResetRecord, email: &str) -> bool {
+    if !record.provider.eq_ignore_ascii_case("agy") {
+        return false;
+    }
+    let target = email.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let key = if !record.account_email.trim().is_empty() {
+        record.account_email.trim()
+    } else {
+        record.name.trim()
+    };
+    key.eq_ignore_ascii_case(target)
+}
+
+async fn hydrate_record_from_active_agy(
+    state: &AppState,
+    record: AccountResetRecord,
+    now: i64,
+) -> Result<AccountResetRecord, ApiError> {
+    if !record.provider.eq_ignore_ascii_case("agy") {
+        return Ok(record);
+    }
+    let Some(registry) = state.runtime_registry.as_ref() else {
+        return Ok(record);
+    };
+    let Some((confirmed_email, sync_update)) = registry.current_verified_agy_quota_sync(now).await
+    else {
+        return Ok(record);
+    };
+    if !record_matches_agy_email(&record, &confirmed_email) {
+        return Ok(record);
+    }
+    let record_id = record.id.clone();
+    let hydrated = run_db(state.auth.db().clone(), move |connection| {
+        apply_agy_quota_sync_to_record(&connection, &record_id, &confirmed_email, &sync_update, now)
+    })
+    .await?;
+    Ok(hydrated.unwrap_or(record))
+}
+
 pub(super) async fn create(
     State(state): State<AppState>,
     PeerIp(peer_ip): PeerIp,
@@ -96,6 +142,11 @@ pub(super) async fn create(
     let _session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<CreateAccountResetRequest>(body, &state).await?;
     let name = request.name.unwrap_or_default();
+    let has_manual_windows = request.five_hour_reset_at.is_some()
+        || request.five_hour_exhausted
+        || request.weekly_reset_at.is_some()
+        || request.weekly_exhausted;
+    let should_hydrate_active_agy = request.sync_from_active_agy || !has_manual_windows;
     let input = CreateAccountResetInput {
         name,
         provider: request.provider,
@@ -111,6 +162,11 @@ pub(super) async fn create(
         create_account_reset_record(&connection, &input, now)
     })
     .await?;
+    let record = if should_hydrate_active_agy {
+        hydrate_record_from_active_agy(&state, record, now).await?
+    } else {
+        record
+    };
     Ok((StatusCode::CREATED, Json(record)))
 }
 
@@ -123,6 +179,7 @@ pub(super) async fn update(
 ) -> Result<Json<AccountResetRecord>, ApiError> {
     let _session = require_session(&state, &headers, peer_ip).await?;
     let request = read_json_payload::<UpdateAccountResetRequest>(body, &state).await?;
+    let sync_from_active_agy = request.sync_from_active_agy;
     let input = UpdateAccountResetInput {
         name: request.name,
         provider: request.provider,
@@ -140,6 +197,11 @@ pub(super) async fn update(
     .await?;
     let Some(record) = updated else {
         return Err(ApiError::not_found("Account reset record not found"));
+    };
+    let record = if sync_from_active_agy {
+        hydrate_record_from_active_agy(&state, record, now).await?
+    } else {
+        record
     };
     Ok(Json(record))
 }

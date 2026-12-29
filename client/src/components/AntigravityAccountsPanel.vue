@@ -77,12 +77,20 @@ const accountActionsOpen = ref(false);
 const activeLogin = ref<{ authorizationUrl: string; code: string } | null>(null);
 const resetBoardRefreshTrigger = ref(0);
 
-const activeAgyEmail = computed(() => {
+const activeAgyAccount = computed<AgyAccountView | null>(() => {
   const target = account.value;
   if (!target || !isAccountSignedIn(target)) return null;
-  const email = target.accountEmail?.trim();
+  return target;
+});
+
+const activeAgyEmail = computed(() => {
+  const email = activeAgyAccount.value?.accountEmail?.trim();
   return email || null;
 });
+
+function handleAgyAccountUpdated(updated: AgyAccountView): void {
+  account.value = updated;
+}
 
 function bumpResetBoardRefresh(): void {
   resetBoardRefreshTrigger.value += 1;
@@ -793,7 +801,9 @@ onBeforeUnmount(() => {
     <AccountResetBoard
       :api="api"
       :active-agy-email="activeAgyEmail"
+      :active-agy-account="activeAgyAccount"
       :refresh-trigger="resetBoardRefreshTrigger"
+      @agy-account-updated="handleAgyAccountUpdated"
     />
 
     <SettingsSheet

@@ -4,14 +4,16 @@ import AccountResetBoard from "../components/AccountResetBoard.vue";
 import AntigravityAccountsPanel from "../components/AntigravityAccountsPanel.vue";
 import type { AccountResetRecord, AgyAccountView, RuntimesSnapshot } from "../api/types";
 import {
+  deriveAgyWindowSummary,
   evaluateAccountResetRecord,
   formatCountdown,
+  formatEditorDateTimePreview,
   parseDateTimeLocalInput,
-  parseRelativeDurationMs,
   projectDurationToMinuteCeil,
   recordMatchesActiveAgyEmail,
   sortAccountResetItems,
   summarizeAccountResetBoard,
+  summarizeAgyQuotaGroups,
   toDateTimeLocalInput,
 } from "../lib/accountResetBoard";
 
@@ -36,17 +38,97 @@ function makeRecord(overrides: Partial<AccountResetRecord> = {}): AccountResetRe
 }
 
 describe("accountResetBoard pure helpers", () => {
-  it("parses valid relative duration strings and rejects malformed or out-of-range inputs", () => {
-    expect(parseRelativeDurationMs("45m")).toBe(45 * 60_000);
-    expect(parseRelativeDurationMs("2h30m")).toBe((2 * 60 + 30) * 60_000);
-    expect(parseRelativeDurationMs("3d 4h 15m")).toBe(((3 * 24 + 4) * 60 + 15) * 60_000);
-    expect(parseRelativeDurationMs("2h27m41s")).toBe((2 * 3600 + 27 * 60 + 41) * 1_000);
+  it("ignores 1970-01-01T00:00:00Z sentinel reset timestamps in AGY summaries and group chips", () => {
+    const futureFiveHour = BASE_NOW + 3 * 3600_000;
+    const futureWeekly = BASE_NOW + 5 * 24 * 3600_000;
+    const snapshot = {
+      queriedAt: BASE_NOW,
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            {
+              id: "g-5h",
+              name: "Five Hour",
+              window: "5h" as const,
+              remainingFraction: 0.92,
+              remainingPercent: 92,
+              resetTime: new Date(futureFiveHour).toISOString(),
+            },
+            {
+              id: "g-w",
+              name: "Weekly",
+              window: "weekly" as const,
+              remainingFraction: 0.98,
+              remainingPercent: 98,
+              resetTime: new Date(futureWeekly).toISOString(),
+            },
+          ],
+        },
+        {
+          name: "Claude and GPT models",
+          buckets: [
+            {
+              id: "c-5h",
+              name: "Five Hour",
+              window: "5h" as const,
+              remainingFraction: 1.0,
+              remainingPercent: 100,
+              resetTime: "1970-01-01T00:00:00Z",
+            },
+            {
+              id: "c-w",
+              name: "Weekly",
+              window: "weekly" as const,
+              remainingFraction: 1.0,
+              remainingPercent: 100,
+              resetTime: "1970-01-01T00:00:00Z",
+            },
+          ],
+        },
+      ],
+    };
 
-    expect(parseRelativeDurationMs("")).toBeNull();
-    expect(parseRelativeDurationMs("0m")).toBeNull();
-    expect(parseRelativeDurationMs("2h foo")).toBeNull();
-    expect(parseRelativeDurationMs("-5h")).toBeNull();
-    expect(parseRelativeDurationMs("40d")).toBeNull();
+    expect(deriveAgyWindowSummary(snapshot, "5h", BASE_NOW)).toEqual({
+      resetAt: futureFiveHour,
+      exhausted: false,
+    });
+    expect(deriveAgyWindowSummary(snapshot, "weekly", BASE_NOW)).toEqual({
+      resetAt: futureWeekly,
+      exhausted: false,
+    });
+
+    const groups = summarizeAgyQuotaGroups(snapshot, BASE_NOW);
+    const claudeGroup = groups.find((group) => group.name === "Claude and GPT models");
+    expect(claudeGroup?.buckets[0]?.resetTimeMs).toBeNull();
+    expect(claudeGroup?.buckets[0]?.resetElapsed).toBe(false);
+    expect(claudeGroup?.buckets[0]?.tone).toBe("healthy");
+
+    // Sentinel-only snapshot produces null reset times.
+    const sentinelOnly = { queriedAt: BASE_NOW, groups: [snapshot.groups[1]!] };
+    expect(deriveAgyWindowSummary(sentinelOnly, "5h", BASE_NOW)).toEqual({
+      resetAt: null,
+      exhausted: false,
+    });
+  });
+
+  it("auto-calculates live remaining duration previews from local datetime-local values", () => {
+    expect(formatEditorDateTimePreview("", false, BASE_NOW).tone).toBe("idle");
+    expect(formatEditorDateTimePreview("not-a-date", true, BASE_NOW).tone).toBe("invalid");
+
+    const futureLocal = toDateTimeLocalInput(BASE_NOW + (2 * 60 + 30) * 60_000);
+    const coolingPreview = formatEditorDateTimePreview(futureLocal, true, BASE_NOW);
+    expect(coolingPreview.tone).toBe("cooling");
+    expect(coolingPreview.text).toContain("Resets in 2h 30m");
+
+    const trackingPreview = formatEditorDateTimePreview(futureLocal, false, BASE_NOW);
+    expect(trackingPreview.tone).toBe("tracking");
+    expect(trackingPreview.text).toContain("Refreshes in 2h 30m");
+
+    const pastLocal = toDateTimeLocalInput(BASE_NOW - 10 * 60_000);
+    const elapsedPreview = formatEditorDateTimePreview(pastLocal, true, BASE_NOW);
+    expect(elapsedPreview.tone).toBe("elapsed");
+    expect(elapsedPreview.text).toContain("already elapsed");
   });
 
   it("formats countdown strings cleanly across minute, hour, and day boundaries", () => {
@@ -181,7 +263,7 @@ describe("AccountResetBoard component and Runtimes integration", () => {
     vi.restoreAllMocks();
   });
 
-  it("creates via relative duration, runs quick actions, edits, deletes, and never exposes account-switch controls", async () => {
+  it("creates via date-time picker with auto-calculated countdown, runs quick actions, edits, deletes, and never exposes account-switch controls", async () => {
     let store: AccountResetRecord[] = [];
     const api = {
       get: vi.fn(async (url: string) => {
@@ -251,11 +333,32 @@ describe("AccountResetBoard component and Runtimes integration", () => {
     await wrapper.get('[data-testid="account-reset-track-current-agy"]').trigger("click");
     await flushPromises();
 
+    // Manual remaining-duration text box is removed; date-time picker is primary.
+    expect(wrapper.find('[data-testid="account-reset-field-5h-duration"]').exists()).toBe(false);
     expect((wrapper.get('[data-testid="account-reset-field-name"]').element as HTMLInputElement).value).toBe(
       "alice@example.com",
     );
+    expect(wrapper.get('[data-testid="account-reset-5h-placeholder"]').text()).toContain(
+      "Select date & time",
+    );
+
+    // Picking a future reset date/time automatically computes remaining duration and enables cooling.
+    const target5h = BASE_NOW + (2 * 60 + 30) * 60_000;
     await wrapper.get('[data-testid="account-reset-field-note"]').setValue("Main Pro");
-    await wrapper.get('[data-testid="account-reset-field-5h-duration"]').setValue("2h30m");
+    await wrapper
+      .get('[data-testid="account-reset-field-5h-time"]')
+      .setValue(toDateTimeLocalInput(target5h));
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="account-reset-5h-preview"]').text()).toContain(
+      "Resets in 2h 30m",
+    );
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-exhausted"]').element as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+    expect(wrapper.find('[data-testid="account-reset-5h-placeholder"]').exists()).toBe(false);
+
     await wrapper.get('[data-testid="account-reset-editor-save"]').trigger("click");
     await flushPromises();
 
@@ -266,6 +369,7 @@ describe("AccountResetBoard component and Runtimes integration", () => {
         provider: "agy",
         accountEmail: "alice@example.com",
         note: "Main Pro",
+        fiveHourResetAt: target5h,
         fiveHourExhausted: true,
       }),
     );
@@ -292,6 +396,243 @@ describe("AccountResetBoard component and Runtimes integration", () => {
     await flushPromises();
     expect(wrapper.find('[data-testid="account-reset-card-rec-1"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="account-reset-empty"]').exists()).toBe(true);
+  });
+
+  it("one-click Fill populates email, tier, and 5h/weekly reset times from cached AGY quota and requests syncFromActiveAgy on save", async () => {
+    const fiveHourTarget = BASE_NOW + 4 * 3600_000;
+    const weeklyTarget = BASE_NOW + 5 * 24 * 3600_000;
+    const activeAccount: AgyAccountView = {
+      id: "default",
+      agentId: "agy",
+      label: "zhou@example.com",
+      authMethod: "oauth-personal",
+      ready: true,
+      status: "ready",
+      accountEmail: "zhou@example.com",
+      tier: "Pro",
+      modelCount: 4,
+      loginPending: false,
+      usageQuota: {
+        queriedAt: BASE_NOW - 60_000,
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              {
+                id: "g-5h",
+                name: "Five Hour",
+                window: "5h",
+                remainingFraction: 0.92,
+                remainingPercent: 92,
+                resetTime: new Date(fiveHourTarget).toISOString(),
+              },
+              {
+                id: "g-w",
+                name: "Weekly",
+                window: "weekly",
+                remainingFraction: 0.98,
+                remainingPercent: 98,
+                resetTime: new Date(weeklyTarget).toISOString(),
+              },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              {
+                id: "c-5h",
+                name: "Five Hour",
+                window: "5h",
+                remainingFraction: 1.0,
+                remainingPercent: 100,
+                resetTime: "1970-01-01T00:00:00Z",
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const postPayloads: Record<string, unknown>[] = [];
+    const api = {
+      get: vi.fn(async () => ({ records: [] })),
+      post: vi.fn(async (_url: string, body: Record<string, unknown>) => {
+        postPayloads.push(structuredClone(body));
+        return makeRecord({
+          id: "rec-filled",
+          name: String(body.name ?? ""),
+          provider: String(body.provider ?? "agy"),
+          accountEmail: String(body.accountEmail ?? ""),
+          note: String(body.note ?? ""),
+          fiveHourResetAt: fiveHourTarget,
+          fiveHourExhausted: false,
+          weeklyResetAt: weeklyTarget,
+          weeklyExhausted: false,
+          agyQuota: activeAccount.usageQuota,
+          lastSyncedAt: BASE_NOW,
+        });
+      }),
+      patch: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({ success: true })),
+    };
+
+    const wrapper = mount(AccountResetBoard, {
+      props: {
+        api: api as any,
+        activeAgyEmail: activeAccount.accountEmail,
+        activeAgyAccount: activeAccount,
+      },
+    });
+    await flushPromises();
+
+    // Open blank Add editor and click Fill current AGY.
+    await wrapper.get('[data-testid="account-reset-add"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-prefill-agy"]').trigger("click");
+    await flushPromises();
+
+    expect((wrapper.get('[data-testid="account-reset-field-name"]').element as HTMLInputElement).value).toBe(
+      "zhou@example.com",
+    );
+    expect((wrapper.get('[data-testid="account-reset-field-email"]').element as HTMLInputElement).value).toBe(
+      "zhou@example.com",
+    );
+    expect((wrapper.get('[data-testid="account-reset-field-note"]').element as HTMLInputElement).value).toBe(
+      "Pro",
+    );
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-time"]').element as HTMLInputElement).value,
+    ).toBe(toDateTimeLocalInput(fiveHourTarget));
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-weekly-time"]').element as HTMLInputElement)
+        .value,
+    ).toBe(toDateTimeLocalInput(weeklyTarget));
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-exhausted"]').element as HTMLInputElement)
+        .checked,
+    ).toBe(false);
+    expect(wrapper.get('[data-testid="account-reset-5h-preview"]').text()).toContain(
+      "Refreshes in 4h",
+    );
+    expect(wrapper.get('[data-testid="account-reset-weekly-preview"]').text()).toContain(
+      "Refreshes in 5d",
+    );
+    expect(wrapper.get('[data-testid="account-reset-editor-notice"]').text()).toContain(
+      "Filled zhou@example.com",
+    );
+
+    await wrapper.get('[data-testid="account-reset-editor-save"]').trigger("click");
+    await flushPromises();
+
+    expect(postPayloads).toHaveLength(1);
+    expect(postPayloads[0]).toMatchObject({
+      name: "zhou@example.com",
+      provider: "agy",
+      accountEmail: "zhou@example.com",
+      note: "Pro",
+      syncFromActiveAgy: true,
+    });
+  });
+
+  it("fetches /usage on demand when clicking Fill current AGY with uncached quota and clears syncFromActiveAgy after manual override", async () => {
+    const fiveHourTarget = BASE_NOW + 3 * 3600_000;
+    const uncachedAccount: AgyAccountView = {
+      id: "default",
+      agentId: "agy",
+      label: "live@example.com",
+      authMethod: "oauth-personal",
+      ready: true,
+      status: "ready",
+      accountEmail: "live@example.com",
+      tier: "Ultra",
+      modelCount: 3,
+      loginPending: false,
+      usageQuota: null,
+    };
+
+    const postCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const api = {
+      get: vi.fn(async () => ({
+        records: [makeRecord({ id: "other-codex", name: "Codex #1", provider: "codex", accountEmail: "" })],
+      })),
+      post: vi.fn(async (url: string, body: Record<string, unknown>) => {
+        postCalls.push({ url, body: structuredClone(body) });
+        if (url === "/api/runtimes/agy/accounts/default/usage") {
+          return {
+            ...uncachedAccount,
+            usageQuota: {
+              queriedAt: BASE_NOW,
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    {
+                      id: "g-5h",
+                      name: "Five Hour",
+                      window: "5h" as const,
+                      remainingFraction: 0.0,
+                      remainingPercent: 0,
+                      resetTime: new Date(fiveHourTarget).toISOString(),
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+        }
+        return makeRecord({
+          id: "rec-live",
+          name: String(body.name ?? ""),
+          provider: String(body.provider ?? "agy"),
+          accountEmail: String(body.accountEmail ?? ""),
+          fiveHourResetAt: body.fiveHourResetAt as number | null,
+          fiveHourExhausted: Boolean(body.fiveHourExhausted),
+        });
+      }),
+      patch: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({ success: true })),
+    };
+
+    const wrapper = mount(AccountResetBoard, {
+      props: {
+        api: api as any,
+        activeAgyEmail: uncachedAccount.accountEmail,
+        activeAgyAccount: uncachedAccount,
+      },
+    });
+    await flushPromises();
+
+    // Non-empty board surfaces a Track banner for the untracked signed-in AGY account.
+    expect(wrapper.get('[data-testid="account-reset-untracked-agy-banner"]').text()).toContain(
+      "live@example.com",
+    );
+    await wrapper.get('[data-testid="account-reset-track-current-agy"]').trigger("click");
+    await flushPromises();
+
+    expect(postCalls[0]?.url).toBe("/api/runtimes/agy/accounts/default/usage");
+    expect(wrapper.emitted("agy-account-updated")).toHaveLength(1);
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-time"]').element as HTMLInputElement).value,
+    ).toBe(toDateTimeLocalInput(fiveHourTarget));
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-exhausted"]').element as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+
+    // Manually overriding the filled date/time clears syncFromActiveAgy so user value wins.
+    const manualTarget = BASE_NOW + 6 * 3600_000;
+    await wrapper
+      .get('[data-testid="account-reset-field-5h-time"]')
+      .setValue(toDateTimeLocalInput(manualTarget));
+    await wrapper.get('[data-testid="account-reset-editor-save"]').trigger("click");
+    await flushPromises();
+
+    const createCall = postCalls.find((call) => call.url === "/api/account-resets");
+    expect(createCall?.body).toMatchObject({
+      fiveHourResetAt: manualTarget,
+      fiveHourExhausted: true,
+    });
+    expect(createCall?.body).not.toHaveProperty("syncFromActiveAgy");
   });
 
   it("reloads the reset board automatically after Antigravity Query usage completes", async () => {
@@ -476,7 +817,7 @@ describe("AccountResetBoard component and Runtimes integration", () => {
     );
   });
 
-  it("rounds sub-minute relative durations upward to the next minute so they remain cooling", async () => {
+  it("projects +5h preset upward to the next whole minute and clears time + cooling on Clear", async () => {
     const nowWithSeconds = Date.parse("2026-12-29T06:00:10.000Z");
     vi.setSystemTime(nowWithSeconds);
     expect(projectDurationToMinuteCeil(nowWithSeconds, 30_000)).toBe(
@@ -488,7 +829,7 @@ describe("AccountResetBoard component and Runtimes integration", () => {
       get: vi.fn(async () => ({ records: [] })),
       post: vi.fn(async (_url: string, body: Record<string, unknown>) => {
         createdRecord = makeRecord({
-          id: "rec-submin",
+          id: "rec-preset",
           name: String(body.name ?? ""),
           provider: String(body.provider ?? "agy"),
           fiveHourResetAt: body.fiveHourResetAt as number | null,
@@ -505,13 +846,34 @@ describe("AccountResetBoard component and Runtimes integration", () => {
     await wrapper.get('[data-testid="account-reset-add"]').trigger("click");
     await flushPromises();
     await wrapper.get('[data-testid="account-reset-field-name"]').setValue("Quick Test");
-    await wrapper.get('[data-testid="account-reset-field-5h-duration"]').setValue("30s");
+    await wrapper.get('[data-testid="account-reset-preset-5h"]').trigger("click");
+    await flushPromises();
+
+    expect(wrapper.get('[data-testid="account-reset-5h-preview"]').text()).toContain("Resets in 5h");
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-exhausted"]').element as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+
+    // Clear resets both input and cooling switch.
+    await wrapper.get('[data-testid="account-reset-clear-5h"]').trigger("click");
+    await flushPromises();
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-time"]').element as HTMLInputElement).value,
+    ).toBe("");
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-exhausted"]').element as HTMLInputElement)
+        .checked,
+    ).toBe(false);
+
+    // Set +5h again and save.
+    await wrapper.get('[data-testid="account-reset-preset-5h"]').trigger("click");
     await wrapper.get('[data-testid="account-reset-editor-save"]').trigger("click");
     await flushPromises();
 
     expect(createdRecord).not.toBeNull();
-    expect(createdRecord!.fiveHourResetAt!).toBeGreaterThan(nowWithSeconds);
-    expect(wrapper.get('[data-testid="account-reset-status-rec-submin"]').text()).toBe("5h · <1m");
+    expect(createdRecord!.fiveHourResetAt!).toBeGreaterThan(nowWithSeconds + 5 * 3600_000);
+    expect(wrapper.get('[data-testid="account-reset-status-rec-preset"]').text()).toContain("5h · 5h");
   });
 
   it("ignores stale out-of-order loadRecords responses and preserves custom provider options", async () => {

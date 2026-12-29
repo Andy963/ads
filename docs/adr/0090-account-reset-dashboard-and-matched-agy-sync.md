@@ -22,16 +22,18 @@ Previously, ADS only stored a single active-session cache entry (`web_agy_usage_
    - Expose authenticated REST routes under `/api/account-resets` (`GET`, `POST`) and `/api/account-resets/{record_id}` (`PATCH`, `DELETE`).
    - Support partial updates with explicit nullable timestamp semantics (`Option<Option<i64>>`).
    - Clear stale `agy_quota_json` and `last_synced_at` whenever a user manually updates reset timestamps/exhaustion flags, changes `provider` away from `agy`, or changes the effective match email, while preserving synced AGY quota detail when editing only `note` or display alias with an unchanged match email.
+   - Hydrate newly created `provider = 'agy'` records matching the race-verified active host Antigravity account from the cached `/usage` snapshot when no manual window fields are provided or when `syncFromActiveAgy: true` is sent (and support `syncFromActiveAgy: true` on `PATCH` when filling from the active AGY session).
 
 3. **Matched-Only Antigravity `/usage` Auto-Sync (`ads-http`)**:
    - Hook `RuntimeRegistry`'s verified, race-checked `/usage` persistence paths (`query_agy_account_usage` and `store_agy_usage_snapshot_if_current`) to call `sync_matched_agy_account_reset_records`.
    - Match only pre-existing `provider = 'agy'` records whose normalized lowercase `account_email` (or `name` when `account_email` is empty) matches the confirmed host Antigravity email after `disk_email_before == disk_email_after` race validation.
+   - Ignore `<= 0` (`1970-01-01T00:00:00Z`) sentinel reset timestamps returned by Antigravity for untouched model-group buckets.
    - Update summary 5-hour/weekly exhaustion and reset timestamps plus structured per-group `agy_quota_json` and `last_synced_at`, preserving user-authored `name` and `note`.
    - Never auto-create records for unregistered accounts and never run sync when an on-disk email race is detected.
 
 4. **Frontend Reset Dashboard (`client`)**:
    - Mount `AccountResetBoard.vue` inside **Settings -> Runtimes** (`AntigravityAccountsPanel.vue`) with a pure state/parser helper (`client/src/lib/accountResetBoard.ts`).
-   - Compute live status client-side on a 30-second interval with weekly-blocks-5h precedence (a cooling weekly exhaustion keeps an account blocked even after its 5-hour window elapses), priority sorting (ready/reset first, then soonest 5-hour recovery, then weekly cooldown), relative duration input (`2h30m`, `3d 4h`), quick `+5h` / `+7d` / `Mark ready` actions, and live reload after Antigravity `Query usage` refreshes.
+   - Compute live status client-side on a 30-second interval with weekly-blocks-5h precedence (a cooling weekly exhaustion keeps an account blocked even after its 5-hour window elapses), priority sorting (ready/reset first, then soonest 5-hour recovery, then weekly cooldown), date-time-first editing (with visible iOS Safari picker chrome, live auto-calculated remaining duration preview, and auto-cooling on future date selection), quick `+5h` / `+7d` / `Mark ready` actions, full one-click current Antigravity fill (email, tier, and 5h/weekly quota windows with on-demand `/usage` fetch when uncached), and live reload after Antigravity `Query usage` refreshes.
 
 ## Consequences
 

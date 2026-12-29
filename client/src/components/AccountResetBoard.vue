@@ -1,17 +1,23 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type { ApiClient } from "../api/client";
-import type { AccountResetListResponse, AccountResetRecord } from "../api/types";
+import type {
+  AccountResetListResponse,
+  AccountResetRecord,
+  AgyAccountView,
+  AgyUsageQuotaSnapshot,
+} from "../api/types";
 import {
   ACCOUNT_RESET_PROVIDERS,
   FIVE_HOURS_MS,
   SEVEN_DAYS_MS,
   type AccountResetWindowState,
   type EvaluatedAccountReset,
+  deriveAgyWindowSummary,
   formatCountdown,
+  formatEditorDateTimePreview,
   formatResetLocalTime,
   parseDateTimeLocalInput,
-  parseRelativeDurationMs,
   projectDurationToMinuteCeil,
   providerDisplayLabel,
   recordMatchesActiveAgyEmail,
@@ -19,32 +25,45 @@ import {
   summarizeAccountResetBoard,
   toDateTimeLocalInput,
 } from "../lib/accountResetBoard";
+import { detectIosDevice } from "../lib/agyVerification";
 import SettingsSheet from "./SettingsSheet.vue";
 
 const props = withDefaults(
   defineProps<{
     api: ApiClient;
     activeAgyEmail?: string | null;
+    activeAgyAccount?: AgyAccountView | null;
     refreshTrigger?: number;
   }>(),
   {
     activeAgyEmail: null,
+    activeAgyAccount: null,
     refreshTrigger: 0,
   },
 );
 
+const emit = defineEmits<{
+  (e: "agy-account-updated", account: AgyAccountView): void;
+}>();
+
+const isIosDevice = detectIosDevice();
+
 const records = ref<AccountResetRecord[]>([]);
 const loadedOnce = ref(false);
 const busy = ref(false);
+const fillingAgy = ref(false);
 const errorMessage = ref("");
 const noticeMessage = ref("");
 const nowMs = ref(Date.now());
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 let stateVersion = 0;
+let fillRequestSeq = 0;
 
 const editorOpen = ref(false);
 const editingId = ref<string | null>(null);
 const editorError = ref("");
+const editorNotice = ref("");
+const syncFromActiveAgy = ref(false);
 const form = reactive({
   name: "",
   provider: "agy",
@@ -52,10 +71,8 @@ const form = reactive({
   note: "",
   fiveHourExhausted: false,
   fiveHourLocal: "",
-  fiveHourDuration: "",
   weeklyExhausted: false,
   weeklyLocal: "",
-  weeklyDuration: "",
 });
 const editorBaseline = ref("");
 const initialWindowSnapshot = ref<{
@@ -66,6 +83,19 @@ const initialWindowSnapshot = ref<{
 } | null>(null);
 const fiveHourTouched = ref(false);
 const weeklyTouched = ref(false);
+
+const resolvedActiveAgyEmail = computed(() => {
+  const fromAccount = props.activeAgyAccount?.accountEmail?.trim();
+  if (fromAccount) return fromAccount;
+  const fromProp = String(props.activeAgyEmail ?? "").trim();
+  return fromProp || "";
+});
+
+const resolvedActiveAgyQuota = computed<AgyUsageQuotaSnapshot | null>(
+  () => props.activeAgyAccount?.usageQuota ?? null,
+);
+
+const resolvedActiveAgyTier = computed(() => props.activeAgyAccount?.tier?.trim() ?? "");
 
 const providerOptions = computed(() => {
   const current = form.provider.trim().toLowerCase();
@@ -86,31 +116,52 @@ function snapshotEditorState(): string {
     note: form.note,
     fiveHourExhausted: form.fiveHourExhausted,
     fiveHourLocal: form.fiveHourLocal,
-    fiveHourDuration: form.fiveHourDuration,
     weeklyExhausted: form.weeklyExhausted,
     weeklyLocal: form.weeklyLocal,
-    weeklyDuration: form.weeklyDuration,
   });
 }
 
 const editorDirty = computed(() => editorOpen.value && snapshotEditorState() !== editorBaseline.value);
 
+const fiveHourPreview = computed(() =>
+  formatEditorDateTimePreview(form.fiveHourLocal, form.fiveHourExhausted, nowMs.value),
+);
+
+const weeklyPreview = computed(() =>
+  formatEditorDateTimePreview(form.weeklyLocal, form.weeklyExhausted, nowMs.value),
+);
+
+const showFillCurrentAgyInEditor = computed(() => {
+  const email = resolvedActiveAgyEmail.value;
+  if (!email) return false;
+  if (!editingId.value) return true;
+  const provider = form.provider.trim().toLowerCase() || "agy";
+  if (provider !== "agy") return false;
+  const currentKey = form.accountEmail.trim().toLowerCase() || form.name.trim().toLowerCase();
+  return !currentKey || currentKey === email.toLowerCase();
+});
+
 const sortedItems = computed<EvaluatedAccountReset[]>(() =>
-  sortAccountResetItems(records.value, nowMs.value, props.activeAgyEmail),
+  sortAccountResetItems(records.value, nowMs.value, resolvedActiveAgyEmail.value),
 );
 
 const boardSummary = computed(() => summarizeAccountResetBoard(sortedItems.value, nowMs.value));
 
-const hasActiveFutureReset = computed(() =>
-  sortedItems.value.some(
+const hasActiveFutureReset = computed(() => {
+  const boardHasFuture = sortedItems.value.some(
     (item) =>
       (item.fiveHour.resetAt !== null && item.fiveHour.resetAt > nowMs.value) ||
       (item.weekly.resetAt !== null && item.weekly.resetAt > nowMs.value) ||
       item.agyGroups.some((group) =>
         group.buckets.some((bucket) => bucket.resetTimeMs !== null && !bucket.resetElapsed),
       ),
-  ),
-);
+  );
+  if (boardHasFuture) return true;
+  if (!editorOpen.value) return false;
+  const editor5h = parseDateTimeLocalInput(form.fiveHourLocal);
+  const editorWeekly = parseDateTimeLocalInput(form.weeklyLocal);
+  return (editor5h !== null && editor5h > nowMs.value) || (editorWeekly !== null && editorWeekly > nowMs.value);
+});
 
 function stopTickTimer(): void {
   if (tickTimer !== null) {
@@ -130,7 +181,7 @@ const summaryLabel = computed(() => {
 });
 
 const untrackedActiveAgyEmail = computed(() => {
-  const email = String(props.activeAgyEmail ?? "").trim();
+  const email = resolvedActiveAgyEmail.value;
   if (!email) return "";
   const alreadyTracked = records.value.some((record) =>
     recordMatchesActiveAgyEmail(record, email),
@@ -172,41 +223,51 @@ function clearFeedback(): void {
   noticeMessage.value = "";
 }
 
-function openCreateEditor(prefillEmail = ""): void {
+function openCreateEditor(): void {
   clearFeedback();
+  fillRequestSeq += 1;
+  fillingAgy.value = false;
   editorError.value = "";
+  editorNotice.value = "";
+  syncFromActiveAgy.value = false;
   editingId.value = null;
-  form.name = prefillEmail;
+  form.name = "";
   form.provider = "agy";
-  form.accountEmail = prefillEmail;
+  form.accountEmail = "";
   form.note = "";
   form.fiveHourExhausted = false;
   form.fiveHourLocal = "";
-  form.fiveHourDuration = "";
   form.weeklyExhausted = false;
   form.weeklyLocal = "";
-  form.weeklyDuration = "";
   initialWindowSnapshot.value = null;
   fiveHourTouched.value = false;
   weeklyTouched.value = false;
+  nowMs.value = Date.now();
   editorOpen.value = true;
   editorBaseline.value = snapshotEditorState();
 }
 
+function openCreateEditorWithCurrentAgy(): void {
+  openCreateEditor();
+  void fillFromCurrentAgy(true);
+}
+
 function openEditEditor(record: AccountResetRecord): void {
   clearFeedback();
+  fillRequestSeq += 1;
+  fillingAgy.value = false;
   editorError.value = "";
+  editorNotice.value = "";
+  syncFromActiveAgy.value = false;
   editingId.value = record.id;
   form.name = record.name;
-  form.provider = record.provider || "agy";
+  form.provider = (record.provider || "agy").trim().toLowerCase() || "agy";
   form.accountEmail = record.accountEmail || "";
   form.note = record.note || "";
   form.fiveHourExhausted = record.fiveHourExhausted;
   form.fiveHourLocal = toDateTimeLocalInput(record.fiveHourResetAt);
-  form.fiveHourDuration = "";
   form.weeklyExhausted = record.weeklyExhausted;
   form.weeklyLocal = toDateTimeLocalInput(record.weeklyResetAt);
-  form.weeklyDuration = "";
   initialWindowSnapshot.value = {
     fiveHourExhausted: form.fiveHourExhausted,
     fiveHourLocal: form.fiveHourLocal,
@@ -215,31 +276,138 @@ function openEditEditor(record: AccountResetRecord): void {
   };
   fiveHourTouched.value = false;
   weeklyTouched.value = false;
+  nowMs.value = Date.now();
   editorOpen.value = true;
   editorBaseline.value = snapshotEditorState();
 }
 
 function closeEditor(): void {
+  fillRequestSeq += 1;
+  fillingAgy.value = false;
   editorOpen.value = false;
   editorError.value = "";
+  editorNotice.value = "";
+  syncFromActiveAgy.value = false;
 }
 
-function applyCurrentAgyPrefill(): void {
-  const email = untrackedActiveAgyEmail.value || String(props.activeAgyEmail ?? "").trim();
-  if (!email) return;
+function applyAgySnapshotToForm(
+  email: string,
+  tier: string,
+  quota: AgyUsageQuotaSnapshot | null,
+  now: number,
+  resetBaseline = false,
+): void {
   form.provider = "agy";
   if (!form.name.trim()) {
     form.name = email;
   }
   form.accountEmail = email;
+  if (!form.note.trim() && tier) {
+    form.note = tier;
+  }
+
+  if (quota) {
+    const fiveHour = deriveAgyWindowSummary(quota, "5h", now);
+    const weekly = deriveAgyWindowSummary(quota, "weekly", now);
+
+    fiveHourTouched.value = true;
+    form.fiveHourLocal = toDateTimeLocalInput(fiveHour.resetAt);
+    form.fiveHourExhausted = fiveHour.exhausted;
+
+    weeklyTouched.value = true;
+    form.weeklyLocal = toDateTimeLocalInput(weekly.resetAt);
+    form.weeklyExhausted = weekly.exhausted;
+
+    syncFromActiveAgy.value = true;
+    nowMs.value = now;
+
+    const parts: string[] = [];
+    if (fiveHour.resetAt !== null) {
+      parts.push(`5h ${formatResetLocalTime(fiveHour.resetAt, now)}`);
+    }
+    if (weekly.resetAt !== null) {
+      parts.push(`Weekly ${formatResetLocalTime(weekly.resetAt, now)}`);
+    }
+    editorNotice.value =
+      parts.length > 0
+        ? `Filled ${email} (${parts.join(" · ")}).`
+        : `Filled ${email} from current Antigravity quota.`;
+  } else {
+    syncFromActiveAgy.value = false;
+  }
+
+  if (resetBaseline) {
+    editorBaseline.value = snapshotEditorState();
+  }
+}
+
+async function fillFromCurrentAgy(resetBaseline = false): Promise<void> {
+  const email = resolvedActiveAgyEmail.value;
+  if (!email || fillingAgy.value || busy.value) return;
+
+  editorError.value = "";
+  editorNotice.value = "";
+  const reqSeq = ++fillRequestSeq;
+  const now = Date.now();
+
+  if (resolvedActiveAgyQuota.value) {
+    applyAgySnapshotToForm(
+      email,
+      resolvedActiveAgyTier.value,
+      resolvedActiveAgyQuota.value,
+      now,
+      resetBaseline,
+    );
+    return;
+  }
+
+  applyAgySnapshotToForm(email, resolvedActiveAgyTier.value, null, now, resetBaseline);
+
+  if (!props.activeAgyAccount) {
+    editorNotice.value = `Filled ${email}.`;
+    return;
+  }
+
+  const accountId = props.activeAgyAccount.id?.trim() || "default";
+  fillingAgy.value = true;
+  try {
+    const updated = await props.api.post<AgyAccountView>(
+      `/api/runtimes/agy/accounts/${encodeURIComponent(accountId)}/usage`,
+      {},
+    );
+    if (reqSeq !== fillRequestSeq || !editorOpen.value) return;
+    const refreshedEmail = updated?.accountEmail?.trim() || email;
+    const refreshedTier = updated?.tier?.trim() || resolvedActiveAgyTier.value;
+    const refreshedQuota = updated?.usageQuota ?? null;
+    if (updated && typeof updated === "object" && "id" in updated) {
+      emit("agy-account-updated", updated);
+    }
+    if (refreshedQuota) {
+      applyAgySnapshotToForm(refreshedEmail, refreshedTier, refreshedQuota, Date.now(), resetBaseline);
+    } else {
+      editorNotice.value = `Filled ${refreshedEmail}. No active reset window reported yet.`;
+    }
+  } catch (err) {
+    if (reqSeq !== fillRequestSeq || !editorOpen.value) return;
+    editorError.value =
+      err instanceof Error
+        ? `Filled ${email}, but failed to load current AGY quota: ${err.message}`
+        : `Filled ${email}, but failed to load current AGY quota.`;
+  } finally {
+    if (reqSeq === fillRequestSeq) {
+      fillingAgy.value = false;
+    }
+  }
 }
 
 function setEditorPreset(window: "5h" | "weekly", deltaMs: number | null): void {
   editorError.value = "";
+  editorNotice.value = "";
+  syncFromActiveAgy.value = false;
   const now = Date.now();
+  nowMs.value = now;
   if (window === "5h") {
     fiveHourTouched.value = true;
-    form.fiveHourDuration = "";
     if (deltaMs === null) {
       form.fiveHourLocal = "";
       form.fiveHourExhausted = false;
@@ -249,7 +417,6 @@ function setEditorPreset(window: "5h" | "weekly", deltaMs: number | null): void 
     }
   } else {
     weeklyTouched.value = true;
-    form.weeklyDuration = "";
     if (deltaMs === null) {
       form.weeklyLocal = "";
       form.weeklyExhausted = false;
@@ -260,40 +427,55 @@ function setEditorPreset(window: "5h" | "weekly", deltaMs: number | null): void 
   }
 }
 
-function applyDurationField(window: "5h" | "weekly"): boolean {
-  const raw = window === "5h" ? form.fiveHourDuration : form.weeklyDuration;
-  if (!raw.trim()) return true;
-  const durationMs = parseRelativeDurationMs(raw);
-  if (durationMs === null) {
-    editorError.value = `Invalid ${window === "5h" ? "5h" : "weekly"} duration. Use formats like 2h30m, 45m, or 3d 4h.`;
-    return false;
-  }
-  const target = projectDurationToMinuteCeil(Date.now(), durationMs);
+function onDateTimeManualChange(window: "5h" | "weekly"): void {
+  editorError.value = "";
+  editorNotice.value = "";
+  syncFromActiveAgy.value = false;
+  const now = Date.now();
+  nowMs.value = now;
   if (window === "5h") {
     fiveHourTouched.value = true;
-    form.fiveHourLocal = toDateTimeLocalInput(target);
-    form.fiveHourExhausted = true;
-    form.fiveHourDuration = "";
+    const trimmed = form.fiveHourLocal.trim();
+    if (!trimmed) {
+      form.fiveHourExhausted = false;
+    } else {
+      const parsed = parseDateTimeLocalInput(trimmed);
+      if (parsed !== null && parsed > now) {
+        form.fiveHourExhausted = true;
+      }
+    }
   } else {
     weeklyTouched.value = true;
-    form.weeklyLocal = toDateTimeLocalInput(target);
-    form.weeklyExhausted = true;
-    form.weeklyDuration = "";
+    const trimmed = form.weeklyLocal.trim();
+    if (!trimmed) {
+      form.weeklyExhausted = false;
+    } else {
+      const parsed = parseDateTimeLocalInput(trimmed);
+      if (parsed !== null && parsed > now) {
+        form.weeklyExhausted = true;
+      }
+    }
   }
+}
+
+function onExhaustedToggleChange(window: "5h" | "weekly"): void {
   editorError.value = "";
-  return true;
+  editorNotice.value = "";
+  syncFromActiveAgy.value = false;
+  if (window === "5h") {
+    fiveHourTouched.value = true;
+  } else {
+    weeklyTouched.value = true;
+  }
 }
 
 async function saveEditor(): Promise<void> {
-  if (busy.value) return;
+  if (busy.value || fillingAgy.value) return;
   editorError.value = "";
 
   const name = form.name.trim();
   if (!name) {
     editorError.value = "Account name is required.";
-    return;
-  }
-  if (!applyDurationField("5h") || !applyDurationField("weekly")) {
     return;
   }
 
@@ -338,16 +520,29 @@ async function saveEditor(): Promise<void> {
     }
   }
 
+  const provider = form.provider.trim().toLowerCase() || "agy";
+  const accountEmail = form.accountEmail.trim();
   const payload: Record<string, unknown> = {
     name,
-    provider: form.provider.trim() || "agy",
-    accountEmail: form.accountEmail.trim(),
+    provider,
+    accountEmail,
     note: form.note.trim(),
   };
   if (fiveHourTimeChanged) payload.fiveHourResetAt = fiveHourResetAt;
   if (fiveHourExhaustedChanged) payload.fiveHourExhausted = form.fiveHourExhausted;
   if (weeklyTimeChanged) payload.weeklyResetAt = weeklyResetAt;
   if (weeklyExhaustedChanged) payload.weeklyExhausted = form.weeklyExhausted;
+
+  const activeEmailLower = resolvedActiveAgyEmail.value.toLowerCase();
+  const effectiveMatchLower = (accountEmail || name).toLowerCase();
+  if (
+    syncFromActiveAgy.value &&
+    activeEmailLower &&
+    provider === "agy" &&
+    effectiveMatchLower === activeEmailLower
+  ) {
+    payload.syncFromActiveAgy = true;
+  }
 
   busy.value = true;
   clearFeedback();
@@ -583,11 +778,28 @@ onBeforeUnmount(() => {
             class="resetQuickPill"
             data-testid="account-reset-track-current-agy"
             :disabled="busy"
-            @click="openCreateEditor(untrackedActiveAgyEmail)"
+            @click="openCreateEditorWithCurrentAgy()"
           >
             Track {{ untrackedActiveAgyEmail }}
           </button>
         </div>
+      </div>
+
+      <div
+        v-if="sortedItems.length > 0 && untrackedActiveAgyEmail"
+        class="resetUntrackedBanner"
+        data-testid="account-reset-untracked-agy-banner"
+      >
+        <span class="resetUntrackedText">Current AGY: {{ untrackedActiveAgyEmail }}</span>
+        <button
+          type="button"
+          class="resetQuickPill primary"
+          data-testid="account-reset-track-current-agy"
+          :disabled="busy"
+          @click="openCreateEditorWithCurrentAgy()"
+        >
+          Track
+        </button>
       </div>
 
       <div
@@ -725,6 +937,7 @@ onBeforeUnmount(() => {
       :title="editingId ? 'Edit account reset' : 'Add account reset'"
       action-label="Save"
       :busy="busy"
+      :action-disabled="fillingAgy"
       :dirty="editorDirty"
       test-id="account-reset-editor-sheet"
       action-test-id="account-reset-editor-save"
@@ -733,6 +946,9 @@ onBeforeUnmount(() => {
     >
       <p v-if="editorError" class="settingsFeedback" role="alert" data-testid="account-reset-editor-error">
         {{ editorError }}
+      </p>
+      <p v-else-if="editorNotice" class="settingsFeedback" role="status" data-testid="account-reset-editor-notice">
+        {{ editorNotice }}
       </p>
 
       <div class="settingsBlock">
@@ -778,14 +994,15 @@ onBeforeUnmount(() => {
             />
           </label>
         </div>
-        <div v-if="!editingId && untrackedActiveAgyEmail" class="resetEditorHintRow">
+        <div v-if="showFillCurrentAgyInEditor" class="resetEditorHintRow">
           <button
             type="button"
-            class="resetQuickPill"
+            class="resetQuickPill primary"
             data-testid="account-reset-prefill-agy"
-            @click="applyCurrentAgyPrefill"
+            :disabled="busy || fillingAgy"
+            @click="fillFromCurrentAgy(false)"
           >
-            Fill current AGY ({{ untrackedActiveAgyEmail }})
+            {{ fillingAgy ? "Filling current AGY…" : `Fill current AGY (${resolvedActiveAgyEmail})` }}
           </button>
         </div>
       </div>
@@ -793,6 +1010,59 @@ onBeforeUnmount(() => {
       <div class="settingsBlock">
         <h3 class="settingsBlockTitle">5-hour window</h3>
         <div class="settingsList">
+          <div class="settingsField">
+            <span>Reset date &amp; time (local)</span>
+            <label class="resetDateTimeControl" :class="{ ios: isIosDevice, empty: !form.fiveHourLocal }">
+              <svg class="resetDateTimeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="18" rx="2" />
+                <path d="M16 2v4M8 2v4M3 10h18" />
+              </svg>
+              <span
+                v-if="!form.fiveHourLocal"
+                class="resetDateTimePlaceholder"
+                aria-hidden="true"
+                data-testid="account-reset-5h-placeholder"
+              >
+                Select date &amp; time
+              </span>
+              <input
+                v-model="form.fiveHourLocal"
+                type="datetime-local"
+                class="resetDateTimeInput"
+                aria-label="5-hour reset date and time"
+                data-testid="account-reset-field-5h-time"
+                @input="onDateTimeManualChange('5h')"
+                @change="onDateTimeManualChange('5h')"
+              />
+            </label>
+            <p
+              class="resetDateTimePreview"
+              :class="fiveHourPreview.tone"
+              data-testid="account-reset-5h-preview"
+            >
+              {{ fiveHourPreview.text }}
+            </p>
+            <div class="resetPresetRow">
+              <button
+                type="button"
+                class="resetQuickPill"
+                data-testid="account-reset-preset-5h"
+                :disabled="busy || fillingAgy"
+                @click="setEditorPreset('5h', FIVE_HOURS_MS)"
+              >
+                +5h from now
+              </button>
+              <button
+                type="button"
+                class="resetQuickPill"
+                data-testid="account-reset-clear-5h"
+                :disabled="busy || fillingAgy"
+                @click="setEditorPreset('5h', null)"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
           <div class="settingsRow">
             <span class="settingsRowContent">5h exhausted / cooling</span>
             <input
@@ -800,59 +1070,68 @@ onBeforeUnmount(() => {
               type="checkbox"
               class="settingsSwitch"
               data-testid="account-reset-field-5h-exhausted"
+              @change="onExhaustedToggleChange('5h')"
             />
           </div>
-          <div class="settingsField">
-            <span>Quick set or remaining duration (e.g. 2h30m)</span>
-            <div class="resetDurationRow">
-              <input
-                v-model="form.fiveHourDuration"
-                type="text"
-                autocomplete="off"
-                placeholder="2h30m"
-                data-testid="account-reset-field-5h-duration"
-                @keydown.enter.prevent="applyDurationField('5h')"
-              />
-              <button
-                type="button"
-                class="resetQuickPill"
-                data-testid="account-reset-apply-5h-duration"
-                @click="applyDurationField('5h')"
-              >
-                Apply
-              </button>
-              <button
-                type="button"
-                class="resetQuickPill"
-                data-testid="account-reset-preset-5h"
-                @click="setEditorPreset('5h', FIVE_HOURS_MS)"
-              >
-                +5h
-              </button>
-              <button
-                type="button"
-                class="resetQuickPill"
-                data-testid="account-reset-clear-5h"
-                @click="setEditorPreset('5h', null)"
-              >
-                Clear
-              </button>
-            </div>
-          </div>
-          <label class="settingsField">
-            <span>Reset time (local)</span>
-            <input
-              v-model="form.fiveHourLocal"
-              type="datetime-local"
-              data-testid="account-reset-field-5h-time"
-            />
-          </label>
         </div>
       </div>
 
       <div class="settingsBlock">
         <h3 class="settingsBlockTitle">Weekly window</h3>
         <div class="settingsList">
+          <div class="settingsField">
+            <span>Reset date &amp; time (local)</span>
+            <label class="resetDateTimeControl" :class="{ ios: isIosDevice, empty: !form.weeklyLocal }">
+              <svg class="resetDateTimeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="18" rx="2" />
+                <path d="M16 2v4M8 2v4M3 10h18" />
+              </svg>
+              <span
+                v-if="!form.weeklyLocal"
+                class="resetDateTimePlaceholder"
+                aria-hidden="true"
+                data-testid="account-reset-weekly-placeholder"
+              >
+                Select date &amp; time
+              </span>
+              <input
+                v-model="form.weeklyLocal"
+                type="datetime-local"
+                class="resetDateTimeInput"
+                aria-label="Weekly reset date and time"
+                data-testid="account-reset-field-weekly-time"
+                @input="onDateTimeManualChange('weekly')"
+                @change="onDateTimeManualChange('weekly')"
+              />
+            </label>
+            <p
+              class="resetDateTimePreview"
+              :class="weeklyPreview.tone"
+              data-testid="account-reset-weekly-preview"
+            >
+              {{ weeklyPreview.text }}
+            </p>
+            <div class="resetPresetRow">
+              <button
+                type="button"
+                class="resetQuickPill"
+                data-testid="account-reset-preset-weekly"
+                :disabled="busy || fillingAgy"
+                @click="setEditorPreset('weekly', SEVEN_DAYS_MS)"
+              >
+                +7d from now
+              </button>
+              <button
+                type="button"
+                class="resetQuickPill"
+                data-testid="account-reset-clear-weekly"
+                :disabled="busy || fillingAgy"
+                @click="setEditorPreset('weekly', null)"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
           <div class="settingsRow">
             <span class="settingsRowContent">Weekly exhausted / cooling</span>
             <input
@@ -860,53 +1139,9 @@ onBeforeUnmount(() => {
               type="checkbox"
               class="settingsSwitch"
               data-testid="account-reset-field-weekly-exhausted"
+              @change="onExhaustedToggleChange('weekly')"
             />
           </div>
-          <div class="settingsField">
-            <span>Quick set or remaining duration (e.g. 3d 4h)</span>
-            <div class="resetDurationRow">
-              <input
-                v-model="form.weeklyDuration"
-                type="text"
-                autocomplete="off"
-                placeholder="3d 4h"
-                data-testid="account-reset-field-weekly-duration"
-                @keydown.enter.prevent="applyDurationField('weekly')"
-              />
-              <button
-                type="button"
-                class="resetQuickPill"
-                data-testid="account-reset-apply-weekly-duration"
-                @click="applyDurationField('weekly')"
-              >
-                Apply
-              </button>
-              <button
-                type="button"
-                class="resetQuickPill"
-                data-testid="account-reset-preset-weekly"
-                @click="setEditorPreset('weekly', SEVEN_DAYS_MS)"
-              >
-                +7d
-              </button>
-              <button
-                type="button"
-                class="resetQuickPill"
-                data-testid="account-reset-clear-weekly"
-                @click="setEditorPreset('weekly', null)"
-              >
-                Clear
-              </button>
-            </div>
-          </div>
-          <label class="settingsField">
-            <span>Reset time (local)</span>
-            <input
-              v-model="form.weeklyLocal"
-              type="datetime-local"
-              data-testid="account-reset-field-weekly-time"
-            />
-          </label>
         </div>
       </div>
 
@@ -1173,14 +1408,112 @@ onBeforeUnmount(() => {
 .resetQuickPill:active:not(:disabled) {
   background: var(--hover-bg);
 }
-.resetDurationRow {
+.resetUntrackedBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 0.5px solid var(--settings-separator);
+  background: rgba(128, 128, 128, 0.04);
+}
+.resetUntrackedText {
+  font-size: 13px;
+  color: var(--settings-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.resetDateTimeControl {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--settings-separator);
+  border-radius: 10px;
+  background: var(--settings-background);
+  box-sizing: border-box;
+}
+.resetDateTimeControl:focus-within {
+  border-color: var(--settings-tint);
+  background: var(--settings-surface);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+.resetDateTimeIcon {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  color: var(--settings-secondary);
+  pointer-events: none;
+}
+.resetDateTimePlaceholder {
+  display: none;
+  position: absolute;
+  left: 38px;
+  right: 12px;
+  color: var(--muted-2);
+  font-size: 16px;
+  line-height: 1.4;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.resetDateTimeControl.ios.empty .resetDateTimePlaceholder {
+  display: block;
+}
+@supports (-webkit-touch-callout: none) {
+  .resetDateTimeControl.empty .resetDateTimePlaceholder {
+    display: block;
+  }
+}
+.settingsField .resetDateTimeControl input.resetDateTimeInput {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--settings-text);
+  font-size: 16px;
+  line-height: 1.4;
+  text-align: left;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.resetDateTimePreview {
+  margin: 7px 0 0;
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  color: var(--settings-secondary);
+}
+.resetDateTimePreview.cooling {
+  color: var(--warning);
+  font-weight: 500;
+}
+.resetDateTimePreview.tracking {
+  color: var(--settings-tint);
+  font-weight: 500;
+}
+.resetDateTimePreview.elapsed {
+  color: var(--success-ios);
+  font-weight: 500;
+}
+.resetDateTimePreview.invalid {
+  color: var(--settings-danger);
+}
+.resetPresetRow {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-}
-.resetDurationRow input {
-  flex: 1 1 90px;
+  gap: 8px;
+  margin-top: 8px;
 }
 .resetEditorHintRow {
   margin: 8px 16px 0;
@@ -1191,6 +1524,9 @@ onBeforeUnmount(() => {
 @media (max-width: 900px) {
   .resetBoardHeader {
     margin: 0 12px 7px;
+  }
+  .resetUntrackedBanner {
+    padding: 10px 12px;
   }
   .resetAccountCard {
     padding: 11px 12px;

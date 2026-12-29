@@ -1587,6 +1587,73 @@ impl RuntimeRegistry {
         vec![self.default_account_view().await]
     }
 
+    /// Returns the verified active host Antigravity email and derived reset-board sync update
+    /// when a cached `/usage` snapshot is present for the currently active account and no
+    /// cross-account disk mismatch or concurrent account transition occurred.
+    pub async fn current_verified_agy_quota_sync(
+        &self,
+        now_ms: i64,
+    ) -> Option<(String, AgyQuotaSyncUpdate)> {
+        let (probe_email, probe_ready, cached_quota, captured_generation) = {
+            let state = self.agy_state.read().expect("agy state read lock");
+            let effective = state
+                .probe
+                .effective_at(Instant::now(), self.probe_stale_ttl);
+            (
+                effective.probe.account_email.clone(),
+                effective.probe.status == AgyProbeStatus::Ready,
+                state.usage_quota.clone(),
+                state.generation,
+            )
+        };
+        let snapshot = cached_quota?;
+        if !probe_ready {
+            return None;
+        }
+        let config = self.agy_driver_config.clone();
+        let disk_email = tokio::task::spawn_blocking(move || read_agy_profile_email(&config))
+            .await
+            .ok()?;
+
+        let (still_current, current_probe_email, current_probe_ready) = {
+            let state = self.agy_state.read().expect("agy state read lock");
+            let effective = state
+                .probe
+                .effective_at(Instant::now(), self.probe_stale_ttl);
+            (
+                state.generation == captured_generation && state.usage_quota.is_some(),
+                effective.probe.account_email.clone(),
+                effective.probe.status == AgyProbeStatus::Ready,
+            )
+        };
+        if !still_current || !current_probe_ready {
+            return None;
+        }
+
+        let before = probe_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())?;
+        let after = current_probe_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())?;
+        if !before.eq_ignore_ascii_case(after) {
+            return None;
+        }
+        let confirmed_email = match disk_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(disk) if disk.eq_ignore_ascii_case(after) => disk.to_string(),
+            Some(_) => return None,
+            None => after.to_string(),
+        };
+        let update = build_agy_quota_sync_update(&snapshot, now_ms).ok()?;
+        Some((confirmed_email, update))
+    }
+
     pub async fn start_agy_account_login(
         &self,
         account_id: &str,
@@ -3231,7 +3298,8 @@ fn derive_agy_window_summary(
             let reset_ms = bucket
                 .reset_time
                 .as_deref()
-                .and_then(ads_acp::parse_agy_timestamp_ms);
+                .and_then(ads_acp::parse_agy_timestamp_ms)
+                .filter(|&ts| ts > 0);
             if let Some(ts) = reset_ms {
                 any_resets.push(ts);
                 if ts > now_ms {
@@ -3902,6 +3970,39 @@ mod tests {
         assert_eq!(healthy_update.five_hour_reset_at, Some(t_5h_early));
         assert!(!healthy_update.weekly_exhausted);
         assert_eq!(healthy_update.weekly_reset_at, None);
+
+        // Epoch-zero sentinel timestamps ("1970-01-01T00:00:00Z") on unused buckets must be ignored.
+        let sentinel_only = AgyUsageQuotaSnapshot {
+            queried_at: now_ms,
+            groups: vec![ads_acp::AgyUsageQuotaGroup {
+                name: "Claude and GPT models".to_string(),
+                description: None,
+                buckets: vec![
+                    ads_acp::AgyUsageQuotaBucket {
+                        id: "3p-5h".to_string(),
+                        name: "Five Hour".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 1.0,
+                        remaining_percent: 100,
+                        reset_time: Some("1970-01-01T00:00:00Z".to_string()),
+                    },
+                    ads_acp::AgyUsageQuotaBucket {
+                        id: "3p-weekly".to_string(),
+                        name: "Weekly".to_string(),
+                        window: "weekly".to_string(),
+                        remaining_fraction: 1.0,
+                        remaining_percent: 100,
+                        reset_time: Some("1970-01-01T00:00:00Z".to_string()),
+                    },
+                ],
+            }],
+        };
+        let sentinel_update =
+            build_agy_quota_sync_update(&sentinel_only, now_ms).expect("sentinel");
+        assert!(!sentinel_update.five_hour_exhausted);
+        assert_eq!(sentinel_update.five_hour_reset_at, None);
+        assert!(!sentinel_update.weekly_exhausted);
+        assert_eq!(sentinel_update.weekly_reset_at, None);
     }
 
     #[test]
