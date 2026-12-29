@@ -1,3 +1,4 @@
+mod account_resets;
 mod attachments;
 mod audio;
 mod auth;
@@ -266,6 +267,14 @@ pub fn build_router(auth: Arc<AuthService>, config: RouterConfig) -> Router {
         .route(
             "/api/models/upstream/discover",
             post(providers::discover_upstream),
+        )
+        .route(
+            "/api/account-resets",
+            get(account_resets::list).post(account_resets::create),
+        )
+        .route(
+            "/api/account-resets/{record_id}",
+            patch(account_resets::update).delete(account_resets::delete),
         )
         .route("/api/runtimes", get(runtimes::list_runtimes))
         .route("/api/runtimes/refresh", post(runtimes::refresh_runtimes))

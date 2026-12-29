@@ -18,6 +18,7 @@ import {
   openExternalAuthUrl,
 } from "../lib/agyVerification";
 import { copyTextToClipboard } from "../lib/clipboard";
+import AccountResetBoard from "./AccountResetBoard.vue";
 import SettingsSheet from "./SettingsSheet.vue";
 
 const props = defineProps<{ api: ApiClient }>();
@@ -74,6 +75,18 @@ const accountNotice = computed(() =>
 
 const accountActionsOpen = ref(false);
 const activeLogin = ref<{ authorizationUrl: string; code: string } | null>(null);
+const resetBoardRefreshTrigger = ref(0);
+
+const activeAgyEmail = computed(() => {
+  const target = account.value;
+  if (!target || !isAccountSignedIn(target)) return null;
+  const email = target.accountEmail?.trim();
+  return email || null;
+});
+
+function bumpResetBoardRefresh(): void {
+  resetBoardRefreshTrigger.value += 1;
+}
 
 const isIosDevice = detectIosDevice();
 
@@ -254,6 +267,7 @@ async function refreshAllRuntimes(): Promise<void> {
   await perform(async () => {
     await props.api.post<RuntimesSnapshot>("/api/runtimes/refresh", {});
     await load();
+    bumpResetBoardRefresh();
     emit("changed");
     setNotice("panel", "Runtimes re-probed.");
   }, "panel");
@@ -266,6 +280,7 @@ async function refreshAccount(target: AgyAccountView): Promise<void> {
       {},
     );
     await load();
+    bumpResetBoardRefresh();
     emit("changed");
     setNotice("account", `Refreshed "${accountDisplayName(account.value ?? target)}".`);
   }, "account");
@@ -279,6 +294,7 @@ async function queryUsage(target: AgyAccountView): Promise<void> {
         {},
       );
       account.value = updated;
+      bumpResetBoardRefresh();
       const hadVerification = verificationForAccount(target) !== null;
       const hasVerification = verificationForAccount(updated) !== null;
       if (
@@ -416,6 +432,7 @@ async function completeLogin(target: AgyAccountView): Promise<void> {
     clearCopiedState();
     clearPendingAgyLoginView();
     await load();
+    bumpResetBoardRefresh();
     emit("changed");
     setNotice("account", `Signed in to "${accountDisplayName(account.value ?? target)}".`);
   }, "account");
@@ -772,6 +789,12 @@ onBeforeUnmount(() => {
         Host Antigravity OAuth session.
       </p>
     </article>
+
+    <AccountResetBoard
+      :api="api"
+      :active-agy-email="activeAgyEmail"
+      :refresh-trigger="resetBoardRefreshTrigger"
+    />
 
     <SettingsSheet
       v-if="accountActionsOpen && account"

@@ -126,6 +126,26 @@ export interface AgyLoginStartView {
   state: string;
 }
 
+export interface AccountResetRecord {
+  id: string;
+  name: string;
+  provider: string;
+  accountEmail: string;
+  note: string;
+  fiveHourResetAt: number | null;
+  fiveHourExhausted: boolean;
+  weeklyResetAt: number | null;
+  weeklyExhausted: boolean;
+  agyQuota?: AgyUsageQuotaSnapshot | null;
+  lastSyncedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AccountResetListResponse {
+  records: AccountResetRecord[];
+}
+
 /**
  * Lane identifiers as the API reports them.
  *

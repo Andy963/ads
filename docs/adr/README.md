@@ -98,4 +98,5 @@
 - 0087 - [ADR 0087: Decouple Upstream Credential Encryption Key from Session Pepper and Support Key Rotation](0087-decouple-credential-master-key-and-support-key-rotation.md)
 - 0088 - [ADR 0088: Windowed History Bootstrap and On-Demand Older History Pagination](0088-windowed-history-bootstrap-and-on-demand-pagination.md)
 - 0089 - [ADR 0089: Watermarked, Budgeted Cross-Runtime Context Handoff](0089-watermarked-budgeted-cross-runtime-context-handoff.md)
+- 0090 - [ADR 0090: Manual-First Account Reset Dashboard with Matched Antigravity Quota Sync](0090-account-reset-dashboard-and-matched-agy-sync.md)
 <!-- ADS:ADR_INDEX_END -->

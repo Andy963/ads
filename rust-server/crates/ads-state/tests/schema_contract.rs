@@ -160,6 +160,49 @@ fn migrates_state_55_to_56_with_native_sessions_table() {
 }
 
 #[test]
+fn migrates_state_56_to_57_with_account_reset_records_table() {
+    let directory = tempdir().expect("temp dir");
+    let path = directory.path().join("state.db");
+    StateDb::open(&path).expect("state db");
+    let connection = Connection::open(&path).expect("connection");
+    connection
+        .execute_batch(
+            "DROP INDEX IF EXISTS idx_account_reset_records_provider_email;
+             DROP TABLE IF EXISTS account_reset_records;
+             UPDATE schema_version SET version = 56 WHERE id = 1;",
+        )
+        .expect("version 56 fixture");
+    drop(connection);
+
+    let db = StateDb::open(&path).expect("migrated state db");
+    let connection = db.connect().expect("connection");
+    let version: i64 = connection
+        .query_row(
+            "SELECT version FROM schema_version WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("version");
+    assert_eq!(version, STATE_SCHEMA_VERSION);
+    let table_exists: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'account_reset_records'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("account_reset_records check");
+    assert_eq!(table_exists, 1);
+    let index_exists: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_account_reset_records_provider_email'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("idx_account_reset_records_provider_email check");
+    assert_eq!(index_exists, 1);
+}
+
+#[test]
 fn migrates_state_48_to_51_with_rework_lineage_columns() {
     let directory = tempdir().expect("temp dir");
     let path = directory.path().join("state.db");
@@ -564,7 +607,7 @@ fn checked_in_state_contract_matches_the_runtime_version() {
         STATE_SCHEMA_VERSION
     );
     assert!(
-        manifest.contains("\"rust_state_contract_migration_count\": 14"),
+        manifest.contains("\"rust_state_contract_migration_count\": 15"),
         "checked-in manifest must record the Rust-only state contract migrations"
     );
     assert!(contract_sql.contains("rework_declaration_json TEXT"));
@@ -572,6 +615,7 @@ fn checked_in_state_contract_matches_the_runtime_version() {
     assert!(contract_sql.contains("CREATE TABLE project_notes"));
     assert!(contract_sql.contains("CREATE TABLE subagent_sessions"));
     assert!(contract_sql.contains("CREATE TABLE native_sessions"));
+    assert!(contract_sql.contains("CREATE TABLE account_reset_records"));
 
     let contract_connection = Connection::open_in_memory().expect("contract database");
     contract_connection
@@ -582,6 +626,7 @@ fn checked_in_state_contract_matches_the_runtime_version() {
         "agent_messages",
         "project_notes",
         "subagent_sessions",
+        "account_reset_records",
     ] {
         let columns = |connection: &Connection| {
             let mut statement = connection
