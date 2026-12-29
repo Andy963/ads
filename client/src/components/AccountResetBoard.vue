@@ -12,6 +12,7 @@ import {
   formatResetLocalTime,
   parseDateTimeLocalInput,
   parseRelativeDurationMs,
+  projectDurationToMinuteCeil,
   providerDisplayLabel,
   recordMatchesActiveAgyEmail,
   sortAccountResetItems,
@@ -39,6 +40,7 @@ const errorMessage = ref("");
 const noticeMessage = ref("");
 const nowMs = ref(Date.now());
 let tickTimer: ReturnType<typeof setInterval> | null = null;
+let stateVersion = 0;
 
 const editorOpen = ref(false);
 const editingId = ref<string | null>(null);
@@ -56,6 +58,25 @@ const form = reactive({
   weeklyDuration: "",
 });
 const editorBaseline = ref("");
+const initialWindowSnapshot = ref<{
+  fiveHourExhausted: boolean;
+  fiveHourLocal: string;
+  weeklyExhausted: boolean;
+  weeklyLocal: string;
+} | null>(null);
+const fiveHourTouched = ref(false);
+const weeklyTouched = ref(false);
+
+const providerOptions = computed(() => {
+  const current = form.provider.trim().toLowerCase();
+  if (!current || ACCOUNT_RESET_PROVIDERS.some((item) => item.id === current)) {
+    return ACCOUNT_RESET_PROVIDERS;
+  }
+  return [
+    ...ACCOUNT_RESET_PROVIDERS,
+    { id: current, label: providerDisplayLabel(current) },
+  ];
+});
 
 function snapshotEditorState(): string {
   return JSON.stringify({
@@ -128,14 +149,17 @@ function extractRecords(raw: unknown): AccountResetRecord[] {
 }
 
 async function loadRecords(silent = false): Promise<void> {
+  const requestVersion = ++stateVersion;
   try {
     const res = await props.api.get<AccountResetListResponse | AccountResetRecord[]>(
       "/api/account-resets",
     );
+    if (requestVersion !== stateVersion) return;
     records.value = extractRecords(res);
     loadedOnce.value = true;
     nowMs.value = Date.now();
   } catch (err) {
+    if (requestVersion !== stateVersion) return;
     loadedOnce.value = true;
     if (!silent) {
       errorMessage.value = err instanceof Error ? err.message : "Failed to load account reset board.";
@@ -162,6 +186,9 @@ function openCreateEditor(prefillEmail = ""): void {
   form.weeklyExhausted = false;
   form.weeklyLocal = "";
   form.weeklyDuration = "";
+  initialWindowSnapshot.value = null;
+  fiveHourTouched.value = false;
+  weeklyTouched.value = false;
   editorOpen.value = true;
   editorBaseline.value = snapshotEditorState();
 }
@@ -180,6 +207,14 @@ function openEditEditor(record: AccountResetRecord): void {
   form.weeklyExhausted = record.weeklyExhausted;
   form.weeklyLocal = toDateTimeLocalInput(record.weeklyResetAt);
   form.weeklyDuration = "";
+  initialWindowSnapshot.value = {
+    fiveHourExhausted: form.fiveHourExhausted,
+    fiveHourLocal: form.fiveHourLocal,
+    weeklyExhausted: form.weeklyExhausted,
+    weeklyLocal: form.weeklyLocal,
+  };
+  fiveHourTouched.value = false;
+  weeklyTouched.value = false;
   editorOpen.value = true;
   editorBaseline.value = snapshotEditorState();
 }
@@ -203,21 +238,23 @@ function setEditorPreset(window: "5h" | "weekly", deltaMs: number | null): void 
   editorError.value = "";
   const now = Date.now();
   if (window === "5h") {
+    fiveHourTouched.value = true;
     form.fiveHourDuration = "";
     if (deltaMs === null) {
       form.fiveHourLocal = "";
       form.fiveHourExhausted = false;
     } else {
-      form.fiveHourLocal = toDateTimeLocalInput(now + deltaMs);
+      form.fiveHourLocal = toDateTimeLocalInput(projectDurationToMinuteCeil(now, deltaMs));
       form.fiveHourExhausted = true;
     }
   } else {
+    weeklyTouched.value = true;
     form.weeklyDuration = "";
     if (deltaMs === null) {
       form.weeklyLocal = "";
       form.weeklyExhausted = false;
     } else {
-      form.weeklyLocal = toDateTimeLocalInput(now + deltaMs);
+      form.weeklyLocal = toDateTimeLocalInput(projectDurationToMinuteCeil(now, deltaMs));
       form.weeklyExhausted = true;
     }
   }
@@ -231,12 +268,14 @@ function applyDurationField(window: "5h" | "weekly"): boolean {
     editorError.value = `Invalid ${window === "5h" ? "5h" : "weekly"} duration. Use formats like 2h30m, 45m, or 3d 4h.`;
     return false;
   }
-  const target = Date.now() + durationMs;
+  const target = projectDurationToMinuteCeil(Date.now(), durationMs);
   if (window === "5h") {
+    fiveHourTouched.value = true;
     form.fiveHourLocal = toDateTimeLocalInput(target);
     form.fiveHourExhausted = true;
     form.fiveHourDuration = "";
   } else {
+    weeklyTouched.value = true;
     form.weeklyLocal = toDateTimeLocalInput(target);
     form.weeklyExhausted = true;
     form.weeklyDuration = "";
@@ -258,8 +297,31 @@ async function saveEditor(): Promise<void> {
     return;
   }
 
+  const isEditing = Boolean(editingId.value);
+  const initialWindows = initialWindowSnapshot.value;
+  const fiveHourTimeChanged =
+    !isEditing ||
+    !initialWindows ||
+    fiveHourTouched.value ||
+    form.fiveHourLocal !== initialWindows.fiveHourLocal;
+  const fiveHourExhaustedChanged =
+    !isEditing ||
+    !initialWindows ||
+    fiveHourTouched.value ||
+    form.fiveHourExhausted !== initialWindows.fiveHourExhausted;
+  const weeklyTimeChanged =
+    !isEditing ||
+    !initialWindows ||
+    weeklyTouched.value ||
+    form.weeklyLocal !== initialWindows.weeklyLocal;
+  const weeklyExhaustedChanged =
+    !isEditing ||
+    !initialWindows ||
+    weeklyTouched.value ||
+    form.weeklyExhausted !== initialWindows.weeklyExhausted;
+
   let fiveHourResetAt: number | null = null;
-  if (form.fiveHourLocal.trim()) {
+  if (fiveHourTimeChanged && form.fiveHourLocal.trim()) {
     fiveHourResetAt = parseDateTimeLocalInput(form.fiveHourLocal);
     if (fiveHourResetAt === null) {
       editorError.value = "Invalid 5h reset date/time.";
@@ -268,7 +330,7 @@ async function saveEditor(): Promise<void> {
   }
 
   let weeklyResetAt: number | null = null;
-  if (form.weeklyLocal.trim()) {
+  if (weeklyTimeChanged && form.weeklyLocal.trim()) {
     weeklyResetAt = parseDateTimeLocalInput(form.weeklyLocal);
     if (weeklyResetAt === null) {
       editorError.value = "Invalid weekly reset date/time.";
@@ -276,29 +338,32 @@ async function saveEditor(): Promise<void> {
     }
   }
 
-  const payload = {
+  const payload: Record<string, unknown> = {
     name,
     provider: form.provider.trim() || "agy",
     accountEmail: form.accountEmail.trim(),
     note: form.note.trim(),
-    fiveHourResetAt,
-    fiveHourExhausted: form.fiveHourExhausted,
-    weeklyResetAt,
-    weeklyExhausted: form.weeklyExhausted,
   };
+  if (fiveHourTimeChanged) payload.fiveHourResetAt = fiveHourResetAt;
+  if (fiveHourExhaustedChanged) payload.fiveHourExhausted = form.fiveHourExhausted;
+  if (weeklyTimeChanged) payload.weeklyResetAt = weeklyResetAt;
+  if (weeklyExhaustedChanged) payload.weeklyExhausted = form.weeklyExhausted;
 
   busy.value = true;
   clearFeedback();
+  stateVersion += 1;
   try {
     if (editingId.value) {
       const updated = await props.api.patch<AccountResetRecord>(
         `/api/account-resets/${encodeURIComponent(editingId.value)}`,
         payload,
       );
+      stateVersion += 1;
       records.value = records.value.map((item) => (item.id === updated.id ? updated : item));
       noticeMessage.value = `Updated "${updated.name}".`;
     } else {
       const created = await props.api.post<AccountResetRecord>("/api/account-resets", payload);
+      stateVersion += 1;
       records.value = [created, ...records.value];
       noticeMessage.value = `Added "${created.name}".`;
     }
@@ -317,8 +382,10 @@ async function deleteEditingRecord(): Promise<void> {
   busy.value = true;
   editorError.value = "";
   clearFeedback();
+  stateVersion += 1;
   try {
     await props.api.delete(`/api/account-resets/${encodeURIComponent(id)}`);
+    stateVersion += 1;
     const removed = records.value.find((item) => item.id === id);
     records.value = records.value.filter((item) => item.id !== id);
     editorOpen.value = false;
@@ -338,11 +405,13 @@ async function quickPatchRecord(
   if (busy.value) return;
   busy.value = true;
   clearFeedback();
+  stateVersion += 1;
   try {
     const updated = await props.api.patch<AccountResetRecord>(
       `/api/account-resets/${encodeURIComponent(record.id)}`,
       patch,
     );
+    stateVersion += 1;
     records.value = records.value.map((item) => (item.id === updated.id ? updated : item));
     nowMs.value = Date.now();
     noticeMessage.value = successText;
@@ -644,7 +713,7 @@ onBeforeUnmount(() => {
     <p v-if="errorMessage" class="settingsFeedback resetBoardFeedback" role="alert" data-testid="account-reset-feedback">
       {{ errorMessage }}
     </p>
-    <p v-if="noticeMessage" class="settingsFeedback resetBoardFeedback" role="status" data-testid="account-reset-feedback">
+    <p v-else-if="noticeMessage" class="settingsFeedback resetBoardFeedback" role="status" data-testid="account-reset-feedback">
       {{ noticeMessage }}
     </p>
     <p class="settingsNote">
@@ -671,7 +740,7 @@ onBeforeUnmount(() => {
           <label class="settingsField">
             <span>Provider</span>
             <select v-model="form.provider" data-testid="account-reset-field-provider">
-              <option v-for="item in ACCOUNT_RESET_PROVIDERS" :key="item.id" :value="item.id">
+              <option v-for="item in providerOptions" :key="item.id" :value="item.id">
                 {{ item.label }}
               </option>
             </select>

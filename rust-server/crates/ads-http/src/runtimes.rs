@@ -2051,11 +2051,12 @@ impl RuntimeRegistry {
                 ));
             }
 
-            let confirmed_email = disk_email_after.clone().or_else(|| {
-                (disk_email_before.is_none() && prev_status == AgyProbeStatus::Ready)
-                    .then(|| prev_email.clone())
-                    .flatten()
-            });
+            let confirmed_email = resolve_confirmed_agy_sync_email(
+                disk_email_before.as_deref(),
+                disk_email_after.as_deref(),
+                prev_email.as_deref(),
+                prev_status == AgyProbeStatus::Ready,
+            );
             let db = self.db.clone();
             let snapshot_for_db = snapshot.clone();
             tokio::task::spawn_blocking(move || -> StateResult<()> {
@@ -2333,11 +2334,12 @@ impl RuntimeRegistry {
         if raced_on_disk {
             return false;
         }
-        let confirmed_email = disk_email_after.or_else(|| {
-            (disk_email_before.is_none() && probe_ready)
-                .then_some(probe_email)
-                .flatten()
-        });
+        let confirmed_email = resolve_confirmed_agy_sync_email(
+            disk_email_before.as_deref(),
+            disk_email_after.as_deref(),
+            probe_email.as_deref(),
+            probe_ready,
+        );
         let db = self.db.clone();
         let snapshot_for_db = snapshot.clone();
         if !matches!(
@@ -3189,6 +3191,27 @@ fn save_default_agy_usage_quota(db: &StateDb, snapshot: &AgyUsageQuotaSnapshot) 
     Ok(())
 }
 
+fn resolve_confirmed_agy_sync_email(
+    disk_email_before: Option<&str>,
+    disk_email_after: Option<&str>,
+    probe_email: Option<&str>,
+    probe_ready: bool,
+) -> Option<String> {
+    match (
+        disk_email_before.map(str::trim).filter(|v| !v.is_empty()),
+        disk_email_after.map(str::trim).filter(|v| !v.is_empty()),
+    ) {
+        (Some(before), Some(after)) if before.eq_ignore_ascii_case(after) => {
+            Some(after.to_string())
+        }
+        (None, None) if probe_ready => probe_email
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string),
+        _ => None,
+    }
+}
+
 fn derive_agy_window_summary(
     snapshot: &AgyUsageQuotaSnapshot,
     window: &str,
@@ -3879,5 +3902,62 @@ mod tests {
         assert_eq!(healthy_update.five_hour_reset_at, Some(t_5h_early));
         assert!(!healthy_update.weekly_exhausted);
         assert_eq!(healthy_update.weekly_reset_at, None);
+    }
+
+    #[test]
+    fn resolve_confirmed_agy_sync_email_rejects_all_mid_flight_transitions() {
+        // Stable matching disk email before and after -> confirmed.
+        assert_eq!(
+            resolve_confirmed_agy_sync_email(
+                Some("Alice@Example.com"),
+                Some("alice@example.com"),
+                Some("other@example.com"),
+                false,
+            ),
+            Some("alice@example.com".to_string())
+        );
+
+        // Mismatched Some(A) -> Some(B) -> rejected.
+        assert_eq!(
+            resolve_confirmed_agy_sync_email(
+                Some("alice@example.com"),
+                Some("bob@example.com"),
+                Some("alice@example.com"),
+                true,
+            ),
+            None
+        );
+
+        // Signed out mid-flight Some(A) -> None -> rejected.
+        assert_eq!(
+            resolve_confirmed_agy_sync_email(
+                Some("alice@example.com"),
+                None,
+                Some("alice@example.com"),
+                true,
+            ),
+            None
+        );
+
+        // Signed in mid-flight (or unreadable before) None -> Some(B) -> rejected.
+        assert_eq!(
+            resolve_confirmed_agy_sync_email(
+                None,
+                Some("bob@example.com"),
+                Some("alice@example.com"),
+                true,
+            ),
+            None
+        );
+
+        // No disk email before or after: falls back to ready probe email only.
+        assert_eq!(
+            resolve_confirmed_agy_sync_email(None, None, Some("alice@example.com"), true),
+            Some("alice@example.com".to_string())
+        );
+        assert_eq!(
+            resolve_confirmed_agy_sync_email(None, None, Some("alice@example.com"), false),
+            None
+        );
     }
 }

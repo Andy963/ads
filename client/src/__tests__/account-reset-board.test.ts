@@ -8,6 +8,7 @@ import {
   formatCountdown,
   parseDateTimeLocalInput,
   parseRelativeDurationMs,
+  projectDurationToMinuteCeil,
   recordMatchesActiveAgyEmail,
   sortAccountResetItems,
   summarizeAccountResetBoard,
@@ -399,5 +400,161 @@ describe("AccountResetBoard component and Runtimes integration", () => {
     expect(wrapper.get('[data-testid="account-reset-agy-groups-agy-alice"]').text()).toContain(
       "Gemini Models",
     );
+  });
+
+  it("omits untouched reset fields on note-only UI edit to preserve synced AGY quota and exact timestamps", async () => {
+    const exactFiveHour = BASE_NOW + 2 * 3600_000 + 35_000;
+    const syncedQuota = {
+      queriedAt: BASE_NOW - 10_000,
+      groups: [
+        {
+          name: "Gemini Models",
+          buckets: [
+            {
+              id: "g-5h",
+              name: "Five Hour",
+              window: "5h" as const,
+              remainingFraction: 0.0,
+              remainingPercent: 0,
+              resetTime: new Date(exactFiveHour).toISOString(),
+            },
+          ],
+        },
+      ],
+    };
+    const initial = makeRecord({
+      id: "rec-synced",
+      name: "Primary",
+      provider: "agy",
+      accountEmail: "alice@example.com",
+      note: "Old note",
+      fiveHourResetAt: exactFiveHour,
+      fiveHourExhausted: true,
+      agyQuota: syncedQuota,
+      lastSyncedAt: BASE_NOW - 10_000,
+    });
+
+    const patchPayloads: Record<string, unknown>[] = [];
+    const api = {
+      get: vi.fn(async () => ({ records: [structuredClone(initial)] })),
+      post: vi.fn(async () => ({})),
+      patch: vi.fn(async (_url: string, body: Record<string, unknown>) => {
+        patchPayloads.push(structuredClone(body));
+        return {
+          ...structuredClone(initial),
+          note: String(body.note ?? initial.note),
+          updatedAt: Date.now(),
+        };
+      }),
+      delete: vi.fn(async () => ({ success: true })),
+    };
+
+    const wrapper = mount(AccountResetBoard, {
+      props: { api: api as any, activeAgyEmail: "alice@example.com" },
+    });
+    await flushPromises();
+
+    await wrapper.get('[data-testid="account-reset-edit-rec-synced"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-field-note"]').setValue("Updated note");
+    await wrapper.get('[data-testid="account-reset-editor-save"]').trigger("click");
+    await flushPromises();
+
+    expect(patchPayloads).toHaveLength(1);
+    expect(patchPayloads[0]).toEqual({
+      name: "Primary",
+      provider: "agy",
+      accountEmail: "alice@example.com",
+      note: "Updated note",
+    });
+    expect(patchPayloads[0]).not.toHaveProperty("fiveHourResetAt");
+    expect(patchPayloads[0]).not.toHaveProperty("fiveHourExhausted");
+    expect(patchPayloads[0]).not.toHaveProperty("weeklyResetAt");
+    expect(patchPayloads[0]).not.toHaveProperty("weeklyExhausted");
+    expect(wrapper.get('[data-testid="account-reset-agy-groups-rec-synced"]').text()).toContain(
+      "Gemini Models",
+    );
+  });
+
+  it("rounds sub-minute relative durations upward to the next minute so they remain cooling", async () => {
+    const nowWithSeconds = Date.parse("2026-12-29T06:00:10.000Z");
+    vi.setSystemTime(nowWithSeconds);
+    expect(projectDurationToMinuteCeil(nowWithSeconds, 30_000)).toBe(
+      Date.parse("2026-12-29T06:01:00.000Z"),
+    );
+
+    let createdRecord: AccountResetRecord | null = null;
+    const api = {
+      get: vi.fn(async () => ({ records: [] })),
+      post: vi.fn(async (_url: string, body: Record<string, unknown>) => {
+        createdRecord = makeRecord({
+          id: "rec-submin",
+          name: String(body.name ?? ""),
+          provider: String(body.provider ?? "agy"),
+          fiveHourResetAt: body.fiveHourResetAt as number | null,
+          fiveHourExhausted: Boolean(body.fiveHourExhausted),
+        });
+        return structuredClone(createdRecord);
+      }),
+      patch: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({ success: true })),
+    };
+
+    const wrapper = mount(AccountResetBoard, { props: { api: api as any } });
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-add"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-field-name"]').setValue("Quick Test");
+    await wrapper.get('[data-testid="account-reset-field-5h-duration"]').setValue("30s");
+    await wrapper.get('[data-testid="account-reset-editor-save"]').trigger("click");
+    await flushPromises();
+
+    expect(createdRecord).not.toBeNull();
+    expect(createdRecord!.fiveHourResetAt!).toBeGreaterThan(nowWithSeconds);
+    expect(wrapper.get('[data-testid="account-reset-status-rec-submin"]').text()).toBe("5h · <1m");
+  });
+
+  it("ignores stale out-of-order loadRecords responses and preserves custom provider options", async () => {
+    let resolveInitialGet!: (value: { records: AccountResetRecord[] }) => void;
+    const initialGetPromise = new Promise<{ records: AccountResetRecord[] }>((resolve) => {
+      resolveInitialGet = resolve;
+    });
+
+    const customProviderRec = makeRecord({
+      id: "rec-custom",
+      name: "Cursor Pro",
+      provider: "cursor",
+      accountEmail: "",
+    });
+
+    const api = {
+      get: vi.fn(() => initialGetPromise),
+      post: vi.fn(async () => structuredClone(customProviderRec)),
+      patch: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({ success: true })),
+    };
+
+    const wrapper = mount(AccountResetBoard, { props: { api: api as any } });
+
+    // Create a record before the initial GET resolves.
+    await wrapper.get('[data-testid="account-reset-add"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-field-name"]').setValue("Cursor Pro");
+    await wrapper.get('[data-testid="account-reset-editor-save"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-testid="account-reset-card-rec-custom"]').exists()).toBe(true);
+
+    // Late resolution of the older initial GET must not clobber the created record.
+    resolveInitialGet({ records: [] });
+    await flushPromises();
+    expect(wrapper.find('[data-testid="account-reset-card-rec-custom"]').exists()).toBe(true);
+
+    // Editing a non-preset provider renders its fallback option in the select.
+    await wrapper.get('[data-testid="account-reset-edit-rec-custom"]').trigger("click");
+    await flushPromises();
+    const selectEl = wrapper.get('[data-testid="account-reset-field-provider"]')
+      .element as HTMLSelectElement;
+    expect(selectEl.value).toBe("cursor");
+    expect(Array.from(selectEl.options).map((opt) => opt.value)).toContain("cursor");
   });
 });

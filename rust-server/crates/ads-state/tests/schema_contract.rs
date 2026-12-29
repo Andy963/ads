@@ -192,6 +192,14 @@ fn migrates_state_56_to_57_with_account_reset_records_table() {
         )
         .expect("account_reset_records check");
     assert_eq!(table_exists, 1);
+    let index_exists: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_account_reset_records_provider_email'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("idx_account_reset_records_provider_email check");
+    assert_eq!(index_exists, 1);
 }
 
 #[test]

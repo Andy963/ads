@@ -133,6 +133,15 @@ export function formatResetLocalTime(timestampMs: number, nowMs: number): string
   return `${month}-${day} ${hh}:${mm}`;
 }
 
+/**
+ * Projects `nowMs + durationMs` upward to the next whole minute boundary so
+ * minute-precision `datetime-local` inputs never truncate sub-minute durations into the past.
+ */
+export function projectDurationToMinuteCeil(nowMs: number, durationMs: number): number {
+  const target = nowMs + durationMs;
+  return Math.ceil(target / 60_000) * 60_000;
+}
+
 export function toDateTimeLocalInput(timestampMs: number | null | undefined): string {
   if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return "";
   const date = new Date(timestampMs);

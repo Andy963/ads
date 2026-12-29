@@ -10,6 +10,7 @@ const MAX_PROVIDER_CHARS: usize = 32;
 const MAX_EMAIL_CHARS: usize = 254;
 const MAX_NOTE_CHARS: usize = 500;
 const MAX_AGY_QUOTA_JSON_BYTES: usize = 64 * 1024;
+const MAX_JS_TIMESTAMP_MS: i64 = 8_640_000_000_000_000;
 const DEFAULT_PROVIDER: &str = "agy";
 
 const ACCOUNT_RESET_RECORDS_SCHEMA_SQL: &str = r#"
@@ -193,7 +194,8 @@ pub fn update_account_reset_record(
     if id.is_empty() {
         return Ok(None);
     }
-    let Some(existing) = get_account_reset_record(connection, id)? else {
+    let tx = crate::write_transaction(connection)?;
+    let Some(existing) = get_account_reset_record(&tx, id)? else {
         return Ok(None);
     };
 
@@ -246,7 +248,7 @@ pub fn update_account_reset_record(
         (encoded, existing.agy_quota.clone(), existing.last_synced_at)
     };
 
-    let updated = connection.execute(
+    let updated = tx.execute(
         "UPDATE account_reset_records
          SET name = ?1,
              provider = ?2,
@@ -278,6 +280,7 @@ pub fn update_account_reset_record(
     if updated == 0 {
         return Ok(None);
     }
+    tx.commit()?;
 
     Ok(Some(AccountResetRecord {
         id: existing.id,
@@ -453,10 +456,10 @@ fn normalize_note(raw: Option<&str>) -> StateResult<String> {
 
 fn normalize_timestamp(field: &str, value: Option<i64>) -> StateResult<Option<i64>> {
     if let Some(ts) = value
-        && ts < 0
+        && !(0..=MAX_JS_TIMESTAMP_MS).contains(&ts)
     {
         return Err(StateError::InvalidInput(format!(
-            "{field} must be a non-negative Unix timestamp in milliseconds"
+            "{field} must be a valid Unix timestamp in milliseconds"
         )));
     }
     Ok(value)
@@ -579,6 +582,18 @@ mod tests {
                 &CreateAccountResetInput {
                     name: "Bad Ts".to_string(),
                     five_hour_reset_at: Some(-1),
+                    ..CreateAccountResetInput::default()
+                },
+                100,
+            )
+            .is_err()
+        );
+        assert!(
+            create_account_reset_record(
+                &conn,
+                &CreateAccountResetInput {
+                    name: "Overflow Ts".to_string(),
+                    five_hour_reset_at: Some(MAX_JS_TIMESTAMP_MS + 1),
                     ..CreateAccountResetInput::default()
                 },
                 100,
