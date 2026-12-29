@@ -250,6 +250,9 @@ pub(crate) fn migrate_state(connection: &Connection, from: i64, to: i64) -> Stat
     if from < 56 {
         migrate_state_56(&transaction)?;
     }
+    if from < 57 {
+        migrate_state_57(&transaction)?;
+    }
     transaction.execute(
         "UPDATE schema_version SET version = ?1, updated_at = datetime('now') WHERE id = 1",
         params![to],
@@ -2354,6 +2357,11 @@ fn migrate_state_55(connection: &Connection) -> StateResult<()> {
 
 fn migrate_state_56(connection: &Connection) -> StateResult<()> {
     crate::ensure_native_session_tables(connection)?;
+    Ok(())
+}
+
+fn migrate_state_57(connection: &Connection) -> StateResult<()> {
+    crate::ensure_account_reset_tables(connection)?;
     Ok(())
 }
 fn migrate_legacy_review_wakes(connection: &Connection) -> StateResult<Vec<String>> {

@@ -4,7 +4,7 @@
 
 ## 架构概览
 
-- **SQLite 存储与迁移（`ads-state`）**：校验现有数据库 schema 版本，支持 `state.db` `0→56` 与工作区 `workspaces.db`（兼容历史 `ads.db`）`0→29` 的事务内原地迁移；负数或未来版本显式拒绝。历史退役表（`role_profiles`、`action_jobs`、`agent_messages`、`global_rules`）仅作结构兼容保留。
+- **SQLite 存储与迁移（`ads-state`）**：校验现有数据库 schema 版本，支持 `state.db` `0→57` 与工作区 `workspaces.db`（兼容历史 `ads.db`）`0→29` 的事务内原地迁移；负数或未来版本显式拒绝。历史退役表（`role_profiles`、`action_jobs`、`agent_messages`、`global_rules`）仅作结构兼容保留。
 - **鉴权与安全（`ads-auth`）**：scrypt 密码校验（带应用层并发上限 `ADS_WEB_LOGIN_MAX_CONCURRENCY`）、IP/用户名登录限流、基于 `ADS_WEB_SESSION_PEPPER` 的 session token 哈希、HttpOnly Cookie 与上游凭据 AES-256-GCM 加密存储。
 - **HTTP 与 WebSocket（`ads-http`）**：
   - HTTP：鉴权、workspace/project 管理、GitHub PR 视图、model provider/service 管理与目录同步、Antigravity 多账号及 `/usage` 配额查询、语音转写与纠错、Web Push（VAPID）、静态资源 fallback 与 multipart 图片附件读取。

@@ -25,9 +25,10 @@ use ads_runtime::{
     PromptRunContext,
 };
 use ads_state::{
-    CONVERSATION_SERVICE, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH,
-    HistoryStore, PromptExecutionMetadata, StateDb, StateError, StateResult, list_service_models,
-    resolve_conversation_model,
+    AgyQuotaSyncUpdate, CONVERSATION_SERVICE, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
+    DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryStore, PromptExecutionMetadata, StateDb, StateError,
+    StateResult, list_service_models, resolve_conversation_model,
+    sync_matched_agy_account_reset_records,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -2050,10 +2051,22 @@ impl RuntimeRegistry {
                 ));
             }
 
+            let confirmed_email = disk_email_after.clone().or_else(|| {
+                (disk_email_before.is_none() && prev_status == AgyProbeStatus::Ready)
+                    .then(|| prev_email.clone())
+                    .flatten()
+            });
             let db = self.db.clone();
             let snapshot_for_db = snapshot.clone();
-            tokio::task::spawn_blocking(move || {
-                save_default_agy_usage_quota(&db, &snapshot_for_db)
+            tokio::task::spawn_blocking(move || -> StateResult<()> {
+                save_default_agy_usage_quota(&db, &snapshot_for_db)?;
+                if let Some(email) = confirmed_email.as_deref()
+                    && let Err(error) =
+                        sync_matched_agy_account_reset_best_effort(&db, email, &snapshot_for_db)
+                {
+                    eprintln!("[ads-http] failed to sync matched account reset records: {error}");
+                }
+                Ok(())
             })
             .await
             .map_err(|error| RuntimeApiError::Internal(error.to_string()))??;
@@ -2295,15 +2308,19 @@ impl RuntimeRegistry {
         snapshot: AgyUsageQuotaSnapshot,
     ) -> bool {
         let _mutation = self.mutation_lock.lock().await;
-        if self
-            .agy_state
-            .read()
-            .expect("agy state read lock")
-            .generation
-            != captured_generation
-        {
-            return false;
-        }
+        let (probe_email, probe_ready) = {
+            let state = self.agy_state.read().expect("agy state read lock");
+            if state.generation != captured_generation {
+                return false;
+            }
+            let effective = state
+                .probe
+                .effective_at(Instant::now(), self.probe_stale_ttl);
+            (
+                state.probe.probe.account_email.clone(),
+                effective.probe.status == AgyProbeStatus::Ready,
+            )
+        };
         let driver_cfg_after = self.agy_driver_config.clone();
         let Ok(disk_email_after) =
             tokio::task::spawn_blocking(move || read_agy_profile_email(&driver_cfg_after)).await
@@ -2316,11 +2333,23 @@ impl RuntimeRegistry {
         if raced_on_disk {
             return false;
         }
+        let confirmed_email = disk_email_after.or_else(|| {
+            (disk_email_before.is_none() && probe_ready)
+                .then_some(probe_email)
+                .flatten()
+        });
         let db = self.db.clone();
         let snapshot_for_db = snapshot.clone();
         if !matches!(
-            tokio::task::spawn_blocking(move || {
-                save_default_agy_usage_quota(&db, &snapshot_for_db)
+            tokio::task::spawn_blocking(move || -> StateResult<()> {
+                save_default_agy_usage_quota(&db, &snapshot_for_db)?;
+                if let Some(email) = confirmed_email.as_deref()
+                    && let Err(error) =
+                        sync_matched_agy_account_reset_best_effort(&db, email, &snapshot_for_db)
+                {
+                    eprintln!("[ads-http] failed to sync matched account reset records: {error}");
+                }
+                Ok(())
             })
             .await,
             Ok(Ok(()))
@@ -3160,6 +3189,89 @@ fn save_default_agy_usage_quota(db: &StateDb, snapshot: &AgyUsageQuotaSnapshot) 
     Ok(())
 }
 
+fn derive_agy_window_summary(
+    snapshot: &AgyUsageQuotaSnapshot,
+    window: &str,
+    now_ms: i64,
+) -> (Option<i64>, bool) {
+    let mut exhausted_future_resets = Vec::new();
+    let mut exhausted_any_resets = Vec::new();
+    let mut any_exhausted = false;
+    let mut active_future_resets = Vec::new();
+    let mut any_resets = Vec::new();
+
+    for group in &snapshot.groups {
+        for bucket in &group.buckets {
+            if !bucket.window.eq_ignore_ascii_case(window) {
+                continue;
+            }
+            let reset_ms = bucket
+                .reset_time
+                .as_deref()
+                .and_then(ads_acp::parse_agy_timestamp_ms);
+            if let Some(ts) = reset_ms {
+                any_resets.push(ts);
+                if ts > now_ms {
+                    active_future_resets.push(ts);
+                }
+            }
+            let is_exhausted = bucket.remaining_percent == 0 || bucket.remaining_fraction <= 0.001;
+            if is_exhausted {
+                any_exhausted = true;
+                if let Some(ts) = reset_ms {
+                    exhausted_any_resets.push(ts);
+                    if ts > now_ms {
+                        exhausted_future_resets.push(ts);
+                    }
+                }
+            }
+        }
+    }
+
+    if any_exhausted {
+        let reset_at = exhausted_future_resets
+            .into_iter()
+            .min()
+            .or_else(|| exhausted_any_resets.into_iter().max());
+        (reset_at, true)
+    } else {
+        let reset_at = active_future_resets
+            .into_iter()
+            .min()
+            .or_else(|| any_resets.into_iter().max());
+        (reset_at, false)
+    }
+}
+
+fn build_agy_quota_sync_update(
+    snapshot: &AgyUsageQuotaSnapshot,
+    now_ms: i64,
+) -> StateResult<AgyQuotaSyncUpdate> {
+    let (five_hour_reset_at, five_hour_exhausted) =
+        derive_agy_window_summary(snapshot, "5h", now_ms);
+    let (weekly_reset_at, weekly_exhausted) = derive_agy_window_summary(snapshot, "weekly", now_ms);
+    Ok(AgyQuotaSyncUpdate {
+        five_hour_reset_at,
+        five_hour_exhausted,
+        weekly_reset_at,
+        weekly_exhausted,
+        agy_quota_json: serde_json::to_string(snapshot)?,
+    })
+}
+
+fn sync_matched_agy_account_reset_best_effort(
+    db: &StateDb,
+    email: &str,
+    snapshot: &AgyUsageQuotaSnapshot,
+) -> StateResult<usize> {
+    let now_ms = now_unix_millis();
+    let update = build_agy_quota_sync_update(snapshot, now_ms)?;
+    ads_state::retry_on_busy("http.sync_matched_agy_account_reset", || {
+        let connection = db.connect()?;
+        sync_matched_agy_account_reset_records(&connection, email, &update, now_ms)
+    })
+}
+
 fn delete_default_agy_usage_quota(db: &StateDb) -> StateResult<bool> {
     let connection = db.connect()?;
     let deleted = connection.execute(
@@ -3690,5 +3802,82 @@ mod tests {
         let eff = no_retention.effective_at(t0, Duration::ZERO);
         assert_eq!(eff.probe.status, CodexProbeStatus::Error);
         assert!(eff.probe.models.is_empty());
+    }
+
+    #[test]
+    fn build_agy_quota_sync_update_summarizes_exhausted_and_healthy_windows() {
+        let now_ms = ads_acp::parse_agy_timestamp_ms("2026-12-29T10:00:00Z").expect("now");
+        let t_5h_early = ads_acp::parse_agy_timestamp_ms("2026-12-29T12:00:00Z").expect("early");
+        let t_5h_late = ads_acp::parse_agy_timestamp_ms("2026-12-29T14:00:00Z").expect("late");
+        let t_weekly = ads_acp::parse_agy_timestamp_ms("2027-01-03T10:00:00Z").expect("weekly");
+
+        let mixed = AgyUsageQuotaSnapshot {
+            queried_at: now_ms,
+            groups: vec![
+                ads_acp::AgyUsageQuotaGroup {
+                    name: "Gemini Models".to_string(),
+                    description: None,
+                    buckets: vec![
+                        ads_acp::AgyUsageQuotaBucket {
+                            id: "g-5h".to_string(),
+                            name: "Five Hour".to_string(),
+                            window: "5h".to_string(),
+                            remaining_fraction: 0.7,
+                            remaining_percent: 70,
+                            reset_time: Some("2026-12-29T12:00:00Z".to_string()),
+                        },
+                        ads_acp::AgyUsageQuotaBucket {
+                            id: "g-w".to_string(),
+                            name: "Weekly".to_string(),
+                            window: "weekly".to_string(),
+                            remaining_fraction: 0.85,
+                            remaining_percent: 85,
+                            reset_time: Some("2027-01-03T10:00:00Z".to_string()),
+                        },
+                    ],
+                },
+                ads_acp::AgyUsageQuotaGroup {
+                    name: "Claude and GPT models".to_string(),
+                    description: None,
+                    buckets: vec![ads_acp::AgyUsageQuotaBucket {
+                        id: "c-5h".to_string(),
+                        name: "Five Hour".to_string(),
+                        window: "5h".to_string(),
+                        remaining_fraction: 0.0,
+                        remaining_percent: 0,
+                        reset_time: Some("2026-12-29T14:00:00Z".to_string()),
+                    }],
+                },
+            ],
+        };
+
+        let update = build_agy_quota_sync_update(&mixed, now_ms).expect("sync update");
+        assert!(update.five_hour_exhausted);
+        // Must pick the exhausted group's reset time rather than the healthy group's earlier reset.
+        assert_eq!(update.five_hour_reset_at, Some(t_5h_late));
+        assert!(!update.weekly_exhausted);
+        assert_eq!(update.weekly_reset_at, Some(t_weekly));
+
+        // When no group is exhausted, picks earliest active future reset time.
+        let healthy = AgyUsageQuotaSnapshot {
+            queried_at: now_ms,
+            groups: vec![ads_acp::AgyUsageQuotaGroup {
+                name: "Gemini Models".to_string(),
+                description: None,
+                buckets: vec![ads_acp::AgyUsageQuotaBucket {
+                    id: "g-5h".to_string(),
+                    name: "Five Hour".to_string(),
+                    window: "5h".to_string(),
+                    remaining_fraction: 0.5,
+                    remaining_percent: 50,
+                    reset_time: Some("2026-12-29T12:00:00Z".to_string()),
+                }],
+            }],
+        };
+        let healthy_update = build_agy_quota_sync_update(&healthy, now_ms).expect("healthy");
+        assert!(!healthy_update.five_hour_exhausted);
+        assert_eq!(healthy_update.five_hour_reset_at, Some(t_5h_early));
+        assert!(!healthy_update.weekly_exhausted);
+        assert_eq!(healthy_update.weekly_reset_at, None);
     }
 }

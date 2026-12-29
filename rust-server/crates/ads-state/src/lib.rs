@@ -1,3 +1,4 @@
+mod account_reset_store;
 mod action_job_store;
 mod agent_message_store;
 mod attachment_store;
@@ -39,6 +40,12 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub use account_reset_store::{
+    AccountResetRecord, AgyQuotaSyncUpdate, CreateAccountResetInput, UpdateAccountResetInput,
+    create_account_reset_record, delete_account_reset_record, ensure_account_reset_tables,
+    get_account_reset_record, list_account_reset_records, sync_matched_agy_account_reset_records,
+    update_account_reset_record,
+};
 pub use action_job_store::{
     ActionJobAdr, ActionJobIssueSnapshot, ActionJobKind, ActionJobPinnedTarget, ActionJobRecord,
     ActionJobStatus, ActionJobStatusUpdate, CreateActionJob, SupersedeReviewJobsInput,
@@ -235,7 +242,7 @@ CREATE TABLE IF NOT EXISTS web_sessions (
 );
 "#;
 
-pub const STATE_SCHEMA_VERSION: i64 = 56;
+pub const STATE_SCHEMA_VERSION: i64 = 57;
 pub const WORKSPACE_SCHEMA_VERSION: i64 = 29;
 pub const SESSION_BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 pub const DEFAULT_SQLITE_BUSY_RETRY_DELAYS_MS: [u64; 5] = [25, 75, 150, 300, 600];
@@ -439,6 +446,7 @@ impl StateDb {
         ensure_web_push_tables(&connection)?;
         ensure_subagent_session_tables(&connection)?;
         ensure_native_session_tables(&connection)?;
+        ensure_account_reset_tables(&connection)?;
         Ok(db)
     }
 

@@ -5971,3 +5971,246 @@ async fn ws_cross_runtime_retry_switches_agent_and_rejects_mismatched_models() {
     server.abort();
     fixture.registry.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn agy_usage_refresh_syncs_only_matched_account_reset_records_and_survives_logout() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = StateDb::open(dir.path().join("state.db")).expect("state db");
+    ads_state::insert_user_if_empty(
+        &db,
+        "admin-id",
+        "admin",
+        &hash_password_scrypt("secret"),
+        1_700_000_000,
+    )
+    .expect("user");
+    let auth = Arc::new(AuthService::new(
+        db.clone(),
+        AuthConfig {
+            session_ttl_seconds: 3_600,
+            session_pepper: "test-pepper".to_string(),
+            sliding_sessions: false,
+            login_max_attempts: 5,
+            login_base_lockout: Duration::from_secs(1),
+            ..AuthConfig::default()
+        },
+    ));
+    let workspace = dir.path().join("workspace");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let workspace_db =
+        Arc::new(WorkspaceDb::open(dir.path().join("workspaces.db")).expect("workspaces db"));
+
+    let usage_counter = dir.path().join("usage-counter.txt");
+    let usage_mode = dir.path().join("usage-mode.txt");
+    let host_gemini_dir = dir.path().join("host-gemini");
+    seed_host_agy_credentials(&host_gemini_dir, "host.usage@example.com", "host-usage-tok");
+    let mock_agy = write_mock_agy_usage_script(dir.path(), &usage_counter, &usage_mode);
+
+    let mut reg_cfg = RuntimeRegistryConfig::new(db.clone(), state_dir.clone(), workspace.clone());
+    reg_cfg.preferred_default_agent_id = NATIVE_AGENT_ID.to_string();
+    reg_cfg.codex_acp_binary = dir
+        .path()
+        .join("missing-codex")
+        .to_string_lossy()
+        .to_string();
+    reg_cfg.agy_binary = mock_agy.to_string_lossy().to_string();
+    reg_cfg.agy_probe_timeout = Duration::from_secs(10);
+    reg_cfg.agy_host_gemini_dir = Some(host_gemini_dir.clone());
+    let registry = RuntimeRegistry::new(reg_cfg);
+
+    let mut origins = HashSet::new();
+    origins.insert("http://localhost".to_string());
+    let app = build_router(
+        Arc::clone(&auth),
+        RouterConfig::new(
+            CookieSecureMode::Never,
+            vec![workspace.clone()],
+            origins,
+            Arc::clone(&workspace_db),
+            workspace.clone(),
+        )
+        .with_workspace_state_dir(state_dir)
+        .with_runtime_registry(Arc::clone(&registry)),
+    );
+    let cookie = login_cookie(&app).await;
+    registry.probe_all().await;
+
+    // 1. Querying usage before any account is registered must NOT auto-create board rows.
+    let (status, _) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, empty_board) =
+        authed_request(&app, "GET", "/api/account-resets", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty_board["records"], json!([]));
+
+    // 2. Register 3 records: matched AGY alias, unmatched AGY, and Codex with the same email.
+    let (status, matched_agy) = authed_request(
+        &app,
+        "POST",
+        "/api/account-resets",
+        &cookie,
+        Some(json!({
+            "name": "Primary Alias",
+            "provider": "agy",
+            "accountEmail": "HOST.USAGE@EXAMPLE.COM",
+            "note": "Keep my note"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let matched_id = matched_agy["id"].as_str().expect("matched id").to_string();
+
+    let (status, unmatched_agy) = authed_request(
+        &app,
+        "POST",
+        "/api/account-resets",
+        &cookie,
+        Some(json!({
+            "name": "other@example.com",
+            "provider": "agy"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let unmatched_id = unmatched_agy["id"]
+        .as_str()
+        .expect("unmatched id")
+        .to_string();
+
+    let (status, codex_same_email) = authed_request(
+        &app,
+        "POST",
+        "/api/account-resets",
+        &cookie,
+        Some(json!({
+            "name": "Codex Twin",
+            "provider": "codex",
+            "accountEmail": "host.usage@example.com"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let codex_id = codex_same_email["id"]
+        .as_str()
+        .expect("codex id")
+        .to_string();
+
+    // 3. Refresh AGY usage -> only the matched AGY record updates, preserving name & note.
+    let (status, _) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, board) = authed_request(&app, "GET", "/api/account-resets", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let records = board["records"].as_array().expect("records array");
+    assert_eq!(records.len(), 3);
+
+    let synced = records
+        .iter()
+        .find(|row| row["id"] == json!(matched_id))
+        .expect("matched row");
+    assert_eq!(synced["name"], json!("Primary Alias"));
+    assert_eq!(synced["note"], json!("Keep my note"));
+    assert!(synced["fiveHourResetAt"].as_i64().is_some());
+    assert!(synced["weeklyResetAt"].as_i64().is_some());
+    assert_eq!(
+        synced["agyQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(63)
+    );
+    assert!(synced["lastSyncedAt"].as_i64().is_some());
+
+    let untouched_agy = records
+        .iter()
+        .find(|row| row["id"] == json!(unmatched_id))
+        .expect("unmatched row");
+    assert!(untouched_agy.get("agyQuota").is_none());
+    assert!(untouched_agy["fiveHourResetAt"].is_null());
+
+    let untouched_codex = records
+        .iter()
+        .find(|row| row["id"] == json!(codex_id))
+        .expect("codex row");
+    assert!(untouched_codex.get("agyQuota").is_none());
+
+    // 3b. Quota pre-check path (`store_agy_usage_snapshot_if_current`) also syncs records
+    // matched via `name` when `accountEmail` is blank.
+    let (status, name_matched) = authed_request(
+        &app,
+        "POST",
+        "/api/account-resets",
+        &cookie,
+        Some(json!({
+            "name": "host.usage@example.com",
+            "provider": "agy"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let name_matched_id = name_matched["id"]
+        .as_str()
+        .expect("name matched id")
+        .to_string();
+
+    fs::write(&usage_mode, "updated").expect("set updated mode");
+    let _ = registry
+        .query_agy_usage_for_quota_check(workspace.clone())
+        .await
+        .expect("quota check refresh");
+
+    let (status, board_after_bg) =
+        authed_request(&app, "GET", "/api/account-resets", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let bg_records = board_after_bg["records"].as_array().expect("records");
+    let synced_by_name = bg_records
+        .iter()
+        .find(|row| row["id"] == json!(name_matched_id))
+        .expect("name-matched row");
+    assert_eq!(
+        synced_by_name["agyQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(42)
+    );
+    assert!(synced_by_name["lastSyncedAt"].as_i64().is_some());
+
+    // 4. Signing out clears active web_agy_usage_quota cache but preserves account_reset_records.
+    let (status, logged_out) = authed_request(
+        &app,
+        "POST",
+        "/api/runtimes/agy/accounts/default/logout",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(logged_out.get("usageQuota").is_none());
+
+    let (status, board_after_logout) =
+        authed_request(&app, "GET", "/api/account-resets", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let after_records = board_after_logout["records"].as_array().expect("records");
+    assert_eq!(after_records.len(), 4);
+    let persisted = after_records
+        .iter()
+        .find(|row| row["id"] == json!(matched_id))
+        .expect("matched row persists after logout");
+    assert_eq!(
+        persisted["agyQuota"]["groups"][0]["buckets"][0]["remainingPercent"],
+        json!(42)
+    );
+
+    registry.shutdown_all().await;
+}
