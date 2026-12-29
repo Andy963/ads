@@ -111,26 +111,36 @@ async fn hydrate_record_from_active_agy(
     state: &AppState,
     record: AccountResetRecord,
     now: i64,
-) -> Result<AccountResetRecord, ApiError> {
+) -> AccountResetRecord {
     if !record.provider.eq_ignore_ascii_case("agy") {
-        return Ok(record);
+        return record;
     }
     let Some(registry) = state.runtime_registry.as_ref() else {
-        return Ok(record);
+        return record;
     };
     let Some((confirmed_email, sync_update)) = registry.current_verified_agy_quota_sync(now).await
     else {
-        return Ok(record);
+        return record;
     };
     if !record_matches_agy_email(&record, &confirmed_email) {
-        return Ok(record);
+        return record;
     }
     let record_id = record.id.clone();
-    let hydrated = run_db(state.auth.db().clone(), move |connection| {
+    match run_db(state.auth.db().clone(), move |connection| {
         apply_agy_quota_sync_to_record(&connection, &record_id, &confirmed_email, &sync_update, now)
     })
-    .await?;
-    Ok(hydrated.unwrap_or(record))
+    .await
+    {
+        Ok(Some(hydrated)) => hydrated,
+        Ok(None) => record,
+        Err(error) => {
+            eprintln!(
+                "[ads-http] failed to hydrate account reset record from active AGY cache: {}",
+                error.message()
+            );
+            record
+        }
+    }
 }
 
 pub(super) async fn create(
@@ -163,7 +173,7 @@ pub(super) async fn create(
     })
     .await?;
     let record = if should_hydrate_active_agy {
-        hydrate_record_from_active_agy(&state, record, now).await?
+        hydrate_record_from_active_agy(&state, record, now).await
     } else {
         record
     };
@@ -199,7 +209,7 @@ pub(super) async fn update(
         return Err(ApiError::not_found("Account reset record not found"));
     };
     let record = if sync_from_active_agy {
-        hydrate_record_from_active_agy(&state, record, now).await?
+        hydrate_record_from_active_agy(&state, record, now).await
     } else {
         record
     };

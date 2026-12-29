@@ -89,7 +89,20 @@ const activeAgyEmail = computed(() => {
 });
 
 function handleAgyAccountUpdated(updated: AgyAccountView): void {
+  const prev = account.value;
   account.value = updated;
+  bumpResetBoardRefresh();
+  const hadVerification = verificationForAccount(prev) !== null;
+  const hasVerification = verificationForAccount(updated) !== null;
+  if (
+    !prev ||
+    updated.accountEmail !== prev.accountEmail ||
+    updated.status !== prev.status ||
+    updated.ready !== prev.ready ||
+    hadVerification !== hasVerification
+  ) {
+    emit("changed");
+  }
 }
 
 function bumpResetBoardRefresh(): void {
@@ -148,9 +161,11 @@ function usageToneClass(percent: number): string {
 function formatQuotaTimestamp(input: string | number | null | undefined): string {
   if (input === null || input === undefined || input === "") return "";
   const date = typeof input === "number" ? new Date(input) : new Date(input);
-  if (Number.isNaN(date.getTime())) {
+  const ms = date.getTime();
+  if (Number.isNaN(ms)) {
     return typeof input === "string" ? input : "";
   }
+  if (ms <= 0) return "";
   try {
     return new Intl.DateTimeFormat(undefined, {
       month: "short",
@@ -770,7 +785,7 @@ onBeforeUnmount(() => {
                         :style="{ width: `${clampedPercent(bucket)}%` }"
                       />
                     </div>
-                    <small v-if="bucket.resetTime" class="agyUsageResetTime">
+                    <small v-if="formatQuotaTimestamp(bucket.resetTime)" class="agyUsageResetTime">
                       Resets {{ formatQuotaTimestamp(bucket.resetTime) }}
                     </small>
                   </div>

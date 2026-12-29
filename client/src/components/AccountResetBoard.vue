@@ -58,12 +58,13 @@ const nowMs = ref(Date.now());
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 let stateVersion = 0;
 let fillRequestSeq = 0;
+let isUnmounted = false;
 
 const editorOpen = ref(false);
 const editingId = ref<string | null>(null);
 const editorError = ref("");
 const editorNotice = ref("");
-const syncFromActiveAgy = ref(false);
+const syncedAgyEmail = ref<string | null>(null);
 const form = reactive({
   name: "",
   provider: "agy",
@@ -229,7 +230,7 @@ function openCreateEditor(): void {
   fillingAgy.value = false;
   editorError.value = "";
   editorNotice.value = "";
-  syncFromActiveAgy.value = false;
+  syncedAgyEmail.value = null;
   editingId.value = null;
   form.name = "";
   form.provider = "agy";
@@ -258,7 +259,7 @@ function openEditEditor(record: AccountResetRecord): void {
   fillingAgy.value = false;
   editorError.value = "";
   editorNotice.value = "";
-  syncFromActiveAgy.value = false;
+  syncedAgyEmail.value = null;
   editingId.value = record.id;
   form.name = record.name;
   form.provider = (record.provider || "agy").trim().toLowerCase() || "agy";
@@ -287,7 +288,7 @@ function closeEditor(): void {
   editorOpen.value = false;
   editorError.value = "";
   editorNotice.value = "";
-  syncFromActiveAgy.value = false;
+  syncedAgyEmail.value = null;
 }
 
 function applyAgySnapshotToForm(
@@ -298,7 +299,12 @@ function applyAgySnapshotToForm(
   resetBaseline = false,
 ): void {
   form.provider = "agy";
-  if (!form.name.trim()) {
+  const prevEmailLower = form.accountEmail.trim().toLowerCase();
+  const trimmedName = form.name.trim();
+  if (
+    !trimmedName ||
+    (!editingId.value && prevEmailLower && trimmedName.toLowerCase() === prevEmailLower)
+  ) {
     form.name = email;
   }
   form.accountEmail = email;
@@ -318,7 +324,7 @@ function applyAgySnapshotToForm(
     form.weeklyLocal = toDateTimeLocalInput(weekly.resetAt);
     form.weeklyExhausted = weekly.exhausted;
 
-    syncFromActiveAgy.value = true;
+    syncedAgyEmail.value = email.trim().toLowerCase();
     nowMs.value = now;
 
     const parts: string[] = [];
@@ -333,7 +339,7 @@ function applyAgySnapshotToForm(
         ? `Filled ${email} (${parts.join(" · ")}).`
         : `Filled ${email} from current Antigravity quota.`;
   } else {
-    syncFromActiveAgy.value = false;
+    syncedAgyEmail.value = null;
   }
 
   if (resetBaseline) {
@@ -375,35 +381,66 @@ async function fillFromCurrentAgy(resetBaseline = false): Promise<void> {
       `/api/runtimes/agy/accounts/${encodeURIComponent(accountId)}/usage`,
       {},
     );
-    if (reqSeq !== fillRequestSeq || !editorOpen.value) return;
-    const refreshedEmail = updated?.accountEmail?.trim() || email;
-    const refreshedTier = updated?.tier?.trim() || resolvedActiveAgyTier.value;
-    const refreshedQuota = updated?.usageQuota ?? null;
+    if (isUnmounted) return;
     if (updated && typeof updated === "object" && "id" in updated) {
       emit("agy-account-updated", updated);
     }
+    if (reqSeq !== fillRequestSeq || !editorOpen.value) return;
+
+    const refreshedEmail = updated?.accountEmail?.trim() ?? "";
+    if (!updated?.ready || !refreshedEmail) {
+      syncedAgyEmail.value = null;
+      editorError.value =
+        "Antigravity account is no longer signed in. Refresh runtimes and try again.";
+      return;
+    }
+    if (refreshedEmail.toLowerCase() !== email.toLowerCase()) {
+      syncedAgyEmail.value = null;
+      editorError.value = `Active Antigravity account changed to ${refreshedEmail}. Re-open or click Fill again to use the new account.`;
+      return;
+    }
+
+    const refreshedTier = updated.tier?.trim() || resolvedActiveAgyTier.value;
+    const refreshedQuota = updated.usageQuota ?? null;
     if (refreshedQuota) {
       applyAgySnapshotToForm(refreshedEmail, refreshedTier, refreshedQuota, Date.now(), resetBaseline);
     } else {
-      editorNotice.value = `Filled ${refreshedEmail}. No active reset window reported yet.`;
+      syncedAgyEmail.value = null;
+      editorNotice.value = `Filled ${email}. No active reset window reported yet.`;
     }
   } catch (err) {
-    if (reqSeq !== fillRequestSeq || !editorOpen.value) return;
+    if (isUnmounted || reqSeq !== fillRequestSeq || !editorOpen.value) return;
+    syncedAgyEmail.value = null;
     editorError.value =
       err instanceof Error
         ? `Filled ${email}, but failed to load current AGY quota: ${err.message}`
         : `Filled ${email}, but failed to load current AGY quota.`;
   } finally {
-    if (reqSeq === fillRequestSeq) {
+    if (!isUnmounted && reqSeq === fillRequestSeq) {
       fillingAgy.value = false;
     }
   }
 }
 
+function onIdentityManualChange(): void {
+  fillRequestSeq += 1;
+  fillingAgy.value = false;
+  editorError.value = "";
+  if (syncedAgyEmail.value === null) return;
+  const provider = form.provider.trim().toLowerCase() || "agy";
+  const effectiveMatch = (form.accountEmail.trim() || form.name.trim()).toLowerCase();
+  if (provider !== "agy" || effectiveMatch !== syncedAgyEmail.value) {
+    syncedAgyEmail.value = null;
+    editorNotice.value = "";
+  }
+}
+
 function setEditorPreset(window: "5h" | "weekly", deltaMs: number | null): void {
+  fillRequestSeq += 1;
+  fillingAgy.value = false;
   editorError.value = "";
   editorNotice.value = "";
-  syncFromActiveAgy.value = false;
+  syncedAgyEmail.value = null;
   const now = Date.now();
   nowMs.value = now;
   if (window === "5h") {
@@ -428,9 +465,11 @@ function setEditorPreset(window: "5h" | "weekly", deltaMs: number | null): void 
 }
 
 function onDateTimeManualChange(window: "5h" | "weekly"): void {
+  fillRequestSeq += 1;
+  fillingAgy.value = false;
   editorError.value = "";
   editorNotice.value = "";
-  syncFromActiveAgy.value = false;
+  syncedAgyEmail.value = null;
   const now = Date.now();
   nowMs.value = now;
   if (window === "5h") {
@@ -459,9 +498,11 @@ function onDateTimeManualChange(window: "5h" | "weekly"): void {
 }
 
 function onExhaustedToggleChange(window: "5h" | "weekly"): void {
+  fillRequestSeq += 1;
+  fillingAgy.value = false;
   editorError.value = "";
   editorNotice.value = "";
-  syncFromActiveAgy.value = false;
+  syncedAgyEmail.value = null;
   if (window === "5h") {
     fiveHourTouched.value = true;
   } else {
@@ -536,9 +577,10 @@ async function saveEditor(): Promise<void> {
   const activeEmailLower = resolvedActiveAgyEmail.value.toLowerCase();
   const effectiveMatchLower = (accountEmail || name).toLowerCase();
   if (
-    syncFromActiveAgy.value &&
+    syncedAgyEmail.value !== null &&
     activeEmailLower &&
     provider === "agy" &&
+    effectiveMatchLower === syncedAgyEmail.value &&
     effectiveMatchLower === activeEmailLower
   ) {
     payload.syncFromActiveAgy = true;
@@ -733,6 +775,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
+  fillRequestSeq += 1;
   stopTickTimer();
 });
 </script>
@@ -955,7 +999,12 @@ onBeforeUnmount(() => {
         <div class="settingsList">
           <label class="settingsField">
             <span>Provider</span>
-            <select v-model="form.provider" data-testid="account-reset-field-provider">
+            <select
+              v-model="form.provider"
+              :disabled="busy || fillingAgy"
+              data-testid="account-reset-field-provider"
+              @change="onIdentityManualChange"
+            >
               <option v-for="item in providerOptions" :key="item.id" :value="item.id">
                 {{ item.label }}
               </option>
@@ -967,8 +1016,10 @@ onBeforeUnmount(() => {
               v-model="form.name"
               type="text"
               autocomplete="off"
+              :disabled="busy || fillingAgy"
               placeholder="e.g. Main AGY or alice@gmail.com"
               data-testid="account-reset-field-name"
+              @input="onIdentityManualChange"
             />
           </label>
           <label class="settingsField">
@@ -979,8 +1030,10 @@ onBeforeUnmount(() => {
               autocomplete="off"
               autocapitalize="none"
               spellcheck="false"
+              :disabled="busy || fillingAgy"
               placeholder="alice@gmail.com (for AGY auto-refresh)"
               data-testid="account-reset-field-email"
+              @input="onIdentityManualChange"
             />
           </label>
           <label class="settingsField">
@@ -989,8 +1042,10 @@ onBeforeUnmount(() => {
               v-model="form.note"
               type="text"
               autocomplete="off"
+              :disabled="busy || fillingAgy"
               placeholder="e.g. Pro, Claude quota"
               data-testid="account-reset-field-note"
+              @input="onIdentityManualChange"
             />
           </label>
         </div>
@@ -1030,6 +1085,7 @@ onBeforeUnmount(() => {
                 type="datetime-local"
                 class="resetDateTimeInput"
                 aria-label="5-hour reset date and time"
+                :disabled="busy || fillingAgy"
                 data-testid="account-reset-field-5h-time"
                 @input="onDateTimeManualChange('5h')"
                 @change="onDateTimeManualChange('5h')"
@@ -1069,6 +1125,7 @@ onBeforeUnmount(() => {
               v-model="form.fiveHourExhausted"
               type="checkbox"
               class="settingsSwitch"
+              :disabled="busy || fillingAgy"
               data-testid="account-reset-field-5h-exhausted"
               @change="onExhaustedToggleChange('5h')"
             />
@@ -1099,6 +1156,7 @@ onBeforeUnmount(() => {
                 type="datetime-local"
                 class="resetDateTimeInput"
                 aria-label="Weekly reset date and time"
+                :disabled="busy || fillingAgy"
                 data-testid="account-reset-field-weekly-time"
                 @input="onDateTimeManualChange('weekly')"
                 @change="onDateTimeManualChange('weekly')"
@@ -1138,6 +1196,7 @@ onBeforeUnmount(() => {
               v-model="form.weeklyExhausted"
               type="checkbox"
               class="settingsSwitch"
+              :disabled="busy || fillingAgy"
               data-testid="account-reset-field-weekly-exhausted"
               @change="onExhaustedToggleChange('weekly')"
             />

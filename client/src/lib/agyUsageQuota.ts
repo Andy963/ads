@@ -188,7 +188,7 @@ export function matchAgyUsageQuotaGroup(
 function parseTimestampMs(raw: string | null | undefined): number | null {
   if (!raw) return null;
   const parsed = Date.parse(raw);
-  return Number.isFinite(parsed) ? parsed : null;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
 function formatResetTooltipTime(

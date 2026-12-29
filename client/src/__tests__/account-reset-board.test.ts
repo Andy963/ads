@@ -919,4 +919,283 @@ describe("AccountResetBoard component and Runtimes integration", () => {
     expect(selectEl.value).toBe("cursor");
     expect(Array.from(selectEl.options).map((opt) => opt.value)).toContain("cursor");
   });
+
+  it("aborts form hydration when on-demand /usage returns a different signed-in AGY email", async () => {
+    const existing = makeRecord({
+      id: "rec-a",
+      name: "Account A",
+      provider: "agy",
+      accountEmail: "alice@example.com",
+      note: "Original note",
+    });
+    const activeAccountA: AgyAccountView = {
+      id: "default",
+      agentId: "agy",
+      label: "alice@example.com",
+      authMethod: "oauth-personal",
+      ready: true,
+      status: "ready",
+      accountEmail: "alice@example.com",
+      tier: "Pro",
+      modelCount: 3,
+      loginPending: false,
+      usageQuota: null,
+    };
+
+    const switchedAt = BASE_NOW + 2 * 3600_000;
+    const api = {
+      get: vi.fn(async () => ({ records: [structuredClone(existing)] })),
+      post: vi.fn(async (url: string) => {
+        if (url === "/api/runtimes/agy/accounts/default/usage") {
+          return {
+            ...activeAccountA,
+            accountEmail: "bob@example.com",
+            label: "bob@example.com",
+            usageQuota: {
+              queriedAt: BASE_NOW,
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    {
+                      id: "g-5h",
+                      name: "Five Hour",
+                      window: "5h" as const,
+                      remainingFraction: 0.0,
+                      remainingPercent: 0,
+                      resetTime: new Date(switchedAt).toISOString(),
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+        }
+        return {};
+      }),
+      patch: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({ success: true })),
+    };
+
+    const wrapper = mount(AccountResetBoard, {
+      props: {
+        api: api as any,
+        activeAgyEmail: activeAccountA.accountEmail,
+        activeAgyAccount: activeAccountA,
+      },
+    });
+    await flushPromises();
+
+    await wrapper.get('[data-testid="account-reset-edit-rec-a"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-prefill-agy"]').trigger("click");
+    await flushPromises();
+
+    // Parent is notified of the newly active account, while the edited record is NOT overwritten.
+    expect(wrapper.emitted("agy-account-updated")).toHaveLength(1);
+    expect((wrapper.get('[data-testid="account-reset-field-email"]').element as HTMLInputElement).value).toBe(
+      "alice@example.com",
+    );
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-time"]').element as HTMLInputElement).value,
+    ).toBe("");
+    expect(wrapper.get('[data-testid="account-reset-editor-error"]').text()).toContain(
+      "changed to bob@example.com",
+    );
+  });
+
+  it("disables editor inputs during async Fill fetch and ignores stale responses after close or unmount", async () => {
+    const activeAccount: AgyAccountView = {
+      id: "default",
+      agentId: "agy",
+      label: "alice@example.com",
+      authMethod: "oauth-personal",
+      ready: true,
+      status: "ready",
+      accountEmail: "alice@example.com",
+      tier: "Pro",
+      modelCount: 3,
+      loginPending: false,
+      usageQuota: null,
+    };
+    let resolveUsage!: (value: AgyAccountView) => void;
+    const usagePromise = new Promise<AgyAccountView>((resolve) => {
+      resolveUsage = resolve;
+    });
+
+    const api = {
+      get: vi.fn(async () => ({ records: [] })),
+      post: vi.fn(() => usagePromise),
+      patch: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({ success: true })),
+    };
+
+    const wrapper = mount(AccountResetBoard, {
+      props: {
+        api: api as any,
+        activeAgyEmail: activeAccount.accountEmail,
+        activeAgyAccount: activeAccount,
+      },
+    });
+    await flushPromises();
+
+    await wrapper.get('[data-testid="account-reset-track-current-agy"]').trigger("click");
+    await flushPromises();
+
+    // Inputs are disabled while the on-demand /usage fetch is in flight.
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-time"]').element as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-name"]').element as HTMLInputElement)
+        .disabled,
+    ).toBe(true);
+    expect(
+      (wrapper.get('[data-testid="account-reset-editor-save"]').element as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+
+    // Closing the sheet and re-opening a blank Add form invalidates the in-flight request.
+    await wrapper.get('[data-testid="sheet-cancel"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-add"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-field-name"]').setValue("Manual Entry");
+
+    resolveUsage({
+      ...activeAccount,
+      usageQuota: {
+        queriedAt: BASE_NOW,
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              {
+                id: "g-5h",
+                name: "Five Hour",
+                window: "5h",
+                remainingFraction: 0.0,
+                remainingPercent: 0,
+                resetTime: new Date(BASE_NOW + 3600_000).toISOString(),
+              },
+            ],
+          },
+        ],
+      },
+    });
+    await flushPromises();
+
+    // Cache warms via emit, but the new manual form is untouched.
+    expect(wrapper.emitted("agy-account-updated")).toHaveLength(1);
+    expect((wrapper.get('[data-testid="account-reset-field-name"]').element as HTMLInputElement).value).toBe(
+      "Manual Entry",
+    );
+    expect(
+      (wrapper.get('[data-testid="account-reset-field-5h-time"]').element as HTMLInputElement).value,
+    ).toBe("");
+  });
+
+  it("binds syncFromActiveAgy to the filled email, preserves it on alias-only edits, and clears it on email/provider divergence", async () => {
+    const fiveHourTarget = BASE_NOW + 2 * 3600_000;
+    const accountA: AgyAccountView = {
+      id: "default",
+      agentId: "agy",
+      label: "alice@example.com",
+      authMethod: "oauth-personal",
+      ready: true,
+      status: "ready",
+      accountEmail: "alice@example.com",
+      tier: "Pro",
+      modelCount: 2,
+      loginPending: false,
+      usageQuota: {
+        queriedAt: BASE_NOW,
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              {
+                id: "g-5h",
+                name: "Five Hour",
+                window: "5h",
+                remainingFraction: 0.5,
+                remainingPercent: 50,
+                resetTime: new Date(fiveHourTarget).toISOString(),
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const accountB: AgyAccountView = {
+      ...accountA,
+      label: "bob@example.com",
+      accountEmail: "bob@example.com",
+    };
+
+    const postPayloads: Record<string, unknown>[] = [];
+    const api = {
+      get: vi.fn(async () => ({ records: [] })),
+      post: vi.fn(async (_url: string, body: Record<string, unknown>) => {
+        postPayloads.push(structuredClone(body));
+        return makeRecord({
+          id: `rec-${postPayloads.length}`,
+          name: String(body.name ?? ""),
+          provider: String(body.provider ?? "agy"),
+          accountEmail: String(body.accountEmail ?? ""),
+        });
+      }),
+      patch: vi.fn(async () => ({})),
+      delete: vi.fn(async () => ({ success: true })),
+    };
+
+    const wrapper = mount(AccountResetBoard, {
+      props: {
+        api: api as any,
+        activeAgyEmail: accountA.accountEmail,
+        activeAgyAccount: accountA,
+      },
+    });
+    await flushPromises();
+
+    // 1. Fill from A, change display alias name only -> syncFromActiveAgy is preserved.
+    await wrapper.get('[data-testid="account-reset-add"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-prefill-agy"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-field-name"]').setValue("Primary Alias");
+    await wrapper.get('[data-testid="account-reset-editor-save"]').trigger("click");
+    await flushPromises();
+    expect(postPayloads[0]).toMatchObject({
+      name: "Primary Alias",
+      accountEmail: "alice@example.com",
+      syncFromActiveAgy: true,
+    });
+
+    // 2. Fill from A, then active account switches to B and user edits accountEmail to B ->
+    // syncFromActiveAgy must NOT be sent for B and stale Filled A notice is cleared.
+    await wrapper.get('[data-testid="account-reset-add"]').trigger("click");
+    await flushPromises();
+    await wrapper.get('[data-testid="account-reset-prefill-agy"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.get('[data-testid="account-reset-editor-notice"]').text()).toContain(
+      "Filled alice@example.com",
+    );
+
+    await wrapper.setProps({
+      activeAgyEmail: accountB.accountEmail,
+      activeAgyAccount: accountB,
+    });
+    await wrapper.get('[data-testid="account-reset-field-email"]').setValue("bob@example.com");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="account-reset-editor-notice"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="account-reset-editor-save"]').trigger("click");
+    await flushPromises();
+    expect(postPayloads[1]).toMatchObject({
+      accountEmail: "bob@example.com",
+    });
+    expect(postPayloads[1]).not.toHaveProperty("syncFromActiveAgy");
+  });
 });
