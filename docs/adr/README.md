@@ -99,4 +99,5 @@
 - 0088 - [ADR 0088: Windowed History Bootstrap and On-Demand Older History Pagination](0088-windowed-history-bootstrap-and-on-demand-pagination.md)
 - 0089 - [ADR 0089: Watermarked, Budgeted Cross-Runtime Context Handoff](0089-watermarked-budgeted-cross-runtime-context-handoff.md)
 - 0090 - [ADR 0090: Manual-First Account Reset Dashboard with Matched Antigravity Quota Sync](0090-account-reset-dashboard-and-matched-agy-sync.md)
+- 0091 - [ADR 0091: Shared ACP Process Pooling for Antigravity](0091-shared-acp-process-pooling-for-antigravity.md)
 <!-- ADS:ADR_INDEX_END -->

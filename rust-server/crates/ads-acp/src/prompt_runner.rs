@@ -320,12 +320,12 @@ impl AcpPromptRunner {
     pub async fn recycle(&self) {
         self.cancel_active_turns();
         self.clear_all_pre_answer_eof_sessions();
-        let sessions = {
+        let recycle = {
             let _persist = self
                 .session_persist_lock
                 .lock()
                 .expect("acp session persist lock");
-            let sessions = self.workspace_supervisor.begin_recycle_all(true);
+            let recycle = self.workspace_supervisor.begin_recycle_all(true);
             if let Err(error) = clear_acp_runner_session_states_with_retry(
                 &self.db,
                 self.config.driver.id(),
@@ -337,11 +337,9 @@ impl AcpPromptRunner {
                     self.config.account_id.as_deref().unwrap_or("default"),
                 );
             }
-            sessions
+            recycle
         };
-        for session in sessions {
-            session.shutdown().await;
-        }
+        recycle.finish().await;
     }
 
     /// Permanently shuts down the runner, cancels active turns, stops its idle reaper, and

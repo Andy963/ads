@@ -23,7 +23,10 @@ use crate::protocol::{
     TOOL_EXTRA_SCHEDULE_CANCELLED, TOOL_EXTRA_SCHEDULE_WAIT_SECONDS, UsageUpdateInfo,
     is_terminal_tool_call_status, strip_reserved_ads_extras_from_update,
 };
-use crate::transport::{AcpTransport, AcpTransportConfig, StdoutLineInterceptor, Subscription};
+use crate::shared_process::{ProcessIdentity, SharedConnection};
+use crate::transport::{
+    AcpTransport, AcpTransportConfig, PendingRpc, StdoutLineInterceptor, Subscription,
+};
 
 pub const DEFAULT_CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded timeout for best-effort `session/close` cleanup on throwaway or unused sessions.
@@ -1019,9 +1022,99 @@ impl Drop for LoadSessionGuard<'_> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum SessionTransport {
+    Dedicated(AcpTransport),
+    Shared(Arc<SharedConnection>),
+}
+
+impl SessionTransport {
+    fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared(_))
+    }
+
+    fn process_identity(&self) -> ProcessIdentity {
+        match self {
+            Self::Dedicated(transport) => {
+                ProcessIdentity::Dedicated(transport.instance_id().to_string())
+            }
+            Self::Shared(conn) => ProcessIdentity::Shared(conn.process_id()),
+        }
+    }
+
+    fn raw_transport(&self) -> &AcpTransport {
+        match self {
+            Self::Dedicated(transport) => transport,
+            Self::Shared(conn) => conn.raw_transport(),
+        }
+    }
+
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Dedicated(transport) => transport.pid(),
+            Self::Shared(conn) => conn.pid(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Dedicated(transport) => transport.is_closed(),
+            Self::Shared(conn) => conn.is_closed(),
+        }
+    }
+
+    fn closed_error(&self) -> AcpError {
+        match self {
+            Self::Dedicated(transport) => transport.closed_error(),
+            Self::Shared(conn) => conn.closed_error(),
+        }
+    }
+
+    fn io_activity_handle(&self) -> Arc<AtomicI64> {
+        match self {
+            Self::Dedicated(transport) => transport.io_activity_handle(),
+            Self::Shared(conn) => conn.io_activity_handle(),
+        }
+    }
+
+    async fn start_request(&self, method: &str, params: Value) -> AcpResult<PendingRpc> {
+        match self {
+            Self::Dedicated(transport) => transport.start_request(method, params).await,
+            Self::Shared(conn) => conn.start_request(method, params).await,
+        }
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> AcpResult<Value> {
+        match self {
+            Self::Dedicated(transport) => transport.request(method, params, timeout).await,
+            Self::Shared(conn) => conn.request(method, params, timeout).await,
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> AcpResult<()> {
+        match self {
+            Self::Dedicated(transport) => transport.notify(method, params).await,
+            Self::Shared(conn) => conn.notify(method, params).await,
+        }
+    }
+
+    async fn disconnect(&self, cancel_session_id: Option<String>) {
+        match self {
+            Self::Dedicated(transport) => transport.close().await,
+            Self::Shared(conn) => conn.disconnect(cancel_session_id).await,
+        }
+    }
+}
+
 struct ActiveTurnGuard<'a> {
     state: &'a StdMutex<SessionRuntimeState>,
-    transport: &'a AcpTransport,
+    transport: &'a SessionTransport,
+    session_id: String,
     perm_cancel_tx: watch::Sender<bool>,
     completed_cleanly: bool,
 }
@@ -1041,13 +1134,14 @@ impl Drop for ActiveTurnGuard<'_> {
                     guard.lifecycle = AcpSessionLifecycle::Ready;
                 }
             } else {
-                // Dropped mid-turn (e.g., outer future cancellation): mark closed and tear down
-                // transport asynchronously so a desynchronized subprocess is never reused.
+                // Dropped mid-turn (e.g., outer future cancellation): mark closed and detach or
+                // tear down asynchronously so a desynchronized session is never reused.
                 guard.lifecycle = AcpSessionLifecycle::Closed;
                 let _ = guard.close_cancel_tx.send(true);
                 let transport = self.transport.clone();
+                let session_id = self.session_id.clone();
                 tokio::spawn(async move {
-                    transport.close().await;
+                    transport.disconnect(Some(session_id)).await;
                 });
             }
             active_bridge
@@ -1070,7 +1164,7 @@ impl Drop for ActiveTurnGuard<'_> {
 }
 
 pub struct AcpSession {
-    transport: AcpTransport,
+    transport: SessionTransport,
     driver: Arc<dyn AcpDriver>,
     config: AcpSessionConfig,
     permission_handler: Arc<dyn PermissionHandler>,
@@ -1259,7 +1353,147 @@ impl AcpSession {
         }
 
         Arc::new(Self {
-            transport,
+            transport: SessionTransport::Dedicated(transport),
+            driver,
+            config,
+            permission_handler,
+            state,
+            turn_lock: Mutex::new(()),
+        })
+    }
+
+    pub(crate) fn from_shared_connection(
+        connection: Arc<SharedConnection>,
+        driver: Arc<dyn AcpDriver>,
+        permission_handler: Arc<dyn PermissionHandler>,
+        config: AcpSessionConfig,
+    ) -> Arc<Self> {
+        let cached_init = connection.cached_initialize();
+        let closed = connection.is_closed();
+        let lifecycle = if closed {
+            AcpSessionLifecycle::Closed
+        } else if cached_init.is_some() {
+            AcpSessionLifecycle::Initialized
+        } else {
+            AcpSessionLifecycle::Created
+        };
+        let (close_cancel_tx, _) = watch::channel(closed);
+        let state = Arc::new(StdMutex::new(SessionRuntimeState {
+            lifecycle,
+            initialize_response: cached_init,
+            session_id: None,
+            has_executed_prompt: false,
+            modes: None,
+            config_options: ConfigOptionsState::default(),
+            available_commands: Vec::new(),
+            active_bridge: None,
+            active_liveness: None,
+            active_permission_cancel: None,
+            close_cancel_tx,
+            subscriptions: Vec::new(),
+        }));
+
+        // All callbacks capture ONLY Weak<SessionRuntimeState> to avoid reference cycles.
+        let update_state = Arc::downgrade(&state);
+        let update_driver = Arc::clone(&driver);
+        connection.set_update_handler(move |params, _| {
+            if let Some(state) = update_state.upgrade() {
+                handle_session_update(&state, update_driver.as_ref(), params);
+            }
+        });
+
+        let perm_state = Arc::downgrade(&state);
+        let perm_handler = Arc::clone(&permission_handler);
+        connection.set_permission_handler(move |params, _, rpc_id| {
+            let perm_state = perm_state.clone();
+            let perm_handler = Arc::clone(&perm_handler);
+            async move {
+                let parsed: RequestPermissionParams =
+                    serde_json::from_value(params).map_err(|error| AcpError::InvalidResponse {
+                        method: "session/request_permission".to_string(),
+                        message: error.to_string(),
+                    })?;
+                let Some(state) = perm_state.upgrade() else {
+                    let response = RequestPermissionResponse {
+                        outcome: PermissionOutcome::Cancelled,
+                    };
+                    return serde_json::to_value(response).map_err(|error| {
+                        AcpError::InvalidResponse {
+                            method: "session/request_permission".to_string(),
+                            message: error.to_string(),
+                        }
+                    });
+                };
+                let (cancel_rx, active_liveness) = {
+                    let guard = state.lock().expect("session state lock");
+                    let cancel_rx = if let Some(tx) = guard.active_permission_cancel.as_ref() {
+                        tx.subscribe()
+                    } else {
+                        guard.close_cancel_tx.subscribe()
+                    };
+                    (cancel_rx, guard.active_liveness.clone())
+                };
+                let _liveness_guard = active_liveness
+                    .as_ref()
+                    .map(AcpTurnLiveness::enter_permission);
+                let options = parsed.options.clone();
+                let request = PendingPermissionRequest {
+                    request_id: format!("acp-perm-{rpc_id}-{}", uuid::Uuid::new_v4().simple()),
+                    session_id: parsed.session_id,
+                    tool_call: parsed.tool_call,
+                    options: parsed.options,
+                };
+                let outcome: PermissionOutcome =
+                    perm_handler.request_permission(request, cancel_rx).await;
+                let approved = match &outcome {
+                    PermissionOutcome::Selected { option_id } => options
+                        .iter()
+                        .find(|option| option.option_id == *option_id)
+                        .is_none_or(|option| {
+                            matches!(
+                                option.kind,
+                                PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
+                            )
+                        }),
+                    PermissionOutcome::Cancelled => false,
+                };
+                if approved {
+                    let mut guard = state.lock().expect("session state lock");
+                    if matches!(
+                        guard.lifecycle,
+                        AcpSessionLifecycle::Prompting | AcpSessionLifecycle::Cancelling
+                    ) {
+                        guard.has_executed_prompt = true;
+                    }
+                    if let Some(bridge) = guard.active_bridge.as_ref() {
+                        bridge
+                            .lock()
+                            .expect("turn bridge lock")
+                            .mark_permission_approved();
+                    }
+                }
+                let response = RequestPermissionResponse { outcome };
+                serde_json::to_value(response).map_err(|error| AcpError::InvalidResponse {
+                    method: "session/request_permission".to_string(),
+                    message: error.to_string(),
+                })
+            }
+        });
+
+        let close_state = Arc::downgrade(&state);
+        connection.set_close_handler(move |_| {
+            if let Some(state) = close_state.upgrade() {
+                let mut guard = state.lock().expect("session state lock");
+                guard.lifecycle = AcpSessionLifecycle::Closed;
+                if let Some(cancel_tx) = guard.active_permission_cancel.as_ref() {
+                    let _ = cancel_tx.send(true);
+                }
+                let _ = guard.close_cancel_tx.send(true);
+            }
+        });
+
+        Arc::new(Self {
+            transport: SessionTransport::Shared(connection),
             driver,
             config,
             permission_handler,
@@ -1269,7 +1503,15 @@ impl AcpSession {
     }
 
     pub fn transport(&self) -> &AcpTransport {
-        &self.transport
+        self.transport.raw_transport()
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.transport.is_shared()
+    }
+
+    pub(crate) fn process_identity(&self) -> ProcessIdentity {
+        self.transport.process_identity()
     }
 
     pub fn driver(&self) -> &dyn AcpDriver {
@@ -1423,8 +1665,17 @@ impl AcpSession {
                 "auth method_id cannot be empty for authenticate".to_string(),
             ));
         }
-        self.rpc_request("authenticate", json!({ "methodId": method_id }), None)
-            .await
+        let log_offset = self.driver.snapshot_log_offset(self.transport.pid());
+        match &self.transport {
+            SessionTransport::Dedicated(_) => {
+                self.rpc_request("authenticate", json!({ "methodId": method_id }), None)
+                    .await
+            }
+            SessionTransport::Shared(conn) => conn
+                .authenticate(method_id)
+                .await
+                .map_err(|error| self.map_error_with_offset(error, log_offset)),
+        }
     }
 
     pub async fn new_session(&self, context: &AcpSessionContext) -> AcpResult<SessionNewResponse> {
@@ -1438,13 +1689,22 @@ impl AcpSession {
                 .driver
                 .extra_session_new_params(context, initialize.as_ref()),
         };
-        let value = self
-            .rpc_request(
-                "session/new",
-                serde_json::to_value(request).unwrap(),
-                Some(self.config.transport.effective_lifecycle_rpc_timeout()),
-            )
-            .await?;
+        let timeout = self.config.transport.effective_lifecycle_rpc_timeout();
+        let log_offset = self.driver.snapshot_log_offset(self.transport.pid());
+        let value = match &self.transport {
+            SessionTransport::Dedicated(_) => {
+                self.rpc_request(
+                    "session/new",
+                    serde_json::to_value(request).unwrap(),
+                    Some(timeout),
+                )
+                .await?
+            }
+            SessionTransport::Shared(conn) => conn
+                .open_session_new(serde_json::to_value(request).unwrap(), timeout)
+                .await
+                .map_err(|error| self.map_error_with_offset(error, log_offset))?,
+        };
         let response: SessionNewResponse =
             serde_json::from_value(value).map_err(|error| AcpError::InvalidResponse {
                 method: "session/new".to_string(),
@@ -1469,6 +1729,9 @@ impl AcpSession {
                     .replace_all(response.config_options.clone());
             }
             guard.lifecycle = AcpSessionLifecycle::Ready;
+        }
+        if let SessionTransport::Shared(conn) = &self.transport {
+            conn.flush_unclaimed_for_session(&response.session_id);
         }
         Ok(response)
     }
@@ -1497,13 +1760,27 @@ impl AcpSession {
             mcp_servers: context.mcp_servers.clone(),
             extra: Map::new(),
         };
-        let value = self
-            .rpc_request(
-                "session/resume",
-                serde_json::to_value(request).unwrap(),
-                Some(self.config.transport.effective_lifecycle_rpc_timeout()),
-            )
-            .await?;
+        let timeout = self.config.transport.effective_lifecycle_rpc_timeout();
+        let log_offset = self.driver.snapshot_log_offset(self.transport.pid());
+        let value = match &self.transport {
+            SessionTransport::Dedicated(_) => {
+                self.rpc_request(
+                    "session/resume",
+                    serde_json::to_value(request).unwrap(),
+                    Some(timeout),
+                )
+                .await?
+            }
+            SessionTransport::Shared(conn) => conn
+                .open_session_existing(
+                    "session/resume",
+                    session_id,
+                    serde_json::to_value(request).unwrap(),
+                    timeout,
+                )
+                .await
+                .map_err(|error| self.map_error_with_offset(error, log_offset))?,
+        };
         let response: SessionResumeResponse = if value.is_null() {
             SessionResumeResponse::default()
         } else {
@@ -1573,13 +1850,27 @@ impl AcpSession {
             mcp_servers: context.mcp_servers.clone(),
             extra: Map::new(),
         };
-        let value = self
-            .rpc_request(
-                "session/load",
-                serde_json::to_value(request).unwrap(),
-                Some(self.config.transport.effective_lifecycle_rpc_timeout()),
-            )
-            .await?;
+        let timeout = self.config.transport.effective_lifecycle_rpc_timeout();
+        let log_offset = self.driver.snapshot_log_offset(self.transport.pid());
+        let value = match &self.transport {
+            SessionTransport::Dedicated(_) => {
+                self.rpc_request(
+                    "session/load",
+                    serde_json::to_value(request).unwrap(),
+                    Some(timeout),
+                )
+                .await?
+            }
+            SessionTransport::Shared(conn) => conn
+                .open_session_existing(
+                    "session/load",
+                    session_id,
+                    serde_json::to_value(request).unwrap(),
+                    timeout,
+                )
+                .await
+                .map_err(|error| self.map_error_with_offset(error, log_offset))?,
+        };
 
         let response: SessionLoadResponse = if value.is_null() {
             SessionLoadResponse::default()
@@ -1880,6 +2171,7 @@ impl AcpSession {
         let mut active_guard = ActiveTurnGuard {
             state: &self.state,
             transport: &self.transport,
+            session_id: session_id.clone(),
             perm_cancel_tx: perm_cancel_tx.clone(),
             completed_cleanly: false,
         };
@@ -1907,9 +2199,10 @@ impl AcpSession {
             Err(error) => !error.is_timeout(),
         };
         if !settled_cleanly {
-            // A timed-out prompt or cancel-drain leaves the subprocess potentially mid-turn.
-            // Close the transport so callers/supervisors never reuse a desynchronized session.
-            self.transport.close().await;
+            // A timed-out prompt or cancel-drain leaves the session potentially mid-turn.
+            // Detach via bounded `session/close` (terminating shared process on refusal/timeout)
+            // or close dedicated transport so callers never reuse a desynchronized session.
+            self.transport.disconnect(Some(session_id.clone())).await;
             self.state.lock().expect("session state lock").lifecycle = AcpSessionLifecycle::Closed;
         }
         active_guard.completed_cleanly = true;
@@ -2037,8 +2330,14 @@ impl AcpSession {
 
         let quota_exhausted =
             if !matches!(response.stop_reason, crate::protocol::StopReason::Cancelled) {
-                self.driver
-                    .detect_quota_exhausted(&response_text, self.transport.pid(), log_offset)
+                self.driver.detect_quota_exhausted_for_session(
+                    &session_id,
+                    &response_text,
+                    self.transport.pid(),
+                    log_offset,
+                    turn_baseline,
+                    self.is_shared(),
+                )
             } else {
                 None
             };
@@ -2103,20 +2402,28 @@ impl AcpSession {
             let _ = guard.close_cancel_tx.send(true);
             std::mem::take(&mut guard.subscriptions)
         };
-        for handle in subscriptions {
-            match handle {
-                SubscriptionHandle::Notification(method, sub) => {
-                    self.transport.off_notification(method, sub).await;
+        match &self.transport {
+            SessionTransport::Dedicated(transport) => {
+                for handle in subscriptions {
+                    match handle {
+                        SubscriptionHandle::Notification(method, sub) => {
+                            transport.off_notification(method, sub).await;
+                        }
+                        SubscriptionHandle::ServerRequest(method, sub) => {
+                            transport.off_server_request(method, sub).await;
+                        }
+                        SubscriptionHandle::Close(sub) => {
+                            transport.off_close(sub).await;
+                        }
+                    }
                 }
-                SubscriptionHandle::ServerRequest(method, sub) => {
-                    self.transport.off_server_request(method, sub).await;
-                }
-                SubscriptionHandle::Close(sub) => {
-                    self.transport.off_close(sub).await;
-                }
+                transport.close().await;
+            }
+            SessionTransport::Shared(conn) => {
+                conn.clear_handlers();
+                conn.disconnect(None).await;
             }
         }
-        self.transport.close().await;
     }
 
     async fn execute_prompt_with_cancel(
@@ -2197,8 +2504,18 @@ impl AcpSession {
             ),
             other => other,
         };
-        self.driver
-            .enrich_error(mapped, self.transport.pid(), log_offset)
+        let enriched = self.driver.enrich_error_scoped(
+            mapped,
+            self.transport.pid(),
+            log_offset,
+            self.is_shared(),
+        );
+        if enriched.is_auth_required()
+            && let SessionTransport::Shared(conn) = &self.transport
+        {
+            conn.invalidate_auth_cache();
+        }
+        enriched
     }
 
     fn ensure_initialized(&self) -> AcpResult<()> {

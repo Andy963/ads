@@ -969,6 +969,11 @@ fn dispatch_server_request(
             Ok(result) => {
                 let _ = transport.respond_result(id, result).await;
             }
+            Err(AcpError::Rpc(details)) => {
+                let _ = transport
+                    .respond_error(id, details.code, details.message, details.data)
+                    .await;
+            }
             Err(error) => {
                 let _ = transport
                     .respond_error(id, -32603, error.to_string(), None)

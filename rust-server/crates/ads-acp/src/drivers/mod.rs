@@ -8,8 +8,8 @@ pub use agy::{
     AGY_DRIVER_ID, AGY_HOST_CLI_DIR_NAME, AGY_NO_BROWSER_PREFIX, AGY_OAUTH_AUTH_METHOD,
     AGY_QUOTA_CONTINUATION_PROMPT, AGY_QUOTA_DEFAULT_MAX_AUTO_RESUMES,
     AGY_QUOTA_MAX_AUTO_RESUME_DELAY_MS, AGY_QUOTA_MAX_AUTO_RESUMES_ENV, AGY_QUOTA_RESUME_BUFFER_MS,
-    AGY_QUOTA_RESUME_BUFFER_MS_ENV, AgyAuthUrlKind, AgyAuthorizationUrl, AgyDriver,
-    AgyDriverConfig, AgyLoginHandle, AgyProbeCache, AgyProbeResult, AgyProbeStatus,
+    AGY_QUOTA_RESUME_BUFFER_MS_ENV, AGY_SHARED_PROCESS_ENV, AgyAuthUrlKind, AgyAuthorizationUrl,
+    AgyDriver, AgyDriverConfig, AgyLoginHandle, AgyProbeCache, AgyProbeResult, AgyProbeStatus,
     AgyUsageQuotaBucket, AgyUsageQuotaError, AgyUsageQuotaGroup, AgyUsageQuotaSnapshot,
     AgyVerificationChallenge, DEFAULT_ACP_PROBE_TIMEOUT, DEFAULT_AGY_BINARY,
     DEFAULT_AGY_PROBE_ERROR_BACKOFF, DEFAULT_AGY_PROBE_STALE_TTL, DEFAULT_AGY_PROBE_TTL,
@@ -22,8 +22,9 @@ pub use agy::{
     probe_agy_runtime, query_agy_usage_quota, read_agy_profile_email, resolve_acp_probe_timeout,
     resolve_agy_binary, resolve_agy_data_dirs, resolve_agy_host_gemini_dir,
     resolve_agy_quota_max_auto_resumes, resolve_agy_quota_resume_buffer_ms,
-    resolve_agy_usage_quota_reset_at_ms, start_agy_login, strip_trailing_agy_quota_banner,
-    validate_agy_appeal_or_help_url, validate_agy_login_response, validate_agy_verification_url,
+    resolve_agy_shared_process, resolve_agy_usage_quota_reset_at_ms, start_agy_login,
+    strip_trailing_agy_quota_banner, validate_agy_appeal_or_help_url, validate_agy_login_response,
+    validate_agy_verification_url,
 };
 pub use codex::{
     CODEX_ACP_BINARY_ENV, CODEX_DRIVER_ID, CodexDriver, CodexDriverConfig, CodexProbeCache,

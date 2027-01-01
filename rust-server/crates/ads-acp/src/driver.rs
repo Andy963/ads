@@ -86,6 +86,25 @@ pub trait AcpDriver: Send + Sync {
 
     fn launch_spec(&self, context: &AcpLaunchContext) -> AcpResult<AcpLaunchSpec>;
 
+    /// Returns whether compatible sessions for this driver may share a pooled ACP subprocess
+    /// managed by [`crate::AcpSessionSupervisor`]. Defaults to `false` (1:1 process isolation).
+    fn supports_shared_process(
+        &self,
+        _launch_context: &AcpLaunchContext,
+        _session_context: &AcpSessionContext,
+    ) -> bool {
+        false
+    }
+
+    /// Builds the launch specification for a pooled shared subprocess. Defaults to
+    /// [`Self::launch_spec`] with `cwd` cleared so the shared process does not pin a single
+    /// workspace directory open across unrelated sessions.
+    fn shared_launch_spec(&self, context: &AcpLaunchContext) -> AcpResult<AcpLaunchSpec> {
+        let mut spec = self.launch_spec(context)?;
+        spec.cwd = None;
+        Ok(spec)
+    }
+
     fn client_capabilities(&self, default: ClientCapabilities) -> ClientCapabilities {
         default
     }
@@ -175,6 +194,19 @@ pub trait AcpDriver: Send + Sync {
         error
     }
 
+    /// Shared-process-aware variant of [`Self::enrich_error`]. When `shared_process` is true,
+    /// drivers must avoid attributing sibling-session PID-log entries (such as another model
+    /// family's 429 quota log) to an unrelated RPC error on this session.
+    fn enrich_error_scoped(
+        &self,
+        error: AcpError,
+        pid: Option<u32>,
+        log_offset: Option<u64>,
+        _shared_process: bool,
+    ) -> AcpError {
+        self.enrich_error(error, pid, log_offset)
+    }
+
     /// Allows concrete drivers to enrich a `session/prompt` failure using subprocess logs,
     /// the session's pre-turn baseline cursor, and any streamed output/side effects observed
     /// before the failure. Defaults to returning `error` unchanged.
@@ -227,6 +259,22 @@ pub trait AcpDriver: Send + Sync {
     ) -> Option<QuotaExhaustedDetails> {
         None
     }
+
+    /// Session-aware extension of [`Self::detect_quota_exhausted`]. When `shared_process` is
+    /// true, drivers must not attribute process-wide PID-log 429 entries from sibling sessions
+    /// to a healthy turn on this session.
+    fn detect_quota_exhausted_for_session(
+        &self,
+        _session_id: &str,
+        response_text: &str,
+        pid: Option<u32>,
+        log_offset: Option<u64>,
+        _turn_baseline: Option<i64>,
+        shared_process: bool,
+    ) -> Option<QuotaExhaustedDetails> {
+        let effective_pid = (!shared_process).then_some(pid).flatten();
+        self.detect_quota_exhausted(response_text, effective_pid, log_offset)
+    }
 }
 
 fn looks_like_auth_error(message: &str, data: Option<&Value>) -> bool {
@@ -252,6 +300,7 @@ pub struct GenericAcpDriver {
     extra_session_new_params: Map<String, Value>,
     model_aliases: HashMap<String, String>,
     thought_level_aliases: HashMap<String, String>,
+    shared_process: bool,
 }
 
 impl GenericAcpDriver {
@@ -265,7 +314,13 @@ impl GenericAcpDriver {
             extra_session_new_params: Map::new(),
             model_aliases: HashMap::new(),
             thought_level_aliases: HashMap::new(),
+            shared_process: false,
         }
+    }
+
+    pub fn with_shared_process(mut self, enabled: bool) -> Self {
+        self.shared_process = enabled;
+        self
     }
 
     pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
@@ -321,6 +376,18 @@ impl AcpDriver for GenericAcpDriver {
             env,
             clear_env: self.clear_env,
         })
+    }
+
+    fn supports_shared_process(
+        &self,
+        _launch_context: &AcpLaunchContext,
+        session_context: &AcpSessionContext,
+    ) -> bool {
+        self.shared_process
+            && !session_context
+                .mcp_servers
+                .iter()
+                .any(crate::shared_process::is_command_mcp_server)
     }
 
     fn extra_session_new_params(

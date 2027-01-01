@@ -7,6 +7,7 @@ pub mod prompt_runner;
 pub mod protocol;
 pub mod session;
 pub mod session_catalog;
+pub mod shared_process;
 pub mod supervisor;
 pub mod transport;
 
@@ -33,8 +34,8 @@ pub use drivers::{
     AGY_DRIVER_ID, AGY_HOST_CLI_DIR_NAME, AGY_NO_BROWSER_PREFIX, AGY_OAUTH_AUTH_METHOD,
     AGY_QUOTA_CONTINUATION_PROMPT, AGY_QUOTA_DEFAULT_MAX_AUTO_RESUMES,
     AGY_QUOTA_MAX_AUTO_RESUME_DELAY_MS, AGY_QUOTA_MAX_AUTO_RESUMES_ENV, AGY_QUOTA_RESUME_BUFFER_MS,
-    AGY_QUOTA_RESUME_BUFFER_MS_ENV, AgyAuthUrlKind, AgyAuthorizationUrl, AgyDriver,
-    AgyDriverConfig, AgyLoginHandle, AgyProbeCache, AgyProbeResult, AgyProbeStatus,
+    AGY_QUOTA_RESUME_BUFFER_MS_ENV, AGY_SHARED_PROCESS_ENV, AgyAuthUrlKind, AgyAuthorizationUrl,
+    AgyDriver, AgyDriverConfig, AgyLoginHandle, AgyProbeCache, AgyProbeResult, AgyProbeStatus,
     AgyUsageQuotaBucket, AgyUsageQuotaError, AgyUsageQuotaGroup, AgyUsageQuotaSnapshot,
     AgyVerificationChallenge, CODEX_ACP_BINARY_ENV, CODEX_DRIVER_ID, CodexDriver,
     CodexDriverConfig, CodexProbeCache, CodexProbeResult, CodexProbeStatus,
@@ -50,10 +51,10 @@ pub use drivers::{
     probe_agy_runtime, probe_codex_runtime, query_agy_usage_quota, read_agy_profile_email,
     read_codex_auth_metadata, resolve_acp_probe_timeout, resolve_agy_binary, resolve_agy_data_dirs,
     resolve_agy_host_gemini_dir, resolve_agy_quota_max_auto_resumes,
-    resolve_agy_quota_resume_buffer_ms, resolve_agy_usage_quota_reset_at_ms,
-    resolve_codex_acp_binary, resolve_codex_home_dir, start_agy_login,
-    strip_trailing_agy_quota_banner, validate_agy_appeal_or_help_url, validate_agy_login_response,
-    validate_agy_verification_url,
+    resolve_agy_quota_resume_buffer_ms, resolve_agy_shared_process,
+    resolve_agy_usage_quota_reset_at_ms, resolve_codex_acp_binary, resolve_codex_home_dir,
+    start_agy_login, strip_trailing_agy_quota_banner, validate_agy_appeal_or_help_url,
+    validate_agy_login_response, validate_agy_verification_url,
 };
 pub use error::{
     AcpError, AcpResult, DriverErrorDetails, QuotaExhaustedDetails, RpcErrorDetails,
@@ -94,6 +95,10 @@ pub use session_catalog::{
     BackfillChatMessage, CodexResumableSession, compact_snippet, find_codex_rollout_path,
     is_codex_boilerplate_user_text, is_safe_session_id, list_codex_resumable_sessions,
     read_codex_backfill_messages, strip_ads_bootstrap_history_prefix, truncate_text_chars,
+};
+pub use shared_process::{
+    SHARED_SESSION_CLOSE_TIMEOUT, SHARED_SESSION_RELEASE_TIMEOUT, SharedProcessKey,
+    is_command_mcp_server,
 };
 pub use supervisor::{
     ACP_SESSION_IDLE_TTL_ENV, AcpSessionSupervisor, AcpSupervisorConfig, DEFAULT_IDLE_TTL,

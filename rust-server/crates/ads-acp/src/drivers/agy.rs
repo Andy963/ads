@@ -65,7 +65,21 @@ pub const AGY_QUOTA_MAX_AUTO_RESUME_DELAY_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const AGY_QUOTA_DEFAULT_MAX_AUTO_RESUMES: u32 = 2;
 pub const AGY_QUOTA_MAX_AUTO_RESUMES_ENV: &str = "ADS_AGY_QUOTA_MAX_AUTO_RESUMES";
 pub const AGY_QUOTA_RESUME_BUFFER_MS_ENV: &str = "ADS_AGY_QUOTA_RESUME_BUFFER_MS";
+pub const AGY_SHARED_PROCESS_ENV: &str = "ADS_AGY_SHARED_PROCESS";
 pub const AGY_QUOTA_CONTINUATION_PROMPT: &str = "The previous turn paused because your Antigravity personal quota was exhausted, and the quota reset window has now elapsed. Resume the interrupted task from the current state: inspect the workspace, git status/diff, PR/review state, and any subagent/background task status before acting so you do not blindly replay already-completed side effects, then finish the remaining work.";
+
+fn is_falsy_toggle(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+pub fn resolve_agy_shared_process() -> bool {
+    env::var(AGY_SHARED_PROCESS_ENV)
+        .ok()
+        .is_none_or(|value| !is_falsy_toggle(&value))
+}
 
 pub fn resolve_agy_quota_max_auto_resumes() -> u32 {
     env::var(AGY_QUOTA_MAX_AUTO_RESUMES_ENV)
@@ -155,6 +169,9 @@ pub struct AgyDriverConfig {
     pub system_prompt_append: Option<String>,
     pub disable_telemetry: bool,
     pub process_per_session: bool,
+    /// When `true` (default unless `ADS_AGY_SHARED_PROCESS` is falsy or `process_per_session` is
+    /// enabled), compatible Antigravity sessions share a pooled `agy acp` subprocess.
+    pub shared_process: bool,
     pub client_file_reads: bool,
     pub extra_args: Vec<String>,
     pub extra_env: HashMap<String, String>,
@@ -175,6 +192,7 @@ impl Default for AgyDriverConfig {
             system_prompt_append: None,
             disable_telemetry: true,
             process_per_session: false,
+            shared_process: resolve_agy_shared_process(),
             client_file_reads: false,
             extra_args: Vec::new(),
             extra_env: HashMap::new(),
@@ -212,6 +230,11 @@ impl AgyDriverConfig {
 
     pub fn with_process_per_session(mut self, enabled: bool) -> Self {
         self.process_per_session = enabled;
+        self
+    }
+
+    pub fn with_shared_process(mut self, enabled: bool) -> Self {
+        self.shared_process = enabled;
         self
     }
 
@@ -2406,6 +2429,157 @@ fn build_agy_stream_eof_driver_error(
     })
 }
 
+fn extract_agy_quota_exhausted_from_session_db(
+    config: &AgyDriverConfig,
+    session_id: &str,
+    baseline_idx: Option<i64>,
+    now_ms: i64,
+) -> Option<QuotaExhaustedDetails> {
+    let db_path = find_agy_conversation_db_path(config, session_id)?;
+    let conn = open_agy_conversation_db_readonly(&db_path)?;
+    let turn_start_idx = baseline_idx.unwrap_or(-1);
+    let mut stmt = conn
+        .prepare(
+            "SELECT SUBSTR(step_payload, 1, ?2)
+             FROM steps
+             WHERE idx > ?1 AND step_type = ?3
+             ORDER BY idx DESC
+             LIMIT 4",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![
+                turn_start_idx,
+                MAX_AGY_ERROR_PAYLOAD_BYTES as i64,
+                AGY_STEP_ERROR_MESSAGE
+            ],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .ok()?;
+    for payload in rows.flatten() {
+        let Some(text) = decode_agy_step_payload_text(payload) else {
+            continue;
+        };
+        if let Some(details) = extract_agy_quota_exhausted_from_log_text(&text, now_ms) {
+            return Some(details);
+        }
+        if looks_like_agy_quota_exhausted_text(&text) {
+            let reset_after_ms = parse_agy_quota_reset_duration_ms(&text);
+            let reset_at_ms = reset_after_ms.and_then(|delta| now_ms.checked_add(delta));
+            return Some(QuotaExhaustedDetails {
+                method: "session/prompt".to_string(),
+                code: Some(429),
+                message: "Individual quota reached.".to_string(),
+                reset_after_ms,
+                reset_at_ms,
+                detected_at: Some(now_ms),
+            });
+        }
+    }
+    None
+}
+
+impl AgyDriver {
+    fn enrich_error_inner(
+        &self,
+        error: AcpError,
+        pid: Option<u32>,
+        log_offset: Option<u64>,
+        allow_pid_quota_log: bool,
+    ) -> AcpError {
+        match &error {
+            AcpError::VerificationRequired(_) | AcpError::QuotaExhausted(_) => error,
+            AcpError::Rpc(details) | AcpError::AuthenticationRequired(details) => {
+                if let Some(verification) = extract_agy_verification_from_rpc(
+                    &details.method,
+                    details.code,
+                    &details.message,
+                    details.data.as_ref(),
+                ) {
+                    return verification;
+                }
+                if looks_like_agy_verification_error(&details.message, details.data.as_ref())
+                    && let Some(mut challenge) = extract_agy_verification_from_pid_log(
+                        &self.config,
+                        pid,
+                        log_offset.unwrap_or(0),
+                    )
+                {
+                    if challenge.message.is_none() {
+                        challenge.message = sanitize_verification_message(&details.message);
+                    }
+                    return AcpError::verification_required(
+                        challenge.into_error_details(&details.method, Some(details.code)),
+                    );
+                }
+                if let Some(quota) = extract_agy_quota_exhausted_from_rpc(
+                    &details.method,
+                    details.code,
+                    &details.message,
+                    details.data.as_ref(),
+                    now_unix_millis(),
+                ) {
+                    return quota;
+                }
+                if allow_pid_quota_log
+                    && let Some(mut quota) = extract_agy_quota_exhausted_from_pid_log(
+                        &self.config,
+                        pid,
+                        log_offset.unwrap_or(0),
+                    )
+                {
+                    quota.method = details.method.clone();
+                    quota.code = Some(details.code);
+                    return AcpError::quota_exhausted(quota);
+                }
+                error
+            }
+            AcpError::Closed {
+                graceful,
+                stderr_tail,
+                ..
+            } if !*graceful => {
+                if let Some(tail) = stderr_tail.as_deref() {
+                    if let Some(mut challenge) = extract_agy_verification_from_text(tail) {
+                        challenge.detected_at = Some(now_unix_millis());
+                        return AcpError::verification_required(
+                            challenge.into_error_details("acp_subprocess", None),
+                        );
+                    }
+                    if looks_like_agy_verification_error(tail, None)
+                        && let Some(challenge) = extract_agy_verification_from_pid_log(
+                            &self.config,
+                            pid,
+                            log_offset.unwrap_or(0),
+                        )
+                    {
+                        return AcpError::verification_required(
+                            challenge.into_error_details("acp_subprocess", None),
+                        );
+                    }
+                    if let Some(quota) =
+                        extract_agy_quota_exhausted_from_log_text(tail, now_unix_millis())
+                    {
+                        return AcpError::quota_exhausted(quota);
+                    }
+                }
+                if allow_pid_quota_log
+                    && let Some(quota) = extract_agy_quota_exhausted_from_pid_log(
+                        &self.config,
+                        pid,
+                        log_offset.unwrap_or(0),
+                    )
+                {
+                    return AcpError::quota_exhausted(quota);
+                }
+                error
+            }
+            _ => error,
+        }
+    }
+}
+
 impl AcpDriver for AgyDriver {
     fn id(&self) -> &str {
         &self.config.id
@@ -2413,6 +2587,35 @@ impl AcpDriver for AgyDriver {
 
     fn launch_spec(&self, context: &AcpLaunchContext) -> AcpResult<AcpLaunchSpec> {
         build_agy_launch_spec(&self.config, context)
+    }
+
+    fn supports_shared_process(
+        &self,
+        launch_context: &AcpLaunchContext,
+        session_context: &AcpSessionContext,
+    ) -> bool {
+        if !self.config.shared_process || self.config.process_per_session {
+            return false;
+        }
+        if launch_context
+            .env
+            .get(AGY_SHARED_PROCESS_ENV)
+            .or_else(|| self.config.extra_env.get(AGY_SHARED_PROCESS_ENV))
+            .is_some_and(|value| is_falsy_toggle(value))
+        {
+            return false;
+        }
+        !session_context
+            .mcp_servers
+            .iter()
+            .any(crate::shared_process::is_command_mcp_server)
+    }
+
+    fn shared_launch_spec(&self, context: &AcpLaunchContext) -> AcpResult<AcpLaunchSpec> {
+        let mut spec = build_agy_launch_spec(&self.config, context)?;
+        spec.cwd = resolve_agy_host_gemini_dir(self.config.host_gemini_dir.as_deref())
+            .filter(|path| path.is_dir());
+        Ok(spec)
     }
 
     fn transcript_data_dirs(&self) -> Vec<PathBuf> {
@@ -2521,110 +2724,46 @@ impl AcpDriver for AgyDriver {
         turn_baseline: Option<i64>,
         observation: &PromptTurnObservation<'_>,
     ) -> AcpError {
-        if !error.is_stream_reading_eof()
-            || observation.has_non_message_activity()
-            || !looks_like_agy_network_issue_only_response(observation.response_text)
+        if error.is_stream_reading_eof()
+            && !observation.has_non_message_activity()
+            && looks_like_agy_network_issue_only_response(observation.response_text)
+            && let Some(outcome) =
+                inspect_agy_turn_stream_eof(&self.config, session_id, turn_baseline)
         {
-            return error;
+            let (code, message) = match &error {
+                AcpError::Rpc(details) => (Some(details.code), details.message.clone()),
+                AcpError::Driver(details) => (details.code, details.message.clone()),
+                _ => (None, outcome.error_message.clone()),
+            };
+            return build_agy_stream_eof_driver_error(self.id(), code, message, &outcome);
         }
-        let Some(outcome) = inspect_agy_turn_stream_eof(&self.config, session_id, turn_baseline)
-        else {
-            return error;
-        };
-        let (code, message) = match &error {
-            AcpError::Rpc(details) => (Some(details.code), details.message.clone()),
-            AcpError::Driver(details) => (details.code, details.message.clone()),
-            _ => (None, outcome.error_message.clone()),
-        };
-        build_agy_stream_eof_driver_error(self.id(), code, message, &outcome)
+        if let AcpError::Rpc(details) | AcpError::AuthenticationRequired(details) = &error
+            && let Some(mut quota) = extract_agy_quota_exhausted_from_session_db(
+                &self.config,
+                session_id,
+                turn_baseline,
+                now_unix_millis(),
+            )
+        {
+            quota.method = details.method.clone();
+            quota.code = Some(details.code);
+            return AcpError::quota_exhausted(quota);
+        }
+        error
     }
 
     fn enrich_error(&self, error: AcpError, pid: Option<u32>, log_offset: Option<u64>) -> AcpError {
-        match &error {
-            AcpError::VerificationRequired(_) | AcpError::QuotaExhausted(_) => error,
-            AcpError::Rpc(details) | AcpError::AuthenticationRequired(details) => {
-                if let Some(verification) = extract_agy_verification_from_rpc(
-                    &details.method,
-                    details.code,
-                    &details.message,
-                    details.data.as_ref(),
-                ) {
-                    return verification;
-                }
-                if looks_like_agy_verification_error(&details.message, details.data.as_ref())
-                    && let Some(mut challenge) = extract_agy_verification_from_pid_log(
-                        &self.config,
-                        pid,
-                        log_offset.unwrap_or(0),
-                    )
-                {
-                    if challenge.message.is_none() {
-                        challenge.message = sanitize_verification_message(&details.message);
-                    }
-                    return AcpError::verification_required(
-                        challenge.into_error_details(&details.method, Some(details.code)),
-                    );
-                }
-                if let Some(quota) = extract_agy_quota_exhausted_from_rpc(
-                    &details.method,
-                    details.code,
-                    &details.message,
-                    details.data.as_ref(),
-                    now_unix_millis(),
-                ) {
-                    return quota;
-                }
-                if let Some(mut quota) = extract_agy_quota_exhausted_from_pid_log(
-                    &self.config,
-                    pid,
-                    log_offset.unwrap_or(0),
-                ) {
-                    quota.method = details.method.clone();
-                    quota.code = Some(details.code);
-                    return AcpError::quota_exhausted(quota);
-                }
-                error
-            }
-            AcpError::Closed {
-                graceful,
-                stderr_tail,
-                ..
-            } if !*graceful => {
-                if let Some(tail) = stderr_tail.as_deref() {
-                    if let Some(mut challenge) = extract_agy_verification_from_text(tail) {
-                        challenge.detected_at = Some(now_unix_millis());
-                        return AcpError::verification_required(
-                            challenge.into_error_details("acp_subprocess", None),
-                        );
-                    }
-                    if looks_like_agy_verification_error(tail, None)
-                        && let Some(challenge) = extract_agy_verification_from_pid_log(
-                            &self.config,
-                            pid,
-                            log_offset.unwrap_or(0),
-                        )
-                    {
-                        return AcpError::verification_required(
-                            challenge.into_error_details("acp_subprocess", None),
-                        );
-                    }
-                    if let Some(quota) =
-                        extract_agy_quota_exhausted_from_log_text(tail, now_unix_millis())
-                    {
-                        return AcpError::quota_exhausted(quota);
-                    }
-                }
-                if let Some(quota) = extract_agy_quota_exhausted_from_pid_log(
-                    &self.config,
-                    pid,
-                    log_offset.unwrap_or(0),
-                ) {
-                    return AcpError::quota_exhausted(quota);
-                }
-                error
-            }
-            _ => error,
-        }
+        self.enrich_error_inner(error, pid, log_offset, true)
+    }
+
+    fn enrich_error_scoped(
+        &self,
+        error: AcpError,
+        pid: Option<u32>,
+        log_offset: Option<u64>,
+        shared_process: bool,
+    ) -> AcpError {
+        self.enrich_error_inner(error, pid, log_offset, !shared_process)
     }
 
     fn detect_turn_error(
@@ -2687,18 +2826,31 @@ impl AcpDriver for AgyDriver {
         let from_text = extract_agy_quota_exhausted_from_text(response_text, now);
         let from_log =
             extract_agy_quota_exhausted_from_pid_log(&self.config, pid, log_offset.unwrap_or(0));
-        match (from_text, from_log) {
-            (Some(mut text_details), Some(log_details)) => {
-                if text_details.reset_after_ms.is_none() {
-                    text_details.reset_after_ms = log_details.reset_after_ms;
-                    text_details.reset_at_ms = log_details.reset_at_ms;
-                }
-                Some(text_details)
-            }
-            (Some(text_details), None) => Some(text_details),
-            (None, Some(log_details)) => Some(log_details),
-            (None, None) => None,
-        }
+        merge_quota_exhausted_details(from_text, from_log)
+    }
+
+    fn detect_quota_exhausted_for_session(
+        &self,
+        session_id: &str,
+        response_text: &str,
+        pid: Option<u32>,
+        log_offset: Option<u64>,
+        turn_baseline: Option<i64>,
+        shared_process: bool,
+    ) -> Option<QuotaExhaustedDetails> {
+        let now = now_unix_millis();
+        let from_text = extract_agy_quota_exhausted_from_text(response_text, now);
+        let secondary = if shared_process {
+            extract_agy_quota_exhausted_from_session_db(
+                &self.config,
+                session_id,
+                turn_baseline,
+                now,
+            )
+        } else {
+            extract_agy_quota_exhausted_from_pid_log(&self.config, pid, log_offset.unwrap_or(0))
+        };
+        merge_quota_exhausted_details(from_text, secondary)
     }
 
     fn map_model_id(&self, model: &str) -> String {
@@ -2833,6 +2985,24 @@ impl AcpDriver for AgyDriver {
             }
             other => Some(other),
         }
+    }
+}
+
+fn merge_quota_exhausted_details(
+    from_text: Option<QuotaExhaustedDetails>,
+    secondary: Option<QuotaExhaustedDetails>,
+) -> Option<QuotaExhaustedDetails> {
+    match (from_text, secondary) {
+        (Some(mut text_details), Some(other)) => {
+            if text_details.reset_after_ms.is_none() {
+                text_details.reset_after_ms = other.reset_after_ms;
+                text_details.reset_at_ms = other.reset_at_ms;
+            }
+            Some(text_details)
+        }
+        (Some(text_details), None) => Some(text_details),
+        (None, Some(other)) => Some(other),
+        (None, None) => None,
     }
 }
 
