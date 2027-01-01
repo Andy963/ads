@@ -277,10 +277,14 @@ impl AdsMiddleware for CfMemMiddleware {
             let recalled = self.client.recall(ctx).await?;
             let recalled = recalled.trim();
             (!recalled.is_empty()).then(|| {
-                format!(
-                    "<recalled_memory>\n{recalled}\n</recalled_memory>\n\n{}",
-                    ctx.prompt
-                )
+                if ctx.prompt.is_empty() {
+                    format!("<recalled_memory>\n{recalled}\n</recalled_memory>")
+                } else {
+                    format!(
+                        "{}\n\n<recalled_memory>\n{recalled}\n</recalled_memory>",
+                        ctx.prompt
+                    )
+                }
             })
         })
     }
@@ -641,7 +645,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn middleware_wraps_recalled_memory_before_the_prompt() {
+    async fn middleware_appends_recalled_memory_after_the_prompt() {
         let (base, _captures) = start_server().await;
         let client = CfMemClient::new(&base, "secret-key", None, Some(1_000)).expect("client");
         let directory = tempdir().expect("temp dir");
@@ -663,7 +667,7 @@ mod tests {
             .expect("recalled prompt");
         assert_eq!(
             modified,
-            "<recalled_memory>\n- always use tests\n- keep this\n</recalled_memory>\n\nwrapped"
+            "wrapped\n\n<recalled_memory>\n- always use tests\n- keep this\n</recalled_memory>"
         );
     }
 }

@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, watch};
 
 use crate::bridge::{AcpEventBridge, AcpStreamEvent, PendingPermissionRequest, PermissionHandler};
-use crate::driver::{AcpDriver, AcpLaunchContext, AcpSessionContext};
+use crate::driver::{AcpDriver, AcpLaunchContext, AcpSessionContext, PromptTurnObservation};
 use crate::error::{AcpError, AcpResult, QuotaExhaustedDetails};
 use crate::protocol::{
     ACP_PROTOCOL_VERSION, AgentCapabilities, AvailableCommand, ClientCapabilities, ConfigOption,
@@ -1214,7 +1214,10 @@ impl AcpSession {
                             guard.has_executed_prompt = true;
                         }
                         if let Some(bridge) = guard.active_bridge.as_ref() {
-                            bridge.lock().expect("turn bridge lock").mark_retry_unsafe();
+                            bridge
+                                .lock()
+                                .expect("turn bridge lock")
+                                .mark_permission_approved();
                         }
                     }
                     let response = RequestPermissionResponse { outcome };
@@ -1888,6 +1891,7 @@ impl AcpSession {
         };
         let prompt_timeout = self.config.prompt_timeout;
         let log_offset = self.driver.snapshot_log_offset(self.transport.pid());
+        let turn_baseline = self.driver.snapshot_turn_baseline(&session_id);
         let prompt_result = self
             .execute_prompt_with_cancel(
                 serde_json::to_value(rpc_params).unwrap(),
@@ -1922,6 +1926,23 @@ impl AcpSession {
         let response_value = match prompt_result {
             Ok(value) => value,
             Err(error) => {
+                let (observed_response, observed_thought, observed_side_effects) = bridge
+                    .lock()
+                    .map(|guard| guard.snapshot_prompt_progress())
+                    .unwrap_or_default();
+                let observation = PromptTurnObservation {
+                    response_text: &observed_response,
+                    thought_text: &observed_thought,
+                    had_side_effects: observed_side_effects,
+                };
+                let error = self.driver.enrich_prompt_error(
+                    &session_id,
+                    error,
+                    self.transport.pid(),
+                    log_offset,
+                    turn_baseline,
+                    &observation,
+                );
                 let (status, reason) = if matches!(error, AcpError::Cancelled) {
                     (
                         "cancelled",
@@ -1960,7 +1981,7 @@ impl AcpSession {
             }
         };
 
-        let (subagent_count, (response_text, thought_text, usage, events)) = {
+        let (had_permission_approved, subagent_count, (response_text, thought_text, usage, events)) = {
             let mut guard = bridge.lock().expect("turn bridge lock");
             let is_cancelled =
                 matches!(response.stop_reason, crate::protocol::StopReason::Cancelled);
@@ -1977,18 +1998,39 @@ impl AcpSession {
             // `SubagentSyncRegistry` may have already marked them `completed` in SQLite, and
             // `ads-http::ws::finalize_parent_turn_running_subagents` handles still-running ones.
             guard.finalize_unfinished_subagents_with(fallback_status, fallback_reason, false);
+            let had_permission_approved = guard.had_permission_approved();
             let subagent_count = guard.subagent_count();
             let dummy = AcpEventBridge::new("", None);
             (
+                had_permission_approved,
                 subagent_count,
                 std::mem::replace(&mut *guard, dummy).into_parts(),
             )
         };
 
+        let had_side_effects = had_permission_approved
+            || subagent_count > 0
+            || events.iter().any(|event| match event {
+                AcpStreamEvent::ToolCall { .. } => true,
+                AcpStreamEvent::RawUpdate { payload, .. } => payload
+                    .get("sessionUpdate")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.starts_with("subagent_")),
+                _ => false,
+            });
+        let observation = PromptTurnObservation {
+            response_text: &response_text,
+            thought_text: &thought_text,
+            had_side_effects,
+        };
         if !matches!(response.stop_reason, crate::protocol::StopReason::Cancelled)
-            && let Some(turn_error) =
-                self.driver
-                    .detect_turn_error(&response_text, self.transport.pid(), log_offset)
+            && let Some(turn_error) = self.driver.detect_turn_error_for_session(
+                &session_id,
+                self.transport.pid(),
+                log_offset,
+                turn_baseline,
+                &observation,
+            )
         {
             return Err(turn_error);
         }

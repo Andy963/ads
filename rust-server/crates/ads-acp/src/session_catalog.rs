@@ -74,9 +74,8 @@ pub fn strip_ads_bootstrap_history_prefix(raw: &str) -> String {
             }
         }
     }
-    if text.starts_with(ads_runtime::HANDOFF_ENVELOPE_OPEN_PREFIX) {
-        return ads_runtime::strip_context_handoff_prefix(text);
-    }
+    let stripped_handoff = ads_runtime::strip_context_handoff_prefix(text);
+    let text = stripped_handoff.as_str();
     if text.starts_with("[Recent Conversation History]\n")
         || text.starts_with("[Recent Conversation History]\r\n")
     {
@@ -736,6 +735,18 @@ mod tests {
         let delta_direct = "<ads_context_handoff mode=\"delta\" target=\"codex\">\n[Context Delta: updates in this project lane since your last turn]\nUser [via agy]: Review diff\n</ads_context_handoff>\n\nApply requested fixes";
         assert_eq!(
             strip_ads_bootstrap_history_prefix(delta_direct),
+            "Apply requested fixes"
+        );
+
+        let trailing_handoff_wrapped = "<USER_REQUEST>\nShip the PR now\n\n<ads_context_handoff mode=\"full\" target=\"agy\">\n[Context Handoff: prior conversation in this project lane]\nUser [via codex]: Fix parser\nAssistant [via codex]: Fixed parser.\n</ads_context_handoff>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2027-01-01T18:00:00+08:00.\n</ADDITIONAL_METADATA>";
+        assert_eq!(
+            strip_ads_bootstrap_history_prefix(trailing_handoff_wrapped),
+            "Ship the PR now"
+        );
+
+        let trailing_delta_direct = "Apply requested fixes\n\n<ads_context_handoff mode=\"delta\" target=\"codex\">\n[Context Delta: updates in this project lane since your last turn]\nUser [via agy]: Review diff\n</ads_context_handoff>";
+        assert_eq!(
+            strip_ads_bootstrap_history_prefix(trailing_delta_direct),
             "Apply requested fixes"
         );
     }

@@ -1093,6 +1093,34 @@ pub fn has_running_background_subagent_for_parent_turn(
     .has_running)
 }
 
+/// Returns `true` when any `background_async` subagent in the given lane is still running
+/// (across either the current turn or an earlier turn whose child outlived its parent turn).
+pub fn has_running_background_subagent_for_lane(
+    connection: &Connection,
+    auth_user_id: &str,
+    session_id: &str,
+    parent_logical_history_key: &str,
+) -> StateResult<bool> {
+    let auth_user_id = auth_user_id.trim();
+    let session_id = session_id.trim();
+    let parent_logical_history_key = parent_logical_history_key.trim();
+    if auth_user_id.is_empty() || session_id.is_empty() || parent_logical_history_key.is_empty() {
+        return Ok(false);
+    }
+    let count: i64 = connection.query_row(
+        "SELECT COUNT(1)
+         FROM subagent_sessions
+         WHERE auth_user_id = ?1
+           AND session_id = ?2
+           AND parent_logical_history_key = ?3
+           AND background_async = 1
+           AND status = 'running'",
+        params![auth_user_id, session_id, parent_logical_history_key],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_running_subagent_sessions_for_parent_turn(
     connection: &Connection,

@@ -261,6 +261,7 @@ pub struct AcpPromptRunner {
     config: AcpPromptRunnerConfig,
     workspace_supervisor: Arc<AcpSessionSupervisor>,
     active_turns: StdMutex<HashMap<LaneTurnKey, watch::Sender<bool>>>,
+    pre_answer_eof_sessions: StdMutex<HashMap<String, String>>,
     session_persist_lock: StdMutex<()>,
 }
 
@@ -276,6 +277,7 @@ impl AcpPromptRunner {
             config,
             workspace_supervisor,
             active_turns: StdMutex::new(HashMap::new()),
+            pre_answer_eof_sessions: StdMutex::new(HashMap::new()),
             session_persist_lock: StdMutex::new(()),
         }
     }
@@ -296,6 +298,7 @@ impl AcpPromptRunner {
     /// specific lane storage key (used when switching or resetting a single lane without
     /// recycling unrelated projects).
     pub async fn discard_session(&self, storage_key: &str) {
+        self.clear_pre_answer_eof_session(storage_key);
         self.workspace_supervisor.discard_session(storage_key).await;
     }
 
@@ -306,6 +309,7 @@ impl AcpPromptRunner {
             .session_persist_lock
             .lock()
             .expect("acp session persist lock");
+        self.clear_pre_answer_eof_session(storage_key);
         save_acp_session_id(&self.db, storage_key, session_id)
     }
 
@@ -315,6 +319,7 @@ impl AcpPromptRunner {
     /// sign-out or re-authentication). Unlike [`Self::shutdown`], the runner remains reusable.
     pub async fn recycle(&self) {
         self.cancel_active_turns();
+        self.clear_all_pre_answer_eof_sessions();
         let sessions = {
             let _persist = self
                 .session_persist_lock
@@ -357,6 +362,58 @@ impl AcpPromptRunner {
         for cancel_tx in active_cancels {
             let _ = cancel_tx.send(true);
         }
+    }
+
+    fn record_pre_answer_eof_session(&self, storage_key: &str, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        self.pre_answer_eof_sessions
+            .lock()
+            .expect("pre-answer eof sessions lock")
+            .insert(storage_key.to_string(), sid.to_string());
+    }
+
+    fn matches_pre_answer_eof_session(&self, storage_key: &str, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        self.pre_answer_eof_sessions
+            .lock()
+            .expect("pre-answer eof sessions lock")
+            .get(storage_key)
+            .is_some_and(|recorded| recorded == sid)
+    }
+
+    fn clear_pre_answer_eof_session(&self, storage_key: &str) {
+        self.pre_answer_eof_sessions
+            .lock()
+            .expect("pre-answer eof sessions lock")
+            .remove(storage_key);
+    }
+
+    fn clear_all_pre_answer_eof_sessions(&self) {
+        self.pre_answer_eof_sessions
+            .lock()
+            .expect("pre-answer eof sessions lock")
+            .clear();
+    }
+
+    fn has_running_lane_background_subagent(&self, entry: &LaneTurn) -> bool {
+        // Fail closed on transient SQLite connect/query errors so broken-session recovery never
+        // risks discarding a session that may still own active background subagent work.
+        let Ok(conn) = self.db.connect() else {
+            return true;
+        };
+        ads_state::has_running_background_subagent_for_lane(
+            &conn,
+            &entry.auth_user_id,
+            &entry.session_id,
+            &entry.logical_history_key,
+        )
+        .unwrap_or(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1054,6 +1111,7 @@ impl AcpPromptRunner {
             )
         {
             supervisor.discard_session(&storage_key).await;
+            self.clear_pre_answer_eof_session(&storage_key);
             {
                 let _persist = self
                     .session_persist_lock
@@ -1609,6 +1667,8 @@ impl AcpPromptRunner {
 
         let mut effective_session_req = session_req.clone();
         let mut rolled_over_once = initial_rolled_over;
+        let mut rolled_over_for_eof = false;
+        let mut stream_eof_retries_on_session = 0usize;
         let mut attempt = 1usize;
         let (supervised, emitted_assistant_items, is_timed_out, timeout_kind, is_signal_cancelled) = loop {
             if *turn_cancel_rx.borrow() {
@@ -1715,11 +1775,18 @@ impl AcpPromptRunner {
                 // / protocol bootstrap state (matching T3 Code's inactivity recovery) so the next
                 // turn starts cleanly with full role + review handoff instructions.
                 supervisor.discard_session(storage_key).await;
+                self.clear_pre_answer_eof_session(storage_key);
                 let _ = clear_acp_session_state(&self.db, storage_key);
             }
 
             match turn_res {
                 Ok(supervised) => {
+                    if !is_timed_out
+                        && (supervised.turn.stop_reason != StopReason::Cancelled
+                            || unsafe_to_retry.load(Ordering::Acquire))
+                    {
+                        self.clear_pre_answer_eof_session(storage_key);
+                    }
                     let emitted = emitted_assistant_items
                         .lock()
                         .expect("emitted assistant items")
@@ -1742,6 +1809,7 @@ impl AcpPromptRunner {
                         && error.is_context_overflow();
                     if can_rollover {
                         supervisor.discard_session(storage_key).await;
+                        self.clear_pre_answer_eof_session(storage_key);
                         {
                             let _persist = self
                                 .session_persist_lock
@@ -1753,6 +1821,7 @@ impl AcpPromptRunner {
                         }
                         effective_session_req.preferred_session_id = None;
                         rolled_over_once = true;
+                        stream_eof_retries_on_session = 0;
                         context.emit(json!({
                             "type": "context",
                             "id": format!("{}-rollover-reactive", entry.client_message_id),
@@ -1761,12 +1830,116 @@ impl AcpPromptRunner {
                         }));
                         continue;
                     }
+
+                    let is_stream_eof =
+                        !is_timed_out && !is_signal_cancelled && error.is_stream_reading_eof();
+                    let is_cancelled_err = is_signal_cancelled || error.is_cancelled();
+                    if !is_stream_eof
+                        && (!is_cancelled_err || unsafe_to_retry.load(Ordering::Acquire))
+                    {
+                        self.clear_pre_answer_eof_session(storage_key);
+                    }
+                    let mut reset_broken_eof_for_next_retry = false;
+                    if is_stream_eof {
+                        let eof_meta = error.stream_eof_metadata().unwrap_or_default();
+                        let failed_session_id = supervisor
+                            .known_session_id(storage_key)
+                            .or_else(|| effective_session_req.preferred_session_id.clone())
+                            .map(|id| id.trim().to_string())
+                            .filter(|id| !id.is_empty());
+                        let established_session = had_existing_session
+                            && !attempt_attached_fresh.load(Ordering::Acquire)
+                            && eof_meta.has_prior_done != Some(false);
+                        let is_pre_answer_attempt =
+                            !unsafe_to_retry.load(Ordering::Acquire) || eof_meta.pre_answer;
+
+                        if eof_meta.had_checkpoint_since_prev {
+                            self.clear_pre_answer_eof_session(storage_key);
+                        }
+                        let already_saw_prev_eof = !eof_meta.had_checkpoint_since_prev
+                            && (eof_meta.repeated_stream_eof
+                                || failed_session_id.as_deref().is_some_and(|sid| {
+                                    self.matches_pre_answer_eof_session(storage_key, sid)
+                                }));
+
+                        if established_session && is_pre_answer_attempt {
+                            if already_saw_prev_eof {
+                                let has_running_bg =
+                                    self.has_running_lane_background_subagent(entry);
+                                if !has_running_bg {
+                                    if !unsafe_to_retry.load(Ordering::Acquire) && !rolled_over_once
+                                    {
+                                        supervisor.discard_session(storage_key).await;
+                                        self.clear_pre_answer_eof_session(storage_key);
+                                        {
+                                            let _persist = self
+                                                .session_persist_lock
+                                                .lock()
+                                                .expect("acp session persist lock");
+                                            if supervisor.epoch() == turn_epoch {
+                                                let _ =
+                                                    clear_acp_session_state(&self.db, storage_key);
+                                            }
+                                        }
+                                        effective_session_req.preferred_session_id = None;
+                                        rolled_over_once = true;
+                                        rolled_over_for_eof = true;
+                                        stream_eof_retries_on_session = 0;
+                                        context.emit(json!({
+                                            "type": "context",
+                                            "id": format!(
+                                                "{}-rollover-broken-eof",
+                                                entry.client_message_id
+                                            ),
+                                            "text": "ACP session repeatedly dropped with stream reading EOF before responding; started a fresh session with budgeted context handoff.",
+                                            "ts": now_unix_millis(),
+                                        }));
+                                        continue;
+                                    }
+                                    if unsafe_to_retry.load(Ordering::Acquire)
+                                        && eof_meta.pre_answer
+                                    {
+                                        // Error banner was already streamed to the client; do not
+                                        // replay in-turn, but discard the wedged session so the
+                                        // next retry opens a fresh session with Full handoff.
+                                        supervisor.discard_session(storage_key).await;
+                                        self.clear_pre_answer_eof_session(storage_key);
+                                        {
+                                            let _persist = self
+                                                .session_persist_lock
+                                                .lock()
+                                                .expect("acp session persist lock");
+                                            if supervisor.epoch() == turn_epoch {
+                                                let _ =
+                                                    clear_acp_session_state(&self.db, storage_key);
+                                            }
+                                        }
+                                        reset_broken_eof_for_next_retry = true;
+                                    }
+                                }
+                            } else if let Some(sid) = failed_session_id.as_deref() {
+                                self.record_pre_answer_eof_session(storage_key, sid);
+                            }
+                        } else if !is_pre_answer_attempt {
+                            self.clear_pre_answer_eof_session(storage_key);
+                        }
+                    }
+
+                    let stream_eof_retry_allowed = if is_stream_eof {
+                        !rolled_over_for_eof && stream_eof_retries_on_session == 0
+                    } else {
+                        true
+                    };
                     let can_retry = attempt < attempts
                         && !is_timed_out
                         && !is_signal_cancelled
                         && !unsafe_to_retry.load(Ordering::Acquire)
+                        && stream_eof_retry_allowed
                         && error.is_retryable();
                     if can_retry {
+                        if is_stream_eof {
+                            stream_eof_retries_on_session += 1;
+                        }
                         let message = error.to_string();
                         let delay_ms = ads_native::resolve_transient_retry_delay_ms(
                             &message,
@@ -1949,6 +2122,10 @@ impl AcpPromptRunner {
                         timeout_message(timeout_kind)
                     } else if is_cancelled {
                         "已中断，输出可能不完整".to_string()
+                    } else if reset_broken_eof_for_next_retry {
+                        format!(
+                            "{error} (Reset wedged ACP session; retry to continue in a fresh session with full context handoff.)"
+                        )
                     } else {
                         error.to_string()
                     };

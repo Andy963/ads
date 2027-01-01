@@ -3432,11 +3432,9 @@ async fn agy_runner_remains_usable_after_logout_and_relogin() {
         .cloned()
         .expect("post-login result event");
     assert_eq!(result_2["contextMode"], json!("fresh"));
+    let output_2 = result_2["output"].as_str().unwrap_or_default();
     assert!(
-        result_2["output"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("after logout and login [via-mock-agy]"),
+        output_2.starts_with("after logout and login") && output_2.ends_with("[via-mock-agy]"),
         "missing expected post-login result: {events_2:?}"
     );
     let thread_2 = result_2["threadId"]
@@ -3488,11 +3486,9 @@ async fn agy_runner_remains_usable_after_logout_and_relogin() {
         .cloned()
         .expect("post-reauth result event");
     assert_eq!(result_3["contextMode"], json!("fresh"));
+    let output_3 = result_3["output"].as_str().unwrap_or_default();
     assert!(
-        result_3["output"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("after in-place reauth [via-mock-agy]"),
+        output_3.starts_with("after in-place reauth") && output_3.ends_with("[via-mock-agy]"),
         "missing expected post-reauth result: {events_3:?}"
     );
     let thread_3 = result_3["threadId"]

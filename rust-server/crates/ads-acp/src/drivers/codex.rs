@@ -505,15 +505,8 @@ impl AcpDriver for CodexDriver {
 }
 
 fn is_codex_auth_error(code: i64, message: &str, data: Option<&Value>) -> bool {
-    if code == -32000 {
-        if crate::error::is_context_overflow_rpc_payload(code, message, data) {
-            return false;
-        }
-        let is_transient_upstream = data
-            .and_then(ads_native::is_transient_upstream_payload)
-            .unwrap_or(false)
-            || ads_native::is_transient_upstream_model_error(message);
-        return !is_transient_upstream;
+    if data.and_then(|value| value.get("authMethods")).is_some() {
+        return true;
     }
     let lower = message.to_ascii_lowercase();
     if lower.contains("unauthenticated")
@@ -528,7 +521,19 @@ fn is_codex_auth_error(code: i64, message: &str, data: Option<&Value>) -> bool {
     {
         return true;
     }
-    data.and_then(|value| value.get("authMethods")).is_some()
+    if code == -32000 {
+        if crate::error::is_context_overflow_rpc_payload(code, message, data)
+            || crate::error::is_stream_reading_eof_rpc_payload(code, message, data)
+        {
+            return false;
+        }
+        let is_transient_upstream = data
+            .and_then(ads_native::is_transient_upstream_payload)
+            .unwrap_or(false)
+            || ads_native::is_transient_upstream_model_error(message);
+        return !is_transient_upstream;
+    }
+    false
 }
 
 fn mode_is_supported(
@@ -1698,5 +1703,15 @@ mod tests {
         );
         assert!(nested_401.is_auth_required());
         assert!(!nested_401.is_context_overflow());
+
+        let nested_eof = driver.map_rpc_error(
+            "session/prompt",
+            -32000,
+            "upstream stream dropped",
+            Some(json!({ "error": { "message": "stream reading error: unexpected EOF" } })),
+        );
+        assert!(!nested_eof.is_auth_required());
+        assert!(nested_eof.is_stream_reading_eof());
+        assert!(nested_eof.is_retryable());
     }
 }
