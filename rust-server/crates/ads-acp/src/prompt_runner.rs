@@ -1782,8 +1782,8 @@ impl AcpPromptRunner {
             match turn_res {
                 Ok(supervised) => {
                     if !is_timed_out
-                        && !is_signal_cancelled
-                        && supervised.turn.stop_reason != StopReason::Cancelled
+                        && (supervised.turn.stop_reason != StopReason::Cancelled
+                            || unsafe_to_retry.load(Ordering::Acquire))
                     {
                         self.clear_pre_answer_eof_session(storage_key);
                     }
@@ -1833,6 +1833,12 @@ impl AcpPromptRunner {
 
                     let is_stream_eof =
                         !is_timed_out && !is_signal_cancelled && error.is_stream_reading_eof();
+                    let is_cancelled_err = is_signal_cancelled || error.is_cancelled();
+                    if !is_stream_eof
+                        && (!is_cancelled_err || unsafe_to_retry.load(Ordering::Acquire))
+                    {
+                        self.clear_pre_answer_eof_session(storage_key);
+                    }
                     let mut reset_broken_eof_for_next_retry = false;
                     if is_stream_eof {
                         let eof_meta = error.stream_eof_metadata().unwrap_or_default();

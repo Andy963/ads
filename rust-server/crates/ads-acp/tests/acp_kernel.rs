@@ -3184,6 +3184,77 @@ for raw in sys.stdin:
         .to_string();
     assert_ne!(recovered_cross_sid, cross_sid);
 
+    // 9. Intervening non-EOF failure (HTTP 502) clears any recorded pre-answer EOF streak so the
+    //    subsequent single pre-answer EOF does NOT immediately roll over.
+    let lane_clear = "u-eof::s-eof::acopilot::lane-clear";
+    fs::write(&mode_file, "normal").expect("mode normal");
+    assert!(
+        runner_zero
+            .run_lane_turn(
+                make_turn(12, lane_clear, "cm-clear-1", "ESTABLISH_CLEAR_LANE"),
+                PromptRunContext::new(Arc::new(|_| {})),
+            )
+            .await
+            .expect("turn 12")
+            .ok
+    );
+    let clear_sid = read_log()
+        .last()
+        .expect("clear sid")
+        .get("sid")
+        .and_then(|v| v.as_str())
+        .expect("sid str")
+        .to_string();
+    fs::write(&fail_sid_file, &clear_sid).expect("clear fail sid");
+    fs::write(&mode_file, "eof_on_fail_sid").expect("mode eof_on_fail_sid");
+    assert!(
+        !runner_zero
+            .run_lane_turn(
+                make_turn(13, lane_clear, "cm-clear-2", "FIRST_EOF_BEFORE_502"),
+                PromptRunContext::new(Arc::new(|_| {})),
+            )
+            .await
+            .expect("turn 13")
+            .ok
+    );
+    // Intervening non-EOF failure (HTTP 502) must clear the recorded EOF streak.
+    fs::write(&mode_file, "http_502_quoting_eof").expect("mode http502");
+    assert!(
+        !runner_zero
+            .run_lane_turn(
+                make_turn(14, lane_clear, "cm-clear-3", "INTERVENING_HTTP_502"),
+                PromptRunContext::new(Arc::new(|_| {})),
+            )
+            .await
+            .expect("turn 14")
+            .ok
+    );
+    // Next pre-answer EOF is now Drop #1 again -> must NOT roll over on `retry=0`.
+    fs::write(&mode_file, "eof_on_fail_sid").expect("mode eof_on_fail_sid");
+    let events15 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events15_ref = Arc::clone(&events15);
+    let out15 = runner_zero
+        .run_lane_turn(
+            make_turn(15, lane_clear, "cm-clear-4", "EOF_AFTER_502"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events15_ref.lock().expect("ev15").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 15");
+    assert!(
+        !out15.ok,
+        "EOF after intervening non-EOF error must not immediately roll over"
+    );
+    assert!(
+        !events15
+            .lock()
+            .expect("ev15")
+            .iter()
+            .any(|ev| ev["type"] == "context"),
+        "intervening HTTP 502 must clear pre-answer EOF streak"
+    );
+
     runner.shutdown().await;
     runner_zero.shutdown().await;
 }

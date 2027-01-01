@@ -213,7 +213,9 @@ impl AcpError {
                     return false;
                 }
                 if let Some(data) = details.data.as_ref()
-                    && (has_any_http_status(data, 0) || has_non_eof_structured_signal(data, 0))
+                    && (has_any_http_status(data, 0)
+                        || has_non_eof_structured_signal(data, 0)
+                        || has_stream_eof_exclusion_in_value(data, 0))
                 {
                     return false;
                 }
@@ -299,13 +301,13 @@ fn is_retryable_rpc_error(details: &RpcErrorDetails) -> bool {
     if matches!(details.code, -32700 | -32600 | -32601 | -32602) {
         return false;
     }
-    if is_stream_reading_eof_rpc_payload(details.code, &details.message, details.data.as_ref()) {
-        return true;
-    }
     if let Some(data) = details.data.as_ref()
         && let Some(decision) = ads_native::is_transient_upstream_payload(data)
     {
         return decision;
+    }
+    if is_stream_reading_eof_rpc_payload(details.code, &details.message, details.data.as_ref()) {
+        return true;
     }
     ads_native::is_transient_upstream_model_error(&details.message)
 }
@@ -684,7 +686,9 @@ pub(crate) fn is_stream_reading_eof_rpc_payload(
         return false;
     }
     if let Some(data) = data
-        && (has_any_http_status(data, 0) || has_non_eof_structured_signal(data, 0))
+        && (has_any_http_status(data, 0)
+            || has_non_eof_structured_signal(data, 0)
+            || has_stream_eof_exclusion_in_value(data, 0))
     {
         return false;
     }
@@ -696,7 +700,37 @@ pub(crate) fn is_stream_reading_eof_rpc_payload(
 }
 
 fn has_non_eof_structured_signal(value: &Value, depth: usize) -> bool {
+    if depth == 0 && ads_native::is_transient_upstream_payload(value).is_some() {
+        return true;
+    }
     has_non_overflow_structured_signal(value, depth)
+}
+
+fn has_stream_eof_exclusion_in_value(value: &Value, depth: usize) -> bool {
+    if depth >= 6 {
+        return false;
+    }
+    if let Some(text) = value.as_str() {
+        return has_stream_eof_exclusion_in_text_inner(text, depth + 1);
+    }
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    for key in ["message", "detail", "error_description"] {
+        if let Some(text) = obj.get(key).and_then(Value::as_str)
+            && has_stream_eof_exclusion_in_text_inner(text, depth + 1)
+        {
+            return true;
+        }
+    }
+    for nested_key in ["error", "data", "additionalDetails"] {
+        if let Some(nested) = obj.get(nested_key)
+            && has_stream_eof_exclusion_in_value(nested, depth + 1)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_stream_reading_eof_in_value(value: &Value, depth: usize) -> bool {
@@ -709,6 +743,13 @@ fn has_stream_reading_eof_in_value(value: &Value, depth: usize) -> bool {
     let Some(obj) = value.as_object() else {
         return false;
     };
+    for key in ["message", "detail", "error_description"] {
+        if let Some(text) = obj.get(key).and_then(Value::as_str)
+            && has_stream_eof_exclusion_in_text_inner(text, depth + 1)
+        {
+            return false;
+        }
+    }
     if let Some(message) = obj.get("message").and_then(Value::as_str)
         && is_stream_reading_eof_text(message)
     {
@@ -793,9 +834,22 @@ fn has_any_http_status_in_text(normalized: &str) -> bool {
 }
 
 fn has_stream_eof_exclusion_in_text(message: &str) -> bool {
+    has_stream_eof_exclusion_in_text_inner(message, 0)
+}
+
+fn has_stream_eof_exclusion_in_text_inner(message: &str, depth: usize) -> bool {
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return false;
+    }
+    if depth < 4
+        && trimmed.starts_with('{')
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        && (has_any_http_status(&parsed, 0)
+            || has_non_eof_structured_signal(&parsed, 0)
+            || has_stream_eof_exclusion_in_value(&parsed, depth + 1))
+    {
+        return true;
     }
     let normalized = trimmed
         .split_whitespace()
@@ -865,7 +919,7 @@ fn contains_stream_reading_eof_on_line(line: &str) -> bool {
             let before_chars = window[..eof_start].chars().count();
             if before_chars <= 256
                 && is_word_boundary_before(window, eof_start)
-                && is_eof_boundary_after(window, eof_end)
+                && is_eof_boundary_after(after_prefix, eof_end)
             {
                 return true;
             }
@@ -1279,6 +1333,70 @@ mod tests {
         );
         assert!(!auth_msg_with_nested_eof.is_stream_reading_eof());
         assert!(!auth_msg_with_nested_eof.is_retryable());
+
+        // JSON-encoded HTTP/auth message strings must be excluded (and 401 must remain non-retryable).
+        let json_401_msg = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            r#"{"status":401,"message":"stream reading error: unexpected EOF"}"#,
+            None,
+        );
+        assert!(!json_401_msg.is_stream_reading_eof());
+        assert!(!json_401_msg.is_retryable());
+
+        let json_502_msg = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            r#"{"status":502,"message":"stream reading error: unexpected EOF"}"#,
+            None,
+        );
+        assert!(!json_502_msg.is_stream_reading_eof());
+        assert!(json_502_msg.is_retryable());
+
+        // Permanent structured codes in Rpc.data (such as invalid_request_error / model_not_found)
+        // must stay non-retryable and must not match stream reading EOF.
+        let invalid_req_data = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            "stream reading error: unexpected EOF",
+            Some(json!({ "error": { "type": "invalid_request_error" } })),
+        );
+        assert!(!invalid_req_data.is_stream_reading_eof());
+        assert!(!invalid_req_data.is_retryable());
+
+        let model_not_found_data = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            "request rejected",
+            Some(json!({
+                "error": {
+                    "code": "model_not_found",
+                    "message": "stream reading error: unexpected EOF"
+                }
+            })),
+        );
+        assert!(!model_not_found_data.is_stream_reading_eof());
+        assert!(!model_not_found_data.is_retryable());
+
+        // Parent object in Rpc.data with an excluded message must abort nested EOF matching.
+        let parent_excluded_nested_eof = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            "upstream failure",
+            Some(json!({
+                "message": "401 Unauthorized",
+                "error": { "message": "stream reading error: unexpected EOF" }
+            })),
+        );
+        assert!(!parent_excluded_nested_eof.is_stream_reading_eof());
+
+        // Boundary check past the 256-char window must inspect the unsliced suffix.
+        let pad = format!("{} ", "x".repeat(255));
+        let past_window_non_boundary = format!("stream reading error:{pad}unexpected EOFa");
+        assert!(
+            !AcpError::rpc("session/prompt", -32603, past_window_non_boundary, None)
+                .is_stream_reading_eof()
+        );
 
         // Driver error with structured metadata exposes exact fields.
         let driver_eof = AcpError::driver(DriverErrorDetails {

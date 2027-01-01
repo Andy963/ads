@@ -2307,11 +2307,28 @@ fn inspect_agy_turn_stream_eof(
             )
             .ok();
 
-        // Check only for a CHECKPOINT strictly AFTER the previous turn's terminal step so a
-        // compaction that occurred before Attempt 1's EOF does not mask Attempt 2's repeat drop.
-        let checkpoint_after_idx = prev_last
-            .as_ref()
-            .map_or(turn_start_idx, |(prev_last_idx, _, _)| *prev_last_idx);
+        // Anchor checkpoint scanning strictly AFTER the previous turn's last terminal error or
+        // completed planner step so:
+        //  1) a CHECKPOINT before Attempt 1's EOF does not mask Attempt 2's repeat drop, and
+        //  2) a CHECKPOINT appended after Attempt 1's EOF (before Attempt 2's USER_INPUT) STILL
+        //     counts as an intervening compaction and resets the repeat streak.
+        let prev_terminal_anchor: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(idx) FROM steps
+                 WHERE idx > ?1 AND idx < ?2
+                   AND (step_type = ?3 OR (step_type = ?4 AND status = ?5))",
+                rusqlite::params![
+                    prev_uidx,
+                    current_user_idx,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_PLANNER_RESPONSE,
+                    AGY_STEP_STATUS_DONE
+                ],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten();
+        let checkpoint_after_idx = prev_terminal_anchor.unwrap_or(prev_uidx);
         had_checkpoint_since_prev = tx
             .query_row(
                 "SELECT EXISTS(
@@ -5473,11 +5490,13 @@ for raw in sys.stdin:
         assert!(auth.is_auth_required());
         assert!(!auth.is_context_overflow());
 
-        // -32000 auth errors quoting stream reading EOF must remain AuthenticationRequired.
+        // -32000 auth errors quoting stream reading EOF (including JSON-encoded 401 payloads)
+        // must remain AuthenticationRequired.
         for auth_quoting_eof in [
             "401 Unauthorized: stream reading error: unexpected EOF",
             "unauthorized: stream reading error: unexpected EOF",
             "authentication failed: stream reading error: unexpected EOF",
+            r#"{"status":401,"message":"stream reading error: unexpected EOF"}"#,
         ] {
             let err = driver.map_rpc_error("session/prompt", -32000, auth_quoting_eof, None);
             assert!(
@@ -5776,6 +5795,59 @@ for raw in sys.stdin:
             .expect("meta_after_ckpt");
         assert!(!meta_after_ckpt.had_checkpoint_since_prev);
         assert!(meta_after_ckpt.repeated_stream_eof);
+
+        // 3b. A CHECKPOINT appended AFTER the previous turn's ERROR(EOF) and BEFORE the next
+        //     turn's USER_INPUT must still set `had_checkpoint_since_prev = true` and reset repeat.
+        write_steps(
+            "sess-post-error-ckpt",
+            &[
+                (0, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q1"),
+                (1, AGY_STEP_PLANNER_RESPONSE, AGY_STEP_STATUS_DONE, b"a1"),
+                (10, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q2"),
+                (11, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (
+                    12,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    eof_payload,
+                ),
+                (
+                    15,
+                    AGY_STEP_CHECKPOINT,
+                    AGY_STEP_STATUS_DONE,
+                    b"post-eof-ckpt",
+                ),
+            ],
+        );
+        let bp = driver.snapshot_turn_baseline("sess-post-error-ckpt");
+        assert_eq!(bp, Some(15));
+        write_steps(
+            "sess-post-error-ckpt",
+            &[
+                (20, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q3"),
+                (21, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (
+                    22,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    eof_payload,
+                ),
+            ],
+        );
+        let err_post_err_ckpt = driver
+            .detect_turn_error_for_session(
+                "sess-post-error-ckpt",
+                None,
+                None,
+                bp,
+                &PromptTurnObservation::default(),
+            )
+            .expect("drop after post-error checkpoint detected");
+        let meta_post_err_ckpt = err_post_err_ckpt
+            .stream_eof_metadata()
+            .expect("meta_post_err_ckpt");
+        assert!(meta_post_err_ckpt.had_checkpoint_since_prev);
+        assert!(!meta_post_err_ckpt.repeated_stream_eof);
 
         // 4. Mid-turn drop AFTER a DONE planner response is NOT a pre-answer stream EOF.
         write_steps(
