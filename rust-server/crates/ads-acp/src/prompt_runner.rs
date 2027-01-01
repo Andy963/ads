@@ -402,8 +402,10 @@ impl AcpPromptRunner {
     }
 
     fn has_running_lane_background_subagent(&self, entry: &LaneTurn) -> bool {
+        // Fail closed on transient SQLite connect/query errors so broken-session recovery never
+        // risks discarding a session that may still own active background subagent work.
         let Ok(conn) = self.db.connect() else {
-            return false;
+            return true;
         };
         ads_state::has_running_background_subagent_for_lane(
             &conn,
@@ -411,7 +413,7 @@ impl AcpPromptRunner {
             &entry.session_id,
             &entry.logical_history_key,
         )
-        .unwrap_or(false)
+        .unwrap_or(true)
     }
 
     #[allow(clippy::too_many_arguments)]

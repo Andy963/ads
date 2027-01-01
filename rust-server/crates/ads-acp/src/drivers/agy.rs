@@ -18,7 +18,9 @@ use url::Url;
 
 use crate::agy_transcript::parse_agy_timestamp_ms;
 use crate::bridge::AutoDenyPermissionHandler;
-use crate::driver::{AcpDriver, AcpLaunchContext, AcpLaunchSpec, AcpSessionContext};
+use crate::driver::{
+    AcpDriver, AcpLaunchContext, AcpLaunchSpec, AcpSessionContext, PromptTurnObservation,
+};
 use crate::drivers::probe_cache::{ProbeCache, ProbeCacheValue};
 use crate::error::{
     AcpError, AcpResult, DriverErrorDetails, QuotaExhaustedDetails, STREAM_READING_EOF_DRIVER_KIND,
@@ -2168,15 +2170,25 @@ fn looks_like_agy_network_issue_only_response(response_text: &str) -> bool {
     if trimmed.chars().count() > 400 {
         return false;
     }
-    let normalized = trimmed
-        .trim_start_matches(['⚠', ' ', '\t', '\n', '\r'])
+    let cleaned = trimmed.trim_start_matches(['⚠', ' ', '\t', '\n', '\r']);
+    let normalized = cleaned
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    normalized == AGY_NETWORK_ISSUE_BANNER
-        || normalized.contains(AGY_NETWORK_ISSUE_BANNER)
-        || crate::error::is_stream_reading_eof_text(trimmed)
+    if normalized == AGY_NETWORK_ISSUE_BANNER
+        || normalized == AGY_NETWORK_ISSUE_BANNER.trim_end_matches('.')
+    {
+        return true;
+    }
+    if let Some(rest) = normalized.strip_prefix(AGY_NETWORK_ISSUE_BANNER) {
+        let rest = rest.trim();
+        return rest.is_empty() || crate::error::is_stream_reading_eof_text(rest);
+    }
+    (normalized.starts_with("stream reading error:")
+        || normalized.starts_with("agent executor error: generating and executing:")
+        || normalized.starts_with("generating and executing:"))
+        && crate::error::is_stream_reading_eof_text(cleaned)
 }
 
 fn inspect_agy_turn_stream_eof(
@@ -2185,10 +2197,13 @@ fn inspect_agy_turn_stream_eof(
     baseline_idx: Option<i64>,
 ) -> Option<AgyTurnStreamEofOutcome> {
     let db_path = find_agy_conversation_db_path(config, session_id)?;
-    let conn = open_agy_conversation_db_readonly(&db_path)?;
+    let mut conn = open_agy_conversation_db_readonly(&db_path)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .ok()?;
     let turn_start_idx = baseline_idx.unwrap_or(-1);
 
-    let (last_idx, last_step_type, last_payload): (i64, i64, Option<Vec<u8>>) = conn
+    let (last_idx, last_step_type, last_payload): (i64, i64, Option<Vec<u8>>) = tx
         .query_row(
             "SELECT idx, step_type, SUBSTR(step_payload, 1, ?2)
              FROM steps
@@ -2209,7 +2224,7 @@ fn inspect_agy_turn_stream_eof(
 
     // Any completed (`DONE`) planner response in the current turn means the model already answered
     // mid-turn; aborted (`status = 7`) or running (`status = 2`) rows do not count as completed.
-    let had_done_planner_in_turn: bool = conn
+    let had_done_planner_in_turn: bool = tx
         .query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM steps
@@ -2229,7 +2244,7 @@ fn inspect_agy_turn_stream_eof(
         return None;
     }
 
-    let has_prior_done: bool = conn
+    let has_prior_done: bool = tx
         .query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM steps
@@ -2245,7 +2260,7 @@ fn inspect_agy_turn_stream_eof(
         .ok()?
         != 0;
 
-    let current_user_idx: i64 = conn
+    let current_user_idx: i64 = tx
         .query_row(
             "SELECT MIN(idx) FROM steps
              WHERE idx > ?1 AND idx <= ?2 AND step_type = ?3",
@@ -2256,7 +2271,7 @@ fn inspect_agy_turn_stream_eof(
         .flatten()
         .unwrap_or(turn_start_idx + 1);
 
-    let prev_user_idx: Option<i64> = conn
+    let prev_user_idx: Option<i64> = tx
         .query_row(
             "SELECT MAX(idx) FROM steps
              WHERE idx < ?1 AND step_type = ?2",
@@ -2270,14 +2285,41 @@ fn inspect_agy_turn_stream_eof(
     let mut repeated_stream_eof = false;
 
     if let Some(prev_uidx) = prev_user_idx {
-        had_checkpoint_since_prev = conn
+        let prev_last = tx
+            .query_row(
+                "SELECT idx, step_type, SUBSTR(step_payload, 1, ?3)
+                 FROM steps
+                 WHERE idx > ?1 AND idx < ?2
+                 ORDER BY idx DESC
+                 LIMIT 1",
+                rusqlite::params![
+                    prev_uidx,
+                    current_user_idx,
+                    MAX_AGY_ERROR_PAYLOAD_BYTES as i64
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                },
+            )
+            .ok();
+
+        // Check only for a CHECKPOINT strictly AFTER the previous turn's terminal step so a
+        // compaction that occurred before Attempt 1's EOF does not mask Attempt 2's repeat drop.
+        let checkpoint_after_idx = prev_last
+            .as_ref()
+            .map_or(turn_start_idx, |(prev_last_idx, _, _)| *prev_last_idx);
+        had_checkpoint_since_prev = tx
             .query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM steps
                     WHERE idx > ?1 AND idx <= ?2 AND step_type = ?3 AND status = ?4
                 )",
                 rusqlite::params![
-                    prev_uidx,
+                    checkpoint_after_idx,
                     last_idx,
                     AGY_STEP_CHECKPOINT,
                     AGY_STEP_STATUS_DONE
@@ -2288,7 +2330,7 @@ fn inspect_agy_turn_stream_eof(
             .unwrap_or(0)
             != 0;
 
-        let had_done_planner_since_prev = conn
+        let had_done_planner_since_prev = tx
             .query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM steps
@@ -2306,29 +2348,15 @@ fn inspect_agy_turn_stream_eof(
             .unwrap_or(0)
             != 0;
 
-        if has_prior_done && !had_checkpoint_since_prev && !had_done_planner_since_prev {
-            let prev_last = conn
-                .query_row(
-                    "SELECT step_type, SUBSTR(step_payload, 1, ?3)
-                     FROM steps
-                     WHERE idx > ?1 AND idx < ?2
-                     ORDER BY idx DESC
-                     LIMIT 1",
-                    rusqlite::params![
-                        prev_uidx,
-                        current_user_idx,
-                        MAX_AGY_ERROR_PAYLOAD_BYTES as i64
-                    ],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
-                )
-                .ok();
-            if let Some((prev_type, prev_payload)) = prev_last
-                && prev_type == AGY_STEP_ERROR_MESSAGE
-                && decode_agy_step_payload_text(prev_payload)
-                    .is_some_and(|text| crate::error::is_stream_reading_eof_text(&text))
-            {
-                repeated_stream_eof = true;
-            }
+        if has_prior_done
+            && !had_checkpoint_since_prev
+            && !had_done_planner_since_prev
+            && let Some((_, prev_type, prev_payload)) = prev_last
+            && prev_type == AGY_STEP_ERROR_MESSAGE
+            && decode_agy_step_payload_text(prev_payload)
+                .is_some_and(|text| crate::error::is_stream_reading_eof_text(&text))
+        {
+            repeated_stream_eof = true;
         }
     }
 
@@ -2474,8 +2502,12 @@ impl AcpDriver for AgyDriver {
         _pid: Option<u32>,
         _log_offset: Option<u64>,
         turn_baseline: Option<i64>,
+        observation: &PromptTurnObservation<'_>,
     ) -> AcpError {
-        if !error.is_stream_reading_eof() {
+        if !error.is_stream_reading_eof()
+            || observation.has_non_message_activity()
+            || !looks_like_agy_network_issue_only_response(observation.response_text)
+        {
             return error;
         }
         let Some(outcome) = inspect_agy_turn_stream_eof(&self.config, session_id, turn_baseline)
@@ -2606,16 +2638,17 @@ impl AcpDriver for AgyDriver {
     fn detect_turn_error_for_session(
         &self,
         session_id: &str,
-        response_text: &str,
         pid: Option<u32>,
         log_offset: Option<u64>,
         turn_baseline: Option<i64>,
-        had_tool_or_subagent: bool,
+        observation: &PromptTurnObservation<'_>,
     ) -> Option<AcpError> {
-        if let Some(err) = self.detect_turn_error(response_text, pid, log_offset) {
+        if let Some(err) = self.detect_turn_error(observation.response_text, pid, log_offset) {
             return Some(err);
         }
-        if had_tool_or_subagent || !looks_like_agy_network_issue_only_response(response_text) {
+        if observation.has_non_message_activity()
+            || !looks_like_agy_network_issue_only_response(observation.response_text)
+        {
             return None;
         }
         let outcome = inspect_agy_turn_stream_eof(&self.config, session_id, turn_baseline)?;
@@ -2799,19 +2832,7 @@ pub fn agy_supports_system_prompt_append(initialize: &InitializeResponse) -> boo
 }
 
 fn is_agy_auth_error(code: i64, message: &str, data: Option<&Value>) -> bool {
-    if code == -32000 {
-        if crate::error::is_context_overflow_rpc_payload(code, message, data)
-            || crate::error::is_stream_reading_eof_text(message)
-        {
-            return false;
-        }
-        let is_transient_upstream = data
-            .and_then(ads_native::is_transient_upstream_payload)
-            .unwrap_or(false)
-            || ads_native::is_transient_upstream_model_error(message);
-        return !is_transient_upstream;
-    }
-    if code == -32603 && message.trim_start().starts_with(AGY_NO_BROWSER_PREFIX) {
+    if data.and_then(|value| value.get("authMethods")).is_some() {
         return true;
     }
     let lower = message.to_ascii_lowercase();
@@ -2823,7 +2844,19 @@ fn is_agy_auth_error(code: i64, message: &str, data: Option<&Value>) -> bool {
     {
         return true;
     }
-    data.and_then(|value| value.get("authMethods")).is_some()
+    if code == -32000 {
+        if crate::error::is_context_overflow_rpc_payload(code, message, data)
+            || crate::error::is_stream_reading_eof_rpc_payload(code, message, data)
+        {
+            return false;
+        }
+        let is_transient_upstream = data
+            .and_then(ads_native::is_transient_upstream_payload)
+            .unwrap_or(false)
+            || ads_native::is_transient_upstream_model_error(message);
+        return !is_transient_upstream;
+    }
+    code == -32603 && message.trim_start().starts_with(AGY_NO_BROWSER_PREFIX)
 }
 
 fn mode_is_supported(
@@ -5439,6 +5472,32 @@ for raw in sys.stdin:
         );
         assert!(auth.is_auth_required());
         assert!(!auth.is_context_overflow());
+
+        // -32000 auth errors quoting stream reading EOF must remain AuthenticationRequired.
+        for auth_quoting_eof in [
+            "401 Unauthorized: stream reading error: unexpected EOF",
+            "unauthorized: stream reading error: unexpected EOF",
+            "authentication failed: stream reading error: unexpected EOF",
+        ] {
+            let err = driver.map_rpc_error("session/prompt", -32000, auth_quoting_eof, None);
+            assert!(
+                err.is_auth_required(),
+                "expected AuthenticationRequired for {auth_quoting_eof:?}, got {err:?}"
+            );
+            assert!(!err.is_stream_reading_eof());
+            assert!(!err.is_retryable());
+        }
+
+        // -32000 nested Rpc.data stream reading EOF must NOT be misclassified as AuthenticationRequired.
+        let nested_eof = driver.map_rpc_error(
+            "session/prompt",
+            -32000,
+            "upstream stream dropped",
+            Some(json!({ "error": { "message": "stream reading error: unexpected EOF" } })),
+        );
+        assert!(!nested_eof.is_auth_required());
+        assert!(nested_eof.is_stream_reading_eof());
+        assert!(nested_eof.is_retryable());
     }
 
     #[test]
@@ -5504,11 +5563,14 @@ for raw in sys.stdin:
         let err1 = driver
             .detect_turn_error_for_session(
                 "sess-first-drop",
-                "There was a network issue connecting to the server, please try again.",
                 None,
                 None,
                 b1,
-                false,
+                &PromptTurnObservation {
+                    response_text: "There was a network issue connecting to the server, please try again.",
+                    thought_text: "",
+                    had_side_effects: false,
+                },
             )
             .expect("first drop detected");
         assert!(err1.is_stream_reading_eof());
@@ -5523,24 +5585,43 @@ for raw in sys.stdin:
             "unexpected sanitized message: {err1}"
         );
 
-        // Substantive response text or tool/subagent activity must NOT be swallowed as pre-answer EOF.
-        assert!(
-            driver
-                .detect_turn_error_for_session(
-                    "sess-first-drop",
-                    "Here is the detailed analysis you asked for.",
-                    None,
-                    None,
-                    b1,
-                    false,
-                )
-                .is_none()
-        );
-        assert!(
-            driver
-                .detect_turn_error_for_session("sess-first-drop", "", None, None, b1, true)
-                .is_none()
-        );
+        // Substantive response text (even when followed by the network banner), thought deltas,
+        // or tool/subagent/permission activity must NOT be swallowed as pre-answer EOF.
+        for non_pre_answer in [
+            PromptTurnObservation {
+                response_text: "Here is the detailed analysis you asked for.",
+                thought_text: "",
+                had_side_effects: false,
+            },
+            PromptTurnObservation {
+                response_text: "Updated schema.sql.\nThere was a network issue connecting to the server, please try again.",
+                thought_text: "",
+                had_side_effects: false,
+            },
+            PromptTurnObservation {
+                response_text: "",
+                thought_text: "Inspecting schema changes...",
+                had_side_effects: false,
+            },
+            PromptTurnObservation {
+                response_text: "",
+                thought_text: "",
+                had_side_effects: true,
+            },
+        ] {
+            assert!(
+                driver
+                    .detect_turn_error_for_session(
+                        "sess-first-drop",
+                        None,
+                        None,
+                        b1,
+                        &non_pre_answer,
+                    )
+                    .is_none(),
+                "must not classify non-pre-answer observation as pre-answer EOF: {non_pre_answer:?}"
+            );
+        }
 
         // 2. Second consecutive pre-answer drop on same established session -> repeated=true!
         let b2 = driver.snapshot_turn_baseline("sess-first-drop");
@@ -5559,7 +5640,13 @@ for raw in sys.stdin:
             ],
         );
         let err2 = driver
-            .detect_turn_error_for_session("sess-first-drop", "", None, None, b2, false)
+            .detect_turn_error_for_session(
+                "sess-first-drop",
+                None,
+                None,
+                b2,
+                &PromptTurnObservation::default(),
+            )
             .expect("second drop detected");
         let meta2 = err2.stream_eof_metadata().expect("meta2");
         assert!(meta2.pre_answer);
@@ -5572,27 +5659,49 @@ for raw in sys.stdin:
             "unexpected sanitized message: {err2}"
         );
 
-        // Enriching an RPC EOF error also attaches DB metadata.
+        // Enriching an RPC EOF error attaches DB metadata ONLY when no substantive output/activity occurred.
+        let rpc_eof = AcpError::rpc(
+            "session/prompt",
+            -32603,
+            "stream reading error: http2: unexpected EOF",
+            None,
+        );
         let enriched = driver.enrich_prompt_error(
             "sess-first-drop",
-            AcpError::rpc(
-                "session/prompt",
-                -32603,
-                "stream reading error: http2: unexpected EOF",
-                None,
-            ),
+            rpc_eof.clone(),
             None,
             None,
             b2,
+            &PromptTurnObservation::default(),
         );
         assert_eq!(
             enriched
                 .stream_eof_metadata()
-                .map(|m| m.repeated_stream_eof),
-            Some(true)
+                .map(|m| (m.pre_answer, m.repeated_stream_eof)),
+            Some((true, true))
+        );
+        let mid_turn_enriched = driver.enrich_prompt_error(
+            "sess-first-drop",
+            rpc_eof,
+            None,
+            None,
+            b2,
+            &PromptTurnObservation {
+                response_text: "Partial streamed answer before stream broke",
+                thought_text: "",
+                had_side_effects: false,
+            },
+        );
+        assert_eq!(
+            mid_turn_enriched
+                .stream_eof_metadata()
+                .map(|m| m.pre_answer),
+            Some(false),
+            "mid-turn streamed prose must never be tagged preAnswer=true"
         );
 
-        // 3. Intervening CHECKPOINT resets the repeated streak.
+        // 3. Intervening CHECKPOINT resets the repeated streak, AND a subsequent drop with no new
+        //    checkpoint after the compacted turn's EOF still sets repeated=true!
         write_steps(
             "sess-compacted",
             &[
@@ -5624,11 +5733,49 @@ for raw in sys.stdin:
             ],
         );
         let err_ckpt = driver
-            .detect_turn_error_for_session("sess-compacted", "", None, None, bc, false)
+            .detect_turn_error_for_session(
+                "sess-compacted",
+                None,
+                None,
+                bc,
+                &PromptTurnObservation::default(),
+            )
             .expect("compacted drop detected");
         let meta_ckpt = err_ckpt.stream_eof_metadata().expect("meta_ckpt");
         assert!(meta_ckpt.had_checkpoint_since_prev);
         assert!(!meta_ckpt.repeated_stream_eof);
+
+        // Follow-up drop after `[USER, CHECKPOINT(DONE), PLANNER(7), ERROR(EOF)]` with NO new
+        // checkpoint must NOT be masked by the earlier pre-error checkpoint!
+        let bc2 = driver.snapshot_turn_baseline("sess-compacted");
+        assert_eq!(bc2, Some(23));
+        write_steps(
+            "sess-compacted",
+            &[
+                (30, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q4"),
+                (31, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (
+                    32,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    eof_payload,
+                ),
+            ],
+        );
+        let err_after_ckpt_drop = driver
+            .detect_turn_error_for_session(
+                "sess-compacted",
+                None,
+                None,
+                bc2,
+                &PromptTurnObservation::default(),
+            )
+            .expect("second post-checkpoint drop detected");
+        let meta_after_ckpt = err_after_ckpt_drop
+            .stream_eof_metadata()
+            .expect("meta_after_ckpt");
+        assert!(!meta_after_ckpt.had_checkpoint_since_prev);
+        assert!(meta_after_ckpt.repeated_stream_eof);
 
         // 4. Mid-turn drop AFTER a DONE planner response is NOT a pre-answer stream EOF.
         write_steps(
@@ -5660,7 +5807,13 @@ for raw in sys.stdin:
         );
         assert!(
             driver
-                .detect_turn_error_for_session("sess-mid-turn", "", None, None, bm, false)
+                .detect_turn_error_for_session(
+                    "sess-mid-turn",
+                    None,
+                    None,
+                    bm,
+                    &PromptTurnObservation::default(),
+                )
                 .is_none()
         );
 
@@ -5688,7 +5841,13 @@ for raw in sys.stdin:
             ],
         );
         let err_never = driver
-            .detect_turn_error_for_session("sess-never-answered", "", None, None, bn, false)
+            .detect_turn_error_for_session(
+                "sess-never-answered",
+                None,
+                None,
+                bn,
+                &PromptTurnObservation::default(),
+            )
             .expect("never-answered drop detected");
         let meta_never = err_never.stream_eof_metadata().expect("meta_never");
         assert_eq!(meta_never.has_prior_done, Some(false));
@@ -5709,7 +5868,13 @@ for raw in sys.stdin:
         );
         assert!(
             driver
-                .detect_turn_error_for_session("sess-http-eof", "", None, None, Some(-1), false)
+                .detect_turn_error_for_session(
+                    "sess-http-eof",
+                    None,
+                    None,
+                    Some(-1),
+                    &PromptTurnObservation::default(),
+                )
                 .is_none()
         );
         assert!(driver.snapshot_turn_baseline("missing-db-id").is_none());

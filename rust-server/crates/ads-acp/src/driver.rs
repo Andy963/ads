@@ -62,6 +62,19 @@ impl AcpLaunchSpec {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PromptTurnObservation<'a> {
+    pub response_text: &'a str,
+    pub thought_text: &'a str,
+    pub had_side_effects: bool,
+}
+
+impl PromptTurnObservation<'_> {
+    pub fn has_non_message_activity(&self) -> bool {
+        self.had_side_effects || !self.thought_text.trim().is_empty()
+    }
+}
+
 /// Lightweight driver hook trait for concrete external ACP agents (Phase 2+).
 ///
 /// The ACP kernel owns protocol framing, session lifecycle, capability discovery,
@@ -162,8 +175,9 @@ pub trait AcpDriver: Send + Sync {
         error
     }
 
-    /// Allows concrete drivers to enrich a `session/prompt` failure using both subprocess logs
-    /// and the session's pre-turn baseline cursor. Defaults to returning `error` unchanged.
+    /// Allows concrete drivers to enrich a `session/prompt` failure using subprocess logs,
+    /// the session's pre-turn baseline cursor, and any streamed output/side effects observed
+    /// before the failure. Defaults to returning `error` unchanged.
     fn enrich_prompt_error(
         &self,
         _session_id: &str,
@@ -171,6 +185,7 @@ pub trait AcpDriver: Send + Sync {
         _pid: Option<u32>,
         _log_offset: Option<u64>,
         _turn_baseline: Option<i64>,
+        _observation: &PromptTurnObservation<'_>,
     ) -> AcpError {
         error
     }
@@ -188,18 +203,17 @@ pub trait AcpDriver: Send + Sync {
     }
 
     /// Session-aware extension of [`Self::detect_turn_error`] that also receives the active
-    /// `session_id`, pre-turn baseline cursor, and whether any tool or subagent activity occurred
-    /// during the turn. Defaults to delegating to [`Self::detect_turn_error`].
+    /// `session_id`, pre-turn baseline cursor, and streamed output/side-effect observation.
+    /// Defaults to delegating to [`Self::detect_turn_error`].
     fn detect_turn_error_for_session(
         &self,
         _session_id: &str,
-        response_text: &str,
         pid: Option<u32>,
         log_offset: Option<u64>,
         _turn_baseline: Option<i64>,
-        _had_tool_or_subagent: bool,
+        observation: &PromptTurnObservation<'_>,
     ) -> Option<AcpError> {
-        self.detect_turn_error(response_text, pid, log_offset)
+        self.detect_turn_error(observation.response_text, pid, log_offset)
     }
 
     /// Inspects a non-cancelled completed turn for driver-specific quota exhaustion banners

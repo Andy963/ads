@@ -106,14 +106,24 @@ pub fn strip_recalled_memory_prefix(raw: &str) -> String {
             current = rest[end_idx + RECALLED_MEMORY_CLOSE.len()..].trim();
             continue;
         }
-        if let Some(before_close) = current.strip_suffix(RECALLED_MEMORY_CLOSE)
-            && let Some(open_idx) = before_close.rfind(RECALLED_MEMORY_OPEN)
-            && (open_idx == 0 || before_close[..open_idx].ends_with('\n'))
-            && !before_close[open_idx + RECALLED_MEMORY_OPEN.len()..]
-                .contains(RECALLED_MEMORY_CLOSE)
-        {
-            current = before_close[..open_idx].trim();
-            continue;
+        if let Some(before_close) = current.strip_suffix(RECALLED_MEMORY_CLOSE) {
+            let mut search_end = before_close.len();
+            let mut stripped = None;
+            while let Some(open_idx) = before_close[..search_end].rfind(RECALLED_MEMORY_OPEN) {
+                let body = &before_close[open_idx + RECALLED_MEMORY_OPEN.len()..];
+                if body.contains(RECALLED_MEMORY_CLOSE) {
+                    break;
+                }
+                if open_idx == 0 || before_close[..open_idx].ends_with('\n') {
+                    stripped = Some(before_close[..open_idx].trim());
+                    break;
+                }
+                search_end = open_idx;
+            }
+            if let Some(next) = stripped {
+                current = next;
+                continue;
+            }
         }
         break;
     }
@@ -366,6 +376,11 @@ mod tests {
         assert_eq!(strip_recalled_memory_prefix(mixed), "fix session resume");
         let inline = "Explain <recalled_memory>example</recalled_memory>";
         assert_eq!(strip_recalled_memory_prefix(inline), inline);
+        let trailing_with_literal_open_inside = "fix session resume\n\n<recalled_memory>\n- avoid literal <recalled_memory> tag\n</recalled_memory>";
+        assert_eq!(
+            strip_recalled_memory_prefix(trailing_with_literal_open_inside),
+            "fix session resume"
+        );
         assert_eq!(strip_recalled_memory_prefix("plain prompt"), "plain prompt");
     }
 

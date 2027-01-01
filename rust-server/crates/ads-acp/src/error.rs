@@ -213,26 +213,24 @@ impl AcpError {
                     return false;
                 }
                 if let Some(data) = details.data.as_ref()
-                    && (has_any_http_status(data, 0) || has_non_eof_auth_signal(data, 0))
+                    && (has_any_http_status(data, 0) || has_non_eof_structured_signal(data, 0))
                 {
                     return false;
                 }
-                is_stream_reading_eof_text(&details.message)
-            }
-            Self::Rpc(details) => {
-                if matches!(details.code, -32700 | -32600 | -32601 | -32602) {
+                if has_stream_eof_exclusion_in_text(&details.message) {
                     return false;
                 }
-                if let Some(data) = details.data.as_ref() {
-                    if has_any_http_status(data, 0) || has_non_eof_auth_signal(data, 0) {
-                        return false;
-                    }
-                    if has_stream_reading_eof_in_value(data, 0) {
-                        return true;
-                    }
-                }
                 is_stream_reading_eof_text(&details.message)
+                    || details
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| has_stream_reading_eof_in_value(data, 0))
             }
+            Self::Rpc(details) => is_stream_reading_eof_rpc_payload(
+                details.code,
+                &details.message,
+                details.data.as_ref(),
+            ),
             Self::Spawn(_)
             | Self::Transport(_)
             | Self::MalformedFrame { .. }
@@ -300,6 +298,9 @@ fn is_retryable_rpc_error(details: &RpcErrorDetails) -> bool {
     // Standard JSON-RPC parse/protocol/method/param errors are permanent.
     if matches!(details.code, -32700 | -32600 | -32601 | -32602) {
         return false;
+    }
+    if is_stream_reading_eof_rpc_payload(details.code, &details.message, details.data.as_ref()) {
+        return true;
     }
     if let Some(data) = details.data.as_ref()
         && let Some(decision) = ads_native::is_transient_upstream_payload(data)
@@ -671,40 +672,31 @@ fn has_any_http_status(value: &Value, depth: usize) -> bool {
     false
 }
 
-fn has_non_eof_auth_signal(value: &Value, depth: usize) -> bool {
-    if depth >= 8 {
+pub(crate) fn is_stream_reading_eof_rpc_payload(
+    code: i64,
+    message: &str,
+    data: Option<&Value>,
+) -> bool {
+    if matches!(code, -32700 | -32600 | -32601 | -32602) {
         return false;
     }
-    let Some(obj) = value.as_object() else {
+    if is_context_overflow_rpc_payload(code, message, data) {
         return false;
-    };
-    if obj.contains_key("authMethods") {
-        return true;
     }
-    for key in ["code", "type", "reason"] {
-        if let Some(code) = obj.get(key).and_then(Value::as_str) {
-            let lower = code.trim().to_ascii_lowercase();
-            if matches!(
-                lower.as_str(),
-                "unauthorized"
-                    | "authentication_error"
-                    | "forbidden"
-                    | "permission_denied"
-                    | "invalid_api_key"
-                    | "insufficient_quota"
-            ) {
-                return true;
-            }
-        }
+    if let Some(data) = data
+        && (has_any_http_status(data, 0) || has_non_eof_structured_signal(data, 0))
+    {
+        return false;
     }
-    for nested_key in ["error", "data", "additionalDetails"] {
-        if let Some(nested) = obj.get(nested_key)
-            && has_non_eof_auth_signal(nested, depth + 1)
-        {
-            return true;
-        }
+    if has_stream_eof_exclusion_in_text(message) {
+        return false;
     }
-    false
+    is_stream_reading_eof_text(message)
+        || data.is_some_and(|value| has_stream_reading_eof_in_value(value, 0))
+}
+
+fn has_non_eof_structured_signal(value: &Value, depth: usize) -> bool {
+    has_non_overflow_structured_signal(value, depth)
 }
 
 fn has_stream_reading_eof_in_value(value: &Value, depth: usize) -> bool {
@@ -733,7 +725,30 @@ fn has_stream_reading_eof_in_value(value: &Value, depth: usize) -> bool {
 }
 
 fn has_any_http_status_in_text(normalized: &str) -> bool {
-    if normalized.contains("api error:") || normalized.contains("api_error:") {
+    if normalized.contains("api error:")
+        || normalized.contains("api_error:")
+        || [
+            "400 bad request",
+            "401 unauthorized",
+            "402 payment required",
+            "403 forbidden",
+            "404 not found",
+            "408 request timeout",
+            "425 too early",
+            "429 too many requests",
+            "500 internal server error",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway timeout",
+            "520 web server",
+            "521 web server",
+            "522 connection timed out",
+            "523 origin is unreachable",
+            "524 a timeout occurred",
+        ]
+        .iter()
+        .any(|phrase| normalized.contains(phrase))
+    {
         return true;
     }
     let tokens: Vec<&str> = normalized.split_whitespace().collect();
@@ -768,13 +783,49 @@ fn has_any_http_status_in_text(normalized: &str) -> bool {
                 || p == "status"
                 || p == "returned"
                 || p == "cloudflare"
-                || (p == "code" && matches!(prev2, Some("status" | "http")))
+                || (p == "code" && matches!(prev2, Some("status" | "http" | "error")))
         });
         if preceded_by_http_cue {
             return true;
         }
     }
     false
+}
+
+fn has_stream_eof_exclusion_in_text(message: &str) -> bool {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    normalized.contains("stream idle timeout")
+        || has_any_http_status_in_text(&normalized)
+        || [
+            "unauthorized",
+            "unauthenticated",
+            "authentication",
+            "invalid api key",
+            "invalid_api_key",
+            "forbidden",
+            "permission_denied",
+            "subscription_required",
+            "quota exceeded",
+            "insufficient_quota",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "internal server error",
+            "overloaded_error",
+        ]
+        .iter()
+        .any(|needle| normalized.contains(needle))
 }
 
 fn is_word_boundary_before(s: &str, idx: usize) -> bool {
@@ -844,15 +895,7 @@ fn contains_stream_reading_eof_on_line(line: &str) -> bool {
 /// `generating and executing: unexpected EOF`).
 pub(crate) fn is_stream_reading_eof_text(message: &str) -> bool {
     let trimmed = message.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let normalized = trimmed
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    if normalized.contains("stream idle timeout") || has_any_http_status_in_text(&normalized) {
+    if trimmed.is_empty() || has_stream_eof_exclusion_in_text(trimmed) {
         return false;
     }
     trimmed.lines().any(contains_stream_reading_eof_on_line)
@@ -1207,7 +1250,8 @@ mod tests {
             assert!(err.is_retryable());
         }
 
-        // Nested message in RPC data payload also matches when no HTTP status is present.
+        // Nested message in RPC data payload also matches when no HTTP status is present
+        // and stays consistent with `is_retryable()`.
         let nested_rpc = AcpError::rpc(
             "session/prompt",
             -32000,
@@ -1215,6 +1259,26 @@ mod tests {
             Some(json!({ "error": { "message": "stream reading error: unexpected EOF" } })),
         );
         assert!(nested_rpc.is_stream_reading_eof());
+        assert!(nested_rpc.is_retryable());
+
+        // HTTP status or auth failure in top-level message must reject even when nested data quotes stream EOF.
+        let http_msg_with_nested_eof = AcpError::rpc(
+            "session/prompt",
+            -32603,
+            "HTTP 502 Bad Gateway",
+            Some(json!({ "error": { "message": "stream reading error: unexpected EOF" } })),
+        );
+        assert!(!http_msg_with_nested_eof.is_stream_reading_eof());
+        assert!(http_msg_with_nested_eof.is_retryable());
+
+        let auth_msg_with_nested_eof = AcpError::rpc(
+            "session/prompt",
+            -32000,
+            "401 Unauthorized",
+            Some(json!({ "error": { "message": "stream reading error: unexpected EOF" } })),
+        );
+        assert!(!auth_msg_with_nested_eof.is_stream_reading_eof());
+        assert!(!auth_msg_with_nested_eof.is_retryable());
 
         // Driver error with structured metadata exposes exact fields.
         let driver_eof = AcpError::driver(DriverErrorDetails {
@@ -1241,10 +1305,18 @@ mod tests {
             })
         );
 
-        // HTTP status errors quoting stream reading EOF, idle timeouts, connect EOFs, and
-        // protocol errors must NOT be classified as stream reading EOF.
+        // HTTP status errors quoting stream reading EOF (including bare statuses and plain-text
+        // auth/quota errors), idle timeouts, connect EOFs, and protocol errors must NOT match.
         for rejected in [
             "HTTP 502 Bad Gateway: stream reading error: unexpected EOF",
+            "502 Bad Gateway: stream reading error: unexpected EOF",
+            "503 Service Unavailable: stream reading error: unexpected EOF",
+            "429 Too Many Requests: stream reading error: unexpected EOF",
+            "401 Unauthorized: stream reading error: unexpected EOF",
+            "403 Forbidden: stream reading error: unexpected EOF",
+            "unauthorized: stream reading error: unexpected EOF",
+            "authentication failed: stream reading error: unexpected EOF",
+            "quota exceeded: stream reading error: unexpected EOF",
             "HTTP/1.1 503 Service Unavailable: generating and executing: unexpected EOF",
             "status_code=500 stream reading error: unexpected EOF",
             "API error: 400 stream reading error: unexpected EOF",

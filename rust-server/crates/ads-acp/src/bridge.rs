@@ -447,6 +447,7 @@ pub struct AcpEventBridge {
     upstream_child_sessions: HashMap<String, String>,
     usage: Option<UsageUpdateInfo>,
     events: Vec<AcpStreamEvent>,
+    had_permission_approved: bool,
 }
 
 impl AcpEventBridge {
@@ -468,6 +469,7 @@ impl AcpEventBridge {
             upstream_child_sessions: HashMap::new(),
             usage: None,
             events: Vec::new(),
+            had_permission_approved: false,
         }
     }
 
@@ -506,6 +508,36 @@ impl AcpEventBridge {
         if let Some(fence) = self.retry_fence.as_ref() {
             fence.store(true, Ordering::Release);
         }
+    }
+
+    pub fn mark_permission_approved(&mut self) {
+        self.had_permission_approved = true;
+        self.mark_retry_unsafe();
+    }
+
+    pub fn had_permission_approved(&self) -> bool {
+        self.had_permission_approved
+    }
+
+    /// Captures `(response_text, thought_text, had_side_effects)` observed so far in the current
+    /// turn so driver error enrichment never misclassifies mid-turn progress as pre-answer.
+    pub fn snapshot_prompt_progress(&self) -> (String, String, bool) {
+        let had_side_effects = self.had_permission_approved
+            || !self.tool_calls.is_empty()
+            || !self.subagents.is_empty()
+            || self.events.iter().any(|event| match event {
+                AcpStreamEvent::ToolCall { .. } => true,
+                AcpStreamEvent::RawUpdate { payload, .. } => payload
+                    .get("sessionUpdate")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.starts_with("subagent_")),
+                _ => false,
+            });
+        (
+            self.response_text.clone(),
+            self.thought_text.clone(),
+            had_side_effects,
+        )
     }
 
     /// Seals any currently open parent assistant streaming phase by emitting an

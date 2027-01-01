@@ -3262,6 +3262,33 @@ for raw in sys.stdin:
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"sid": sid, "mode": mode, "text": text}) + "\n")
 
+        if mode == "mid_turn_partial_rpc_eof_on_conv_2" and sid == "agy-conv-2":
+            append_steps(
+                sid,
+                [
+                    (14, 3, text.encode("utf-8")),
+                    (15, 7, b"partial prose before http2 eof"),
+                    (17, 3, b"stream reading error: http2: unexpected EOF"),
+                ],
+            )
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Updated schema.sql and started editing"},
+                    },
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32603, "message": "stream reading error: http2: unexpected EOF"},
+            })
+            continue
+
         if mode == "banner_eof_on_conv_1" and sid == "agy-conv-1":
             append_steps(
                 sid,
@@ -3469,6 +3496,38 @@ for raw in sys.stdin:
             && final_text.contains("ESTABLISH_AGY_GOAL"),
         "recovered turn must carry Full handoff after user text: {final_text}"
     );
+
+    // 5. Mid-turn partial prose RPC EOF on `agy-conv-2` (where DB records aborted PLANNER status=7
+    //    + ERROR_MESSAGE EOF) must NEVER be mislabeled `preAnswer=true` and must NEVER discard or
+    //    clear the persisted `agy-conv-2` binding even across two consecutive occurrences.
+    fs::write(&mode_file, "mid_turn_partial_rpc_eof_on_conv_2").expect("mid turn mode");
+    for (turn_id, cm_id) in [(5, "cm-b-5"), (6, "cm-b-6")] {
+        let out = runner
+            .run_lane_turn(
+                make_turn(turn_id, cm_id, "MID_TURN_PARTIAL_DROP"),
+                PromptRunContext::new(Arc::new(|_| {})),
+            )
+            .await
+            .expect("mid turn run");
+        assert!(
+            !out.ok,
+            "mid-turn partial prose RPC EOF must fail without replay"
+        );
+        assert!(
+            !out.error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Reset wedged ACP session")),
+            "mid-turn partial prose must never trigger wedged-session reset: {:?}",
+            out.error
+        );
+        assert_eq!(
+            load_acp_session_id(&db, &storage_key)
+                .expect("load sid")
+                .as_deref(),
+            Some("agy-conv-2"),
+            "mid-turn partial prose drop must preserve persisted session binding"
+        );
+    }
 
     runner.shutdown().await;
 }
