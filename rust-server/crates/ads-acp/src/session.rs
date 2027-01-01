@@ -1888,6 +1888,7 @@ impl AcpSession {
         };
         let prompt_timeout = self.config.prompt_timeout;
         let log_offset = self.driver.snapshot_log_offset(self.transport.pid());
+        let turn_baseline = self.driver.snapshot_turn_baseline(&session_id);
         let prompt_result = self
             .execute_prompt_with_cancel(
                 serde_json::to_value(rpc_params).unwrap(),
@@ -1922,6 +1923,13 @@ impl AcpSession {
         let response_value = match prompt_result {
             Ok(value) => value,
             Err(error) => {
+                let error = self.driver.enrich_prompt_error(
+                    &session_id,
+                    error,
+                    self.transport.pid(),
+                    log_offset,
+                    turn_baseline,
+                );
                 let (status, reason) = if matches!(error, AcpError::Cancelled) {
                     (
                         "cancelled",
@@ -1985,10 +1993,24 @@ impl AcpSession {
             )
         };
 
+        let had_tool_or_subagent = subagent_count > 0
+            || events.iter().any(|event| match event {
+                AcpStreamEvent::ToolCall { .. } => true,
+                AcpStreamEvent::RawUpdate { payload, .. } => payload
+                    .get("sessionUpdate")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.starts_with("subagent_")),
+                _ => false,
+            });
         if !matches!(response.stop_reason, crate::protocol::StopReason::Cancelled)
-            && let Some(turn_error) =
-                self.driver
-                    .detect_turn_error(&response_text, self.transport.pid(), log_offset)
+            && let Some(turn_error) = self.driver.detect_turn_error_for_session(
+                &session_id,
+                &response_text,
+                self.transport.pid(),
+                log_offset,
+                turn_baseline,
+                had_tool_or_subagent,
+            )
         {
             return Err(turn_error);
         }

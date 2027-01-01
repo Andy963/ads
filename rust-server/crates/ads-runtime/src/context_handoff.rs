@@ -710,25 +710,59 @@ pub fn compose_prompt_with_handoff(
     if user_text.is_empty() {
         plan.rendered.clone()
     } else {
-        format!("{}\n\n{user_text}", plan.rendered)
+        format!("{user_text}\n\n{}", plan.rendered)
     }
 }
 
-/// Strips one or more leading `<ads_context_handoff ...>...</ads_context_handoff>` envelopes
-/// so titles, previews, and backfilled UI transcripts contain only the actual user message.
-/// Unclosed user-authored text starting with `<ads_context_handoff` is preserved unchanged.
+/// Strips one or more leading or trailing `<ads_context_handoff ...>...</ads_context_handoff>`
+/// envelopes so titles, previews, and backfilled UI transcripts contain only the actual user
+/// message. Unclosed user-authored tags, non-delimiter prefixes, and inline prose mentioning the
+/// tags are preserved unchanged.
 pub fn strip_context_handoff_prefix(raw: &str) -> String {
     let mut text = raw.trim();
     loop {
-        if !starts_with_handoff_open_tag(text) {
-            break;
+        if let Some(after_leading) = strip_leading_handoff_envelope(text) {
+            text = after_leading;
+            continue;
         }
-        let Some(close_idx) = text.find(HANDOFF_ENVELOPE_CLOSE) else {
-            break;
-        };
-        text = text[(close_idx + HANDOFF_ENVELOPE_CLOSE.len())..].trim();
+        if let Some(before_trailing) = strip_trailing_handoff_envelope(text) {
+            text = before_trailing;
+            continue;
+        }
+        break;
     }
     text.to_string()
+}
+
+fn strip_leading_handoff_envelope(text: &str) -> Option<&str> {
+    if !starts_with_handoff_open_tag(text) {
+        return None;
+    }
+    let open_end = text[HANDOFF_ENVELOPE_OPEN_PREFIX.len()..].find('>')?;
+    let after_open = HANDOFF_ENVELOPE_OPEN_PREFIX.len() + open_end + 1;
+    let close_rel = text[after_open..].find(HANDOFF_ENVELOPE_CLOSE)?;
+    let after_close = after_open + close_rel + HANDOFF_ENVELOPE_CLOSE.len();
+    Some(text[after_close..].trim())
+}
+
+fn strip_trailing_handoff_envelope(text: &str) -> Option<&str> {
+    let before_close = text.strip_suffix(HANDOFF_ENVELOPE_CLOSE)?;
+    let mut search_end = before_close.len();
+    while let Some(open_idx) = before_close[..search_end].rfind(HANDOFF_ENVELOPE_OPEN_PREFIX) {
+        let candidate = &before_close[open_idx..];
+        if starts_with_handoff_open_tag(candidate)
+            && (open_idx == 0 || before_close[..open_idx].ends_with('\n'))
+            && let Some(open_end) = candidate[HANDOFF_ENVELOPE_OPEN_PREFIX.len()..].find('>')
+        {
+            let body = &candidate[(HANDOFF_ENVELOPE_OPEN_PREFIX.len() + open_end + 1)..];
+            if body.contains(HANDOFF_ENVELOPE_CLOSE) {
+                return None;
+            }
+            return Some(before_close[..open_idx].trim());
+        }
+        search_end = open_idx;
+    }
+    None
 }
 
 fn starts_with_handoff_open_tag(text: &str) -> bool {
@@ -1488,14 +1522,36 @@ mod tests {
         );
 
         let composed = compose_prompt_with_handoff("Real current prompt", Some(&plan));
+        assert!(
+            composed.starts_with("Real current prompt\n\n<ads_context_handoff "),
+            "user text must precede handoff envelope so compaction preserves user intent: {composed}"
+        );
+        assert!(composed.ends_with(HANDOFF_ENVELOPE_CLOSE));
         assert_eq!(
             strip_context_handoff_prefix(&composed),
             "Real current prompt"
         );
 
-        // Stacked envelopes are stripped cleanly, while unclosed text and non-delimiter prefixes stay intact.
-        let stacked = format!("{}\n\n{}\n\nFinal text", plan.rendered, plan.rendered);
-        assert_eq!(strip_context_handoff_prefix(&stacked), "Final text");
+        // Legacy leading, new trailing, and stacked leading+trailing envelopes are stripped cleanly,
+        // while inline prose, unclosed tags, and non-delimiter prefixes stay intact.
+        let stacked_leading = format!("{}\n\n{}\n\nFinal text", plan.rendered, plan.rendered);
+        assert_eq!(strip_context_handoff_prefix(&stacked_leading), "Final text");
+        let stacked_trailing = format!("Final text\n\n{}\n\n{}", plan.rendered, plan.rendered);
+        assert_eq!(
+            strip_context_handoff_prefix(&stacked_trailing),
+            "Final text"
+        );
+        let mixed_both_ends = format!("{}\n\nMiddle text\n\n{}", plan.rendered, plan.rendered);
+        assert_eq!(
+            strip_context_handoff_prefix(&mixed_both_ends),
+            "Middle text"
+        );
+        let inline_discussion =
+            "Explain <ads_context_handoff mode=\"full\">example</ads_context_handoff>";
+        assert_eq!(
+            strip_context_handoff_prefix(inline_discussion),
+            inline_discussion
+        );
         assert_eq!(
             strip_context_handoff_prefix("<ads_context_handoff_custom>keep</ads_context_handoff>"),
             "<ads_context_handoff_custom>keep</ads_context_handoff>"

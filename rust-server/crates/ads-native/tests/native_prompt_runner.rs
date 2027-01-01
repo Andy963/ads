@@ -1892,8 +1892,8 @@ async fn recalls_and_ingests_cfmem_through_the_middleware_pipeline() {
         .and_then(|message| message.get("content"))
         .and_then(Value::as_str)
         .expect("user content");
-    assert!(user.contains("<recalled_memory>\n- remember the tests\n</recalled_memory>"));
-    assert!(user.ends_with("hi there"));
+    assert!(user.starts_with("hi there\n\n"));
+    assert!(user.ends_with("<recalled_memory>\n- remember the tests\n</recalled_memory>"));
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     let captured = cfmem_requests.lock().expect("cfmem requests").clone();
@@ -3238,7 +3238,7 @@ async fn native_cross_runtime_handoff_injects_full_and_delta_without_polluting_u
         "{req1_last_user}"
     );
     assert!(
-        req1_last_user.ends_with("Continue work in Native"),
+        req1_last_user.starts_with("Continue work in Native\n\n<ads_context_handoff "),
         "{req1_last_user}"
     );
 
@@ -3354,7 +3354,7 @@ async fn native_cross_runtime_handoff_injects_full_and_delta_without_polluting_u
         "delta handoff must not repeat earlier already-seen AGY turns: {req3_last_user}"
     );
     assert!(
-        req3_last_user.ends_with("Resume in Native after Codex"),
+        req3_last_user.starts_with("Resume in Native after Codex\n\n<ads_context_handoff "),
         "{req3_last_user}"
     );
 

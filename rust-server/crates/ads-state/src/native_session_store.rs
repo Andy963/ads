@@ -91,15 +91,31 @@ pub fn derive_native_transcript_id(
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
-/// Removes leading `<recalled_memory>...</recalled_memory>` middleware wrappers so
+const RECALLED_MEMORY_OPEN: &str = "<recalled_memory>";
+const RECALLED_MEMORY_CLOSE: &str = "</recalled_memory>";
+
+/// Removes leading or trailing `<recalled_memory>...</recalled_memory>` middleware wrappers so
 /// titles, previews, and backfilled UI messages reflect only what the user wrote.
 pub fn strip_recalled_memory_prefix(raw: &str) -> String {
     let mut current = raw.trim();
-    while let Some(rest) = current.strip_prefix("<recalled_memory>") {
-        let Some(end_idx) = rest.find("</recalled_memory>") else {
-            break;
-        };
-        current = rest[end_idx + "</recalled_memory>".len()..].trim();
+    loop {
+        if let Some(rest) = current.strip_prefix(RECALLED_MEMORY_OPEN) {
+            let Some(end_idx) = rest.find(RECALLED_MEMORY_CLOSE) else {
+                break;
+            };
+            current = rest[end_idx + RECALLED_MEMORY_CLOSE.len()..].trim();
+            continue;
+        }
+        if let Some(before_close) = current.strip_suffix(RECALLED_MEMORY_CLOSE)
+            && let Some(open_idx) = before_close.rfind(RECALLED_MEMORY_OPEN)
+            && (open_idx == 0 || before_close[..open_idx].ends_with('\n'))
+            && !before_close[open_idx + RECALLED_MEMORY_OPEN.len()..]
+                .contains(RECALLED_MEMORY_CLOSE)
+        {
+            current = before_close[..open_idx].trim();
+            continue;
+        }
+        break;
     }
     current.to_string()
 }
@@ -342,8 +358,14 @@ mod tests {
 
     #[test]
     fn strip_recalled_memory_prefix_removes_wrappers() {
-        let wrapped = "<recalled_memory>\n- item 1\n</recalled_memory>\n\nfix session resume";
-        assert_eq!(strip_recalled_memory_prefix(wrapped), "fix session resume");
+        let leading = "<recalled_memory>\n- item 1\n</recalled_memory>\n\nfix session resume";
+        assert_eq!(strip_recalled_memory_prefix(leading), "fix session resume");
+        let trailing = "fix session resume\n\n<recalled_memory>\n- item 1\n</recalled_memory>";
+        assert_eq!(strip_recalled_memory_prefix(trailing), "fix session resume");
+        let mixed = "<recalled_memory>\n- old\n</recalled_memory>\n\nfix session resume\n\n<recalled_memory>\n- new\n</recalled_memory>";
+        assert_eq!(strip_recalled_memory_prefix(mixed), "fix session resume");
+        let inline = "Explain <recalled_memory>example</recalled_memory>";
+        assert_eq!(strip_recalled_memory_prefix(inline), inline);
         assert_eq!(strip_recalled_memory_prefix("plain prompt"), "plain prompt");
     }
 

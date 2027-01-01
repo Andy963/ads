@@ -1084,7 +1084,7 @@ for raw in sys.stdin:
             && fallback_prompt.contains("prior assistant answer"),
         "CreatedAfterResumeFallback (resume) must inject full context handoff: {fallback_prompt}"
     );
-    assert!(fallback_prompt.ends_with("after stale resume"));
+    assert!(fallback_prompt.starts_with("after stale resume\n\n"));
 
     // Next turn on live session (`ReusedLive`) sends only `user_text`.
     let live_result = run_turn_and_capture(
@@ -1202,7 +1202,7 @@ for raw in sys.stdin:
             && load_fallback_prompt.contains("prior assistant answer"),
         "CreatedAfterResumeFallback (load) must inject full context handoff: {load_fallback_prompt}"
     );
-    assert!(load_fallback_prompt.ends_with("after stale load"));
+    assert!(load_fallback_prompt.starts_with("after stale load\n\n"));
     load_runner.shutdown().await;
 
     // Fresh runner loads the now-valid persisted session (`Loaded`) without duplicating bootstrap.

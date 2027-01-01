@@ -20,7 +20,10 @@ use crate::agy_transcript::parse_agy_timestamp_ms;
 use crate::bridge::AutoDenyPermissionHandler;
 use crate::driver::{AcpDriver, AcpLaunchContext, AcpLaunchSpec, AcpSessionContext};
 use crate::drivers::probe_cache::{ProbeCache, ProbeCacheValue};
-use crate::error::{AcpError, AcpResult, QuotaExhaustedDetails, VerificationRequiredDetails};
+use crate::error::{
+    AcpError, AcpResult, DriverErrorDetails, QuotaExhaustedDetails, STREAM_READING_EOF_DRIVER_KIND,
+    VerificationRequiredDetails,
+};
 use crate::protocol::{
     AuthMethod, ClientCapabilities, ConfigOption, ConfigOptionValue, ConfigOptionsState,
     FileSystemCapabilities, InitializeResponse, PlanEntry, SessionMode, SessionModeState,
@@ -100,6 +103,15 @@ const MAX_VERIFICATION_JSON_SCAN_BYTES: usize = 16 * 1024;
 const MAX_QUOTA_BANNER_CHARS: usize = 400;
 const MAX_PARSABLE_QUOTA_DURATION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 const MAX_VERIFICATION_BANNER_CHARS: usize = 1024;
+const AGY_STEP_USER_INPUT: i64 = 14;
+const AGY_STEP_PLANNER_RESPONSE: i64 = 15;
+const AGY_STEP_ERROR_MESSAGE: i64 = 17;
+const AGY_STEP_CHECKPOINT: i64 = 23;
+const AGY_STEP_STATUS_DONE: i64 = 3;
+const MAX_AGY_ERROR_PAYLOAD_BYTES: usize = 64 * 1024;
+const AGY_CONVERSATION_DB_BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+const AGY_NETWORK_ISSUE_BANNER: &str =
+    "there was a network issue connecting to the server, please try again.";
 const DEFAULT_VERIFICATION_MESSAGE: &str = "Verify your account to continue.";
 const DEFAULT_VERIFICATION_LINK_TEXT: &str = "Verify your account";
 const TOOL_TEXT_LIMIT: usize = 8_000;
@@ -2060,6 +2072,295 @@ pub fn resolve_agy_data_dirs(config: &AgyDriverConfig) -> Vec<PathBuf> {
     dirs
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgyTurnStreamEofOutcome {
+    has_prior_done: bool,
+    repeated_stream_eof: bool,
+    had_checkpoint_since_prev: bool,
+    error_message: String,
+}
+
+fn find_agy_conversation_db_path(config: &AgyDriverConfig, session_id: &str) -> Option<PathBuf> {
+    let trimmed = session_id.trim();
+    if !crate::session_catalog::is_safe_session_id(trimmed) {
+        return None;
+    }
+    let filename = format!("{trimmed}.db");
+    resolve_agy_data_dirs(config)
+        .into_iter()
+        .map(|dir| dir.join("conversations").join(&filename))
+        .find(|path| path.is_file())
+}
+
+fn open_agy_conversation_db_readonly(path: &Path) -> Option<rusqlite::Connection> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(AGY_CONVERSATION_DB_BUSY_TIMEOUT);
+    Some(conn)
+}
+
+fn snapshot_agy_conversation_step_idx(config: &AgyDriverConfig, session_id: &str) -> Option<i64> {
+    let db_path = find_agy_conversation_db_path(config, session_id)?;
+    let conn = open_agy_conversation_db_readonly(&db_path)?;
+    conn.query_row("SELECT COALESCE(MAX(idx), -1) FROM steps", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .ok()
+}
+
+fn decode_agy_step_payload_text(payload: Option<Vec<u8>>) -> Option<String> {
+    let bytes = payload?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let bounded = if bytes.len() > MAX_AGY_ERROR_PAYLOAD_BYTES {
+        &bytes[..MAX_AGY_ERROR_PAYLOAD_BYTES]
+    } else {
+        bytes.as_slice()
+    };
+    Some(String::from_utf8_lossy(bounded).into_owned())
+}
+
+fn sanitize_agy_stream_eof_error_message(raw_payload: &str) -> String {
+    for segment in raw_payload.split(|ch: char| {
+        let code = ch as u32;
+        ch == '\n' || ch == '\r' || (code < 32 && ch != '\t') || code == 127
+    }) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() || !crate::error::is_stream_reading_eof_text(trimmed) {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let anchor_offset = lower
+            .find("agent executor error:")
+            .or_else(|| lower.find("stream reading error:"))
+            .or_else(|| lower.find("generating and executing:"))
+            .unwrap_or(0);
+        let clean = &trimmed[anchor_offset..];
+        let mut message: String = clean.chars().take(240).collect();
+        // Trim any trailing protobuf field tag digit directly glued onto `unexpected EOF`.
+        let lower_msg = message.to_ascii_lowercase();
+        if let Some(eof_idx) = lower_msg.find("unexpected eof") {
+            let eof_end = eof_idx + "unexpected eof".len();
+            if message[eof_end..]
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_punctuation())
+            {
+                message.truncate(eof_end);
+            }
+        }
+        if !message.is_empty() {
+            return message;
+        }
+    }
+    "Antigravity upstream stream ended prematurely (stream reading error: unexpected EOF)."
+        .to_string()
+}
+
+fn looks_like_agy_network_issue_only_response(response_text: &str) -> bool {
+    let trimmed = response_text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().count() > 400 {
+        return false;
+    }
+    let normalized = trimmed
+        .trim_start_matches(['⚠', ' ', '\t', '\n', '\r'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    normalized == AGY_NETWORK_ISSUE_BANNER
+        || normalized.contains(AGY_NETWORK_ISSUE_BANNER)
+        || crate::error::is_stream_reading_eof_text(trimmed)
+}
+
+fn inspect_agy_turn_stream_eof(
+    config: &AgyDriverConfig,
+    session_id: &str,
+    baseline_idx: Option<i64>,
+) -> Option<AgyTurnStreamEofOutcome> {
+    let db_path = find_agy_conversation_db_path(config, session_id)?;
+    let conn = open_agy_conversation_db_readonly(&db_path)?;
+    let turn_start_idx = baseline_idx.unwrap_or(-1);
+
+    let (last_idx, last_step_type, last_payload): (i64, i64, Option<Vec<u8>>) = conn
+        .query_row(
+            "SELECT idx, step_type, SUBSTR(step_payload, 1, ?2)
+             FROM steps
+             WHERE idx > ?1
+             ORDER BY idx DESC
+             LIMIT 1",
+            rusqlite::params![turn_start_idx, MAX_AGY_ERROR_PAYLOAD_BYTES as i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .ok()?;
+    if last_step_type != AGY_STEP_ERROR_MESSAGE {
+        return None;
+    }
+    let payload_text = decode_agy_step_payload_text(last_payload)?;
+    if !crate::error::is_stream_reading_eof_text(&payload_text) {
+        return None;
+    }
+
+    // Any completed (`DONE`) planner response in the current turn means the model already answered
+    // mid-turn; aborted (`status = 7`) or running (`status = 2`) rows do not count as completed.
+    let had_done_planner_in_turn: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM steps
+                WHERE idx > ?1 AND idx <= ?2 AND step_type = ?3 AND status = ?4
+            )",
+            rusqlite::params![
+                turn_start_idx,
+                last_idx,
+                AGY_STEP_PLANNER_RESPONSE,
+                AGY_STEP_STATUS_DONE
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()?
+        != 0;
+    if had_done_planner_in_turn {
+        return None;
+    }
+
+    let has_prior_done: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM steps
+                WHERE idx <= ?1 AND step_type = ?2 AND status = ?3
+            )",
+            rusqlite::params![
+                turn_start_idx,
+                AGY_STEP_PLANNER_RESPONSE,
+                AGY_STEP_STATUS_DONE
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()?
+        != 0;
+
+    let current_user_idx: i64 = conn
+        .query_row(
+            "SELECT MIN(idx) FROM steps
+             WHERE idx > ?1 AND idx <= ?2 AND step_type = ?3",
+            rusqlite::params![turn_start_idx, last_idx, AGY_STEP_USER_INPUT],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(turn_start_idx + 1);
+
+    let prev_user_idx: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(idx) FROM steps
+             WHERE idx < ?1 AND step_type = ?2",
+            rusqlite::params![current_user_idx, AGY_STEP_USER_INPUT],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .ok()
+        .flatten();
+
+    let mut had_checkpoint_since_prev = false;
+    let mut repeated_stream_eof = false;
+
+    if let Some(prev_uidx) = prev_user_idx {
+        had_checkpoint_since_prev = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM steps
+                    WHERE idx > ?1 AND idx <= ?2 AND step_type = ?3 AND status = ?4
+                )",
+                rusqlite::params![
+                    prev_uidx,
+                    last_idx,
+                    AGY_STEP_CHECKPOINT,
+                    AGY_STEP_STATUS_DONE
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            .unwrap_or(0)
+            != 0;
+
+        let had_done_planner_since_prev = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM steps
+                    WHERE idx > ?1 AND idx <= ?2 AND step_type = ?3 AND status = ?4
+                )",
+                rusqlite::params![
+                    prev_uidx,
+                    last_idx,
+                    AGY_STEP_PLANNER_RESPONSE,
+                    AGY_STEP_STATUS_DONE
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .ok()
+            .unwrap_or(0)
+            != 0;
+
+        if has_prior_done && !had_checkpoint_since_prev && !had_done_planner_since_prev {
+            let prev_last = conn
+                .query_row(
+                    "SELECT step_type, SUBSTR(step_payload, 1, ?3)
+                     FROM steps
+                     WHERE idx > ?1 AND idx < ?2
+                     ORDER BY idx DESC
+                     LIMIT 1",
+                    rusqlite::params![
+                        prev_uidx,
+                        current_user_idx,
+                        MAX_AGY_ERROR_PAYLOAD_BYTES as i64
+                    ],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+                )
+                .ok();
+            if let Some((prev_type, prev_payload)) = prev_last
+                && prev_type == AGY_STEP_ERROR_MESSAGE
+                && decode_agy_step_payload_text(prev_payload)
+                    .is_some_and(|text| crate::error::is_stream_reading_eof_text(&text))
+            {
+                repeated_stream_eof = true;
+            }
+        }
+    }
+
+    Some(AgyTurnStreamEofOutcome {
+        has_prior_done,
+        repeated_stream_eof,
+        had_checkpoint_since_prev,
+        error_message: sanitize_agy_stream_eof_error_message(&payload_text),
+    })
+}
+
+fn build_agy_stream_eof_driver_error(
+    driver_id: &str,
+    code: Option<i64>,
+    message: String,
+    outcome: &AgyTurnStreamEofOutcome,
+) -> AcpError {
+    AcpError::driver(DriverErrorDetails {
+        driver_id: driver_id.to_string(),
+        kind: STREAM_READING_EOF_DRIVER_KIND.to_string(),
+        code,
+        message,
+        retryable: true,
+        data: Some(json!({
+            "preAnswer": true,
+            "hasPriorDone": outcome.has_prior_done,
+            "repeatedStreamEof": outcome.repeated_stream_eof,
+            "hadCheckpointSincePrev": outcome.had_checkpoint_since_prev,
+        })),
+    })
+}
+
 impl AcpDriver for AgyDriver {
     fn id(&self) -> &str {
         &self.config.id
@@ -2160,6 +2461,33 @@ impl AcpDriver for AgyDriver {
 
     fn snapshot_log_offset(&self, pid: Option<u32>) -> Option<u64> {
         snapshot_agy_pid_log_offset(&self.config, pid)
+    }
+
+    fn snapshot_turn_baseline(&self, session_id: &str) -> Option<i64> {
+        snapshot_agy_conversation_step_idx(&self.config, session_id)
+    }
+
+    fn enrich_prompt_error(
+        &self,
+        session_id: &str,
+        error: AcpError,
+        _pid: Option<u32>,
+        _log_offset: Option<u64>,
+        turn_baseline: Option<i64>,
+    ) -> AcpError {
+        if !error.is_stream_reading_eof() {
+            return error;
+        }
+        let Some(outcome) = inspect_agy_turn_stream_eof(&self.config, session_id, turn_baseline)
+        else {
+            return error;
+        };
+        let (code, message) = match &error {
+            AcpError::Rpc(details) => (Some(details.code), details.message.clone()),
+            AcpError::Driver(details) => (details.code, details.message.clone()),
+            _ => (None, outcome.error_message.clone()),
+        };
+        build_agy_stream_eof_driver_error(self.id(), code, message, &outcome)
     }
 
     fn enrich_error(&self, error: AcpError, pid: Option<u32>, log_offset: Option<u64>) -> AcpError {
@@ -2272,6 +2600,30 @@ impl AcpDriver for AgyDriver {
         }
         Some(AcpError::verification_required(
             challenge.into_error_details("session/prompt", None),
+        ))
+    }
+
+    fn detect_turn_error_for_session(
+        &self,
+        session_id: &str,
+        response_text: &str,
+        pid: Option<u32>,
+        log_offset: Option<u64>,
+        turn_baseline: Option<i64>,
+        had_tool_or_subagent: bool,
+    ) -> Option<AcpError> {
+        if let Some(err) = self.detect_turn_error(response_text, pid, log_offset) {
+            return Some(err);
+        }
+        if had_tool_or_subagent || !looks_like_agy_network_issue_only_response(response_text) {
+            return None;
+        }
+        let outcome = inspect_agy_turn_stream_eof(&self.config, session_id, turn_baseline)?;
+        Some(build_agy_stream_eof_driver_error(
+            self.id(),
+            None,
+            outcome.error_message.clone(),
+            &outcome,
         ))
     }
 
@@ -2448,7 +2800,9 @@ pub fn agy_supports_system_prompt_append(initialize: &InitializeResponse) -> boo
 
 fn is_agy_auth_error(code: i64, message: &str, data: Option<&Value>) -> bool {
     if code == -32000 {
-        if crate::error::is_context_overflow_rpc_payload(code, message, data) {
+        if crate::error::is_context_overflow_rpc_payload(code, message, data)
+            || crate::error::is_stream_reading_eof_text(message)
+        {
             return false;
         }
         let is_transient_upstream = data
@@ -5085,5 +5439,280 @@ for raw in sys.stdin:
         );
         assert!(auth.is_auth_required());
         assert!(!auth.is_context_overflow());
+    }
+
+    #[test]
+    fn agy_conversation_db_stream_eof_detection_handles_streaks_checkpoints_and_guards() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let conv_dir = temp
+            .path()
+            .join(AGY_HOST_CLI_DIR_NAME)
+            .join("conversations");
+        fs::create_dir_all(&conv_dir).expect("mkdir conversations");
+        let cfg = AgyDriverConfig::default().with_host_gemini_dir(temp.path());
+        let driver = AgyDriver::new(cfg.clone());
+
+        let write_steps = |session_id: &str, steps: &[(i64, i64, i64, &[u8])]| {
+            let db_path = conv_dir.join(format!("{session_id}.db"));
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS steps (
+                    idx INTEGER PRIMARY KEY,
+                    step_type INTEGER NOT NULL DEFAULT 0,
+                    status INTEGER NOT NULL DEFAULT 0,
+                    step_payload BLOB
+                );",
+            )
+            .expect("create steps");
+            for (idx, step_type, status, payload) in steps {
+                conn.execute(
+                    "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![idx, step_type, status, payload],
+                )
+                .expect("insert step");
+            }
+        };
+
+        let eof_payload: &[u8] =
+            b"There was a network issue connecting to the server, please try again.\x12>agent executor error: generating and executing: unexpected EOF2";
+        let stream_eof_payload: &[u8] = b"Astream reading error: http2: unexpected EOF2";
+        let http_eof_payload: &[u8] = b"HTTP 502 Bad Gateway: stream reading error: unexpected EOF";
+
+        // 1. First pre-answer drop on an established session -> has_prior_done=true, repeated=false.
+        write_steps(
+            "sess-first-drop",
+            &[
+                (0, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q1"),
+                (1, AGY_STEP_PLANNER_RESPONSE, AGY_STEP_STATUS_DONE, b"a1"),
+            ],
+        );
+        let b1 = driver.snapshot_turn_baseline("sess-first-drop");
+        assert_eq!(b1, Some(1));
+        write_steps(
+            "sess-first-drop",
+            &[
+                (10, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q2"),
+                (11, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (
+                    12,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    eof_payload,
+                ),
+            ],
+        );
+        let err1 = driver
+            .detect_turn_error_for_session(
+                "sess-first-drop",
+                "There was a network issue connecting to the server, please try again.",
+                None,
+                None,
+                b1,
+                false,
+            )
+            .expect("first drop detected");
+        assert!(err1.is_stream_reading_eof());
+        let meta1 = err1.stream_eof_metadata().expect("meta1");
+        assert!(meta1.pre_answer);
+        assert_eq!(meta1.has_prior_done, Some(true));
+        assert!(!meta1.repeated_stream_eof);
+        assert!(!meta1.had_checkpoint_since_prev);
+        assert!(
+            err1.to_string()
+                .contains("agent executor error: generating and executing: unexpected EOF"),
+            "unexpected sanitized message: {err1}"
+        );
+
+        // Substantive response text or tool/subagent activity must NOT be swallowed as pre-answer EOF.
+        assert!(
+            driver
+                .detect_turn_error_for_session(
+                    "sess-first-drop",
+                    "Here is the detailed analysis you asked for.",
+                    None,
+                    None,
+                    b1,
+                    false,
+                )
+                .is_none()
+        );
+        assert!(
+            driver
+                .detect_turn_error_for_session("sess-first-drop", "", None, None, b1, true)
+                .is_none()
+        );
+
+        // 2. Second consecutive pre-answer drop on same established session -> repeated=true!
+        let b2 = driver.snapshot_turn_baseline("sess-first-drop");
+        assert_eq!(b2, Some(12));
+        write_steps(
+            "sess-first-drop",
+            &[
+                (20, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q3"),
+                (21, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (
+                    22,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    stream_eof_payload,
+                ),
+            ],
+        );
+        let err2 = driver
+            .detect_turn_error_for_session("sess-first-drop", "", None, None, b2, false)
+            .expect("second drop detected");
+        let meta2 = err2.stream_eof_metadata().expect("meta2");
+        assert!(meta2.pre_answer);
+        assert_eq!(meta2.has_prior_done, Some(true));
+        assert!(meta2.repeated_stream_eof);
+        assert!(!meta2.had_checkpoint_since_prev);
+        assert!(
+            err2.to_string()
+                .contains("stream reading error: http2: unexpected EOF"),
+            "unexpected sanitized message: {err2}"
+        );
+
+        // Enriching an RPC EOF error also attaches DB metadata.
+        let enriched = driver.enrich_prompt_error(
+            "sess-first-drop",
+            AcpError::rpc(
+                "session/prompt",
+                -32603,
+                "stream reading error: http2: unexpected EOF",
+                None,
+            ),
+            None,
+            None,
+            b2,
+        );
+        assert_eq!(
+            enriched
+                .stream_eof_metadata()
+                .map(|m| m.repeated_stream_eof),
+            Some(true)
+        );
+
+        // 3. Intervening CHECKPOINT resets the repeated streak.
+        write_steps(
+            "sess-compacted",
+            &[
+                (0, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q1"),
+                (1, AGY_STEP_PLANNER_RESPONSE, AGY_STEP_STATUS_DONE, b"a1"),
+                (10, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q2"),
+                (11, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (
+                    12,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    eof_payload,
+                ),
+            ],
+        );
+        let bc = driver.snapshot_turn_baseline("sess-compacted");
+        write_steps(
+            "sess-compacted",
+            &[
+                (20, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q3"),
+                (21, AGY_STEP_CHECKPOINT, AGY_STEP_STATUS_DONE, b"ckpt"),
+                (22, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (
+                    23,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    eof_payload,
+                ),
+            ],
+        );
+        let err_ckpt = driver
+            .detect_turn_error_for_session("sess-compacted", "", None, None, bc, false)
+            .expect("compacted drop detected");
+        let meta_ckpt = err_ckpt.stream_eof_metadata().expect("meta_ckpt");
+        assert!(meta_ckpt.had_checkpoint_since_prev);
+        assert!(!meta_ckpt.repeated_stream_eof);
+
+        // 4. Mid-turn drop AFTER a DONE planner response is NOT a pre-answer stream EOF.
+        write_steps(
+            "sess-mid-turn",
+            &[
+                (0, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q1"),
+                (1, AGY_STEP_PLANNER_RESPONSE, AGY_STEP_STATUS_DONE, b"a1"),
+            ],
+        );
+        let bm = driver.snapshot_turn_baseline("sess-mid-turn");
+        write_steps(
+            "sess-mid-turn",
+            &[
+                (10, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q2"),
+                (
+                    11,
+                    AGY_STEP_PLANNER_RESPONSE,
+                    AGY_STEP_STATUS_DONE,
+                    b"step1",
+                ),
+                (12, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (
+                    13,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    eof_payload,
+                ),
+            ],
+        );
+        assert!(
+            driver
+                .detect_turn_error_for_session("sess-mid-turn", "", None, None, bm, false)
+                .is_none()
+        );
+
+        // 5. Never-answered session dropping twice keeps has_prior_done=false, repeated=false.
+        write_steps(
+            "sess-never-answered",
+            &[
+                (0, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q1"),
+                (1, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (2, AGY_STEP_ERROR_MESSAGE, AGY_STEP_STATUS_DONE, eof_payload),
+            ],
+        );
+        let bn = driver.snapshot_turn_baseline("sess-never-answered");
+        write_steps(
+            "sess-never-answered",
+            &[
+                (10, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q2"),
+                (11, AGY_STEP_PLANNER_RESPONSE, 7, b"aborted"),
+                (
+                    12,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    eof_payload,
+                ),
+            ],
+        );
+        let err_never = driver
+            .detect_turn_error_for_session("sess-never-answered", "", None, None, bn, false)
+            .expect("never-answered drop detected");
+        let meta_never = err_never.stream_eof_metadata().expect("meta_never");
+        assert_eq!(meta_never.has_prior_done, Some(false));
+        assert!(!meta_never.repeated_stream_eof);
+
+        // 6. HTTP 502 error quoting EOF and missing DB / path-traversal session IDs return None.
+        write_steps(
+            "sess-http-eof",
+            &[
+                (0, AGY_STEP_USER_INPUT, AGY_STEP_STATUS_DONE, b"q1"),
+                (
+                    1,
+                    AGY_STEP_ERROR_MESSAGE,
+                    AGY_STEP_STATUS_DONE,
+                    http_eof_payload,
+                ),
+            ],
+        );
+        assert!(
+            driver
+                .detect_turn_error_for_session("sess-http-eof", "", None, None, Some(-1), false)
+                .is_none()
+        );
+        assert!(driver.snapshot_turn_baseline("missing-db-id").is_none());
+        assert!(driver.snapshot_turn_baseline("../escape").is_none());
     }
 }

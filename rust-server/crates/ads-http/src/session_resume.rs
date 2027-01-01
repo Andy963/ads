@@ -926,5 +926,16 @@ mod tests {
             "<recalled_memory>\n- memo\n</recalled_memory>\n\n<ads_context_handoff mode=\"delta\" target=\"native\">\nUser [via codex]: Update\n</ads_context_handoff>\n\nClean prompt",
         );
         assert_eq!(reverse, "Clean prompt");
+
+        // Verify trailing orderings (user prompt first, envelopes appended).
+        let trailing_handoff_then_memory = strip_native_user_envelopes(
+            "Clean prompt\n\n<ads_context_handoff mode=\"full\" target=\"native\">\n[Context Handoff]\nUser [via agy]: Prior goal\n</ads_context_handoff>\n\n<recalled_memory>\n- memo item\n</recalled_memory>",
+        );
+        assert_eq!(trailing_handoff_then_memory, "Clean prompt");
+
+        let trailing_memory_then_handoff = strip_native_user_envelopes(
+            "Clean prompt\n\n<recalled_memory>\n- memo item\n</recalled_memory>\n\n<ads_context_handoff mode=\"delta\" target=\"native\">\nUser [via codex]: Update\n</ads_context_handoff>",
+        );
+        assert_eq!(trailing_memory_then_handoff, "Clean prompt");
     }
 }

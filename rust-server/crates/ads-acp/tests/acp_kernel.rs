@@ -1640,7 +1640,7 @@ for raw in sys.stdin:
         blocks = params.get("prompt") or []
         text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict))
         record({"agent": agent_tag, "sessionId": sid, "text": text})
-        if text.strip().endswith("FAIL_THIS_TURN"):
+        if text.strip().startswith("FAIL_THIS_TURN"):
             send({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1764,7 +1764,7 @@ for raw in sys.stdin:
     );
     assert!(t2.contains("TURN1_AGY_GOAL"), "{t2}");
     assert!(t2.contains("reply-from-agy"), "{t2}");
-    assert!(t2.ends_with("TURN2_CODEX_WORK"), "{t2}");
+    assert!(t2.starts_with("TURN2_CODEX_WORK\n\n"), "{t2}");
 
     // Turn 3 (Round-trip back to AGY): resumes existing AGY session -> DELTA handoff with ONLY Turn 2!
     let out3 = agy_runner
@@ -1788,7 +1788,7 @@ for raw in sys.stdin:
     );
     assert!(t3.contains("TURN2_CODEX_WORK"), "{t3}");
     assert!(t3.contains("reply-from-codex"), "{t3}");
-    assert!(t3.ends_with("TURN3_BACK_TO_AGY"), "{t3}");
+    assert!(t3.starts_with("TURN3_BACK_TO_AGY\n\n"), "{t3}");
 
     // Turn 4 (Consecutive turn on AGY): watermark is up to date -> NONE (zero handoff overhead).
     let out4 = agy_runner
@@ -1880,7 +1880,7 @@ for raw in sys.stdin:
         !t6.contains("TURN2_CODEX_WORK"),
         "must not duplicate Turn 2: {t6}"
     );
-    assert!(t6.ends_with("TURN6_CODEX_RETRY"), "{t6}");
+    assert!(t6.starts_with("TURN6_CODEX_RETRY\n\n"), "{t6}");
 
     agy_runner.shutdown().await;
     codex_runner.shutdown().await;
@@ -2495,10 +2495,10 @@ for line in sys.stdin:
     assert_eq!(logged[2]["sid"], "sess-ovf-2");
     let rollover_text = logged[2]["text"].as_str().expect("rollover text");
     assert!(
-        rollover_text.contains("<ads_context_handoff mode=\"full\" target=\"codex\">")
-            && rollover_text.contains("PRIMARY_GOAL_TURN_1")
-            && rollover_text.ends_with("TRIGGER_REACTIVE_ROLLOVER"),
-        "fresh session after reactive rollover must receive Full handoff: {rollover_text}"
+        rollover_text.starts_with("TRIGGER_REACTIVE_ROLLOVER\n\n")
+            && rollover_text.contains("<ads_context_handoff mode=\"full\" target=\"codex\">")
+            && rollover_text.contains("PRIMARY_GOAL_TURN_1"),
+        "fresh session after reactive rollover must receive Full handoff after user text: {rollover_text}"
     );
 
     // 3. Mid-turn partial output before context overflow (`unsafe_to_retry`) must NOT roll over.
@@ -2664,6 +2664,811 @@ for line in sys.stdin:
     };
     assert_eq!(wm_final.session_id, last_entry["sid"].as_str().unwrap());
     assert_eq!(wm_final.last_context_used, Some(12_000));
+
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_repeated_pre_answer_stream_eof_recovers_with_bounded_rollover_and_guards() {
+    let temp = TempDir::new().expect("temp dir");
+    let db = StateDb::open(temp.path().join("state-eof-recovery.db")).expect("state db");
+    let prompt_log = temp.path().join("eof-prompts.jsonl");
+    let mode_file = temp.path().join("eof-mode.txt");
+    let attempt_file = temp.path().join("eof-attempt.txt");
+    let next_id_file = temp.path().join("eof-next-id.txt");
+    let fail_sid_file = temp.path().join("eof-fail-sid.txt");
+    let script_path = temp.path().join("mock-eof-recovery.py");
+    let script = r#"
+import json, os, sys
+from pathlib import Path
+
+log_path = Path(os.environ["EOF_LOG"])
+mode_path = Path(os.environ["EOF_MODE"])
+attempt_path = Path(os.environ["EOF_ATTEMPT"])
+next_id_path = Path(os.environ["EOF_NEXT_ID"])
+fail_sid_path = Path(os.environ["EOF_FAIL_SID"])
+
+def read_int(path):
+    if not path.exists():
+        return 0
+    return int(path.read_text().strip() or "0")
+
+def next_sid():
+    val = read_int(next_id_path) + 1
+    next_id_path.write_text(str(val))
+    return f"sess-eof-{val}"
+
+def read_fail_sid():
+    if not fail_sid_path.exists():
+        return ""
+    return fail_sid_path.read_text().strip()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}}},
+            },
+        })
+    elif method == "session/new":
+        sid = next_sid()
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": []}})
+    elif method in ("session/resume", "session/load"):
+        sid = params.get("sessionId") or next_sid()
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": []}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        mode = mode_path.read_text().strip()
+        n = read_int(attempt_path) + 1
+        attempt_path.write_text(str(n))
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"n": n, "sid": sid, "mode": mode, "text": text}) + "\n")
+
+        if mode == "once_eof_then_ok":
+            if n == 1:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32603, "message": "stream reading error: unexpected EOF"},
+                })
+                continue
+        elif mode == "eof_on_fail_sid":
+            if sid == read_fail_sid():
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32603, "message": "stream reading error: http2: unexpected EOF"},
+                })
+                continue
+        elif mode == "always_eof":
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32603, "message": "agent executor error: generating and executing: unexpected EOF"},
+            })
+            continue
+        elif mode == "mid_turn_eof":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial before eof"}},
+                },
+            })
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32603, "message": "stream reading error: unexpected EOF"},
+            })
+            continue
+        elif mode == "http_502_quoting_eof":
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32603, "message": "HTTP 502 Bad Gateway: stream reading error: unexpected EOF"},
+            })
+            continue
+
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"ok:{sid}"}},
+            },
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    else:
+        if mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+"#;
+    fs::write(&script_path, script).expect("write mock script");
+
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("mkdir repo");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let state_dir = temp.path().join("ads-state");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let make_runner = |retry_count: usize| {
+        let driver = Arc::new(
+            GenericAcpDriver::new("agy", "python3")
+                .with_args([script_path.to_string_lossy().to_string()])
+                .with_env("EOF_LOG", prompt_log.to_string_lossy().to_string())
+                .with_env("EOF_MODE", mode_file.to_string_lossy().to_string())
+                .with_env("EOF_ATTEMPT", attempt_file.to_string_lossy().to_string())
+                .with_env("EOF_NEXT_ID", next_id_file.to_string_lossy().to_string())
+                .with_env("EOF_FAIL_SID", fail_sid_file.to_string_lossy().to_string()),
+        );
+        AcpPromptRunner::new(
+            db.clone(),
+            AcpPromptRunnerConfig::new(driver)
+                .with_agent_id("agy")
+                .with_upstream_retry_count(retry_count)
+                .with_retry_backoff_ms(Some(vec![1, 1, 1]))
+                .with_workspace_state_dir(state_dir.clone()),
+        )
+    };
+
+    let make_turn = |id: i64, history_key: &str, cm_id: &str, text: &str| {
+        let mut payload = serde_json::Map::new();
+        payload.insert("text".to_string(), json!(text));
+        LaneTurn {
+            kind: LaneTurnKind::UserPrompt,
+            key: LaneTurnKey::PromptQueue(id),
+            client_message_id: cm_id.to_string(),
+            auth_user_id: "u-eof".to_string(),
+            user_id: 1,
+            session_id: "s-eof".to_string(),
+            chat_session_id: "acopilot".to_string(),
+            history_key: history_key.to_string(),
+            logical_history_key: history_key.to_string(),
+            lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+            lane_generation: 1,
+            workspace_root: workspace_str.clone(),
+            payload,
+            history_display_text: None,
+            created_at: 1_000 + id * 100,
+            started_at: Some(1_000 + id * 100),
+        }
+    };
+
+    let read_log = || -> Vec<serde_json::Value> {
+        fs::read_to_string(&prompt_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("json log"))
+            .collect()
+    };
+
+    // 1. Establish session `sess-eof-1` on lane-A.
+    let lane_a = "u-eof::s-eof::acopilot::lane-a";
+    fs::write(&mode_file, "normal").expect("mode normal");
+    fs::write(&attempt_file, "0").expect("reset attempt");
+    let runner = make_runner(3);
+    let out1 = runner
+        .run_lane_turn(
+            make_turn(1, lane_a, "cm-eof-1", "PRIMARY_EOF_GOAL"),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 1");
+    assert!(out1.ok);
+
+    // 2. Single transient pre-answer stream EOF -> 1 confirmation retry succeeds on SAME session.
+    fs::write(&mode_file, "once_eof_then_ok").expect("mode once");
+    fs::write(&attempt_file, "0").expect("reset attempt");
+    let events2 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events2_ref = Arc::clone(&events2);
+    let out2 = runner
+        .run_lane_turn(
+            make_turn(2, lane_a, "cm-eof-2", "SINGLE_BLIP"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events2_ref.lock().expect("ev2").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 2");
+    assert!(
+        out2.ok,
+        "single EOF blip should recover on confirmation retry"
+    );
+    assert!(
+        !events2
+            .lock()
+            .expect("ev2")
+            .iter()
+            .any(|ev| ev["type"] == "context"),
+        "single blip must NOT roll over"
+    );
+    let log_after_2 = read_log();
+    assert_eq!(
+        log_after_2.len(),
+        3,
+        "turn 1 + 1 EOF + 1 confirmation retry"
+    );
+    assert_eq!(log_after_2[2]["sid"], "sess-eof-1");
+
+    // 3. Repeated pre-answer stream EOF on established `sess-eof-1` (in-turn) -> confirmation retry
+    //    fails too, then immediately rolls over to fresh session with Full handoff after user text!
+    fs::write(&fail_sid_file, "sess-eof-1").expect("fail sid");
+    fs::write(&mode_file, "eof_on_fail_sid").expect("mode eof_on_fail_sid");
+    fs::write(&attempt_file, "0").expect("reset attempt");
+    let events3 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events3_ref = Arc::clone(&events3);
+    let out3 = runner
+        .run_lane_turn(
+            make_turn(3, lane_a, "cm-eof-3", "RECOVER_BROKEN_EOF"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events3_ref.lock().expect("ev3").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 3");
+    assert!(
+        out3.ok,
+        "repeated EOF should recover via broken-session rollover: {:?}",
+        out3.error
+    );
+    assert!(
+        events3
+            .lock()
+            .expect("ev3")
+            .iter()
+            .any(|ev| ev["type"] == "context" && ev["id"] == "cm-eof-3-rollover-broken-eof"),
+        "expected broken-eof rollover context notice"
+    );
+    let log_after_3 = read_log();
+    assert_eq!(
+        log_after_3.len(),
+        6,
+        "3 prior + 2 EOF on sess-1 + 1 fresh session"
+    );
+    assert_eq!(log_after_3[3]["sid"], "sess-eof-1");
+    assert_eq!(log_after_3[4]["sid"], "sess-eof-1");
+    let fresh_sid = log_after_3[5]["sid"]
+        .as_str()
+        .expect("fresh sid")
+        .to_string();
+    assert_ne!(fresh_sid, "sess-eof-1");
+    let rollover_text = log_after_3[5]["text"].as_str().expect("rollover text");
+    assert!(
+        rollover_text.starts_with("RECOVER_BROKEN_EOF\n\n")
+            && rollover_text.contains("<ads_context_handoff mode=\"full\" target=\"agy\">")
+            && rollover_text.contains("PRIMARY_EOF_GOAL"),
+        "broken-eof rollover must place user text before Full handoff: {rollover_text}"
+    );
+
+    // 4. Mid-turn EOF after partial output must NOT retry or roll over.
+    fs::write(&mode_file, "mid_turn_eof").expect("mode mid_turn_eof");
+    fs::write(&attempt_file, "0").expect("reset attempt");
+    let before_4 = read_log().len();
+    let out4 = runner
+        .run_lane_turn(
+            make_turn(4, lane_a, "cm-eof-4", "MID_TURN_DROP"),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 4");
+    assert!(!out4.ok, "mid-turn EOF must fail without replay");
+    assert_eq!(
+        read_log().len(),
+        before_4 + 1,
+        "mid-turn EOF must attempt once only"
+    );
+
+    // 5. Active background subagent in the lane blocks broken-session rollover/discard.
+    {
+        let conn = db.connect().expect("conn");
+        ads_state::upsert_subagent_session(
+            &conn,
+            &ads_state::UpsertSubagentSession {
+                child_session_id: "subagent-cm-eof-1-bg-child-1",
+                subagent_id: "bg-child-1",
+                auth_user_id: "u-eof",
+                session_id: "s-eof",
+                parent_namespace: ads_state::WEB_ACOPILOT_NAMESPACE,
+                parent_chat_session_id: "acopilot",
+                parent_logical_history_key: lane_a,
+                parent_lane_generation: 1,
+                parent_client_message_id: "cm-eof-1",
+                child_history_key: "u-eof::s-eof::subagent::bg-child-1",
+                role: "Worker",
+                title: "Background worker",
+                prompt: "Run background check",
+                runtime_id: Some("agy"),
+                model_id: None,
+                reasoning_effort: None,
+                read_only: true,
+                transcript_mode: ads_state::SUBAGENT_TRANSCRIPT_UPSTREAM_SNAPSHOT,
+                status: "running",
+                summary: None,
+                output: None,
+                started_at: 100,
+                completed_at: None,
+                elapsed_ms: None,
+                upstream_session_id: Some("conv-bg-eof"),
+                parent_upstream_session_id: None,
+                transcript_path: None,
+                background_async: true,
+                ingested_step_count: 0,
+                revision: 1,
+                updated_at: 100,
+            },
+        )
+        .expect("seed running bg subagent");
+    }
+    fs::write(&mode_file, "always_eof").expect("mode always_eof");
+    fs::write(&attempt_file, "0").expect("reset attempt");
+    let before_5 = read_log().len();
+    let events5 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events5_ref = Arc::clone(&events5);
+    let out5 = runner
+        .run_lane_turn(
+            make_turn(5, lane_a, "cm-eof-5", "BLOCKED_BY_BG"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events5_ref.lock().expect("ev5").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 5");
+    assert!(!out5.ok);
+    assert!(
+        !events5
+            .lock()
+            .expect("ev5")
+            .iter()
+            .any(|ev| ev["type"] == "context"),
+        "active background subagent must block broken-session rollover"
+    );
+    // Capped at 1 confirmation retry (2 attempts total, NOT 4!) and session preserved.
+    assert_eq!(read_log().len(), before_5 + 2);
+
+    // 6. Brand-new lane repeating EOF caps confirmation retries to 1 (2 attempts total) and NEVER rolls over.
+    let lane_fresh = "u-eof::s-eof::acopilot::lane-fresh";
+    fs::write(&mode_file, "always_eof").expect("mode always_eof");
+    fs::write(&attempt_file, "0").expect("reset attempt");
+    let before_6 = read_log().len();
+    let events6 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events6_ref = Arc::clone(&events6);
+    let out6 = runner
+        .run_lane_turn(
+            make_turn(6, lane_fresh, "cm-eof-6", "FRESH_LANE_EOF"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events6_ref.lock().expect("ev6").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 6");
+    assert!(!out6.ok);
+    assert_eq!(
+        read_log().len(),
+        before_6 + 2,
+        "fresh lane stream EOF must cap at 1 confirmation retry (2 attempts)"
+    );
+    assert!(
+        !events6
+            .lock()
+            .expect("ev6")
+            .iter()
+            .any(|ev| ev["type"] == "context"),
+        "fresh lane must never roll over"
+    );
+
+    // 7. HTTP 502 quoting EOF uses normal retry budget (all 4 attempts) and never triggers broken-EOF rollover.
+    let lane_http = "u-eof::s-eof::acopilot::lane-http";
+    fs::write(&mode_file, "normal").expect("mode normal");
+    assert!(
+        runner
+            .run_lane_turn(
+                make_turn(7, lane_http, "cm-http-1", "ESTABLISH_HTTP_LANE"),
+                PromptRunContext::new(Arc::new(|_| {})),
+            )
+            .await
+            .expect("turn 7")
+            .ok
+    );
+    fs::write(&mode_file, "http_502_quoting_eof").expect("mode http502");
+    fs::write(&attempt_file, "0").expect("reset attempt");
+    let before_8 = read_log().len();
+    let events8 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events8_ref = Arc::clone(&events8);
+    let out8 = runner
+        .run_lane_turn(
+            make_turn(8, lane_http, "cm-http-2", "HTTP_502_QUOTING_EOF"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events8_ref.lock().expect("ev8").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 8");
+    assert!(!out8.ok);
+    assert_eq!(
+        read_log().len(),
+        before_8 + 4,
+        "HTTP 502 quoting EOF must follow normal 4-attempt transient retry policy"
+    );
+    assert!(
+        !events8
+            .lock()
+            .expect("ev8")
+            .iter()
+            .any(|ev| ev["type"] == "context"),
+        "HTTP 502 must never trigger broken-session rollover"
+    );
+
+    // 8. Cross-turn recovery when upstream_retry_count = 0 (Turn 9 establishes, Turn 10 fails once,
+    //    Turn 11 immediately rolls over to a fresh session with Full handoff).
+    let runner_zero = make_runner(0);
+    let lane_cross = "u-eof::s-eof::acopilot::lane-cross";
+    fs::write(&mode_file, "normal").expect("mode normal");
+    assert!(
+        runner_zero
+            .run_lane_turn(
+                make_turn(9, lane_cross, "cm-cross-1", "CROSS_TURN_GOAL"),
+                PromptRunContext::new(Arc::new(|_| {})),
+            )
+            .await
+            .expect("turn 9")
+            .ok
+    );
+    let cross_sid = read_log()
+        .last()
+        .expect("cross sid")
+        .get("sid")
+        .and_then(|v| v.as_str())
+        .expect("sid str")
+        .to_string();
+    fs::write(&fail_sid_file, &cross_sid).expect("cross fail sid");
+    fs::write(&mode_file, "eof_on_fail_sid").expect("mode eof_on_fail_sid");
+    let out10 = runner_zero
+        .run_lane_turn(
+            make_turn(10, lane_cross, "cm-cross-2", "FIRST_CROSS_DROP"),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 10");
+    assert!(
+        !out10.ok,
+        "first cross-turn EOF with retry=0 fails and records streak"
+    );
+
+    let events11 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let events11_ref = Arc::clone(&events11);
+    let out11 = runner_zero
+        .run_lane_turn(
+            make_turn(11, lane_cross, "cm-cross-3", "SECOND_CROSS_RECOVER"),
+            PromptRunContext::new(Arc::new(move |ev| {
+                events11_ref.lock().expect("ev11").push(ev);
+            })),
+        )
+        .await
+        .expect("turn 11");
+    assert!(
+        out11.ok,
+        "second cross-turn EOF with retry=0 must recover via rollover: {:?}",
+        out11.error
+    );
+    assert!(
+        events11
+            .lock()
+            .expect("ev11")
+            .iter()
+            .any(|ev| ev["type"] == "context" && ev["id"] == "cm-cross-3-rollover-broken-eof"),
+        "expected cross-turn broken-eof rollover context notice"
+    );
+    let recovered_cross_sid = read_log()
+        .last()
+        .expect("recovered cross")
+        .get("sid")
+        .and_then(|v| v.as_str())
+        .expect("sid str")
+        .to_string();
+    assert_ne!(recovered_cross_sid, cross_sid);
+
+    runner.shutdown().await;
+    runner_zero.shutdown().await;
+}
+
+#[tokio::test]
+async fn agy_silent_end_turn_pre_answer_eof_banner_resets_wedged_session_without_in_turn_replay() {
+    let temp = TempDir::new().expect("temp dir");
+    let db = StateDb::open(temp.path().join("state-agy-banner-eof.db")).expect("state db");
+    let host_gemini_dir = temp.path().join("gemini-home");
+    let conv_dir = host_gemini_dir
+        .join("antigravity-cli")
+        .join("conversations");
+    fs::create_dir_all(&conv_dir).expect("mkdir conversations");
+    let prompt_log = temp.path().join("agy-banner-prompts.jsonl");
+    let mode_file = temp.path().join("agy-banner-mode.txt");
+    let next_id_file = temp.path().join("agy-banner-next-id.txt");
+
+    // Executable fake `agy` binary writing real `steps` rows to `conversations/<sid>.db`.
+    let fake_agy = temp.path().join("fake-agy");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sqlite3, sys
+from pathlib import Path
+
+conv_dir = Path(os.environ["FAKE_AGY_CONV_DIR"])
+log_path = Path(os.environ["FAKE_AGY_LOG"])
+mode_path = Path(os.environ["FAKE_AGY_MODE"])
+next_id_path = Path(os.environ["FAKE_AGY_NEXT_ID"])
+
+def next_sid():
+    val = int(next_id_path.read_text().strip() or "0") + 1 if next_id_path.exists() else 1
+    next_id_path.write_text(str(val))
+    return f"agy-conv-{val}"
+
+def append_steps(sid, rows):
+    db_path = conv_dir / f"{sid}.db"
+    con = sqlite3.connect(str(db_path))
+    con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, step_payload BLOB)")
+    max_idx = con.execute("SELECT COALESCE(MAX(idx), -1) FROM steps").fetchone()[0]
+    for offset, (stype, status, payload) in enumerate(rows, start=1):
+        con.execute("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)", (max_idx + offset, stype, status, payload))
+    con.commit()
+    con.close()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}}},
+            },
+        })
+    elif method == "session/new":
+        sid = next_sid()
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": []}})
+    elif method in ("session/resume", "session/load"):
+        sid = params.get("sessionId") or next_sid()
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": []}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        blocks = params.get("prompt") or []
+        text = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        mode = mode_path.read_text().strip()
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"sid": sid, "mode": mode, "text": text}) + "\n")
+
+        if mode == "banner_eof_on_conv_1" and sid == "agy-conv-1":
+            append_steps(
+                sid,
+                [
+                    (14, 3, text.encode("utf-8")),
+                    (15, 7, b"aborted planner step"),
+                    (17, 3, b"There was a network issue connecting to the server, please try again.\x12>agent executor error: generating and executing: unexpected EOF2"),
+                ],
+            )
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "There was a network issue connecting to the server, please try again."},
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+
+        append_steps(
+            sid,
+            [
+                (14, 3, text.encode("utf-8")),
+                (15, 3, f"ok:{sid}".encode("utf-8")),
+            ],
+        )
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"ok:{sid}"}},
+            },
+        })
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    else:
+        if mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+"#;
+    fs::write(&fake_agy, script).expect("write fake agy");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&fake_agy).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_agy, perms).expect("chmod");
+    }
+
+    let workspace = temp.path().join("repo");
+    fs::create_dir_all(&workspace).expect("mkdir repo");
+    let workspace_str = workspace.to_string_lossy().to_string();
+    let state_dir = temp.path().join("ads-state");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let agy_cfg = ads_acp::AgyDriverConfig::default()
+        .with_binary(fake_agy.to_string_lossy().to_string())
+        .with_host_gemini_dir(host_gemini_dir)
+        .with_env("FAKE_AGY_CONV_DIR", conv_dir.to_string_lossy().to_string())
+        .with_env("FAKE_AGY_LOG", prompt_log.to_string_lossy().to_string())
+        .with_env("FAKE_AGY_MODE", mode_file.to_string_lossy().to_string())
+        .with_env(
+            "FAKE_AGY_NEXT_ID",
+            next_id_file.to_string_lossy().to_string(),
+        );
+    let runner = AcpPromptRunner::new(
+        db.clone(),
+        AcpPromptRunnerConfig::new(Arc::new(ads_acp::AgyDriver::new(agy_cfg)))
+            .with_agent_id("agy")
+            .with_upstream_retry_count(3)
+            .with_retry_backoff_ms(Some(vec![1, 1, 1]))
+            .with_workspace_state_dir(state_dir),
+    );
+
+    let history_key = "u-agy-b::s-agy-b::acopilot::gen1";
+    let storage_key = build_acp_session_storage_key(
+        history_key,
+        &workspace_str,
+        "agy",
+        None,
+        ads_state::WEB_ACOPILOT_NAMESPACE,
+    );
+    let make_turn = |id: i64, cm_id: &str, text: &str| {
+        let mut payload = serde_json::Map::new();
+        payload.insert("text".to_string(), json!(text));
+        LaneTurn {
+            kind: LaneTurnKind::UserPrompt,
+            key: LaneTurnKey::PromptQueue(id),
+            client_message_id: cm_id.to_string(),
+            auth_user_id: "u-agy-b".to_string(),
+            user_id: 1,
+            session_id: "s-agy-b".to_string(),
+            chat_session_id: "acopilot".to_string(),
+            history_key: history_key.to_string(),
+            logical_history_key: history_key.to_string(),
+            lane_namespace: ads_state::WEB_ACOPILOT_NAMESPACE.to_string(),
+            lane_generation: 1,
+            workspace_root: workspace_str.clone(),
+            payload,
+            history_display_text: None,
+            created_at: 1_000 + id * 100,
+            started_at: Some(1_000 + id * 100),
+        }
+    };
+
+    // 1. Establish `agy-conv-1`.
+    fs::write(&mode_file, "normal").expect("normal");
+    let out1 = runner
+        .run_lane_turn(
+            make_turn(1, "cm-b-1", "ESTABLISH_AGY_GOAL"),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 1");
+    assert!(out1.ok);
+    assert_eq!(
+        load_acp_session_id(&db, &storage_key)
+            .expect("load sid")
+            .as_deref(),
+        Some("agy-conv-1")
+    );
+
+    // 2. First silent `end_turn` network-banner drop -> detected via DB, does NOT replay in-turn,
+    //    and preserves `agy-conv-1` for now.
+    fs::write(&mode_file, "banner_eof_on_conv_1").expect("banner eof");
+    let out2 = runner
+        .run_lane_turn(
+            make_turn(2, "cm-b-2", "FIRST_BANNER_DROP"),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 2");
+    assert!(!out2.ok, "first silent end_turn EOF banner must fail");
+    assert_eq!(
+        load_acp_session_id(&db, &storage_key)
+            .expect("load sid")
+            .as_deref(),
+        Some("agy-conv-1"),
+        "first drop keeps session reusable"
+    );
+
+    // 3. Second consecutive silent `end_turn` network-banner drop -> does NOT replay in-turn
+    //    (preserving output fence), but discards wedged `agy-conv-1` and clears binding!
+    let out3 = runner
+        .run_lane_turn(
+            make_turn(3, "cm-b-3", "SECOND_BANNER_DROP"),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 3");
+    assert!(
+        !out3.ok,
+        "second streamed banner drop must not replay in-turn"
+    );
+    assert!(
+        out3.error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Reset wedged ACP session")),
+        "expected reset hint in error message: {:?}",
+        out3.error
+    );
+    assert!(
+        load_acp_session_id(&db, &storage_key)
+            .expect("load sid")
+            .is_none(),
+        "wedged session binding must be cleared after second consecutive pre-answer EOF"
+    );
+
+    // 4. Next turn automatically opens fresh `agy-conv-2` with Full handoff after user text!
+    let out4 = runner
+        .run_lane_turn(
+            make_turn(4, "cm-b-4", "RECOVER_ON_FRESH_AGY"),
+            PromptRunContext::new(Arc::new(|_| {})),
+        )
+        .await
+        .expect("turn 4");
+    assert!(
+        out4.ok,
+        "next turn after reset must recover on fresh session: {:?}",
+        out4.error
+    );
+    assert_eq!(
+        load_acp_session_id(&db, &storage_key)
+            .expect("load sid")
+            .as_deref(),
+        Some("agy-conv-2")
+    );
+    let logged: Vec<serde_json::Value> = fs::read_to_string(&prompt_log)
+        .expect("read log")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json"))
+        .collect();
+    assert_eq!(
+        logged.len(),
+        4,
+        "no duplicate in-turn replay on streamed banners"
+    );
+    let final_text = logged[3]["text"].as_str().expect("final text");
+    assert!(
+        final_text.starts_with("RECOVER_ON_FRESH_AGY\n\n")
+            && final_text.contains("<ads_context_handoff mode=\"full\" target=\"agy\">")
+            && final_text.contains("ESTABLISH_AGY_GOAL"),
+        "recovered turn must carry Full handoff after user text: {final_text}"
+    );
 
     runner.shutdown().await;
 }
