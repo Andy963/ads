@@ -20,13 +20,17 @@ export interface FormattedContextUsageBadge {
 
 function parsePositiveNumber(raw: unknown): number | null {
   if (typeof raw === "number") {
-    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : null;
+    if (!Number.isFinite(raw)) return null;
+    const floored = Math.floor(raw);
+    return floored > 0 ? floored : null;
   }
   if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (!trimmed) return null;
     const parsed = Number(trimmed);
-    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
+    if (!Number.isFinite(parsed)) return null;
+    const floored = Math.floor(parsed);
+    return floored > 0 ? floored : null;
   }
   return null;
 }

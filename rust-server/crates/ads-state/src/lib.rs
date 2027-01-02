@@ -78,8 +78,10 @@ pub use handoff_watermark_store::{
     SessionContextUsageSnapshot, build_native_handoff_watermark_key,
     build_session_context_usage_key, clear_context_handoff_watermark,
     clear_context_handoff_watermarks_matching, clear_session_context_usage,
-    list_session_context_usage_for_runtime, load_context_handoff_watermark,
-    load_session_context_usage, save_context_handoff_watermark, save_session_context_usage,
+    context_models_compatible, list_session_context_usage_for_runtime,
+    load_context_handoff_watermark, load_session_context_usage,
+    normalize_model_family_for_context_match, save_context_handoff_watermark,
+    save_session_context_usage,
 };
 pub use history_store::{
     ASSISTANT_ITEM_HISTORY_PREFIX, ASSISTANT_PHASE_HISTORY_PREFIX,

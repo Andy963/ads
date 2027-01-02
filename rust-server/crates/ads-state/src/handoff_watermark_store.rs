@@ -36,6 +36,58 @@ pub fn build_session_context_usage_key(runtime_scope: &str, session_id: &str) ->
     format!("{scope}::{sid}")
 }
 
+/// Normalizes a model identifier to its base model family for context-window compatibility
+/// checks by stripping runtime prefixes (`agy:`, `codex:`, `native:`) and stacked trailing
+/// effort/thinking suffixes (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-thinking`).
+pub fn normalize_model_family_for_context_match(raw: &str) -> String {
+    let mut normalized = raw.trim().to_ascii_lowercase();
+    for prefix in ["agy:", "codex:", "native:"] {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            normalized = rest.trim().to_string();
+            break;
+        }
+    }
+    loop {
+        let mut stripped = false;
+        for suffix in [
+            "-minimal",
+            "-low",
+            "-medium",
+            "-high",
+            "-xhigh",
+            "-max",
+            "-thinking",
+        ] {
+            if let Some(base) = normalized.strip_suffix(suffix)
+                && !base.is_empty()
+            {
+                normalized = base.to_string();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    normalized
+}
+
+/// Returns `true` when two optional model identifiers refer to the same base model family
+/// (or when either side is absent).
+pub fn context_models_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+    match (
+        a.map(str::trim).filter(|v| !v.is_empty()),
+        b.map(str::trim).filter(|v| !v.is_empty()),
+    ) {
+        (Some(lhs), Some(rhs)) => {
+            normalize_model_family_for_context_match(lhs)
+                == normalize_model_family_for_context_match(rhs)
+        }
+        _ => true,
+    }
+}
+
 pub fn save_session_context_usage(
     connection: &Connection,
     runtime_scope: &str,
@@ -43,11 +95,11 @@ pub fn save_session_context_usage(
     snapshot: &SessionContextUsageSnapshot,
 ) -> StateResult<()> {
     let key = build_session_context_usage_key(runtime_scope, session_id);
-    if key.is_empty() || snapshot.is_empty() {
+    if key.is_empty() {
         return Ok(());
     }
     let normalized = SessionContextUsageSnapshot {
-        used: snapshot.used,
+        used: snapshot.used.filter(|value| *value > 0),
         size: snapshot.size.filter(|value| *value > 0),
         model: snapshot
             .model
@@ -99,6 +151,7 @@ pub fn load_session_context_usage(
     let parsed = serde_json::from_str::<SessionContextUsageSnapshot>(&raw)
         .ok()
         .map(|mut snap| {
+            snap.used = snap.used.filter(|value| *value > 0);
             snap.size = snap.size.filter(|value| *value > 0);
             snap.model = snap
                 .model
@@ -121,10 +174,15 @@ pub fn list_session_context_usage_for_runtime(
         return Ok(HashMap::new());
     }
     let prefix = format!("{scope}::");
-    let mut stmt = connection.prepare("SELECT key, value FROM kv_state WHERE namespace = ?1")?;
-    let rows = stmt.query_map(params![SESSION_CONTEXT_USAGE_NAMESPACE], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
+    let upper = format!("{scope}:;");
+    let mut stmt = connection.prepare(
+        "SELECT key, value FROM kv_state
+         WHERE namespace = ?1 AND key >= ?2 AND key < ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![SESSION_CONTEXT_USAGE_NAMESPACE, &prefix, &upper],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
     let mut out = HashMap::new();
     for row in rows {
         let (key, raw) = row?;
@@ -135,6 +193,7 @@ pub fn list_session_context_usage_for_runtime(
             continue;
         }
         if let Ok(mut snap) = serde_json::from_str::<SessionContextUsageSnapshot>(&raw) {
+            snap.used = snap.used.filter(|value| *value > 0);
             snap.size = snap.size.filter(|value| *value > 0);
             snap.model = snap
                 .model
@@ -434,5 +493,37 @@ mod tests {
                 .expect("codex intact")
                 .is_some()
         );
+
+        // Zero-value snapshots must never overwrite a positive cached snapshot.
+        save_session_context_usage(
+            &conn,
+            "codex",
+            "codex-1",
+            &SessionContextUsageSnapshot {
+                used: Some(0),
+                size: Some(0),
+                model: Some("gpt-5.4".to_string()),
+                updated_at: 1_700_000_200,
+            },
+        )
+        .expect("ignore zero overwrite");
+        let preserved = load_session_context_usage(&conn, "codex", "codex-1")
+            .expect("load preserved")
+            .expect("preserved present");
+        assert_eq!(preserved.used, Some(45_618));
+        assert_eq!(preserved.size, Some(258_400));
+
+        assert_eq!(
+            normalize_model_family_for_context_match("agy:claude-opus-4-6-thinking-high"),
+            "claude-opus-4-6"
+        );
+        assert!(context_models_compatible(
+            Some("claude-opus-4-6-thinking-high"),
+            Some("claude-opus-4-6")
+        ));
+        assert!(!context_models_compatible(
+            Some("gemini-4-neon-xhigh"),
+            Some("claude-opus-4-6-thinking-high")
+        ));
     }
 }

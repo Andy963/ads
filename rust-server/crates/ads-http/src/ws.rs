@@ -2245,6 +2245,20 @@ async fn send_bootstrap_frames(
         return false;
     }
     for frame in &bootstrap.replay {
+        if frame.get("type").and_then(Value::as_str) == Some("usage") {
+            if !in_flight {
+                continue;
+            }
+            let matches_active_agent = frame
+                .get("agentId")
+                .or_else(|| frame.get("agent_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|id| !id.is_empty() && id.eq_ignore_ascii_case(active_agent_id));
+            if !matches_active_agent {
+                continue;
+            }
+        }
         if !send_json(socket, frame.clone()).await {
             return false;
         }
@@ -5086,6 +5100,39 @@ async fn handle_prompt_message(
     .await
 }
 
+async fn attach_lane_context_usage_to_agents_frame(
+    frame: &mut Value,
+    state: &AppState,
+    lane: &LaneBinding,
+    workspace_root: &Path,
+    active_agent_id: &str,
+) {
+    let db = state.auth.db().clone();
+    let registry = state.runtime_registry.clone();
+    let lane = lane.clone();
+    let workspace_root = workspace_root.to_path_buf();
+    let agent_for_usage = active_agent_id.to_string();
+    let context_usage = tokio::task::spawn_blocking(move || {
+        let conn = db.connect().ok()?;
+        load_lane_context_usage_on_conn(
+            &conn,
+            registry.as_deref(),
+            &lane,
+            &workspace_root,
+            &agent_for_usage,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+    if let Some(obj) = frame.as_object_mut() {
+        obj.insert(
+            "contextUsage".to_string(),
+            context_usage.map(|u| json!(u)).unwrap_or(Value::Null),
+        );
+    }
+}
+
 async fn handle_set_agent(
     socket: &mut LaneSocket<'_>,
     connection: &mut ConnectionContext<'_>,
@@ -5112,11 +5159,16 @@ async fn handle_set_agent(
         {
             return false;
         }
-        return send_json(
-            socket,
-            build_agents(connection.state, &connection.active_agent_id),
+        let mut frame = build_agents(connection.state, &connection.active_agent_id);
+        attach_lane_context_usage_to_agents_frame(
+            &mut frame,
+            connection.state,
+            &connection.lane,
+            &connection.current_cwd,
+            &connection.active_agent_id,
         )
         .await;
+        return send_json(socket, frame).await;
     }
 
     if let Some(registry) = connection.state.runtime_registry.as_ref() {
@@ -5125,11 +5177,16 @@ async fn handle_set_agent(
             if !send_json(socket, json!({ "type": "error", "message": message })).await {
                 return false;
             }
-            return send_json(
-                socket,
-                build_agents(connection.state, &connection.active_agent_id),
+            let mut frame = build_agents(connection.state, &connection.active_agent_id);
+            attach_lane_context_usage_to_agents_frame(
+                &mut frame,
+                connection.state,
+                &connection.lane,
+                &connection.current_cwd,
+                &connection.active_agent_id,
             )
             .await;
+            return send_json(socket, frame).await;
         }
         let canonical = registry
             .resolve_runtime_agent_id(&requested)
@@ -5145,31 +5202,15 @@ async fn handle_set_agent(
         }
         connection.active_agent_id = canonical.clone();
         save_lane_agent_async(registry, &connection.lane.logical_history_key, &canonical).await;
-        let db = connection.state.auth.db().clone();
-        let reg = Arc::clone(registry);
-        let lane = connection.lane.clone();
-        let workspace_root = connection.current_cwd.clone();
-        let agent_for_usage = canonical.clone();
-        let context_usage = tokio::task::spawn_blocking(move || {
-            let conn = db.connect().ok()?;
-            load_lane_context_usage_on_conn(
-                &conn,
-                Some(reg.as_ref()),
-                &lane,
-                &workspace_root,
-                &agent_for_usage,
-            )
-        })
-        .await
-        .ok()
-        .flatten();
         let mut frame = build_agents(connection.state, &connection.active_agent_id);
-        if let Some(obj) = frame.as_object_mut() {
-            obj.insert(
-                "contextUsage".to_string(),
-                context_usage.map(|u| json!(u)).unwrap_or(Value::Null),
-            );
-        }
+        attach_lane_context_usage_to_agents_frame(
+            &mut frame,
+            connection.state,
+            &connection.lane,
+            &connection.current_cwd,
+            &connection.active_agent_id,
+        )
+        .await;
         return send_json(socket, frame).await;
     }
 
@@ -5194,11 +5235,16 @@ async fn handle_set_agent(
         }
         connection.active_agent_id = requested;
     }
-    send_json(
-        socket,
-        build_agents(connection.state, &connection.active_agent_id),
+    let mut frame = build_agents(connection.state, &connection.active_agent_id);
+    attach_lane_context_usage_to_agents_frame(
+        &mut frame,
+        connection.state,
+        &connection.lane,
+        &connection.current_cwd,
+        &connection.active_agent_id,
     )
-    .await
+    .await;
+    send_json(socket, frame).await
 }
 
 async fn handle_model_override(
@@ -5368,15 +5414,19 @@ async fn handle_model_override(
 
     match resolved {
         Ok(Ok((resolved_id, label))) => {
-            if connection.state.runtime_registry.is_some()
-                && agent_changed
-                && !send_json(
-                    socket,
-                    build_agents(connection.state, &connection.active_agent_id),
+            if connection.state.runtime_registry.is_some() && agent_changed {
+                let mut agents_frame = build_agents(connection.state, &connection.active_agent_id);
+                attach_lane_context_usage_to_agents_frame(
+                    &mut agents_frame,
+                    connection.state,
+                    &connection.lane,
+                    &connection.current_cwd,
+                    &connection.active_agent_id,
                 )
-                .await
-            {
-                return false;
+                .await;
+                if !send_json(socket, agents_frame).await {
+                    return false;
+                }
             }
             if !is_passive_sync {
                 let _ = cancel_pending_quota_resumes_for_connection(connection);
@@ -5417,9 +5467,17 @@ async fn handle_model_override(
             if let Some(registry) = connection.state.runtime_registry.as_ref()
                 && agent_changed
             {
-                let agents_frame = build_agents_with_default_model(
+                let mut agents_frame = build_agents_with_default_model(
                     connection.state,
                     registry,
+                    &connection.active_agent_id,
+                )
+                .await;
+                attach_lane_context_usage_to_agents_frame(
+                    &mut agents_frame,
+                    connection.state,
+                    &connection.lane,
+                    &connection.current_cwd,
                     &connection.active_agent_id,
                 )
                 .await;
@@ -5442,9 +5500,17 @@ async fn handle_model_override(
             if let Some(registry) = connection.state.runtime_registry.as_ref()
                 && agent_changed
             {
-                let agents_frame = build_agents_with_default_model(
+                let mut agents_frame = build_agents_with_default_model(
                     connection.state,
                     registry,
+                    &connection.active_agent_id,
+                )
+                .await;
+                attach_lane_context_usage_to_agents_frame(
+                    &mut agents_frame,
+                    connection.state,
+                    &connection.lane,
+                    &connection.current_cwd,
                     &connection.active_agent_id,
                 )
                 .await;
@@ -5534,6 +5600,16 @@ async fn reconcile_agents_broadcast_for_connection(
                 map.insert("effectiveModelReasoningEffort".to_string(), json!("high"));
             }
         }
+    }
+    if agent_changed {
+        attach_lane_context_usage_to_agents_frame(
+            &mut frame,
+            connection.state,
+            &connection.lane,
+            &connection.current_cwd,
+            &connection.active_agent_id,
+        )
+        .await;
     }
     frame
 }
@@ -7120,12 +7196,12 @@ async fn discard_active_acp_session_for_lane(
     );
     runner.discard_session(&storage_key).await;
     if clear_persisted_state {
-        if let Ok(Some(session_id)) = ads_acp::load_acp_session_id(db, &storage_key)
-            && let Ok(conn) = db.connect()
-        {
-            let _ = ads_state::clear_session_context_usage(&conn, runner.driver_id(), &session_id);
-        }
-        let _ = ads_acp::clear_acp_session_state(db, &storage_key);
+        let db = db.clone();
+        let driver_id = runner.driver_id().to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = ads_acp::clear_acp_session_state_and_usage(&db, &storage_key, &driver_id);
+        })
+        .await;
     }
 }
 

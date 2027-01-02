@@ -22,10 +22,11 @@ use ads_runtime::{
 use ads_state::{
     CONTEXT_HANDOFF_WATERMARK_NAMESPACE, ContextHandoffWatermark,
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
-    HistoryStore, IndexedHistoryEntry, PromptExecutionMetadata, SessionContextUsageSnapshot,
-    StateDb, StateError, StateResult, build_client_message_history_kind, history_client_message_id,
-    is_intermediate_assistant_history_kind, load_context_handoff_watermark,
-    save_context_handoff_watermark, save_session_context_usage,
+    HistoryStore, IndexedHistoryEntry, PromptExecutionMetadata, SESSION_CONTEXT_USAGE_NAMESPACE,
+    SessionContextUsageSnapshot, StateDb, StateError, StateResult,
+    build_client_message_history_kind, build_session_context_usage_key, context_models_compatible,
+    history_client_message_id, is_intermediate_assistant_history_kind,
+    load_context_handoff_watermark, save_context_handoff_watermark, save_session_context_usage,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -445,15 +446,26 @@ impl AcpPromptRunner {
         let prev_same_session = prev
             .as_ref()
             .filter(|wm| wm.session_id.trim() == session_id);
-        let last_context_used = usage
-            .and_then(|u| u.used)
-            .or_else(|| prev_same_session.and_then(|wm| wm.last_context_used));
-        let last_context_size = usage
-            .and_then(|u| u.size)
-            .or_else(|| prev_same_session.and_then(|wm| wm.last_context_size));
-        let normalized_model = model
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+        let incoming_used = usage.and_then(|u| u.used).filter(|v| *v > 0);
+        let incoming_size = usage.and_then(|u| u.size).filter(|v| *v > 0);
+        let incoming_model = model.map(str::trim).filter(|v| !v.is_empty());
+        let prev_model_compatible = prev_same_session
+            .is_some_and(|wm| context_models_compatible(incoming_model, wm.last_model.as_deref()));
+        let last_context_used = incoming_used.or_else(|| {
+            prev_same_session
+                .and_then(|wm| wm.last_context_used)
+                .filter(|v| *v > 0)
+        });
+        let last_context_size = incoming_size.or_else(|| {
+            prev_model_compatible
+                .then(|| {
+                    prev_same_session
+                        .and_then(|wm| wm.last_context_size)
+                        .filter(|v| *v > 0)
+                })
+                .flatten()
+        });
+        let normalized_model = incoming_model
             .map(str::to_string)
             .or_else(|| prev_same_session.and_then(|wm| wm.last_model.clone()));
         save_context_handoff_watermark(
@@ -468,7 +480,10 @@ impl AcpPromptRunner {
                 updated_at,
             },
         )?;
-        if last_context_used.is_some() || last_context_size.is_some() {
+        let has_fresh_usage = incoming_used.is_some() || incoming_size.is_some();
+        if (has_fresh_usage || prev_model_compatible)
+            && (last_context_used.is_some() || last_context_size.is_some())
+        {
             let _ = save_session_context_usage(
                 &connection,
                 self.config.driver.id(),
@@ -2738,6 +2753,43 @@ pub fn clear_acp_session_state(db: &StateDb, key: &str) -> StateResult<()> {
     Ok(())
 }
 
+/// Atomically clears the lane's persisted ACP session ID, handoff watermark, and (when a session
+/// was bound) its durable per-session context usage snapshot in a single SQLite write transaction.
+pub fn clear_acp_session_state_and_usage(
+    db: &StateDb,
+    key: &str,
+    driver_id: &str,
+) -> StateResult<()> {
+    let mut connection = db.connect()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let session_id: Option<String> = tx
+        .query_row(
+            "SELECT value FROM kv_state WHERE namespace = ?1 AND key = ?2",
+            params![ACP_THREAD_NAMESPACE, key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(session_id) = session_id {
+        let usage_key = build_session_context_usage_key(driver_id, &session_id);
+        if !usage_key.is_empty() {
+            tx.execute(
+                "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+                params![SESSION_CONTEXT_USAGE_NAMESPACE, usage_key],
+            )?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+        params![ACP_THREAD_NAMESPACE, key],
+    )?;
+    tx.execute(
+        "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+        params![CONTEXT_HANDOFF_WATERMARK_NAMESPACE, key],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProactiveRolloverTrigger {
     used: u64,
@@ -3377,5 +3429,106 @@ mod tests {
             missing_err.contains("not found"),
             "unexpected err: {missing_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn save_turn_watermark_does_not_poison_context_size_across_model_switch_or_zero_usage() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("open db");
+        let config = AcpPromptRunnerConfig::new(Arc::new(crate::driver::GenericAcpDriver::new(
+            "agy", "agy",
+        )));
+        let runner = AcpPromptRunner::new(db.clone(), config);
+        let history = HistoryStore::new("web-acopilot", 200, 16_000);
+        let storage_key = "u1::p1::acopilot:generation:1::/repo::agy::default::web-acopilot";
+        let epoch = runner.workspace_supervisor.epoch();
+
+        // Turn 1: Gemini reports authoritative 1M window.
+        runner
+            .save_turn_watermark(
+                storage_key,
+                epoch,
+                "sess-model-switch",
+                &history,
+                "u1::p1::acopilot:generation:1",
+                Some(&crate::protocol::UsageUpdateInfo {
+                    used: Some(300_000),
+                    size: Some(1_048_576),
+                    ..Default::default()
+                }),
+                Some("gemini-4-neon"),
+                1_000,
+            )
+            .expect("save turn 1");
+
+        // Turn 2: Same model family with zero usage must not clobber positive cached values.
+        runner
+            .save_turn_watermark(
+                storage_key,
+                epoch,
+                "sess-model-switch",
+                &history,
+                "u1::p1::acopilot:generation:1",
+                Some(&crate::protocol::UsageUpdateInfo {
+                    used: Some(0),
+                    size: Some(0),
+                    ..Default::default()
+                }),
+                Some("gemini-4-neon-xhigh"),
+                1_500,
+            )
+            .expect("save turn 2");
+        {
+            let conn = db.connect().expect("conn");
+            let wm = load_context_handoff_watermark(&conn, storage_key)
+                .expect("load wm")
+                .expect("wm present");
+            assert_eq!(wm.last_context_used, Some(300_000));
+            assert_eq!(wm.last_context_size, Some(1_048_576));
+            let cached = ads_state::load_session_context_usage(&conn, "agy", "sess-model-switch")
+                .expect("load cache")
+                .expect("cache present");
+            assert_eq!(cached.used, Some(300_000));
+            assert_eq!(cached.size, Some(1_048_576));
+        }
+
+        // Turn 3: User switches to Claude and hits quota pause (usage: None) -> must NOT carry
+        // forward Gemini's 1M context size onto Claude in either watermark or durable cache.
+        runner
+            .save_turn_watermark(
+                storage_key,
+                epoch,
+                "sess-model-switch",
+                &history,
+                "u1::p1::acopilot:generation:1",
+                None,
+                Some("claude-opus-4-6-thinking-high"),
+                2_000,
+            )
+            .expect("save turn 3");
+        {
+            let conn = db.connect().expect("conn");
+            let wm = load_context_handoff_watermark(&conn, storage_key)
+                .expect("load wm")
+                .expect("wm present");
+            assert_eq!(wm.last_context_used, Some(300_000));
+            assert_eq!(
+                wm.last_context_size, None,
+                "must not carry previous model's context size onto a different model family"
+            );
+            assert_eq!(
+                wm.last_model.as_deref(),
+                Some("claude-opus-4-6-thinking-high")
+            );
+            let cached = ads_state::load_session_context_usage(&conn, "agy", "sess-model-switch")
+                .expect("load cache")
+                .expect("cache present");
+            assert_eq!(
+                cached.model.as_deref(),
+                Some("gemini-4-neon-xhigh"),
+                "durable cache must not be poisoned with new model + old size"
+            );
+            assert_eq!(cached.size, Some(1_048_576));
+        }
     }
 }

@@ -42,6 +42,29 @@ struct ResumeTestHarness {
 }
 
 fn setup_resume_harness(default_agent_id: &str) -> ResumeTestHarness {
+    setup_resume_harness_inner(default_agent_id, None)
+}
+
+struct NoopNativeRunner;
+
+impl PromptQueueRunner for NoopNativeRunner {
+    fn run_lane_turn<'a>(
+        &'a self,
+        _entry: LaneTurn,
+        _context: PromptRunContext,
+    ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
+        Box::pin(async { Ok(PromptQueueRunOutcome::success()) })
+    }
+}
+
+fn setup_resume_harness_with_native(default_agent_id: &str) -> ResumeTestHarness {
+    setup_resume_harness_inner(default_agent_id, Some(Arc::new(NoopNativeRunner)))
+}
+
+fn setup_resume_harness_inner(
+    default_agent_id: &str,
+    native_runner: Option<Arc<dyn PromptQueueRunner>>,
+) -> ResumeTestHarness {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let db = StateDb::open(tempdir.path().join("state.db")).expect("state db");
     insert_user(
@@ -76,6 +99,7 @@ fn setup_resume_harness(default_agent_id: &str) -> ResumeTestHarness {
     reg_cfg.codex_home = Some(codex_home.clone());
     reg_cfg.agy_binary = "/nonexistent-agy-for-test".to_string();
     reg_cfg.codex_acp_binary = "/nonexistent-codex-for-test".to_string();
+    reg_cfg.native_runner = native_runner;
     let registry = RuntimeRegistry::new(reg_cfg);
 
     let auth = Arc::new(AuthService::new(
@@ -1363,7 +1387,7 @@ async fn zero_turn_sessions_excluded_across_all_runtimes_preserve_scan_budget_si
 async fn task_resume_backfills_context_usage_across_codex_agy_and_native_and_syncs_peer_tab() {
     // 1. Codex: rollout token_count populates watermark, welcome.contextUsage (initiating + peer),
     //    reconnect welcome, session_list_result, and set_agent clears/restores cleanly.
-    let harness = setup_resume_harness(CODEX_AGENT_ID);
+    let harness = setup_resume_harness_with_native(CODEX_AGENT_ID);
     let rollout_path = harness
         .codex_home
         .join("sessions/2026/12/12/rollout-2026-12-12T08-00-00-codex-usage-1.jsonl");
@@ -1554,6 +1578,18 @@ async fn task_resume_backfills_context_usage_across_codex_agy_and_native_and_syn
                 .expect("update native turn");
     }
 
+    // Pin the lane to codex so initial bootstrap stays on codex even with a ready native runner.
+    {
+        let conn = harness.db.connect().expect("conn");
+        let logical = logical_history_key("user-1", "proj-1", "acopilot");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES ('web_lane_agent', ?1, 'codex', 1700000000)
+             ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![logical],
+        )
+        .expect("pin lane agent to codex");
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let origin = "http://localhost:8787";
@@ -1636,6 +1672,161 @@ async fn task_resume_backfills_context_usage_across_codex_agy_and_native_and_syn
     assert_eq!(reconnect_welcome["contextUsage"]["used"], json!(239_200));
     assert_eq!(reconnect_welcome["contextUsage"]["size"], json!(258_400));
     drop(ws3);
+
+    async fn read_agents_reply(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Value {
+        loop {
+            let frame = read_until_type(ws, "agents").await;
+            if frame.get("activeAgentId").and_then(Value::as_str).is_some() {
+                return frame;
+            }
+        }
+    }
+
+    // Verify set_agent restores active runtime contextUsage on rejection (unready agy),
+    // clears when switching to a fresh runtime (native), and handles subsequent rejection cleanly.
+    ws1.send(Message::Text(
+        json!({ "type": "set_agent", "payload": { "agentId": "agy" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("set_agent unready agy");
+    let _err = read_until_type(&mut ws1, "error").await;
+    let rejected_agents = read_agents_reply(&mut ws1).await;
+    assert_eq!(rejected_agents["activeAgentId"], json!("codex"));
+    assert_eq!(rejected_agents["contextUsage"]["used"], json!(239_200));
+    assert_eq!(rejected_agents["contextUsage"]["size"], json!(258_400));
+
+    ws1.send(Message::Text(
+        json!({ "type": "set_agent", "payload": { "agentId": "native" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("set_agent native");
+    let native_agents = read_agents_reply(&mut ws1).await;
+    assert_eq!(native_agents["activeAgentId"], json!("native"));
+    assert_eq!(native_agents["contextUsage"], Value::Null);
+
+    ws1.send(Message::Text(
+        json!({ "type": "set_agent", "payload": { "agentId": "codex" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("set_agent codex");
+    let _ = read_until_type(&mut ws1, "error").await;
+    let after_codex_reject = read_agents_reply(&mut ws1).await;
+    assert_eq!(after_codex_reject["activeAgentId"], json!("native"));
+    assert_eq!(after_codex_reject["contextUsage"], Value::Null);
+
+    // Verify idle afterSeq resume skips persisted `usage` frames (both stamped and legacy
+    // unstamped) so welcome.contextUsage stays authoritative after an ACP rollover/clear.
+    let anchor_seq = {
+        let mut conn = harness.db.connect().expect("conn");
+        let logical = logical_history_key("user-1", "proj-1", "acopilot");
+        let hk = history_key_for_generation(&logical, gen_after_codex);
+        let sync_store = ads_state::SyncEventStore::default();
+        let anchor = sync_store
+            .append(
+                &mut conn,
+                ads_state::AppendSyncEvent {
+                    namespace: WEB_ACOPILOT_NAMESPACE,
+                    lane_key: &hk,
+                    event_type: "status",
+                    payload: &json!({ "type": "status", "message": "anchor" }),
+                    run_id: None,
+                    event_id: None,
+                    revision: None,
+                    ts: Some(1_700_000_499),
+                },
+            )
+            .expect("append anchor")
+            .expect("anchor seq");
+        sync_store
+            .append(
+                &mut conn,
+                ads_state::AppendSyncEvent {
+                    namespace: WEB_ACOPILOT_NAMESPACE,
+                    lane_key: &hk,
+                    event_type: "usage",
+                    payload: &json!({
+                        "type": "usage",
+                        "agentId": "codex",
+                        "used": 250_000,
+                        "size": 258_400
+                    }),
+                    run_id: None,
+                    event_id: None,
+                    revision: None,
+                    ts: Some(1_700_000_500),
+                },
+            )
+            .expect("append stamped usage");
+        sync_store
+            .append(
+                &mut conn,
+                ads_state::AppendSyncEvent {
+                    namespace: WEB_ACOPILOT_NAMESPACE,
+                    lane_key: &hk,
+                    event_type: "usage",
+                    payload: &json!({
+                        "type": "usage",
+                        "used": 251_000,
+                        "size": 258_400
+                    }),
+                    run_id: None,
+                    event_id: None,
+                    revision: None,
+                    ts: Some(1_700_000_501),
+                },
+            )
+            .expect("append unstamped usage");
+        let storage_key =
+            build_acp_session_storage_key(&hk, &ws_str, "codex", None, WEB_ACOPILOT_NAMESPACE);
+        ads_acp::clear_acp_session_state(&harness.db, &storage_key)
+            .expect("clear acp state before idle replay");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES ('web_lane_agent', ?1, 'codex', 1700000502)
+             ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![logical],
+        )
+        .expect("restore pinned codex agent");
+        anchor
+    };
+    let replay_url = format!("{ws_url}?afterSeq={anchor_seq}&laneGeneration={gen_after_codex}");
+    let (mut ws_replay, _) = connect_async(ws_request(&replay_url, &cookie, origin))
+        .await
+        .expect("connect replay");
+    let mut saw_usage_replay = false;
+    let replay_welcome = read_until_type(&mut ws_replay, "welcome").await;
+    assert_eq!(replay_welcome["historyMode"], json!("resume"));
+    assert_eq!(replay_welcome["contextUsage"], Value::Null);
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws_replay.next())
+            .await
+            .expect("replay frame timeout")
+            .expect("frame")
+            .expect("ok frame");
+        if let Message::Text(text) = msg {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "usage" {
+                saw_usage_replay = true;
+            }
+            if parsed["type"] == "agents" {
+                break;
+            }
+        }
+    }
+    assert!(
+        !saw_usage_replay,
+        "idle afterSeq replay must not resurrect stale usage frames after welcome"
+    );
+    drop(ws_replay);
 
     // Verify New session clears welcome.contextUsage while preserving cached session usage.
     ws1.send(Message::Text(

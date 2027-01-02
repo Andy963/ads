@@ -560,7 +560,8 @@ pub fn read_agy_backfill_with_usage(
 
     let mut messages = Vec::new();
     let mut latest_used: Option<u64> = None;
-    let mut latest_model: Option<String> = None;
+    let mut latest_usage_model: Option<String> = None;
+    let mut last_seen_model: Option<String> = None;
     for step in steps {
         let Some(step_type) = step.step_type.as_deref().map(str::trim) else {
             continue;
@@ -588,13 +589,14 @@ pub fn read_agy_backfill_with_usage(
                 }
             }
             "PLANNER_RESPONSE" => {
-                if let Some(model) = step
+                let step_model = step
                     .model
                     .as_deref()
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
-                {
-                    latest_model = Some(model.to_string());
+                    .map(str::to_string);
+                if let Some(ref model) = step_model {
+                    last_seen_model = Some(model.clone());
                 }
                 if step.input_tokens.is_some()
                     || step.cache_read_tokens.is_some()
@@ -607,6 +609,7 @@ pub fn read_agy_backfill_with_usage(
                         .saturating_add(step.output_tokens.unwrap_or(0));
                     if total > 0 {
                         latest_used = Some(total);
+                        latest_usage_model = step_model.or_else(|| last_seen_model.clone());
                     }
                 }
                 let raw = step.content.as_deref().unwrap_or("");
@@ -630,7 +633,7 @@ pub fn read_agy_backfill_with_usage(
     let usage = latest_used.map(|used| crate::session_catalog::SessionContextUsage {
         used: Some(used),
         size: None,
-        model: latest_model,
+        model: latest_usage_model,
     });
     (messages, usage)
 }
@@ -5503,6 +5506,19 @@ mod tests {
                 "cache_read_tokens": 370_874,
                 "output_tokens": 801,
                 "content": "Final summary"
+            }),
+            // A trailing zero-token or cancelled step after switching models must not decouple
+            // `usage.model` from the step that actually produced `latest_used`.
+            json!({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "ERROR",
+                "created_at": "2026-12-31T10:01:00Z",
+                "model": "claude-opus-4-6-thinking-high",
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+                "content": ""
             }),
         ]
         .iter()

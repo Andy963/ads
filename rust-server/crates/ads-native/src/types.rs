@@ -228,8 +228,8 @@ impl NativeUsage {
     pub fn latest_round_context_tokens(&self) -> Option<u64> {
         self.input_tokens
             .map(|input| input.saturating_add(self.output_tokens.unwrap_or(0)))
-            .or(self.total_tokens)
             .filter(|value| *value > 0)
+            .or_else(|| self.total_tokens.filter(|value| *value > 0))
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -311,5 +311,15 @@ mod tests {
         assert_eq!(total.input_tokens, Some(35_000));
         assert_eq!(total.context_used, Some(18_700));
         assert_eq!(total.context_size, Some(262_144));
+
+        // input_tokens = Some(0) with positive total_tokens falls back to total_tokens.
+        let zero_input = NativeUsage {
+            input_tokens: Some(0),
+            output_tokens: None,
+            total_tokens: Some(1_250),
+            context_used: None,
+            context_size: None,
+        };
+        assert_eq!(zero_input.latest_round_context_tokens(), Some(1_250));
     }
 }

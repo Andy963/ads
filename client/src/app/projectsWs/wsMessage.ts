@@ -1616,6 +1616,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     };
   };
 
+  let welcomeHydratedContextUsage = false;
   const setContextUsage = (next: LaneContextUsage | null): void => {
     if (rt.contextUsage) {
       rt.contextUsage.value = next;
@@ -2596,8 +2597,10 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       if (handshakeReset) {
         terminalFenceActive = false;
         terminalFenceSeq = 0;
+        welcomeHydratedContextUsage = true;
         setContextUsage(null);
       } else if (Object.prototype.hasOwnProperty.call(msg, "contextUsage")) {
+        welcomeHydratedContextUsage = true;
         setContextUsage(normalizeLaneContextUsage((msg as { contextUsage?: unknown }).contextUsage));
       }
       const contextMode = String(msg.contextMode ?? "").trim();
@@ -2786,6 +2789,12 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       const eventAgentId = String(rec.agentId ?? rec.agent_id ?? "").trim().toLowerCase();
       const activeAgentId = String(rt.activeAgentId.value ?? "").trim().toLowerCase();
       if (eventAgentId && activeAgentId && eventAgentId !== activeAgentId) {
+        return;
+      }
+      const seq = Number(rec.seq);
+      if (Number.isFinite(seq) && seq > 0 && !eventAgentId && welcomeHydratedContextUsage) {
+        // Pre-upgrade persisted `usage` events in `sync_events` omit `agentId`; once `welcome`
+        // has hydrated authoritative `contextUsage`, ignore unstamped replayed rows.
         return;
       }
       const parsed = normalizeLaneContextUsage(rec);

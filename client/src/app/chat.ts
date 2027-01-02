@@ -1000,6 +1000,9 @@ export function createChatActions(ctx: AppContext) {
     rt.ignoreNextHistoryGeneration = rt.ignoreNextHistory ? rt.laneGeneration : undefined;
     rt.resumeReplacePending = false;
     rt.inputLocked.value = false;
+    if (!params.keepLatestTurn && rt.contextUsage) {
+      rt.contextUsage.value = null;
+    }
     resetConversation(rt, params.notice, params.keepLatestTurn ?? false);
     if (params.resetThreadId) {
       rt.activeThreadId.value = null;
@@ -1034,6 +1037,9 @@ export function createChatActions(ctx: AppContext) {
     rt.transcriptCache?.invalidate();
     rt.transcriptReady = false;
     rt.threadWarning.value = null;
+    if (rt.contextUsage) {
+      rt.contextUsage.value = null;
+    }
     rt.ignoreNextHistory = false;
     rt.ignoreNextHistoryGeneration = undefined;
     rt.resumeReplacePending = true;

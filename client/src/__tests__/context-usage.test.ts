@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createAppContext, type AppContext } from "../app/controller";
 import { createChatActions } from "../app/chat";
+import { createLaneActions } from "../app/laneActions";
 import { createWsMessageHandler } from "../app/projectsWs/wsMessage";
 import MainChatComposerPanel from "../components/MainChatComposerPanel.vue";
 import SessionResumePicker from "../components/SessionResumePicker.vue";
@@ -60,9 +61,11 @@ describe("contextUsage formatting helpers", () => {
     expect(formatContextTokens(1_250_000)).toBe("1.3M");
   });
 
-  it("normalizes valid usage payloads and rejects empty or zero usage", () => {
+  it("normalizes valid usage payloads and rejects empty, zero, or sub-unit fractional usage", () => {
     expect(normalizeLaneContextUsage(null)).toBeNull();
     expect(normalizeLaneContextUsage({ used: 0, size: 200_000 })).toBeNull();
+    expect(normalizeLaneContextUsage({ used: 0.5, size: 200_000 })).toBeNull();
+    expect(normalizeLaneContextUsage({ used: "0.9", size: 200_000 })).toBeNull();
     expect(normalizeLaneContextUsage({ used: null, size: 200_000 })).toBeNull();
     expect(
       normalizeLaneContextUsage({ used: 374_109, size: 1_048_576, model: " gemini-4-neon " }),
@@ -71,7 +74,7 @@ describe("contextUsage formatting helpers", () => {
       size: 1_048_576,
       model: "gemini-4-neon",
     });
-    expect(normalizeLaneContextUsage({ used: 120_000, size: null })).toEqual({
+    expect(normalizeLaneContextUsage({ used: 120_000, size: 0.4 })).toEqual({
       used: 120_000,
       size: null,
     });
@@ -126,6 +129,15 @@ describe("wsMessage contextUsage lifecycle", () => {
       agentId: "agy",
       used: 500_000,
       size: 1_048_576,
+    });
+    expect(rt.contextUsage?.value?.used).toBe(45_618);
+
+    // Pre-upgrade unstamped sequenced usage rows must not overwrite hydrated welcome contextUsage.
+    handler({
+      type: "usage",
+      seq: 12,
+      used: 250_000,
+      size: 258_400,
     });
     expect(rt.contextUsage?.value?.used).toBe(45_618);
 
@@ -210,6 +222,94 @@ describe("wsMessage contextUsage lifecycle", () => {
       model: "gemini-4-neon",
     });
     expect(rt.resumableSessions.value[1]?.contextUsage).toBeNull();
+  });
+
+  it("clears contextUsage optimistically on agent switch and threadReset, and restores on rejected switch", () => {
+    const ctx = createAppContext();
+    const chat = createChatActions(ctx as AppContext);
+    const rt = ctx.getAcopilotRuntime("default");
+    rt.projectSessionId = "default";
+    rt.chatSessionId = "acopilot";
+    rt.availableAgents.value = [
+      { id: "codex", name: "Codex", ready: true },
+      { id: "agy", name: "Antigravity", ready: true },
+    ];
+    rt.activeAgentId.value = "codex";
+    rt.contextUsage!.value = { used: 200_000, size: 258_400, model: "gpt-5.4" };
+    const send = vi.fn();
+    rt.ws = { send, clearHistory: vi.fn(() => true) } as unknown as typeof rt.ws;
+
+    const laneActions = createLaneActions(ctx as AppContext, {
+      api: { post: vi.fn() } as unknown as Parameters<typeof createLaneActions>[1]["api"],
+      withWorkspaceQuery: (url) => url,
+      connectWs: vi.fn(async () => {}),
+      connectAcopilotWs: vi.fn(async () => {}),
+      enqueuePrompt: chat.enqueuePrompt,
+      clearPendingPromptReplayState: chat.clearPendingPromptReplayState,
+      clearConversationForResume: chat.clearConversationForResume,
+      threadReset: chat.threadReset,
+      retryPrompt: chat.retryPrompt,
+      removeQueuedPrompt: chat.removeQueuedPrompt,
+      promoteQueuedPrompt: chat.promoteQueuedPrompt,
+    });
+
+    // Optimistic agent switch clears prior runtime usage immediately.
+    laneActions.switchAcopilotAgent("agy");
+    expect(rt.activeAgentId.value).toBe("agy");
+    expect(rt.contextUsage?.value).toBeNull();
+
+    // Server rejecting switch returns authoritative agents frame with original runtime's contextUsage.
+    const handler = createWsMessageHandler({
+      projects: ctx.projects,
+      pid: "default",
+      rt,
+      preferenceLane: "acopilot",
+      wsInstance: { send },
+      maxTurnCommands: 64,
+      randomId: ctx.randomId,
+      updateProject: vi.fn(),
+      applyResumeHistory: chat.applyResumeHistory,
+      cancelPendingResume: chat.cancelPendingResume,
+      clearPendingPrompt: chat.clearPendingPrompt,
+      clearStepLive: chat.clearStepLive,
+      commandKeyForWsEvent: chat.commandKeyForWsEvent,
+      finalizeAssistant: chat.finalizeAssistant,
+      finalizeCommandBlock: chat.finalizeCommandBlock,
+      flushQueuedPrompts: chat.flushQueuedPrompts,
+      enqueuePrompt: chat.enqueuePrompt,
+      ingestCommand: chat.ingestCommand,
+      ingestCommandActivity: chat.ingestCommandActivity,
+      ingestExploredActivity: chat.ingestExploredActivity,
+      pushMessageBeforeLive: chat.pushMessageBeforeLive,
+      threadReset: chat.threadReset,
+      upsertExecuteBlock: chat.upsertExecuteBlock,
+      upsertLiveActivity: chat.upsertLiveActivity,
+      upsertStreamingDelta: chat.upsertStreamingDelta,
+      replaceStreamingText: chat.replaceStreamingText,
+    });
+    handler({
+      type: "agents",
+      activeAgentId: "codex",
+      agents: [
+        { id: "codex", name: "Codex", ready: true },
+        { id: "agy", name: "Antigravity", ready: false, error: "not logged in" },
+      ],
+      contextUsage: { used: 200_000, size: 258_400, model: "gpt-5.4" },
+    });
+    expect(rt.activeAgentId.value).toBe("codex");
+    expect(rt.contextUsage?.value).toEqual({ used: 200_000, size: 258_400, model: "gpt-5.4" });
+
+    // Local threadReset (New session / Clear session) clears contextUsage immediately even offline.
+    rt.ws = null;
+    chat.threadReset(rt, {
+      notice: "",
+      warning: null,
+      keepLatestTurn: false,
+      clearBackendHistory: true,
+      resetThreadId: true,
+      source: "user_new_advisor_session",
+    });
+    expect(rt.contextUsage?.value).toBeNull();
   });
 });
 

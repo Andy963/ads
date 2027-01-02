@@ -64,8 +64,8 @@ pub use prompt_runner::{
     ACP_POST_OUTPUT_IDLE_TIMEOUT_ENV, ACP_THREAD_NAMESPACE, AcpPromptRunner, AcpPromptRunnerConfig,
     DEFAULT_IDLE_TIMEOUT, DEFAULT_POST_OUTPUT_IDLE_TIMEOUT, QuotaUsageChecker,
     QuotaUsageCheckerFuture, TurnSucceededCallback, TurnSuccessMetrics,
-    build_acp_session_storage_key, clear_acp_session_state, load_acp_session_id,
-    load_acp_session_id_on_conn, save_acp_session_id,
+    build_acp_session_storage_key, clear_acp_session_state, clear_acp_session_state_and_usage,
+    load_acp_session_id, load_acp_session_id_on_conn, save_acp_session_id,
 };
 pub use protocol::{
     ACP_PROTOCOL_VERSION, AgentCapabilities, AuthMethod, AvailableCommand, ClientCapabilities,

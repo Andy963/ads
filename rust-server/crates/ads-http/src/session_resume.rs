@@ -12,10 +12,11 @@ use ads_contract::native_transcript::{NativeTranscriptTurnRecord, NativeTranscri
 use ads_contract::ws::HistoryEntry;
 use ads_state::{
     NativeTranscriptStore, SessionContextUsageSnapshot, StateDb, UpsertNativeSessionInput,
-    WEB_ACOPILOT_NAMESPACE, derive_native_transcript_id, get_lane_generation, get_native_session,
-    list_native_sessions, list_session_context_usage_for_runtime, list_web_projects,
-    load_native_transcript_override, load_session_context_usage, logical_history_key,
-    normalize_session_snippet, strip_recalled_memory_prefix, upsert_native_session,
+    WEB_ACOPILOT_NAMESPACE, context_models_compatible, derive_native_transcript_id,
+    get_lane_generation, get_native_session, list_native_sessions,
+    list_session_context_usage_for_runtime, list_web_projects, load_native_transcript_override,
+    load_session_context_usage, logical_history_key, normalize_session_snippet,
+    strip_recalled_memory_prefix, upsert_native_session,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -399,46 +400,6 @@ fn snapshot_to_display_context_usage(
     })
 }
 
-fn normalize_model_family_for_context_match(raw: &str) -> String {
-    let mut normalized = raw.trim().to_ascii_lowercase();
-    for prefix in ["agy:", "codex:", "native:"] {
-        if let Some(rest) = normalized.strip_prefix(prefix) {
-            normalized = rest.trim().to_string();
-            break;
-        }
-    }
-    for suffix in [
-        "-minimal",
-        "-low",
-        "-medium",
-        "-high",
-        "-xhigh",
-        "-max",
-        "-thinking",
-    ] {
-        if let Some(base) = normalized.strip_suffix(suffix) {
-            if !base.is_empty() {
-                normalized = base.to_string();
-                break;
-            }
-        }
-    }
-    normalized
-}
-
-fn context_models_compatible(a: Option<&str>, b: Option<&str>) -> bool {
-    match (
-        a.map(str::trim).filter(|v| !v.is_empty()),
-        b.map(str::trim).filter(|v| !v.is_empty()),
-    ) {
-        (Some(lhs), Some(rhs)) => {
-            normalize_model_family_for_context_match(lhs)
-                == normalize_model_family_for_context_match(rhs)
-        }
-        _ => true,
-    }
-}
-
 fn merge_with_cached_session_usage(
     extracted: Option<SessionContextUsage>,
     cached: Option<SessionContextUsageSnapshot>,
@@ -562,8 +523,8 @@ fn extract_native_context_usage(
                 .and_then(Value::as_u64);
             input
                 .map(|i| i.saturating_add(output.unwrap_or(0)))
-                .or(total)
                 .filter(|v| *v > 0)
+                .or_else(|| total.filter(|v| *v > 0))
         })
         .or_else(|| {
             let store = NativeTranscriptStore::new(connection, &[]);
@@ -1217,6 +1178,22 @@ mod tests {
             merged_mismatch.size, None,
             "mismatched model family must not reuse another model's context size"
         );
+
+        let stacked_extracted = Some(SessionContextUsage {
+            used: Some(88_000),
+            size: None,
+            model: Some("claude-opus-4-6-thinking-high".to_string()),
+        });
+        let stacked_cached = Some(SessionContextUsageSnapshot {
+            used: Some(60_000),
+            size: Some(200_000),
+            model: Some("agy:claude-opus-4-6".to_string()),
+            updated_at: 100,
+        });
+        let merged_stacked = merge_with_cached_session_usage(stacked_extracted, stacked_cached)
+            .expect("merged stacked suffixes");
+        assert_eq!(merged_stacked.used, Some(88_000));
+        assert_eq!(merged_stacked.size, Some(200_000));
     }
 
     #[test]
