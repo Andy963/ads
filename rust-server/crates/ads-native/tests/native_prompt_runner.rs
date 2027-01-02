@@ -4082,3 +4082,167 @@ async fn failed_background_compaction_does_not_fail_turn_or_corrupt_continuation
         .await;
     harness.drain().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_pre_compaction_works_on_responses_api_with_trailing_user_and_stripped_sidecars()
+{
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let summary_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests_for_router = Arc::clone(&requests);
+    let summary_count_for_router = Arc::clone(&summary_count);
+    let router = Router::new().route(
+        "/v1/responses",
+        post(move |body: String| {
+            let requests = Arc::clone(&requests_for_router);
+            let summary_count = Arc::clone(&summary_count_for_router);
+            async move {
+                let payload: Value = serde_json::from_str(&body).expect("responses request body");
+                let is_summary = payload
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_none_or(|tools| tools.is_empty());
+                requests.lock().expect("requests").push(payload);
+                if is_summary {
+                    summary_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let response = json!({
+                        "id": "resp-summary-1",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "id": "msg-summary-1",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "Responses API concise summary of turn 1."}]
+                        }],
+                        "usage": {"input_tokens": 120, "output_tokens": 16, "total_tokens": 136}
+                    });
+                    return (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        response.to_string(),
+                    )
+                        .into_response();
+                }
+                let reply = format!("Responses reply {}", "w".repeat(6_000));
+                let completed = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-turn",
+                        "status": "completed",
+                        "output": [
+                            {"type": "reasoning", "id": "rs-turn", "encrypted_content": "opaque-reasoning-blob", "summary": []},
+                            {
+                                "type": "message",
+                                "id": "msg-turn",
+                                "role": "assistant",
+                                "status": "completed",
+                                "phase": "final_answer",
+                                "content": [{"type": "output_text", "text": reply}]
+                            }
+                        ],
+                        "usage": {"input_tokens": 4_000, "output_tokens": 1_500, "total_tokens": 5_500}
+                    }
+                });
+                let sse = format!(
+                    "data: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg-turn\",\"output_index\":1,\"content_index\":0,\"delta\":{}}}\n\ndata: {completed}\n\n",
+                    serde_json::to_string(&reply).expect("json reply")
+                );
+                ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+            }
+        }),
+    );
+
+    let harness = Harness::start_with_wire(router, "responses", Arc::clone(&requests)).await;
+    harness.set_model_config_json(json!({
+        "max_input_tokens": 11_000,
+        "max_output_tokens": 1_000
+    }));
+
+    let e1 = harness.enqueue("cm-resp-1", &format!("RESP_TURN_1 {}", "a".repeat(6_000)));
+    let transcript_id = transcript_id_for(&e1);
+    assert!(
+        harness
+            .runner
+            .run_prompt(e1, harness.context())
+            .await
+            .expect("t1")
+            .ok
+    );
+    let e2 = harness.enqueue("cm-resp-2", &format!("RESP_TURN_2 {}", "b".repeat(6_000)));
+    assert!(
+        harness
+            .runner
+            .run_prompt(e2, harness.context())
+            .await
+            .expect("t2")
+            .ok
+    );
+    let e3 = harness.enqueue("cm-resp-3", &format!("RESP_TURN_3 {}", "c".repeat(6_000)));
+    assert!(
+        harness
+            .runner
+            .run_prompt(e3, harness.context())
+            .await
+            .expect("t3")
+            .ok
+    );
+
+    harness
+        .runner
+        .wait_for_background_compaction(&transcript_id)
+        .await;
+    assert_eq!(summary_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let all_bodies = harness.request_bodies();
+    let summary_body = all_bodies
+        .iter()
+        .find(|body| {
+            body.get("tools")
+                .and_then(Value::as_array)
+                .is_none_or(|tools| tools.is_empty())
+        })
+        .expect("responses summary request");
+    let input_items = summary_body
+        .get("input")
+        .and_then(Value::as_array)
+        .expect("responses input items");
+    assert!(
+        !input_items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("reasoning")),
+        "responses summary input must not replay encrypted reasoning sidecars"
+    );
+    let last_item = input_items.last().expect("trailing input item");
+    assert_eq!(last_item.get("role").and_then(Value::as_str), Some("user"));
+    assert!(
+        last_item
+            .to_string()
+            .contains(ads_native::BACKGROUND_SUMMARY_USER_PROMPT),
+        "responses summary input must end with explicit user summary prompt"
+    );
+
+    // Turn 4 consumes the saved summary cleanly over Responses API.
+    let e4 = harness.enqueue("cm-resp-4", "follow up on responses");
+    assert!(
+        harness
+            .runner
+            .run_prompt(e4, harness.context())
+            .await
+            .expect("t4")
+            .ok
+    );
+    let latest_turn_body = harness
+        .request_bodies()
+        .into_iter()
+        .rev()
+        .find(|body| {
+            body.get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty())
+        })
+        .expect("turn 4 responses request");
+    let latest_input = latest_turn_body["input"].to_string();
+    assert!(latest_input.contains("Responses API concise summary of turn 1."));
+    assert!(!latest_input.contains("RESP_TURN_1"));
+
+    harness.drain().await;
+}

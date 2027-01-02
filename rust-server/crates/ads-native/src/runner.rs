@@ -2153,6 +2153,10 @@ impl PromptQueueRunner for NativePromptRunner {
             cancellation.cancel();
         }
     }
+
+    fn cancel_background_work(&self, session_id: &str) {
+        self.cancel_background_compaction(session_id);
+    }
 }
 
 async fn complete_with_timeout_request(

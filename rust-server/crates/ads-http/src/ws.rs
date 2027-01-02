@@ -6811,7 +6811,13 @@ async fn reset_shared_and_reply(
     let archive_native =
         is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
     let reset = tokio::task::spawn_blocking(move || {
-        finalize_native_session_before_reset(&db, &source_lane, &workspace_root, archive_native);
+        finalize_native_session_before_reset(
+            &db,
+            registry_for_db.as_deref(),
+            &source_lane,
+            &workspace_root,
+            archive_native,
+        );
         reset_shared_state(
             &db,
             registry_for_db.as_deref(),
@@ -6956,7 +6962,13 @@ async fn reset_lane_and_reply(
     let archive_native =
         is_new_session || connection.active_agent_id != crate::runtimes::NATIVE_AGENT_ID;
     let reset = tokio::task::spawn_blocking(move || {
-        finalize_native_session_before_reset(&db, &current_lane, &workspace_root, archive_native);
+        finalize_native_session_before_reset(
+            &db,
+            registry_for_db.as_deref(),
+            &current_lane,
+            &workspace_root,
+            archive_native,
+        );
         reset_lane_state(
             &db,
             registry_for_db.as_deref(),
@@ -7207,6 +7219,7 @@ async fn discard_active_acp_session_for_lane(
 
 fn finalize_native_session_before_reset(
     db: &StateDb,
+    registry: Option<&crate::runtimes::RuntimeRegistry>,
     lane: &LaneBinding,
     workspace_root: &Path,
     archive_instead_of_delete: bool,
@@ -7235,6 +7248,9 @@ fn finalize_native_session_before_reset(
         );
         let _ = ads_state::archive_native_session(&conn, &lane.auth_user_id, &transcript_id, now);
     } else {
+        if let Some(registry) = registry {
+            registry.cancel_native_background_compaction(&transcript_id);
+        }
         let store = ads_state::NativeTranscriptStore::new(&conn, &[]);
         let _ = store.clear(&transcript_id, None);
         let _ = ads_state::delete_native_session(&conn, &lane.auth_user_id, &transcript_id);
@@ -7590,7 +7606,7 @@ async fn handle_task_resume(
     let acp_account_id = prepared.acp_account_id;
 
     let applied = tokio::task::spawn_blocking(move || -> Result<LaneResetResult, StateError> {
-        finalize_native_session_before_reset(&db, &current_lane, &workspace_root, true);
+        finalize_native_session_before_reset(&db, None, &current_lane, &workspace_root, true);
         let LaneResetResult {
             next_lane,
             deleted_subagent_keys,

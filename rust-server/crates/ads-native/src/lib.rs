@@ -27,9 +27,9 @@ pub use cfmem::{
 };
 pub use compact::{
     BACKGROUND_COMPACT_ENABLED_ENV, BACKGROUND_COMPACT_KEEP_RECENT_TURNS_ENV,
-    BACKGROUND_COMPACT_TIMEOUT_MS_ENV, BACKGROUND_COMPACT_TRIGGER_RATIO_ENV,
+    BACKGROUND_COMPACT_THRESHOLD_RATIO_ENV, BACKGROUND_COMPACT_TIMEOUT_MS_ENV,
     BACKGROUND_COMPACTION_ASSISTANT_PREFIX, BACKGROUND_COMPACTION_USER_ANCHOR,
-    BackgroundCompactionConfig, BackgroundCompactionPlan,
+    BACKGROUND_SUMMARY_USER_PROMPT, BackgroundCompactionConfig, BackgroundCompactionPlan,
     DEFAULT_BACKGROUND_COMPACT_KEEP_RECENT_TURNS, DEFAULT_BACKGROUND_COMPACT_MIN_PREFIX_TOKENS,
     DEFAULT_BACKGROUND_COMPACT_TIMEOUT_MS, DEFAULT_BACKGROUND_COMPACT_TRIGGER_RATIO,
     build_compaction_summary_messages, compact_execution, plan_background_compaction,
@@ -48,8 +48,8 @@ pub use context::{
 pub use continuation::{
     AppliedBackgroundCompaction, NativeContinuationContext, NativeContinuationTurn,
     NativeIndexedContinuationTurn, compaction_matches_turns, estimate_native_continuation_tokens,
-    project_native_continuation, project_native_continuation_turn,
-    project_native_continuation_with_compaction,
+    estimate_native_continuation_tokens_with_compaction, project_native_continuation,
+    project_native_continuation_turn, project_native_continuation_with_compaction,
 };
 pub use directives::{
     SessionSearchMatch, ToolDirective, execute_tool_directives, execute_tool_directives_in,

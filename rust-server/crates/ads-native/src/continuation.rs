@@ -176,18 +176,28 @@ pub fn project_native_continuation_with_compaction(
 /// Estimates the prompt token occupancy of persisted Native transcript turns using the same
 /// continuation projection and tool definitions as `NativePromptRunner`.
 pub fn estimate_native_continuation_tokens(turns: &[NativeTranscriptTurnRecord]) -> Option<u64> {
+    estimate_native_continuation_tokens_with_compaction(turns, None)
+}
+
+/// Estimates the prompt token occupancy of persisted Native transcript turns, accounting for an
+/// optional persisted background compaction summary when its covered prefix still matches.
+pub fn estimate_native_continuation_tokens_with_compaction(
+    turns: &[NativeTranscriptTurnRecord],
+    compaction: Option<&NativeBackgroundCompaction>,
+) -> Option<u64> {
     let mut continuation_turns = Vec::with_capacity(turns.len());
     for turn in turns {
         let Ok(messages) = serde_json::from_value::<Vec<NativeChatMessage>>(turn.messages.clone())
         else {
             continue;
         };
-        continuation_turns.push(NativeContinuationTurn {
+        continuation_turns.push(NativeIndexedContinuationTurn {
+            turn_id: turn.turn_id.clone(),
             status: turn.status,
             messages,
         });
     }
-    let projected = project_native_continuation(&continuation_turns);
+    let projected = project_native_continuation_with_compaction(&continuation_turns, compaction);
     if projected.messages.is_empty() {
         return None;
     }
@@ -380,5 +390,57 @@ mod tests {
         let projected =
             project_native_continuation_with_compaction(&turns, Some(&interrupted_boundary));
         assert!(projected.applied_compaction.is_none());
+    }
+
+    #[test]
+    fn estimate_native_continuation_tokens_respects_valid_compaction() {
+        let records = vec![
+            NativeTranscriptTurnRecord {
+                turn_id: "turn-1".to_string(),
+                status: NativeTranscriptTurnStatus::Completed,
+                messages: json!([
+                    {"role": "user", "content": "x".repeat(8_000)},
+                    {"role": "assistant", "content": "y".repeat(8_000)}
+                ]),
+                entries: json!([]),
+                usage: None,
+                provider: None,
+                error_message: None,
+                created_at: 1,
+                updated_at: 1,
+            },
+            NativeTranscriptTurnRecord {
+                turn_id: "turn-2".to_string(),
+                status: NativeTranscriptTurnStatus::Completed,
+                messages: json!([
+                    {"role": "user", "content": "short follow up"},
+                    {"role": "assistant", "content": "short reply"}
+                ]),
+                entries: json!([]),
+                usage: None,
+                provider: None,
+                error_message: None,
+                created_at: 2,
+                updated_at: 2,
+            },
+        ];
+        let uncompacted = estimate_native_continuation_tokens(&records).expect("uncompacted");
+        let compaction = NativeBackgroundCompaction {
+            transcript_id: "tid".to_string(),
+            covered_through_turn_id: "turn-1".to_string(),
+            covered_turn_count: 1,
+            summary: "Short summary of turn 1.".to_string(),
+            source_estimated_tokens: 4_000,
+            summary_estimated_tokens: 100,
+            model: Some("fake".to_string()),
+            created_at: 3,
+        };
+        let compacted =
+            estimate_native_continuation_tokens_with_compaction(&records, Some(&compaction))
+                .expect("compacted");
+        assert!(
+            compacted + 2_000 < uncompacted,
+            "compacted estimate ({compacted}) should be much smaller than uncompacted ({uncompacted})"
+        );
     }
 }
