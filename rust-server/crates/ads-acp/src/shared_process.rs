@@ -899,13 +899,17 @@ impl SharedAcpProcess {
                 stderr_tail: self.transport.stderr_tail(),
             }
         };
-        let (close_handlers, unclaimed_perms, released_waiters) = {
+        let (effective_graceful, close_handlers, unclaimed_perms, released_waiters) = {
             let mut state = self.state.lock().expect("shared process state");
             state.accepting = false;
             state.terminated = true;
             if state.termination_error.is_none() {
                 state.termination_error = Some(error.clone());
             }
+            let effective_graceful = matches!(
+                state.termination_error,
+                Some(AcpError::Closed { graceful: true, .. })
+            );
             let connections: Vec<Arc<SharedConnectionState>> =
                 state.connections.drain().map(|(_, conn)| conn).collect();
             state.conn_in_flight_opens.clear();
@@ -935,7 +939,12 @@ impl SharedAcpProcess {
             state.unclaimed_updates.clear();
             let unclaimed_perms: Vec<UnclaimedPermissionRequest> =
                 state.unclaimed_perms.drain(..).collect();
-            (close_handlers, unclaimed_perms, released_waiters)
+            (
+                effective_graceful,
+                close_handlers,
+                unclaimed_perms,
+                released_waiters,
+            )
         };
         let _ = self.terminated_tx.send(true);
         for waiter in released_waiters {
@@ -966,7 +975,7 @@ impl SharedAcpProcess {
                 }
             }
         }
-        if graceful {
+        if effective_graceful {
             self.transport.close().await;
         } else {
             self.transport.close_ungraceful().await;
@@ -1290,6 +1299,10 @@ impl SharedConnection {
     /// `session/new` (or a canonicalized `session/resume`/`session/load`) was in flight, called
     /// immediately after `AcpSession` commits its `session_id`.
     pub(crate) fn flush_unclaimed_for_session(&self, session_id: &str) {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return;
+        }
         let (matched_updates, matched_perms, reject_perms, update_handler, perm_handler) = {
             // Acquire `update_delivery_lock` BEFORE `process.state` (matching lock-order
             // invariant) so live `route_session_update` frames arriving after we clear
@@ -1591,7 +1604,12 @@ async fn await_open_oneshot(
         }
     };
     if timeout.is_zero() {
-        return result_rx.await.unwrap_or_else(|_| Err(closed_err()));
+        let res = result_rx.await.unwrap_or_else(|_| Err(closed_err()));
+        return if conn_state.closed.load(Ordering::Acquire) {
+            Err(closed_err())
+        } else {
+            res
+        };
     }
     match tokio::time::timeout(timeout, result_rx).await {
         Ok(Ok(res)) => {
@@ -1699,7 +1717,8 @@ async fn disconnect_connection_inner(
     }
 
     if is_last || process.is_terminated() {
-        process.terminate(true).await;
+        let graceful = !process.is_terminated();
+        process.terminate(graceful).await;
         let _ = conn_state.disconnect_done_tx.send(true);
         return;
     }
@@ -1809,6 +1828,55 @@ async fn disconnect_connection_inner(
         cleanup_task.await;
     }
     let _ = conn_state.disconnect_done_tx.send(true);
+}
+
+struct InitializingTransportGuard {
+    pool: Arc<SharedProcessPool>,
+    process_id: u64,
+    defused: bool,
+}
+
+impl InitializingTransportGuard {
+    fn defuse(&mut self) {
+        self.defused = true;
+    }
+}
+
+impl Drop for InitializingTransportGuard {
+    fn drop(&mut self) {
+        if self.defused {
+            return;
+        }
+        let transport = self
+            .pool
+            .state
+            .lock()
+            .expect("shared pool state lock")
+            .initializing_transports
+            .get(&self.process_id)
+            .cloned();
+        if let Some(transport) = transport {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let pool = Arc::clone(&self.pool);
+                let process_id = self.process_id;
+                handle.spawn(async move {
+                    transport.close().await;
+                    pool.state
+                        .lock()
+                        .expect("shared pool state lock")
+                        .initializing_transports
+                        .remove(&process_id);
+                });
+            } else {
+                self.pool
+                    .state
+                    .lock()
+                    .expect("shared pool state lock")
+                    .initializing_transports
+                    .remove(&self.process_id);
+            }
+        }
+    }
 }
 
 struct SharedPoolState {
@@ -1985,6 +2053,11 @@ impl SharedProcessPool {
             transport.close().await;
             return Err(AcpError::Cancelled);
         }
+        let mut init_guard = InitializingTransportGuard {
+            pool: Arc::clone(self),
+            process_id,
+            defused: false,
+        };
 
         let log_offset = driver.snapshot_log_offset(transport.pid());
         let raw_init = match transport
@@ -1993,11 +2066,16 @@ impl SharedProcessPool {
         {
             Ok(value) => value,
             Err(error) => {
-                self.state
-                    .lock()
-                    .expect("shared pool state lock")
-                    .initializing_transports
-                    .remove(&process_id);
+                let cancelled = {
+                    let mut state = self.state.lock().expect("shared pool state lock");
+                    state.initializing_transports.remove(&process_id);
+                    state.generation != spawn_generation
+                };
+                init_guard.defuse();
+                if cancelled {
+                    transport.close().await;
+                    return Err(AcpError::Cancelled);
+                }
                 let mapped = map_driver_error(driver, error, transport.pid(), log_offset);
                 transport.close().await;
                 return Err(mapped);
@@ -2012,6 +2090,7 @@ impl SharedProcessPool {
                     .expect("shared pool state lock")
                     .initializing_transports
                     .remove(&process_id);
+                init_guard.defuse();
                 transport.close().await;
                 return Err(AcpError::InvalidResponse {
                     method: "initialize".to_string(),
@@ -2025,6 +2104,7 @@ impl SharedProcessPool {
                 .expect("shared pool state lock")
                 .initializing_transports
                 .remove(&process_id);
+            init_guard.defuse();
             transport.close().await;
             return Err(AcpError::InvalidResponse {
                 method: "initialize".to_string(),
@@ -2052,6 +2132,7 @@ impl SharedProcessPool {
                     DedicatedCheck::Ok
                 }
             };
+            init_guard.defuse();
             return match check {
                 DedicatedCheck::Ok => Ok(ConnectOutcome::Dedicated {
                     transport,
@@ -2100,6 +2181,7 @@ impl SharedProcessPool {
                 PublishOutcome::Ready(conn)
             }
         };
+        init_guard.defuse();
 
         match outcome {
             PublishOutcome::Ready(conn) => Ok(ConnectOutcome::Shared(conn)),

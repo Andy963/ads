@@ -171,6 +171,7 @@ struct TransportInner {
     closed: AtomicBool,
     close_reported: AtomicBool,
     graceful_close_requested: AtomicBool,
+    ungraceful_close_requested: AtomicBool,
     child_exited: AtomicBool,
     stdout_done: AtomicBool,
     stderr_done: AtomicBool,
@@ -313,6 +314,7 @@ impl AcpTransport {
             closed: AtomicBool::new(false),
             close_reported: AtomicBool::new(false),
             graceful_close_requested: AtomicBool::new(false),
+            ungraceful_close_requested: AtomicBool::new(false),
             child_exited: AtomicBool::new(pid.is_none()),
             stdout_done: AtomicBool::new(false),
             stderr_done: AtomicBool::new(!has_stderr),
@@ -347,6 +349,10 @@ impl AcpTransport {
 
     pub fn is_gracefully_closed(&self) -> bool {
         self.inner.graceful_close_requested.load(Ordering::Acquire)
+            && !self
+                .inner
+                .ungraceful_close_requested
+                .load(Ordering::Acquire)
     }
 
     pub fn stderr_tail(&self) -> Option<String> {
@@ -528,15 +534,29 @@ impl AcpTransport {
     }
 
     async fn close_with_mode(&self, graceful: bool) {
-        if graceful {
+        if !graceful {
+            self.inner
+                .ungraceful_close_requested
+                .store(true, Ordering::Release);
+        } else if !self
+            .inner
+            .ungraceful_close_requested
+            .load(Ordering::Acquire)
+            && !self.inner.closed.load(Ordering::Acquire)
+        {
             self.inner
                 .graceful_close_requested
                 .store(true, Ordering::Release);
         }
+        let effective_graceful = graceful
+            && !self
+                .inner
+                .ungraceful_close_requested
+                .load(Ordering::Acquire);
         self.inner.close_stdin().await;
 
         if self.inner.pid.is_some() {
-            let exited = if graceful {
+            let exited = if effective_graceful {
                 self.inner
                     .wait_for_child_exit(self.inner.config.graceful_exit_timeout)
                     .await
@@ -761,7 +781,8 @@ impl TransportInner {
         }
         AcpError::Closed {
             exit_code: *self.exit_code.lock().expect("exit code lock"),
-            graceful: self.graceful_close_requested.load(Ordering::Acquire),
+            graceful: self.graceful_close_requested.load(Ordering::Acquire)
+                && !self.ungraceful_close_requested.load(Ordering::Acquire),
             stderr_tail: self.stderr_tail_string(),
         }
     }

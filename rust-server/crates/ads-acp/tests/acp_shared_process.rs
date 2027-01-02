@@ -48,6 +48,7 @@ fn write_shared_mock_acp_script(dir: &Path) -> PathBuf {
     let script = r#"#!/usr/bin/env python3
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -59,8 +60,16 @@ ADVERTISE_CLOSE = os.environ.get("MOCK_ADVERTISE_CLOSE", "1") == "1"
 CLOSE_MODE = os.environ.get("MOCK_CLOSE_MODE", "ok")
 CLOSE_DELAY_MS = int(os.environ.get("MOCK_CLOSE_DELAY_MS", "0"))
 HANG_RESUME_ID = os.environ.get("MOCK_HANG_RESUME_ID", "")
+HANG_INITIALIZE = os.environ.get("MOCK_HANG_INITIALIZE", "0") == "1"
+SIGTERM_DELAY_MS = int(os.environ.get("MOCK_SIGTERM_DELAY_MS", "0"))
 PID_LOG_DIR = os.environ.get("MOCK_PID_LOG_DIR", "")
 EARLY_FRAMES_ON_NEW = os.environ.get("MOCK_EARLY_FRAMES_ON_NEW", "0") == "1"
+
+if SIGTERM_DELAY_MS > 0:
+    def _delayed_term(_signum, _frame):
+        time.sleep(SIGTERM_DELAY_MS / 1000.0)
+        os._exit(143)
+    signal.signal(signal.SIGTERM, _delayed_term)
 WRITE_LOCK = threading.Lock()
 STATE_LOCK = threading.Lock()
 PID = os.getpid()
@@ -361,6 +370,8 @@ def handle_request(msg):
 
     if method == "initialize":
         log_event({"method": "initialize"})
+        if HANG_INITIALIZE:
+            return
         session_caps = {"resume": {}}
         if ADVERTISE_CLOSE:
             session_caps["close"] = {}
@@ -1540,7 +1551,8 @@ async fn shared_process_forced_termination_and_stderr_429_crash_keep_sibling_tur
         let state_path = temp.path().join("state.json");
 
         let cfg = build_agy_driver(&script, &gemini_dir, &log_path, &state_path)
-            .with_env("MOCK_CLOSE_MODE", "refuse");
+            .with_env("MOCK_CLOSE_MODE", "refuse")
+            .with_env("MOCK_SIGTERM_DELAY_MS", "180");
         let supervisor = AcpSessionSupervisor::with_shared_timeouts(
             Arc::new(AgyDriver::new(cfg)),
             Arc::new(AutoApprovePermissionHandler),
@@ -1551,19 +1563,30 @@ async fn shared_process_forced_termination_and_stderr_429_crash_keep_sibling_tur
 
         let req_a = SupervisedSessionRequest::new("lane-a", temp.path());
         let req_b = SupervisedSessionRequest::new("lane-b", temp.path());
-        let (a1, b1) = tokio::join!(
+        let req_c = SupervisedSessionRequest::new("lane-c", temp.path());
+        let (a1, b1, c1) = tokio::join!(
             supervisor.run_turn(req_a, AcpPromptRequest::text("a1", "hi")),
             supervisor.run_turn(req_b.clone(), AcpPromptRequest::text("b1", "hi")),
+            supervisor.run_turn(req_c, AcpPromptRequest::text("c1", "hi")),
         );
         a1.expect("a1");
         b1.expect("b1");
+        c1.expect("c1");
 
-        let sup_close = Arc::clone(&supervisor);
-        let (sibling_res, _) = tokio::join!(
+        // Trigger refused `session/close` on lane-a (starting forced `terminate(false)`) AND
+        // disconnect third sibling lane-c concurrently during the SIGTERM teardown window while
+        // lane-b is mid-prompt. Concurrent lane-c teardown must NOT flip lane-b to `graceful: true`.
+        let sup_a = Arc::clone(&supervisor);
+        let sup_c = Arc::clone(&supervisor);
+        let (sibling_res, _, _) = tokio::join!(
             supervisor.run_turn(req_b, AcpPromptRequest::text("b2", "stall_silently")),
             async move {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                sup_close.shutdown_session("lane-a").await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                sup_a.shutdown_session("lane-a").await;
+            },
+            async move {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+                sup_c.shutdown_session("lane-c").await;
             },
         );
         let err = sibling_res.expect_err("collateral sibling turn must fail");
@@ -1575,7 +1598,7 @@ async fn shared_process_forced_termination_and_stderr_429_crash_keep_sibling_tur
                     ..
                 }
             ),
-            "expected ungraceful Closed error for collateral sibling, got {err:?}"
+            "expected ungraceful Closed error for collateral sibling even under concurrent disconnect, got {err:?}"
         );
         assert!(
             err.is_retryable(),
@@ -1630,4 +1653,75 @@ async fn shared_process_forced_termination_and_stderr_429_crash_keep_sibling_tur
         );
         supervisor.shutdown_all().await;
     }
+}
+
+#[tokio::test]
+async fn shared_process_cancelling_cold_start_during_hung_initialize_reaps_subprocess() {
+    let temp = TempDir::new().expect("temp dir");
+    let gemini_dir = temp.path().join(".gemini");
+    fs::create_dir_all(&gemini_dir).expect("mkdir");
+    let script = write_shared_mock_acp_script(temp.path());
+    let log_path = temp.path().join("events.jsonl");
+    let state_path = temp.path().join("state.json");
+
+    let cfg = build_agy_driver(&script, &gemini_dir, &log_path, &state_path)
+        .with_env("MOCK_HANG_INITIALIZE", "1");
+    let supervisor = AcpSessionSupervisor::new(
+        Arc::new(AgyDriver::new(cfg)),
+        Arc::new(AutoApprovePermissionHandler),
+        AcpSupervisorConfig::default(),
+    );
+
+    let sup_clone = Arc::clone(&supervisor);
+    let workspace = temp.path().to_path_buf();
+    let cold_start = tokio::spawn(async move {
+        let _ = sup_clone
+            .run_turn(
+                SupervisedSessionRequest::new("lane-hung-init", &workspace),
+                AcpPromptRequest::text("i1", "hi"),
+            )
+            .await;
+    });
+
+    // Wait until the subprocess spawns, registers in `initializing_transports`, and actually
+    // enters the hung `initialize` handler.
+    let spawn_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let saw_init = read_log_entries(&log_path)
+            .iter()
+            .any(|e| e.get("method").and_then(Value::as_str) == Some("initialize"));
+        if supervisor.active_process_count() == 1 && saw_init {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < spawn_deadline,
+            "timed out waiting for cold-start subprocess to enter initialize"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(supervisor.active_process_count(), 1);
+
+    // Abort the cold-start future mid-`initialize` and verify the RAII guard cleans up the map
+    // entry and reaps the subprocess promptly without waiting for `recycle_all`/`shutdown_all`.
+    cold_start.abort();
+    let _ = cold_start.await;
+
+    let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while supervisor.active_process_count() > 0 {
+        assert!(
+            tokio::time::Instant::now() < reap_deadline,
+            "dropped connect_or_spawn future leaked initializing transport/process"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let entries = read_log_entries(&log_path);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.get("method").and_then(Value::as_str) == Some("graceful_eof")),
+        "expected cancelled initializing subprocess to exit cleanly on stdin EOF"
+    );
+
+    supervisor.shutdown_all().await;
 }

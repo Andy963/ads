@@ -1831,13 +1831,32 @@ impl AcpSession {
                 .await
                 .map_err(|error| self.map_error_with_offset(error, log_offset))?,
         };
+        let raw_resolved_sid = value
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let response: SessionResumeResponse = if value.is_null() {
             SessionResumeResponse::default()
         } else {
-            serde_json::from_value(value).map_err(|error| AcpError::InvalidResponse {
-                method: "session/resume".to_string(),
-                message: error.to_string(),
-            })?
+            match serde_json::from_value(value) {
+                Ok(response) => response,
+                Err(error) => {
+                    if let SessionTransport::Shared(conn) = &self.transport {
+                        conn.release_session(session_id);
+                        if let Some(resolved) = raw_resolved_sid.as_deref()
+                            && resolved != session_id
+                        {
+                            conn.release_session(resolved);
+                        }
+                    }
+                    return Err(AcpError::InvalidResponse {
+                        method: "session/resume".to_string(),
+                        message: error.to_string(),
+                    });
+                }
+            }
         };
         let resolved_session_id = response
             .session_id
@@ -1925,13 +1944,32 @@ impl AcpSession {
                 .map_err(|error| self.map_error_with_offset(error, log_offset))?,
         };
 
+        let raw_resolved_sid = value
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let response: SessionLoadResponse = if value.is_null() {
             SessionLoadResponse::default()
         } else {
-            serde_json::from_value(value).map_err(|error| AcpError::InvalidResponse {
-                method: "session/load".to_string(),
-                message: error.to_string(),
-            })?
+            match serde_json::from_value(value) {
+                Ok(response) => response,
+                Err(error) => {
+                    if let SessionTransport::Shared(conn) = &self.transport {
+                        conn.release_session(session_id);
+                        if let Some(resolved) = raw_resolved_sid.as_deref()
+                            && resolved != session_id
+                        {
+                            conn.release_session(resolved);
+                        }
+                    }
+                    return Err(AcpError::InvalidResponse {
+                        method: "session/load".to_string(),
+                        message: error.to_string(),
+                    });
+                }
+            }
         };
         let resolved_session_id = response
             .session_id
