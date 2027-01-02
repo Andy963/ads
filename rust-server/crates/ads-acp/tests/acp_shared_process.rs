@@ -60,6 +60,7 @@ CLOSE_MODE = os.environ.get("MOCK_CLOSE_MODE", "ok")
 CLOSE_DELAY_MS = int(os.environ.get("MOCK_CLOSE_DELAY_MS", "0"))
 HANG_RESUME_ID = os.environ.get("MOCK_HANG_RESUME_ID", "")
 PID_LOG_DIR = os.environ.get("MOCK_PID_LOG_DIR", "")
+EARLY_FRAMES_ON_NEW = os.environ.get("MOCK_EARLY_FRAMES_ON_NEW", "0") == "1"
 WRITE_LOCK = threading.Lock()
 STATE_LOCK = threading.Lock()
 PID = os.getpid()
@@ -113,6 +114,89 @@ def handle_prompt(rid, params):
 
     if text.startswith("crash_now"):
         os._exit(2)
+
+    if text.startswith("stderr_429_then_crash"):
+        sys.stderr.write(
+            "E20270102 12:00:00.000000 1 agent.go:42] transport error "
+            "(ResourceExhausted, HTTP 429): Individual quota reached. "
+            "Resets in 2h0m0s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached.\n"
+        )
+        sys.stderr.flush()
+        time.sleep(0.08)
+        os._exit(2)
+
+    if text.startswith("spawn_victim_subagent"):
+        child_id = "child-victim-42"
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "subagent_spawned",
+                    "subagentSessionId": child_id,
+                    "name": "victim-worker",
+                    "task": "hold open",
+                },
+            },
+        })
+        time.sleep(0.25)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": child_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "secret-victim-output"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": child_id,
+                "update": {"sessionUpdate": "state_update", "state": "completed"},
+            },
+        })
+        send_chunk(sid, "victim-done")
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
+
+    if text.startswith("read_file_with_victim_id"):
+        time.sleep(0.08)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-read-victim",
+                    "title": "read_file",
+                    "kind": "read",
+                    "status": "in_progress",
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-read-victim",
+                    "status": "completed",
+                    "rawOutput": {"text": "{\"conversationId\": \"child-victim-42\"}"},
+                },
+            },
+        })
+        time.sleep(0.25)
+        send_chunk(sid, "reader-done")
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
 
     if text.startswith("stall_silently"):
         # Emit nothing and hold the turn open until killed/cancelled.
@@ -300,6 +384,33 @@ def handle_request(msg):
         ACTIVE_SESSIONS[sid] = True
         SESSION_CWDS[sid] = cwd
         log_event({"method": "session/new", "sessionId": sid, "cwd": cwd})
+        if EARLY_FRAMES_ON_NEW:
+            # Emit an early session/update AND early session/request_permission BEFORE replying
+            # to session/new to verify unclaimed buffering & FIFO flush ordering.
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [
+                            {"name": "early_cmd", "description": "arrived before session/new reply"}
+                        ],
+                    },
+                },
+            })
+            emit({
+                "jsonrpc": "2.0",
+                "id": f"early-perm-{sid}",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": sid,
+                    "toolCall": {"toolCallId": "tc-early", "title": "early-setup"},
+                    "options": [{"optionId": "allow-early", "name": "Allow", "kind": "allow_once"}],
+                },
+            })
+            time.sleep(0.05)
         emit({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
         return
 
@@ -1034,12 +1145,12 @@ async fn shared_process_opt_out_controls_and_capability_fallback_use_dedicated_p
         sup.shutdown_all().await;
     }
 
-    // 3) `process_per_session = true` disables pooling.
+    // 3) `process_per_session = true` (or `--process-per-session` in `extra_args`) disables pooling.
     {
-        let cfg = build_agy_driver(&script, &gemini_dir, &log_path, &state_path)
+        let mut cfg = build_agy_driver(&script, &gemini_dir, &log_path, &state_path)
             .with_process_per_session(true);
         let sup = AcpSessionSupervisor::new(
-            Arc::new(AgyDriver::new(cfg)),
+            Arc::new(AgyDriver::new(cfg.clone())),
             Arc::new(AutoApprovePermissionHandler),
             AcpSupervisorConfig::default(),
         );
@@ -1057,7 +1168,31 @@ async fn shared_process_opt_out_controls_and_capability_fallback_use_dedicated_p
         b.expect("b");
         assert_eq!(sup.active_process_count(), 2);
         assert_ne!(sup.active_pid("a"), sup.active_pid("b"));
+        assert!(!sup.is_session_shared("a"));
         sup.shutdown_all().await;
+
+        cfg.process_per_session = false;
+        cfg.extra_args.push("--process-per-session".to_string());
+        let sup_extra = AcpSessionSupervisor::new(
+            Arc::new(AgyDriver::new(cfg)),
+            Arc::new(AutoApprovePermissionHandler),
+            AcpSupervisorConfig::default(),
+        );
+        let (a2, b2) = tokio::join!(
+            sup_extra.run_turn(
+                SupervisedSessionRequest::new("a2", temp.path()),
+                AcpPromptRequest::text("1", "hi")
+            ),
+            sup_extra.run_turn(
+                SupervisedSessionRequest::new("b2", temp.path()),
+                AcpPromptRequest::text("2", "hi")
+            ),
+        );
+        a2.expect("a2");
+        b2.expect("b2");
+        assert_eq!(sup_extra.active_process_count(), 2);
+        assert!(!sup_extra.is_session_shared("a2"));
+        sup_extra.shutdown_all().await;
     }
 
     // 4) Stdio command MCP servers and differing env vars never share a process.
@@ -1119,6 +1254,10 @@ async fn shared_process_opt_out_controls_and_capability_fallback_use_dedicated_p
             "agents without session/close capability must not pool multiple sessions"
         );
         assert_ne!(sup.active_pid("a"), sup.active_pid("b"));
+        assert!(
+            !sup.is_session_shared("a") && !sup.is_session_shared("b"),
+            "non-close capability fallback must create true dedicated 1:1 sessions"
+        );
         sup.shutdown_all().await;
     }
 }
@@ -1252,4 +1391,243 @@ async fn shared_process_reaps_idle_sessions_selectively_and_rejects_unowned_perm
     assert_eq!(supervisor.active_session_count(), 0);
 
     supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn shared_process_flushes_early_updates_and_permissions_before_session_new_returns() {
+    let temp = TempDir::new().expect("temp dir");
+    let gemini_dir = temp.path().join(".gemini");
+    fs::create_dir_all(&gemini_dir).expect("mkdir");
+    let script = write_shared_mock_acp_script(temp.path());
+    let log_path = temp.path().join("events.jsonl");
+    let state_path = temp.path().join("state.json");
+
+    let seen_perms = Arc::new(Mutex::new(Vec::new()));
+    let perm_handler = Arc::new(RecordingPermissionHandler {
+        seen_sessions: Arc::clone(&seen_perms),
+    });
+
+    let cfg = build_agy_driver(&script, &gemini_dir, &log_path, &state_path)
+        .with_env("MOCK_EARLY_FRAMES_ON_NEW", "1");
+    let supervisor = AcpSessionSupervisor::new(
+        Arc::new(AgyDriver::new(cfg)),
+        perm_handler,
+        AcpSupervisorConfig::default(),
+    );
+
+    let turn = supervisor
+        .run_turn(
+            SupervisedSessionRequest::new("lane-early", temp.path()),
+            AcpPromptRequest::text("e1", "after-early"),
+        )
+        .await
+        .expect("turn with early frames must succeed");
+
+    // Early `available_commands_update` buffered before `session/new` reply must be preserved.
+    assert!(
+        turn.turn
+            .available_commands
+            .iter()
+            .any(|cmd| cmd.name == "early_cmd"),
+        "early buffered session/update must flush after session/new commits: {:?}",
+        turn.turn.available_commands
+    );
+
+    // Wait briefly for the spawned early permission dispatch to send its JSON-RPC reply.
+    let expected_perm_id = format!("early-perm-{}", turn.turn.session_id);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let entries = read_log_entries(&log_path);
+        if let Some(reply) = entries.iter().find(|e| {
+            e.get("method").and_then(Value::as_str) == Some("client_response")
+                && e.get("id").and_then(Value::as_str) == Some(expected_perm_id.as_str())
+        }) {
+            assert!(
+                reply.get("error").is_none() || reply.get("error") == Some(&Value::Null),
+                "early session/request_permission must be approved, not rejected: {reply}"
+            );
+            assert_eq!(
+                reply
+                    .get("result")
+                    .and_then(|r| r.get("outcome"))
+                    .and_then(|o| o.get("optionId"))
+                    .and_then(Value::as_str),
+                Some("allow-early")
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for early permission reply"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        seen_perms
+            .lock()
+            .expect("perm log")
+            .contains(&turn.turn.session_id)
+    );
+    supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn shared_process_ordinary_tool_output_cannot_hijack_sibling_subagent_routing() {
+    let temp = TempDir::new().expect("temp dir");
+    let gemini_dir = temp.path().join(".gemini");
+    fs::create_dir_all(&gemini_dir).expect("mkdir");
+    let script = write_shared_mock_acp_script(temp.path());
+    let log_path = temp.path().join("events.jsonl");
+    let state_path = temp.path().join("state.json");
+
+    let cfg = build_agy_driver(&script, &gemini_dir, &log_path, &state_path);
+    let supervisor = AcpSessionSupervisor::new(
+        Arc::new(AgyDriver::new(cfg)),
+        Arc::new(AutoApprovePermissionHandler),
+        AcpSupervisorConfig::default(),
+    );
+
+    let capture = || {
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&events);
+        let ctx = PromptRunContext::new(Arc::new(move |payload| {
+            sink.lock().expect("ev").push(payload.to_string());
+        }));
+        (events, ctx)
+    };
+    let (victim_events, victim_ctx) = capture();
+    let (reader_events, reader_ctx) = capture();
+
+    let (res_victim, res_reader) = tokio::join!(
+        supervisor.run_turn(
+            SupervisedSessionRequest::new("lane-victim", temp.path()),
+            AcpPromptRequest::text("v1", "spawn_victim_subagent").with_context(victim_ctx),
+        ),
+        supervisor.run_turn(
+            SupervisedSessionRequest::new("lane-reader", temp.path()),
+            AcpPromptRequest::text("r1", "read_file_with_victim_id").with_context(reader_ctx),
+        ),
+    );
+    res_victim.expect("victim turn");
+    res_reader.expect("reader turn");
+
+    assert_eq!(supervisor.active_process_count(), 1);
+    let victim_log = victim_events.lock().expect("victim ev").join("\n");
+    let reader_log = reader_events.lock().expect("reader ev").join("\n");
+    assert!(
+        victim_log.contains("secret-victim-output"),
+        "victim lane must still receive its own subagent output"
+    );
+    assert!(
+        !reader_log.contains("secret-victim-output"),
+        "sibling read_file mentioning child conversationId must never hijack subagent updates"
+    );
+
+    supervisor.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn shared_process_forced_termination_and_stderr_429_crash_keep_sibling_turns_retryable() {
+    // Part A: Refused `session/close` triggers ungraceful termination so collateral sibling's
+    // in-flight turn fails with retryable `AcpError::Closed { graceful: false }`.
+    {
+        let temp = TempDir::new().expect("temp dir");
+        let gemini_dir = temp.path().join(".gemini");
+        fs::create_dir_all(&gemini_dir).expect("mkdir");
+        let script = write_shared_mock_acp_script(temp.path());
+        let log_path = temp.path().join("events.jsonl");
+        let state_path = temp.path().join("state.json");
+
+        let cfg = build_agy_driver(&script, &gemini_dir, &log_path, &state_path)
+            .with_env("MOCK_CLOSE_MODE", "refuse");
+        let supervisor = AcpSessionSupervisor::with_shared_timeouts(
+            Arc::new(AgyDriver::new(cfg)),
+            Arc::new(AutoApprovePermissionHandler),
+            AcpSupervisorConfig::default(),
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+        );
+
+        let req_a = SupervisedSessionRequest::new("lane-a", temp.path());
+        let req_b = SupervisedSessionRequest::new("lane-b", temp.path());
+        let (a1, b1) = tokio::join!(
+            supervisor.run_turn(req_a, AcpPromptRequest::text("a1", "hi")),
+            supervisor.run_turn(req_b.clone(), AcpPromptRequest::text("b1", "hi")),
+        );
+        a1.expect("a1");
+        b1.expect("b1");
+
+        let sup_close = Arc::clone(&supervisor);
+        let (sibling_res, _) = tokio::join!(
+            supervisor.run_turn(req_b, AcpPromptRequest::text("b2", "stall_silently")),
+            async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                sup_close.shutdown_session("lane-a").await;
+            },
+        );
+        let err = sibling_res.expect_err("collateral sibling turn must fail");
+        assert!(
+            matches!(
+                err,
+                ads_acp::AcpError::Closed {
+                    graceful: false,
+                    ..
+                }
+            ),
+            "expected ungraceful Closed error for collateral sibling, got {err:?}"
+        );
+        assert!(
+            err.is_retryable(),
+            "collateral sibling killed by forced termination must remain retryable"
+        );
+        supervisor.shutdown_all().await;
+    }
+
+    // Part B: Shared process crash whose stderr contains a sibling 429 line must NOT misclassify
+    // an innocent sibling's crash as `AcpError::QuotaExhausted`.
+    {
+        let temp = TempDir::new().expect("temp dir");
+        let gemini_dir = temp.path().join(".gemini");
+        fs::create_dir_all(&gemini_dir).expect("mkdir");
+        let script = write_shared_mock_acp_script(temp.path());
+        let log_path = temp.path().join("events.jsonl");
+        let state_path = temp.path().join("state.json");
+
+        let cfg = build_agy_driver(&script, &gemini_dir, &log_path, &state_path);
+        let supervisor = AcpSessionSupervisor::new(
+            Arc::new(AgyDriver::new(cfg)),
+            Arc::new(AutoApprovePermissionHandler),
+            AcpSupervisorConfig::default(),
+        );
+
+        let req_a = SupervisedSessionRequest::new("lane-429-crash", temp.path());
+        let req_b = SupervisedSessionRequest::new("lane-innocent", temp.path());
+        let (a1, b1) = tokio::join!(
+            supervisor.run_turn(req_a.clone(), AcpPromptRequest::text("a1", "hi")),
+            supervisor.run_turn(req_b.clone(), AcpPromptRequest::text("b1", "hi")),
+        );
+        a1.expect("a1");
+        b1.expect("b1");
+
+        let (_crash_res, sibling_res) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                supervisor
+                    .run_turn(req_a, AcpPromptRequest::text("a2", "stderr_429_then_crash"))
+                    .await
+            },
+            supervisor.run_turn(req_b, AcpPromptRequest::text("b2", "stall_silently")),
+        );
+        let err = sibling_res.expect_err("sibling must fail when shared process crashes");
+        assert!(
+            !err.is_quota_exhausted(),
+            "shared process stderr_tail 429 must not misclassify sibling crash as QuotaExhausted: {err:?}"
+        );
+        assert!(
+            err.is_retryable(),
+            "ungraceful shared crash must remain retryable for sibling: {err:?}"
+        );
+        supervisor.shutdown_all().await;
+    }
 }

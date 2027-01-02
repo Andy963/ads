@@ -1208,14 +1208,46 @@ impl AcpSession {
         permission_handler: Arc<dyn PermissionHandler>,
         config: AcpSessionConfig,
     ) -> Arc<Self> {
+        Self::from_transport_inner(transport, None, driver, permission_handler, config).await
+    }
+
+    /// Creates a dedicated 1:1 `AcpSession` from an already-initialized `AcpTransport`
+    /// (used when a driver requested pooling but the agent did not advertise `session/close`).
+    pub(crate) async fn from_initialized_transport(
+        transport: AcpTransport,
+        initialize: InitializeResponse,
+        driver: Arc<dyn AcpDriver>,
+        permission_handler: Arc<dyn PermissionHandler>,
+        config: AcpSessionConfig,
+    ) -> Arc<Self> {
+        Self::from_transport_inner(
+            transport,
+            Some(initialize),
+            driver,
+            permission_handler,
+            config,
+        )
+        .await
+    }
+
+    async fn from_transport_inner(
+        transport: AcpTransport,
+        initial_initialize: Option<InitializeResponse>,
+        driver: Arc<dyn AcpDriver>,
+        permission_handler: Arc<dyn PermissionHandler>,
+        config: AcpSessionConfig,
+    ) -> Arc<Self> {
         let (close_cancel_tx, _) = watch::channel(transport.is_closed());
+        let lifecycle = if transport.is_closed() {
+            AcpSessionLifecycle::Closed
+        } else if initial_initialize.is_some() {
+            AcpSessionLifecycle::Initialized
+        } else {
+            AcpSessionLifecycle::Created
+        };
         let state = Arc::new(StdMutex::new(SessionRuntimeState {
-            lifecycle: if transport.is_closed() {
-                AcpSessionLifecycle::Closed
-            } else {
-                AcpSessionLifecycle::Created
-            },
-            initialize_response: None,
+            lifecycle,
+            initialize_response: initial_initialize,
             session_id: None,
             has_executed_prompt: false,
             modes: None,
@@ -1372,15 +1404,13 @@ impl AcpSession {
         let closed = connection.is_closed();
         let lifecycle = if closed {
             AcpSessionLifecycle::Closed
-        } else if cached_init.is_some() {
-            AcpSessionLifecycle::Initialized
         } else {
-            AcpSessionLifecycle::Created
+            AcpSessionLifecycle::Initialized
         };
         let (close_cancel_tx, _) = watch::channel(closed);
         let state = Arc::new(StdMutex::new(SessionRuntimeState {
             lifecycle,
-            initialize_response: cached_init,
+            initialize_response: Some(cached_init),
             session_id: None,
             has_executed_prompt: false,
             modes: None,
@@ -1705,12 +1735,32 @@ impl AcpSession {
                 .await
                 .map_err(|error| self.map_error_with_offset(error, log_offset))?,
         };
-        let response: SessionNewResponse =
-            serde_json::from_value(value).map_err(|error| AcpError::InvalidResponse {
-                method: "session/new".to_string(),
-                message: error.to_string(),
-            })?;
+        let raw_claimed_sid = value
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let response: SessionNewResponse = match serde_json::from_value(value) {
+            Ok(response) => response,
+            Err(error) => {
+                if let (SessionTransport::Shared(conn), Some(sid)) =
+                    (&self.transport, raw_claimed_sid.as_deref())
+                {
+                    conn.release_session(sid);
+                }
+                return Err(AcpError::InvalidResponse {
+                    method: "session/new".to_string(),
+                    message: error.to_string(),
+                });
+            }
+        };
         if response.session_id.trim().is_empty() {
+            if let (SessionTransport::Shared(conn), Some(sid)) =
+                (&self.transport, raw_claimed_sid.as_deref())
+            {
+                conn.release_session(sid);
+            }
             return Err(AcpError::InvalidResponse {
                 method: "session/new".to_string(),
                 message: "missing non-empty sessionId".to_string(),
@@ -1796,7 +1846,7 @@ impl AcpSession {
             .unwrap_or_else(|| session_id.to_string());
         {
             let mut guard = self.state.lock().expect("session state lock");
-            guard.session_id = Some(resolved_session_id);
+            guard.session_id = Some(resolved_session_id.clone());
             guard.has_executed_prompt = true;
             if response.modes.is_some() {
                 guard.modes = response.modes.clone();
@@ -1807,6 +1857,9 @@ impl AcpSession {
                     .replace_all(response.config_options.clone());
             }
             guard.lifecycle = AcpSessionLifecycle::Ready;
+        }
+        if let SessionTransport::Shared(conn) = &self.transport {
+            conn.flush_unclaimed_for_session(&resolved_session_id);
         }
         Ok(response)
     }
@@ -1887,7 +1940,7 @@ impl AcpSession {
             .unwrap_or_else(|| session_id.to_string());
         {
             let mut guard = self.state.lock().expect("session state lock");
-            guard.session_id = Some(resolved_session_id);
+            guard.session_id = Some(resolved_session_id.clone());
             guard.has_executed_prompt = true;
             if response.modes.is_some() {
                 guard.modes = response.modes.clone();
@@ -1898,6 +1951,9 @@ impl AcpSession {
                     .replace_all(response.config_options.clone());
             }
             guard.lifecycle = AcpSessionLifecycle::Ready;
+        }
+        if let SessionTransport::Shared(conn) = &self.transport {
+            conn.flush_unclaimed_for_session(&resolved_session_id);
         }
         load_guard.committed = true;
         drop(load_guard);

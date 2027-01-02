@@ -3530,7 +3530,7 @@ fn is_suppressed_primary_tool_call(tool_call: &ToolCallInfo) -> bool {
             == Some(true)
 }
 
-fn is_subagent_tool_call(tool_call: &ToolCallInfo) -> bool {
+pub(crate) fn is_subagent_tool_call(tool_call: &ToolCallInfo) -> bool {
     let matches_name = |raw: &str| {
         let lower = raw.trim().to_ascii_lowercase();
         matches!(

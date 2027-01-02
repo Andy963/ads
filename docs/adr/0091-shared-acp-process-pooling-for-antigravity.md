@@ -27,8 +27,8 @@ Introduce an opt-in shared ACP process pool (`shared_process` in `ads-acp`) mana
 1. **Driver Eligibility & Opt-Out Controls**
    - `AcpDriver` adds `supports_shared_process` (default `false`) and `shared_launch_spec` (default clearing `cwd` so pooled processes do not pin an individual workspace directory).
    - `GenericAcpDriver` (by default) and `CodexDriver` remain on 1:1 per-session processes.
-   - `AgyDriver` enables shared-process pooling by default via `AgyDriverConfig.shared_process` (`ADS_AGY_SHARED_PROCESS` env toggle; setting `0`, `false`, `no`, or `off` disables pooling). Pooling is also automatically skipped when `process_per_session` (`--process-per-session`) is enabled or when any stdio command MCP server (`"command"` entry in `mcp_servers`) is requested, because `agy` keeps stdio MCP servers running until process exit.
-   - During cold startup under a per-key spawn lock, the pool runs `initialize` once and checks `agent_capabilities.supports_close()`. If the agent does not advertise `session/close`, the newly spawned process is never published to the pool and serves only that session as a 1:1 fallback.
+   - `AgyDriver` enables shared-process pooling by default via `AgyDriverConfig.shared_process` (`ADS_AGY_SHARED_PROCESS` env toggle; setting `0`, `false`, `no`, or `off` disables pooling). Pooling is also automatically skipped when `process_per_session` (`--process-per-session`, including via `extra_args`) is enabled or when any stdio command MCP server (`"command"` entry in `mcp_servers`) is requested, because `agy` keeps stdio MCP servers running until process exit.
+   - During cold startup under a per-key spawn lock, the pool runs `initialize` once and checks `agent_capabilities.supports_close()`. If the agent does not advertise `session/close`, the already-initialized `AcpTransport` is handed directly to a dedicated 1:1 `AcpSession` (`is_shared() == false`) and never enters the pool.
 
 2. **Strict Pool Keying & Neutral Process CWD**
    - Shared processes are keyed by canonicalized `SharedProcessKey`: `driver_id`, `binary`, `args`, sorted `env`, `clear_env`, canonicalized effective `clientCapabilities` and `clientInfo`, and sorted canonicalized HTTP `mcp_servers`.
@@ -41,13 +41,13 @@ Introduce an opt-in shared ACP process pool (`shared_process` in `ads-acp`) mana
    - Each `SharedConnection` tracks its own `last_io_activity_ms` updated exclusively by frames routed to that connection, preventing sibling traffic from masking an inactivity watchdog stall.
 
 4. **Safe Teardown, Serialization, Poisoning & Recycle**
-   - Disconnecting one session while siblings remain attached sends `session/close` with a bounded 5-second timeout (accepting `Ok` or `-32002` Resource Not Found). If `session/close` fails or times out, the shared process is terminated immediately so stopped work cannot linger.
+   - Disconnecting one session while siblings remain attached sends `session/close` with a bounded 5-second timeout (accepting `Ok` or `-32002` Resource Not Found). If `session/close` fails or times out, the shared process is forcibly terminated via `AcpTransport::close_ungraceful` (`graceful: false`) so stopped work cannot linger and collateral in-flight sibling turns remain retryable.
    - When the last connection detaches, the shared process atomically stops accepting new connections, evicts itself from the pool, and closes the underlying `AcpTransport` gracefully.
    - Reopening (`session/resume` / `session/load`) a `sessionId` whose previous connection is still closing or completing an abandoned open waits up to 20 seconds for release before forwarding the request. If an abandoned open does not settle within 20 seconds, the shared process is poisoned (evicted from the active pool so retries spawn a fresh process while healthy siblings stay alive).
    - `AcpSessionSupervisor::active_process_count` counts distinct live processes (and adds `active_session_count`). `begin_recycle_all` / `recycle_all` and `shutdown_all` atomically advance the pool generation, drain all active and draining shared processes, terminate them directly, and reject racing cold spawns.
 
 5. **Per-Session Quota Attribution on Shared Processes**
-   - On shared `agy` processes, `AgyDriver` does not fall back to process-wide `acp-server-*-<pid>.log` 429 scans for completed turns or generic RPC errors. Instead, quota detection uses the turn's in-band banner, RPC payload, and read-only per-session `conversations/<session_id>.db` step rows written after `turn_baseline`. Host-account-wide `VALIDATION_REQUIRED` verification enrichment remains active when gated by the session's own verification cue.
+   - On shared `agy` processes, `AgyDriver` does not fall back to process-wide `acp-server-*-<pid>.log` or shared `stderr_tail` 429 scans for completed turns, generic RPC errors, or ungraceful process crashes. Instead, quota detection uses the turn's in-band banner, RPC payload, and read-only per-session `conversations/<session_id>.db` step rows written after `turn_baseline`. Host-account-wide `VALIDATION_REQUIRED` verification enrichment remains active when gated by the session's own verification cue.
 
 ## Consequences
 

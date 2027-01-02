@@ -7,10 +7,13 @@ use ads_contract::time::now_unix_millis;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
-use crate::bridge::parse_agy_spawn_json_from_text;
+use crate::bridge::{is_subagent_tool_call, parse_agy_spawn_json_from_text};
 use crate::driver::{AcpDriver, AcpLaunchSpec};
 use crate::error::{AcpError, AcpResult};
-use crate::protocol::{ACP_PROTOCOL_VERSION, InitializeResponse, JsonRpcId, SessionCloseParams};
+use crate::protocol::{
+    ACP_PROTOCOL_VERSION, InitializeResponse, JsonRpcId, SessionCloseParams, ToolCallInfo,
+    is_terminal_tool_call_status,
+};
 use crate::transport::{
     AcpTransport, AcpTransportConfig, PendingRpc, ServerRequestFuture, ServerRequestHandler,
     StdoutLineInterceptor, Subscription,
@@ -23,6 +26,7 @@ pub const SHARED_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHARED_SESSION_RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_UNCLAIMED_UPDATES: usize = 128;
 const MAX_UNCLAIMED_PERM_REQUESTS: usize = 64;
+const MAX_TRACKED_SUBAGENT_TOOLS_PER_SESSION: usize = 256;
 const JSON_RPC_INVALID_PARAMS: i64 = -32602;
 const JSON_RPC_RESOURCE_NOT_FOUND: i64 = -32002;
 
@@ -34,6 +38,17 @@ type CloseHandler = Arc<dyn Fn(AcpError) + Send + Sync>;
 pub(crate) enum ProcessIdentity {
     Dedicated(String),
     Shared(u64),
+}
+
+/// Outcome of [`SharedProcessPool::connect_or_spawn`]. Agents that advertise `session/close`
+/// share a pooled [`SharedConnection`]; agents that do not advertise `session/close` degrade
+/// to a true 1:1 dedicated [`AcpTransport`] with its already-completed [`InitializeResponse`].
+pub(crate) enum ConnectOutcome {
+    Shared(Arc<SharedConnection>),
+    Dedicated {
+        transport: AcpTransport,
+        initialize: Box<InitializeResponse>,
+    },
 }
 
 /// Canonical pooling key. Two sessions may share a pooled subprocess only when every field matches.
@@ -133,11 +148,13 @@ struct SharedConnectionState {
     disconnect_started: AtomicBool,
     disconnect_done_tx: watch::Sender<bool>,
     last_io_activity_ms: Arc<AtomicI64>,
+    /// Serializes buffered-flush vs live `session/update` delivery on this connection so wire
+    /// FIFO order is strictly preserved. Lock order invariant: when both locks are taken,
+    /// `update_delivery_lock` is ALWAYS acquired BEFORE `SharedProcessState` (never vice versa).
+    update_delivery_lock: StdMutex<()>,
     update_handler: StdMutex<Option<UpdateHandler>>,
     permission_handler: StdMutex<Option<ServerRequestHandler>>,
     close_handler: StdMutex<Option<CloseHandler>>,
-    claimed_sessions: StdMutex<HashSet<String>>,
-    in_flight_opens: StdMutex<Vec<watch::Receiver<bool>>>,
 }
 
 impl SharedConnectionState {
@@ -148,11 +165,10 @@ impl SharedConnectionState {
             disconnect_started: AtomicBool::new(false),
             disconnect_done_tx,
             last_io_activity_ms: Arc::new(AtomicI64::new(now_unix_millis())),
+            update_delivery_lock: StdMutex::new(()),
             update_handler: StdMutex::new(None),
             permission_handler: StdMutex::new(None),
             close_handler: StdMutex::new(None),
-            claimed_sessions: StdMutex::new(HashSet::new()),
-            in_flight_opens: StdMutex::new(Vec::new()),
         }
     }
 
@@ -165,28 +181,40 @@ impl SharedConnectionState {
 struct SharedProcessState {
     accepting: bool,
     terminated: bool,
-    initialized: Option<InitializeResponse>,
+    termination_error: Option<AcpError>,
+    initialized: InitializeResponse,
     authenticated: HashSet<String>,
     next_conn_id: u64,
     connections: HashMap<u64, Arc<SharedConnectionState>>,
+    conn_in_flight_opens: HashMap<u64, Vec<watch::Receiver<bool>>>,
     owners: HashMap<String, SessionOwnership>,
+    /// Sessions newly claimed in an open helper task whose buffered early frames must remain
+    /// queued in strict FIFO order until `AcpSession` commits `session_id` and flushes them.
+    buffering_until_flush: HashSet<String>,
     child_to_parent: HashMap<String, String>,
+    /// Per-session active subagent-spawning `toolCallId`s so ordinary tool calls (e.g. `read_file`
+    /// printing JSON containing a sibling's conversationId) can never register child links.
+    subagent_tool_call_ids: HashMap<String, HashSet<String>>,
     in_flight_opens: usize,
     unclaimed_updates: VecDeque<(String, Value)>,
     unclaimed_perms: VecDeque<UnclaimedPermissionRequest>,
 }
 
 impl SharedProcessState {
-    fn new() -> Self {
+    fn new(initialized: InitializeResponse) -> Self {
         Self {
             accepting: true,
             terminated: false,
-            initialized: None,
+            termination_error: None,
+            initialized,
             authenticated: HashSet::new(),
             next_conn_id: 1,
             connections: HashMap::new(),
+            conn_in_flight_opens: HashMap::new(),
             owners: HashMap::new(),
+            buffering_until_flush: HashSet::new(),
             child_to_parent: HashMap::new(),
+            subagent_tool_call_ids: HashMap::new(),
             in_flight_opens: 0,
             unclaimed_updates: VecDeque::new(),
             unclaimed_perms: VecDeque::new(),
@@ -208,25 +236,68 @@ impl SharedProcessState {
         None
     }
 
-    fn release_session_locked(&mut self, conn_id: u64, session_id: &str) {
+    fn belongs_to_root(&self, candidate_sid: &str, root_session_id: &str) -> bool {
+        candidate_sid == root_session_id
+            || self
+                .child_to_parent
+                .get(candidate_sid)
+                .is_some_and(|parent| parent == root_session_id)
+    }
+
+    fn insert_owner_locked(&mut self, session_id: String, conn_id: u64) {
+        // Clear any stale child mapping so a top-level session is never shadowed.
+        self.child_to_parent.remove(&session_id);
+        self.owners.insert(
+            session_id,
+            SessionOwnership {
+                conn_id,
+                released_tx: watch::channel(false).0,
+            },
+        );
+    }
+
+    fn release_session_locked(
+        &mut self,
+        conn_id: u64,
+        session_id: &str,
+    ) -> Vec<UnclaimedPermissionRequest> {
         let should_remove = self
             .owners
             .get(session_id)
             .is_some_and(|owner| owner.conn_id == conn_id);
         if !should_remove {
-            return;
+            return Vec::new();
         }
         if let Some(owner) = self.owners.remove(session_id) {
             let _ = owner.released_tx.send(true);
         }
+        self.buffering_until_flush.remove(session_id);
+        self.subagent_tool_call_ids.remove(session_id);
+
+        // Drop any buffered updates and reject any buffered permissions for this released session
+        // (and its child subagents) before clearing `child_to_parent`.
+        let mut rejected_perms = Vec::new();
+        let mut remaining_updates = VecDeque::with_capacity(self.unclaimed_updates.len());
+        while let Some((sid, params)) = self.unclaimed_updates.pop_front() {
+            if !self.belongs_to_root(&sid, session_id) {
+                remaining_updates.push_back((sid, params));
+            }
+        }
+        self.unclaimed_updates = remaining_updates;
+
+        let mut remaining_perms = VecDeque::with_capacity(self.unclaimed_perms.len());
+        while let Some(req) = self.unclaimed_perms.pop_front() {
+            if self.belongs_to_root(&req.session_id, session_id) {
+                rejected_perms.push(req);
+            } else {
+                remaining_perms.push_back(req);
+            }
+        }
+        self.unclaimed_perms = remaining_perms;
+
         self.child_to_parent
             .retain(|_, parent| parent != session_id);
-        if let Some(conn) = self.connections.get(&conn_id) {
-            conn.claimed_sessions
-                .lock()
-                .expect("claimed sessions lock")
-                .remove(session_id);
-        }
+        rejected_perms
     }
 
     fn register_child_links_locked(
@@ -234,22 +305,22 @@ impl SharedProcessState {
         root_session_id: &str,
         update_value: &Value,
     ) -> (Vec<Value>, Vec<UnclaimedPermissionRequest>) {
-        let child_ids = extract_child_session_ids_from_update_value(update_value);
+        let child_ids = self.extract_scoped_child_session_ids_locked(root_session_id, update_value);
         if child_ids.is_empty() {
             return (Vec::new(), Vec::new());
         }
         let mut newly_registered = Vec::new();
         for child_id in child_ids {
-            if child_id == root_session_id || self.owners.contains_key(&child_id) {
+            if child_id == root_session_id
+                || self.owners.contains_key(&child_id)
+                || self.child_to_parent.contains_key(&child_id)
+            {
+                // Never overwrite an existing top-level owner or another parent's active child link.
                 continue;
             }
-            if self
-                .child_to_parent
-                .insert(child_id.clone(), root_session_id.to_string())
-                .is_none()
-            {
-                newly_registered.push(child_id);
-            }
+            self.child_to_parent
+                .insert(child_id.clone(), root_session_id.to_string());
+            newly_registered.push(child_id);
         }
         if newly_registered.is_empty() {
             return (Vec::new(), Vec::new());
@@ -279,6 +350,61 @@ impl SharedProcessState {
         (matched_updates, matched_perms)
     }
 
+    fn extract_scoped_child_session_ids_locked(
+        &mut self,
+        root_session_id: &str,
+        update: &Value,
+    ) -> Vec<String> {
+        let Some(obj) = update.as_object() else {
+            return Vec::new();
+        };
+        let kind = obj
+            .get("sessionUpdate")
+            .or_else(|| obj.get("session_update"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        if kind == "tool_call" || kind == "tool_call_update" {
+            let Ok(tool_call) = serde_json::from_value::<ToolCallInfo>(update.clone()) else {
+                return Vec::new();
+            };
+            let tool_id = tool_call.tool_call_id.trim();
+            let looks_like_subagent = is_subagent_tool_call(&tool_call)
+                || tool_call
+                    .title
+                    .as_deref()
+                    .is_some_and(is_run_subagent_title);
+            let is_tracked = !tool_id.is_empty()
+                && self
+                    .subagent_tool_call_ids
+                    .get(root_session_id)
+                    .is_some_and(|set| set.contains(tool_id));
+
+            if looks_like_subagent && !tool_id.is_empty() {
+                let tracked = self
+                    .subagent_tool_call_ids
+                    .entry(root_session_id.to_string())
+                    .or_default();
+                if tracked.len() < MAX_TRACKED_SUBAGENT_TOOLS_PER_SESSION {
+                    tracked.insert(tool_id.to_string());
+                }
+            }
+            if !looks_like_subagent && !is_tracked {
+                return Vec::new();
+            }
+            let ids = extract_spawn_ids_from_tool_update(obj);
+            if is_terminal_tool_call_status(tool_call.status.as_deref())
+                && !tool_id.is_empty()
+                && let Some(tracked) = self.subagent_tool_call_ids.get_mut(root_session_id)
+            {
+                tracked.remove(tool_id);
+            }
+            return ids;
+        }
+
+        extract_child_session_ids_from_non_tool_update(kind, obj)
+    }
+
     fn drain_unclaimed_for_opened_locked(
         &mut self,
         opened_session_id: &str,
@@ -287,10 +413,21 @@ impl SharedProcessState {
         Vec<UnclaimedPermissionRequest>,
         Vec<UnclaimedPermissionRequest>,
     ) {
+        self.buffering_until_flush.remove(opened_session_id);
+
+        // Preserve FIFO order while registering any child links discovered in buffered updates
+        // so early child updates buffered behind a parent spawn frame also flush in order.
         let mut matched_updates = Vec::new();
-        let mut remaining_updates = VecDeque::with_capacity(self.unclaimed_updates.len());
-        while let Some((sid, params)) = self.unclaimed_updates.pop_front() {
-            if sid == opened_session_id {
+        let mut pending_updates = std::mem::take(&mut self.unclaimed_updates);
+        let mut remaining_updates = VecDeque::with_capacity(pending_updates.len());
+        while let Some((sid, params)) = pending_updates.pop_front() {
+            if self.belongs_to_root(&sid, opened_session_id) {
+                if let Some(update_val) = params.get("update") {
+                    self.extract_and_link_children_without_drain_locked(
+                        opened_session_id,
+                        update_val,
+                    );
+                }
                 matched_updates.push(params);
             } else {
                 remaining_updates.push_back((sid, params));
@@ -300,11 +437,12 @@ impl SharedProcessState {
 
         let mut matched_perms = Vec::new();
         let mut reject_perms = Vec::new();
-        let mut remaining_perms = VecDeque::with_capacity(self.unclaimed_perms.len());
-        while let Some(req) = self.unclaimed_perms.pop_front() {
-            if req.session_id == opened_session_id {
+        let pending_perms = std::mem::take(&mut self.unclaimed_perms);
+        let mut remaining_perms = VecDeque::with_capacity(pending_perms.len());
+        for req in pending_perms {
+            if self.belongs_to_root(&req.session_id, opened_session_id) {
                 matched_perms.push(req);
-            } else if self.in_flight_opens > 0 {
+            } else if self.in_flight_opens > 0 || self.resolve_owner(&req.session_id).is_some() {
                 remaining_perms.push_back(req);
             } else {
                 reject_perms.push(req);
@@ -314,11 +452,42 @@ impl SharedProcessState {
         (matched_updates, matched_perms, reject_perms)
     }
 
+    fn extract_and_link_children_without_drain_locked(
+        &mut self,
+        root_session_id: &str,
+        update_value: &Value,
+    ) {
+        let child_ids = self.extract_scoped_child_session_ids_locked(root_session_id, update_value);
+        for child_id in child_ids {
+            if child_id == root_session_id
+                || self.owners.contains_key(&child_id)
+                || self.child_to_parent.contains_key(&child_id)
+            {
+                continue;
+            }
+            self.child_to_parent
+                .insert(child_id, root_session_id.to_string());
+        }
+    }
+
     fn drain_unmatched_perms_if_no_opens_locked(&mut self) -> Vec<UnclaimedPermissionRequest> {
         if self.in_flight_opens > 0 {
             return Vec::new();
         }
-        self.unclaimed_perms.drain(..).collect()
+        let pending_perms = std::mem::take(&mut self.unclaimed_perms);
+        let mut keep = VecDeque::with_capacity(pending_perms.len());
+        let mut reject = Vec::new();
+        for req in pending_perms {
+            // Preserve buffered permission requests whose session already has a live owner
+            // (awaiting `flush_unclaimed_for_session`) and only reject genuinely unowned ones.
+            if self.resolve_owner(&req.session_id).is_some() {
+                keep.push_back(req);
+            } else {
+                reject.push(req);
+            }
+        }
+        self.unclaimed_perms = keep;
+        reject
     }
 }
 
@@ -346,6 +515,7 @@ impl SharedAcpProcess {
         id: u64,
         key: SharedProcessKey,
         transport: AcpTransport,
+        initialized: InitializeResponse,
         pool: Weak<SharedProcessPool>,
         close_timeout: Duration,
         release_timeout: Duration,
@@ -355,7 +525,7 @@ impl SharedAcpProcess {
             id,
             key,
             transport: transport.clone(),
-            state: Arc::new(StdMutex::new(SharedProcessState::new())),
+            state: Arc::new(StdMutex::new(SharedProcessState::new(initialized))),
             terminated_tx,
             auth_mutex: AsyncMutex::new(()),
             pool,
@@ -416,6 +586,10 @@ impl SharedAcpProcess {
             subs.push(SharedTransportSub::Close(close_sub));
         }
 
+        if transport.is_closed() {
+            process.handle_transport_closed(transport.closed_error());
+        }
+
         process
     }
 
@@ -425,6 +599,19 @@ impl SharedAcpProcess {
 
     fn is_terminated(&self) -> bool {
         self.transport.is_closed() || self.state.lock().expect("shared process state").terminated
+    }
+
+    fn termination_error_or_transport(&self) -> AcpError {
+        if let Some(err) = self
+            .state
+            .lock()
+            .expect("shared process state")
+            .termination_error
+            .clone()
+        {
+            return err;
+        }
+        self.transport.closed_error()
     }
 
     fn evict_from_pool(&self) {
@@ -475,61 +662,54 @@ impl SharedAcpProcess {
     }
 
     fn route_session_update(&self, params: Value, method: String) {
-        let session_id = params
+        // Drop malformed `session/update` notifications lacking a non-empty `sessionId` rather
+        // than broadcasting them across siblings and falsely refreshing sibling liveness.
+        let Some(session_id) = params
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let Some(session_id) = session_id else {
-            let targets: Vec<(Arc<AtomicI64>, UpdateHandler)> = {
-                let state = self.state.lock().expect("shared process state");
-                state
-                    .connections
-                    .values()
-                    .filter_map(|conn| {
-                        let handler = conn
-                            .update_handler
-                            .lock()
-                            .expect("conn update handler")
-                            .clone()?;
-                        Some((Arc::clone(&conn.last_io_activity_ms), handler))
-                    })
-                    .collect()
-            };
-            let now = now_unix_millis();
-            for (activity, handler) in targets {
-                activity.store(now, Ordering::Release);
-                handler(params.clone(), method.clone());
-            }
+            .map(str::to_string)
+        else {
             return;
         };
 
         let routed = {
             let mut state = self.state.lock().expect("shared process state");
             if let Some((_conn_id, root_sid, conn)) = state.resolve_owner(&session_id) {
-                let (flushed_updates, flushed_perms) = match params.get("update") {
-                    Some(update_val) => state.register_child_links_locked(&root_sid, update_val),
-                    None => (Vec::new(), Vec::new()),
-                };
-                let update_handler = conn
-                    .update_handler
-                    .lock()
-                    .expect("conn update handler")
-                    .clone();
-                let perm_handler = conn
-                    .permission_handler
-                    .lock()
-                    .expect("conn perm handler")
-                    .clone();
-                Some((
-                    Arc::clone(&conn.last_io_activity_ms),
-                    update_handler,
-                    perm_handler,
-                    flushed_updates,
-                    flushed_perms,
-                ))
+                if state.buffering_until_flush.contains(&root_sid) {
+                    if state.unclaimed_updates.len() >= MAX_UNCLAIMED_UPDATES {
+                        state.unclaimed_updates.pop_front();
+                    }
+                    state
+                        .unclaimed_updates
+                        .push_back((session_id, params.clone()));
+                    None
+                } else {
+                    let (flushed_updates, flushed_perms) = match params.get("update") {
+                        Some(update_val) => {
+                            state.register_child_links_locked(&root_sid, update_val)
+                        }
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    let update_handler = conn
+                        .update_handler
+                        .lock()
+                        .expect("conn update handler")
+                        .clone();
+                    let perm_handler = conn
+                        .permission_handler
+                        .lock()
+                        .expect("conn perm handler")
+                        .clone();
+                    Some((
+                        conn,
+                        update_handler,
+                        perm_handler,
+                        flushed_updates,
+                        flushed_perms,
+                    ))
+                }
             } else {
                 if state.in_flight_opens > 0 || !state.owners.is_empty() {
                     if state.unclaimed_updates.len() >= MAX_UNCLAIMED_UPDATES {
@@ -543,18 +723,26 @@ impl SharedAcpProcess {
             }
         };
 
-        if let Some((activity, update_handler, perm_handler, flushed_updates, flushed_perms)) =
-            routed
-        {
-            activity.store(now_unix_millis(), Ordering::Release);
-            if let Some(handler) = update_handler {
-                handler(params, method.clone());
-                for extra in flushed_updates {
-                    handler(extra, method.clone());
+        if let Some((conn, update_handler, perm_handler, flushed_updates, flushed_perms)) = routed {
+            {
+                let _delivery_guard = conn
+                    .update_delivery_lock
+                    .lock()
+                    .expect("conn update delivery lock");
+                conn.touch_activity();
+                if let Some(handler) = update_handler {
+                    handler(params, method.clone());
+                    for extra in flushed_updates {
+                        handler(extra, method.clone());
+                    }
                 }
             }
             for req in flushed_perms {
-                dispatch_unclaimed_permission(req, perm_handler.clone(), Arc::clone(&activity));
+                dispatch_unclaimed_permission(
+                    req,
+                    perm_handler.clone(),
+                    Arc::clone(&conn.last_io_activity_ms),
+                );
             }
         }
     }
@@ -581,8 +769,23 @@ impl SharedAcpProcess {
         let decision = {
             let mut state = self.state.lock().expect("shared process state");
             if let Some(sid) = session_id.as_deref() {
-                if let Some((_conn_id, _root_sid, conn)) = state.resolve_owner(sid) {
-                    if let Some(handler) = conn
+                if let Some((_conn_id, root_sid, conn)) = state.resolve_owner(sid) {
+                    if state.buffering_until_flush.contains(&root_sid) {
+                        if state.unclaimed_perms.len() >= MAX_UNCLAIMED_PERM_REQUESTS
+                            && let Some(evicted) = state.unclaimed_perms.pop_front()
+                        {
+                            let _ = evicted.responder.send(Err(unowned_session_rpc_error()));
+                        }
+                        let (tx, rx) = oneshot::channel();
+                        state.unclaimed_perms.push_back(UnclaimedPermissionRequest {
+                            session_id: sid.to_string(),
+                            params: params.clone(),
+                            method: method.clone(),
+                            rpc_id: rpc_id.clone(),
+                            responder: tx,
+                        });
+                        RouteDecision::Wait(rx)
+                    } else if let Some(handler) = conn
                         .permission_handler
                         .lock()
                         .expect("conn perm handler")
@@ -635,8 +838,12 @@ impl SharedAcpProcess {
             let mut state = self.state.lock().expect("shared process state");
             state.accepting = false;
             state.terminated = true;
+            if state.termination_error.is_none() {
+                state.termination_error = Some(error.clone());
+            }
             let connections: Vec<Arc<SharedConnectionState>> =
                 state.connections.drain().map(|(_, conn)| conn).collect();
+            state.conn_in_flight_opens.clear();
             let mut close_handlers = Vec::with_capacity(connections.len());
             for conn in connections {
                 conn.closed.store(true, Ordering::Release);
@@ -657,7 +864,9 @@ impl SharedAcpProcess {
                 .drain()
                 .map(|(_, owner)| owner.released_tx)
                 .collect();
+            state.buffering_until_flush.clear();
             state.child_to_parent.clear();
+            state.subagent_tool_call_ids.clear();
             state.unclaimed_updates.clear();
             let unclaimed_perms: Vec<UnclaimedPermissionRequest> =
                 state.unclaimed_perms.drain(..).collect();
@@ -676,7 +885,9 @@ impl SharedAcpProcess {
     }
 
     /// Terminates the underlying shared OS subprocess immediately and notifies all attached
-    /// connections and release waiters.
+    /// connections and release waiters. When `graceful` is `false`, escalates without marking
+    /// `graceful_close_requested` so collateral sibling turns fail with retryable
+    /// `AcpError::Closed { graceful: false, .. }`.
     pub(crate) async fn terminate(&self, graceful: bool) {
         self.evict_from_pool();
         let error = if self.transport.is_closed() {
@@ -692,8 +903,12 @@ impl SharedAcpProcess {
             let mut state = self.state.lock().expect("shared process state");
             state.accepting = false;
             state.terminated = true;
+            if state.termination_error.is_none() {
+                state.termination_error = Some(error.clone());
+            }
             let connections: Vec<Arc<SharedConnectionState>> =
                 state.connections.drain().map(|(_, conn)| conn).collect();
+            state.conn_in_flight_opens.clear();
             let mut close_handlers = Vec::with_capacity(connections.len());
             for conn in connections {
                 conn.closed.store(true, Ordering::Release);
@@ -714,7 +929,9 @@ impl SharedAcpProcess {
                 .drain()
                 .map(|(_, owner)| owner.released_tx)
                 .collect();
+            state.buffering_until_flush.clear();
             state.child_to_parent.clear();
+            state.subagent_tool_call_ids.clear();
             state.unclaimed_updates.clear();
             let unclaimed_perms: Vec<UnclaimedPermissionRequest> =
                 state.unclaimed_perms.drain(..).collect();
@@ -749,7 +966,11 @@ impl SharedAcpProcess {
                 }
             }
         }
-        self.transport.close().await;
+        if graceful {
+            self.transport.close().await;
+        } else {
+            self.transport.close_ungraceful().await;
+        }
     }
 }
 
@@ -760,25 +981,33 @@ struct OpenInFlightGuard {
 }
 
 impl OpenInFlightGuard {
-    fn new(process: Arc<SharedAcpProcess>, conn_state: &SharedConnectionState) -> Self {
+    /// Atomically verifies the connection and shared process are still open and registers an
+    /// in-flight open handle under the single `process.state` lock so concurrent `disconnect()`
+    /// cannot race past it.
+    fn try_new(
+        process: Arc<SharedAcpProcess>,
+        conn_id: u64,
+        conn_state: &SharedConnectionState,
+    ) -> Option<Self> {
         let (settled_tx, settled_rx) = watch::channel(false);
         {
             let mut state = process.state.lock().expect("shared process state");
+            if state.terminated
+                || conn_state.closed.load(Ordering::Acquire)
+                || !state.connections.contains_key(&conn_id)
+            {
+                return None;
+            }
             state.in_flight_opens = state.in_flight_opens.saturating_add(1);
-        }
-        {
-            let mut opens = conn_state
-                .in_flight_opens
-                .lock()
-                .expect("conn in-flight opens lock");
+            let opens = state.conn_in_flight_opens.entry(conn_id).or_default();
             opens.retain(|rx| !*rx.borrow());
             opens.push(settled_rx);
         }
-        Self {
+        Some(Self {
             process,
             settled_tx,
             active: true,
-        }
+        })
     }
 
     fn finish(mut self) -> Vec<UnclaimedPermissionRequest> {
@@ -854,6 +1083,16 @@ impl SharedConnection {
     }
 
     pub(crate) fn closed_error(&self) -> AcpError {
+        if let Some(err) = self
+            .process
+            .state
+            .lock()
+            .expect("shared process state")
+            .termination_error
+            .clone()
+        {
+            return err;
+        }
         if self.process.transport.is_closed() {
             self.process.transport.closed_error()
         } else {
@@ -869,7 +1108,7 @@ impl SharedConnection {
         Arc::clone(&self.conn_state.last_io_activity_ms)
     }
 
-    pub(crate) fn cached_initialize(&self) -> Option<InitializeResponse> {
+    pub(crate) fn cached_initialize(&self) -> InitializeResponse {
         self.process
             .state
             .lock()
@@ -987,10 +1226,11 @@ impl SharedConnection {
         params: Value,
         timeout: Duration,
     ) -> AcpResult<Value> {
-        if self.is_closed() {
+        let Some(open_guard) =
+            OpenInFlightGuard::try_new(Arc::clone(&self.process), self.conn_id, &self.conn_state)
+        else {
             return Err(self.closed_error());
-        }
-        let open_guard = OpenInFlightGuard::new(Arc::clone(&self.process), &self.conn_state);
+        };
         let pending = self
             .process
             .transport
@@ -1014,18 +1254,13 @@ impl SharedConnection {
                     if let Some(sid) = opened_sid {
                         let mut state = process.state.lock().expect("shared process state");
                         if !state.terminated {
-                            state.owners.insert(
-                                sid.clone(),
-                                SessionOwnership {
-                                    conn_id,
-                                    released_tx: watch::channel(false).0,
-                                },
-                            );
-                            conn_state
-                                .claimed_sessions
-                                .lock()
-                                .expect("claimed sessions lock")
-                                .insert(sid);
+                            state.insert_owner_locked(sid.clone(), conn_id);
+                            if !conn_state.closed.load(Ordering::Acquire) {
+                                // Keep newly arriving frames in FIFO order behind any early
+                                // buffered frames until `AcpSession::new_session` commits
+                                // `session_id` and flushes them.
+                                state.buffering_until_flush.insert(sid);
+                            }
                         }
                     }
                     open_guard.finish()
@@ -1052,35 +1287,48 @@ impl SharedConnection {
     }
 
     /// Flushes any early `session/update` or `session/request_permission` frames buffered while
-    /// `session/new` was in flight, called immediately after `AcpSession` commits its `session_id`.
+    /// `session/new` (or a canonicalized `session/resume`/`session/load`) was in flight, called
+    /// immediately after `AcpSession` commits its `session_id`.
     pub(crate) fn flush_unclaimed_for_session(&self, session_id: &str) {
         let (matched_updates, matched_perms, reject_perms, update_handler, perm_handler) = {
-            let mut state = self.process.state.lock().expect("shared process state");
-            let (updates, perms, rejects) = state.drain_unclaimed_for_opened_locked(session_id);
-            let update_handler = self
+            // Acquire `update_delivery_lock` BEFORE `process.state` (matching lock-order
+            // invariant) so live `route_session_update` frames arriving after we clear
+            // `buffering_until_flush` wait until all buffered updates finish delivering in FIFO order.
+            let _delivery_guard = self
                 .conn_state
-                .update_handler
+                .update_delivery_lock
                 .lock()
-                .expect("conn update handler")
-                .clone();
-            let perm_handler = self
-                .conn_state
-                .permission_handler
-                .lock()
-                .expect("conn perm handler")
-                .clone();
-            (updates, perms, rejects, update_handler, perm_handler)
-        };
-        for req in reject_perms {
-            let _ = req.responder.send(Err(unowned_session_rpc_error()));
-        }
-        if !matched_updates.is_empty() {
-            self.conn_state.touch_activity();
-            if let Some(handler) = update_handler {
-                for params in matched_updates {
-                    handler(params, "session/update".to_string());
+                .expect("conn update delivery lock");
+            let (updates, perms, rejects, update_handler, perm_handler) = {
+                let mut state = self.process.state.lock().expect("shared process state");
+                let (updates, perms, rejects) = state.drain_unclaimed_for_opened_locked(session_id);
+                let update_handler = self
+                    .conn_state
+                    .update_handler
+                    .lock()
+                    .expect("conn update handler")
+                    .clone();
+                let perm_handler = self
+                    .conn_state
+                    .permission_handler
+                    .lock()
+                    .expect("conn perm handler")
+                    .clone();
+                (updates, perms, rejects, update_handler, perm_handler)
+            };
+            if !updates.is_empty() {
+                self.conn_state.touch_activity();
+                if let Some(handler) = update_handler.as_ref() {
+                    for params in &updates {
+                        handler(params.clone(), "session/update".to_string());
+                    }
                 }
             }
+            (updates, perms, rejects, update_handler, perm_handler)
+        };
+        let _ = (matched_updates, update_handler);
+        for req in reject_perms {
+            let _ = req.responder.send(Err(unowned_session_rpc_error()));
         }
         for req in matched_perms {
             dispatch_unclaimed_permission(
@@ -1104,14 +1352,14 @@ impl SharedConnection {
             return Err(self.closed_error());
         }
         let claimed_fresh = self.claim_session(session_id).await?;
-        if self.is_closed() {
+        let Some(open_guard) =
+            OpenInFlightGuard::try_new(Arc::clone(&self.process), self.conn_id, &self.conn_state)
+        else {
             if claimed_fresh {
                 self.release_session(session_id);
             }
             return Err(self.closed_error());
-        }
-
-        let open_guard = OpenInFlightGuard::new(Arc::clone(&self.process), &self.conn_state);
+        };
         let pending = match self.process.transport.start_request(method, params).await {
             Ok(pending) => pending,
             Err(error) => {
@@ -1133,10 +1381,12 @@ impl SharedConnection {
         let sid_owned = session_id.to_string();
         tokio::spawn(async move {
             let result = pending.wait(Some(Duration::ZERO)).await;
+            let mut released_perms = Vec::new();
             match &result {
                 Ok(value) => {
                     conn_state.touch_activity();
-                    // If the agent resolved an alternate canonical sessionId, transfer ownership.
+                    // If the agent resolved an alternate canonical sessionId, transfer ownership
+                    // and buffer early frames for the resolved ID until committed & flushed.
                     if let Some(resolved) = value
                         .get("sessionId")
                         .and_then(Value::as_str)
@@ -1146,32 +1396,25 @@ impl SharedConnection {
                         let mut state = process.state.lock().expect("shared process state");
                         if !state.terminated {
                             if claimed_fresh {
-                                state.release_session_locked(conn_id, &sid_owned);
+                                released_perms
+                                    .extend(state.release_session_locked(conn_id, &sid_owned));
                             }
-                            state.owners.insert(
-                                resolved.to_string(),
-                                SessionOwnership {
-                                    conn_id,
-                                    released_tx: watch::channel(false).0,
-                                },
-                            );
-                            conn_state
-                                .claimed_sessions
-                                .lock()
-                                .expect("claimed sessions lock")
-                                .insert(resolved.to_string());
+                            state.insert_owner_locked(resolved.to_string(), conn_id);
+                            if !conn_state.closed.load(Ordering::Acquire) {
+                                state.buffering_until_flush.insert(resolved.to_string());
+                            }
                         }
                     }
                 }
                 Err(_) => {
                     if claimed_fresh {
                         let mut state = process.state.lock().expect("shared process state");
-                        state.release_session_locked(conn_id, &sid_owned);
+                        released_perms.extend(state.release_session_locked(conn_id, &sid_owned));
                     }
                 }
             }
             let rejects = open_guard.finish();
-            for req in rejects {
+            for req in released_perms.into_iter().chain(rejects) {
                 let _ = req.responder.send(Err(unowned_session_rpc_error()));
             }
             let _ = result_tx.send(result);
@@ -1194,40 +1437,40 @@ impl SharedConnection {
                     }
                     Some(existing.released_tx.subscribe())
                 } else {
-                    state.owners.insert(
-                        session_id.to_string(),
-                        SessionOwnership {
-                            conn_id: self.conn_id,
-                            released_tx: watch::channel(false).0,
-                        },
-                    );
-                    self.conn_state
-                        .claimed_sessions
-                        .lock()
-                        .expect("claimed sessions lock")
-                        .insert(session_id.to_string());
+                    state.insert_owner_locked(session_id.to_string(), self.conn_id);
                     return Ok(true);
                 }
             };
             if let Some(mut rx) = wait_rx {
                 let mut term_rx = self.process.terminated_tx.subscribe();
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(AcpError::rpc(
-                        "session/claim",
-                        JSON_RPC_INVALID_PARAMS,
-                        "Another client has this session open",
-                        None,
-                    ));
-                }
-                let wait_res = tokio::time::timeout(remaining, async {
-                    tokio::select! {
-                        _ = rx.wait_for(|&released| released) => {}
-                        _ = term_rx.wait_for(|&terminated| terminated) => {}
+                let timed_out = if remaining.is_zero() {
+                    true
+                } else {
+                    tokio::time::timeout(remaining, async {
+                        tokio::select! {
+                            _ = rx.wait_for(|&released| released) => {}
+                            _ = term_rx.wait_for(|&terminated| terminated) => {}
+                        }
+                    })
+                    .await
+                    .is_err()
+                };
+                if timed_out {
+                    let accepting = self
+                        .process
+                        .state
+                        .lock()
+                        .expect("shared process state")
+                        .accepting;
+                    if !accepting {
+                        // Process was already poisoned while waiting on an abandoned open:
+                        // surface a timeout so supervisor respawns onto a fresh process.
+                        return Err(AcpError::Timeout {
+                            method: "session/claim".to_string(),
+                            timeout: self.process.release_timeout,
+                        });
                     }
-                })
-                .await;
-                if wait_res.is_err() {
                     return Err(AcpError::rpc(
                         "session/claim",
                         JSON_RPC_INVALID_PARAMS,
@@ -1240,8 +1483,13 @@ impl SharedConnection {
     }
 
     pub(crate) fn release_session(&self, session_id: &str) {
-        let mut state = self.process.state.lock().expect("shared process state");
-        state.release_session_locked(self.conn_id, session_id);
+        let rejected = {
+            let mut state = self.process.state.lock().expect("shared process state");
+            state.release_session_locked(self.conn_id, session_id)
+        };
+        for req in rejected {
+            let _ = req.responder.send(Err(unowned_session_rpc_error()));
+        }
     }
 
     pub(crate) async fn start_request(&self, method: &str, params: Value) -> AcpResult<PendingRpc> {
@@ -1323,6 +1571,15 @@ async fn await_open_oneshot(
     conn_state: &Arc<SharedConnectionState>,
 ) -> AcpResult<Value> {
     let closed_err = || {
+        if let Some(err) = process
+            .state
+            .lock()
+            .expect("shared process state")
+            .termination_error
+            .clone()
+        {
+            return err;
+        }
         if process.transport.is_closed() {
             process.transport.closed_error()
         } else {
@@ -1382,7 +1639,7 @@ async fn disconnect_connection_inner(
             .await;
     }
 
-    let (is_last, pending_opens) = {
+    let (is_last, pending_opens, rejected_unflushed_perms) = {
         let mut state = process.state.lock().expect("shared process state");
         conn_state.closed.store(true, Ordering::Release);
         *conn_state
@@ -1395,21 +1652,51 @@ async fn disconnect_connection_inner(
             .expect("conn perm handler") = None;
         *conn_state.close_handler.lock().expect("conn close handler") = None;
         state.connections.remove(&conn_id);
+
+        // Immediately reject any buffered permission requests belonging to this disconnecting
+        // connection's unflushed sessions so the agent never stalls waiting for approval before
+        // `session/close`.
+        let conn_owned_sids: Vec<String> = state
+            .owners
+            .iter()
+            .filter(|(_, owner)| owner.conn_id == conn_id)
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in &conn_owned_sids {
+            state.buffering_until_flush.remove(sid);
+        }
+        let mut rejected_perms = Vec::new();
+        let pending_perms = std::mem::take(&mut state.unclaimed_perms);
+        let mut remaining_perms = VecDeque::with_capacity(pending_perms.len());
+        for req in pending_perms {
+            if conn_owned_sids
+                .iter()
+                .any(|root| state.belongs_to_root(&req.session_id, root))
+            {
+                rejected_perms.push(req);
+            } else {
+                remaining_perms.push_back(req);
+            }
+        }
+        state.unclaimed_perms = remaining_perms;
+
         let is_last = state.connections.is_empty();
         if is_last {
             state.accepting = false;
         }
-        let pending_opens: Vec<watch::Receiver<bool>> = std::mem::take(
-            &mut *conn_state
-                .in_flight_opens
-                .lock()
-                .expect("conn in-flight opens lock"),
-        )
-        .into_iter()
-        .filter(|rx| !*rx.borrow())
-        .collect();
-        (is_last, pending_opens)
+        let pending_opens: Vec<watch::Receiver<bool>> = state
+            .conn_in_flight_opens
+            .remove(&conn_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|rx| !*rx.borrow())
+            .collect();
+        (is_last, pending_opens, rejected_perms)
     };
+
+    for req in rejected_unflushed_perms {
+        let _ = req.responder.send(Err(unowned_session_rpc_error()));
+    }
 
     if is_last || process.is_terminated() {
         process.terminate(true).await;
@@ -1494,18 +1781,23 @@ async fn disconnect_connection_inner(
             }
         }
 
-        let should_terminate_empty = {
+        let (should_terminate_empty, rejected_perms) = {
             let mut state = process.state.lock().expect("shared process state");
+            let mut rejected = Vec::new();
             for sid in &owned_sessions {
-                state.release_session_locked(conn_id, sid);
+                rejected.extend(state.release_session_locked(conn_id, sid));
             }
-            if state.connections.is_empty() && !state.terminated {
+            let empty = if state.connections.is_empty() && !state.terminated {
                 state.accepting = false;
                 true
             } else {
                 false
-            }
+            };
+            (empty, rejected)
         };
+        for req in rejected_perms {
+            let _ = req.responder.send(Err(unowned_session_rpc_error()));
+        }
         if should_terminate_empty {
             process.terminate(true).await;
         }
@@ -1523,6 +1815,7 @@ struct SharedPoolState {
     generation: u64,
     active_by_key: HashMap<SharedProcessKey, Arc<SharedAcpProcess>>,
     live_processes: HashMap<u64, Weak<SharedAcpProcess>>,
+    initializing_transports: HashMap<u64, AcpTransport>,
 }
 
 /// Manages pooled [`SharedAcpProcess`] instances for a single [`crate::AcpSessionSupervisor`].
@@ -1543,6 +1836,7 @@ impl SharedProcessPool {
                 generation: 0,
                 active_by_key: HashMap::new(),
                 live_processes: HashMap::new(),
+                initializing_transports: HashMap::new(),
             }),
             close_timeout,
             release_timeout,
@@ -1561,6 +1855,14 @@ impl SharedProcessPool {
                 }
                 _ => false,
             });
+        state.initializing_transports.retain(|id, transport| {
+            if !transport.is_closed() {
+                ids.push(*id);
+                true
+            } else {
+                false
+            }
+        });
         ids
     }
 
@@ -1576,9 +1878,10 @@ impl SharedProcessPool {
     }
 
     /// Atomically advances the pool generation, clears all active pool bindings, marks every live
-    /// shared process non-accepting, and returns all live/draining processes for teardown.
-    pub(crate) fn begin_drain_all(&self) -> Vec<Arc<SharedAcpProcess>> {
-        let processes: Vec<Arc<SharedAcpProcess>> = {
+    /// shared process non-accepting, and returns all live/draining processes and in-flight
+    /// initializing transports for teardown.
+    pub(crate) fn begin_drain_all(&self) -> (Vec<Arc<SharedAcpProcess>>, Vec<AcpTransport>) {
+        let (processes, init_transports) = {
             let mut state = self.state.lock().expect("shared pool state lock");
             state.generation = state.generation.saturating_add(1);
             state.active_by_key.clear();
@@ -1593,16 +1896,23 @@ impl SharedProcessPool {
                     false
                 }
             });
-            live
+            let init_transports: Vec<AcpTransport> = state
+                .initializing_transports
+                .drain()
+                .map(|(_, transport)| transport)
+                .collect();
+            (live, init_transports)
         };
         for proc in &processes {
             proc.state.lock().expect("shared process state").accepting = false;
         }
-        processes
+        (processes, init_transports)
     }
 
     /// Connects a new [`SharedConnection`] to an existing accepting process matching `key`, or
-    /// spawns and initializes a new shared process under a per-key lock.
+    /// spawns and initializes a new process under a per-key lock. Agents that do not advertise
+    /// `sessionCapabilities.close` are returned as [`ConnectOutcome::Dedicated`] without ever
+    /// entering the shared pool.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn connect_or_spawn(
         self: &Arc<Self>,
@@ -1613,14 +1923,14 @@ impl SharedProcessPool {
         driver: &dyn AcpDriver,
         initialize_params: Value,
         initialize_timeout: Duration,
-    ) -> AcpResult<Arc<SharedConnection>> {
+    ) -> AcpResult<ConnectOutcome> {
         // Fast path: attach directly if an accepting healthy process already exists for `key`.
         if let Some(existing) = {
             let state = self.state.lock().expect("shared pool state lock");
             state.active_by_key.get(&key).cloned()
         } {
             if let Some(conn) = existing.try_attach() {
-                return Ok(conn);
+                return Ok(ConnectOutcome::Shared(conn));
             }
             self.evict_active_if_matches(&key, existing.id);
         }
@@ -1642,7 +1952,7 @@ impl SharedProcessPool {
             state.active_by_key.get(&key).cloned()
         } {
             if let Some(conn) = existing.try_attach() {
-                return Ok(conn);
+                return Ok(ConnectOutcome::Shared(conn));
             }
             self.evict_active_if_matches(&key, existing.id);
         }
@@ -1660,42 +1970,36 @@ impl SharedProcessPool {
         .await?;
 
         let process_id = self.next_process_id.fetch_add(1, Ordering::AcqRel);
-        let process = SharedAcpProcess::new(
-            process_id,
-            key.clone(),
-            transport,
-            Arc::downgrade(self),
-            self.close_timeout,
-            self.release_timeout,
-        )
-        .await;
-
         let registered = {
             let mut state = self.state.lock().expect("shared pool state lock");
             if state.generation != spawn_generation {
                 false
             } else {
                 state
-                    .live_processes
-                    .insert(process_id, Arc::downgrade(&process));
+                    .initializing_transports
+                    .insert(process_id, transport.clone());
                 true
             }
         };
         if !registered {
-            process.terminate(true).await;
+            transport.close().await;
             return Err(AcpError::Cancelled);
         }
 
-        let log_offset = driver.snapshot_log_offset(process.transport.pid());
-        let raw_init = match process
-            .transport
+        let log_offset = driver.snapshot_log_offset(transport.pid());
+        let raw_init = match transport
             .request("initialize", initialize_params, Some(initialize_timeout))
             .await
         {
             Ok(value) => value,
             Err(error) => {
-                let mapped = map_driver_error(driver, error, process.transport.pid(), log_offset);
-                process.terminate(true).await;
+                self.state
+                    .lock()
+                    .expect("shared pool state lock")
+                    .initializing_transports
+                    .remove(&process_id);
+                let mapped = map_driver_error(driver, error, transport.pid(), log_offset);
+                transport.close().await;
                 return Err(mapped);
             }
         };
@@ -1703,7 +2007,12 @@ impl SharedProcessPool {
         let init_response: InitializeResponse = match serde_json::from_value(raw_init) {
             Ok(resp) => resp,
             Err(error) => {
-                process.terminate(true).await;
+                self.state
+                    .lock()
+                    .expect("shared pool state lock")
+                    .initializing_transports
+                    .remove(&process_id);
+                transport.close().await;
                 return Err(AcpError::InvalidResponse {
                     method: "initialize".to_string(),
                     message: error.to_string(),
@@ -1711,7 +2020,12 @@ impl SharedProcessPool {
             }
         };
         if init_response.protocol_version != ACP_PROTOCOL_VERSION {
-            process.terminate(true).await;
+            self.state
+                .lock()
+                .expect("shared pool state lock")
+                .initializing_transports
+                .remove(&process_id);
+            transport.close().await;
             return Err(AcpError::InvalidResponse {
                 method: "initialize".to_string(),
                 message: format!(
@@ -1721,39 +2035,83 @@ impl SharedProcessPool {
             });
         }
 
-        let shareable = init_response.agent_capabilities.supports_close();
-        let stored_init = {
-            let mut proc_state = process.state.lock().expect("shared process state");
-            if proc_state.terminated || process.transport.is_closed() {
-                false
-            } else {
-                proc_state.initialized = Some(init_response);
-                true
+        if !init_response.agent_capabilities.supports_close() {
+            enum DedicatedCheck {
+                Ok,
+                Cancelled,
+                Closed(AcpError),
             }
-        };
-        if !stored_init {
-            process.terminate(true).await;
-            return Err(process.transport.closed_error());
+            let check = {
+                let mut pool_state = self.state.lock().expect("shared pool state lock");
+                pool_state.initializing_transports.remove(&process_id);
+                if pool_state.generation != spawn_generation {
+                    DedicatedCheck::Cancelled
+                } else if transport.is_closed() {
+                    DedicatedCheck::Closed(transport.closed_error())
+                } else {
+                    DedicatedCheck::Ok
+                }
+            };
+            return match check {
+                DedicatedCheck::Ok => Ok(ConnectOutcome::Dedicated {
+                    transport,
+                    initialize: Box::new(init_response),
+                }),
+                DedicatedCheck::Cancelled => {
+                    transport.close().await;
+                    Err(AcpError::Cancelled)
+                }
+                DedicatedCheck::Closed(err) => {
+                    transport.close().await;
+                    Err(err)
+                }
+            };
         }
 
-        let maybe_conn = {
+        let process = SharedAcpProcess::new(
+            process_id,
+            key.clone(),
+            transport,
+            init_response,
+            Arc::downgrade(self),
+            self.close_timeout,
+            self.release_timeout,
+        )
+        .await;
+
+        enum PublishOutcome {
+            Ready(Arc<SharedConnection>),
+            Cancelled,
+            Closed(AcpError),
+        }
+        let outcome = {
             let mut pool_state = self.state.lock().expect("shared pool state lock");
-            if pool_state.generation != spawn_generation || process.is_terminated() {
-                None
+            pool_state.initializing_transports.remove(&process_id);
+            if pool_state.generation != spawn_generation {
+                PublishOutcome::Cancelled
+            } else if process.is_terminated() {
+                PublishOutcome::Closed(process.termination_error_or_transport())
             } else {
-                let conn = process.attach_initial(shareable);
-                if shareable {
-                    pool_state.active_by_key.insert(key, Arc::clone(&process));
-                }
-                Some(conn)
+                let conn = process.attach_initial(true);
+                pool_state
+                    .live_processes
+                    .insert(process_id, Arc::downgrade(&process));
+                pool_state.active_by_key.insert(key, Arc::clone(&process));
+                PublishOutcome::Ready(conn)
             }
         };
-        let Some(conn) = maybe_conn else {
-            process.terminate(true).await;
-            return Err(AcpError::Cancelled);
-        };
 
-        Ok(conn)
+        match outcome {
+            PublishOutcome::Ready(conn) => Ok(ConnectOutcome::Shared(conn)),
+            PublishOutcome::Cancelled => {
+                process.terminate(true).await;
+                Err(AcpError::Cancelled)
+            }
+            PublishOutcome::Closed(err) => {
+                process.terminate(false).await;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1804,15 +2162,25 @@ fn dispatch_unclaimed_permission(
     });
 }
 
-fn extract_child_session_ids_from_update_value(update: &Value) -> Vec<String> {
-    let Some(obj) = update.as_object() else {
-        return Vec::new();
-    };
-    let kind = obj
-        .get("sessionUpdate")
-        .or_else(|| obj.get("session_update"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+fn is_run_subagent_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "run invoke_subagent"
+            | "running invoke_subagent"
+            | "run spawn_agent"
+            | "running spawn_agent"
+            | "run delegate_task"
+            | "running delegate_task"
+            | "run subagent"
+            | "running subagent"
+    )
+}
+
+fn extract_child_session_ids_from_non_tool_update(
+    kind: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Vec<String> {
     let mut ids = Vec::new();
     let mut push_id = |raw: Option<&str>| {
         if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty())
@@ -1849,19 +2217,29 @@ fn extract_child_session_ids_from_update_value(update: &Value) -> Vec<String> {
                     .and_then(Value::as_str),
             );
         }
-        "tool_call" | "tool_call_update" => {
-            if let Some(raw_output) = obj.get("rawOutput").or_else(|| obj.get("raw_output")) {
-                extract_spawn_ids_from_json(raw_output, &mut push_id);
-            }
-            if let Some(content) = obj.get("content").and_then(Value::as_array) {
-                for item in content {
-                    extract_spawn_ids_from_json(item, &mut push_id);
-                }
-            }
-        }
         _ => {}
     }
 
+    ids
+}
+
+fn extract_spawn_ids_from_tool_update(obj: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push_id = |raw: Option<&str>| {
+        if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty())
+            && !ids.iter().any(|existing| existing == trimmed)
+        {
+            ids.push(trimmed.to_string());
+        }
+    };
+    if let Some(raw_output) = obj.get("rawOutput").or_else(|| obj.get("raw_output")) {
+        extract_spawn_ids_from_json(raw_output, &mut push_id);
+    }
+    if let Some(content) = obj.get("content").and_then(Value::as_array) {
+        for item in content {
+            extract_spawn_ids_from_json(item, &mut push_id);
+        }
+    }
     ids
 }
 
@@ -1903,6 +2281,10 @@ fn extract_spawn_ids_from_json(value: &Value, push_id: &mut impl FnMut(Option<&s
 mod tests {
     use super::*;
 
+    fn empty_init() -> InitializeResponse {
+        serde_json::from_value(json!({ "protocolVersion": 1 })).expect("init")
+    }
+
     #[test]
     fn canonical_json_sorts_object_keys_recursively() {
         let a = json!({ "b": 1, "a": { "z": true, "m": [2, 1] } });
@@ -1940,35 +2322,91 @@ mod tests {
     }
 
     #[test]
-    fn extracts_child_session_ids_from_all_native_subagent_updates() {
-        assert_eq!(
-            extract_child_session_ids_from_update_value(&json!({
+    fn child_link_extraction_scopes_tool_calls_and_never_overwrites_existing_parent() {
+        let mut state = SharedProcessState::new(empty_init());
+        state.insert_owner_locked("parent-a".to_string(), 1);
+        state.insert_owner_locked("parent-b".to_string(), 2);
+
+        // Native subagent updates link to parent-a.
+        let _ = state.register_child_links_locked(
+            "parent-a",
+            &json!({
                 "sessionUpdate": "subagent_spawned",
                 "subagentSessionId": "child-1"
-            })),
-            vec!["child-1"]
+            }),
         );
         assert_eq!(
-            extract_child_session_ids_from_update_value(&json!({
-                "sessionUpdate": "subagent_update",
-                "sessionId": "child-2"
-            })),
-            vec!["child-2"]
+            state.child_to_parent.get("child-1").map(String::as_str),
+            Some("parent-a")
         );
-        assert_eq!(
-            extract_child_session_ids_from_update_value(&json!({
-                "sessionUpdate": "subagent_state_update",
-                "subagentSessionId": "child-3",
-                "state": "idle"
-            })),
-            vec!["child-3"]
+
+        // Ordinary tool calls mentioning a sibling's subagent ID must NOT register or hijack links.
+        let _ = state.register_child_links_locked(
+            "parent-b",
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-read-1",
+                "title": "read_file",
+                "kind": "read",
+                "rawOutput": {"text": "{\"conversationId\": \"child-1\"}"}
+            }),
         );
-        assert_eq!(
-            extract_child_session_ids_from_update_value(&json!({
+        let _ = state.register_child_links_locked(
+            "parent-b",
+            &json!({
                 "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-read-1",
+                "status": "completed",
+                "rawOutput": {"text": "{\"conversationId\": \"child-999\"}"}
+            }),
+        );
+        assert_eq!(
+            state.child_to_parent.get("child-1").map(String::as_str),
+            Some("parent-a")
+        );
+        assert!(!state.child_to_parent.contains_key("child-999"));
+
+        // Even a native subagent event from parent-b cannot overwrite parent-a's live child link.
+        let _ = state.register_child_links_locked(
+            "parent-b",
+            &json!({
+                "sessionUpdate": "subagent_spawned",
+                "subagentSessionId": "child-1"
+            }),
+        );
+        assert_eq!(
+            state.child_to_parent.get("child-1").map(String::as_str),
+            Some("parent-a")
+        );
+
+        // Genuine `invoke_subagent` tool_call + subsequent untitled tool_call_update DOES register.
+        let _ = state.register_child_links_locked(
+            "parent-b",
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-spawn-1",
+                "title": "invoke_subagent",
+                "status": "in_progress"
+            }),
+        );
+        let _ = state.register_child_links_locked(
+            "parent-b",
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-spawn-1",
+                "status": "completed",
                 "rawOutput": {"text": "{\"conversationId\": \"child-4\"}"}
-            })),
-            vec!["child-4"]
+            }),
+        );
+        assert_eq!(
+            state.child_to_parent.get("child-4").map(String::as_str),
+            Some("parent-b")
+        );
+        assert!(
+            !state
+                .subagent_tool_call_ids
+                .get("parent-b")
+                .is_some_and(|set| set.contains("tc-spawn-1"))
         );
     }
 }

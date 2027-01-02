@@ -15,10 +15,10 @@ use crate::session::{
     AcpPromptRequest, AcpSession, AcpSessionConfig, AcpTurnResult, DEFAULT_SESSION_CLOSE_TIMEOUT,
 };
 use crate::shared_process::{
-    ProcessIdentity, SHARED_SESSION_CLOSE_TIMEOUT, SHARED_SESSION_RELEASE_TIMEOUT,
+    ConnectOutcome, ProcessIdentity, SHARED_SESSION_CLOSE_TIMEOUT, SHARED_SESSION_RELEASE_TIMEOUT,
     SharedAcpProcess, SharedProcessKey, SharedProcessPool,
 };
-use crate::transport::StdoutLineInterceptor;
+use crate::transport::{AcpTransport, StdoutLineInterceptor};
 
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_REAP_INTERVAL: Duration = Duration::from_secs(30);
@@ -229,10 +229,14 @@ impl Drop for InFlightGuard<'_> {
 pub(crate) struct RecycleHandle {
     sessions: Vec<Arc<AcpSession>>,
     shared_processes: Vec<Arc<SharedAcpProcess>>,
+    initializing_transports: Vec<AcpTransport>,
 }
 
 impl RecycleHandle {
     pub(crate) async fn finish(self) {
+        for transport in self.initializing_transports {
+            transport.close().await;
+        }
         for process in self.shared_processes {
             process.terminate(true).await;
         }
@@ -402,6 +406,17 @@ impl AcpSessionSupervisor {
                     .as_ref()
                     .is_some_and(|session| !session.is_closed())
             })
+    }
+
+    /// Returns whether the currently cached live session for `session_key` runs on a pooled
+    /// shared subprocess (`false` when dedicated 1:1 or not live).
+    pub fn is_session_shared(&self, session_key: &str) -> bool {
+        self.entries
+            .lock()
+            .expect("supervisor entries lock")
+            .get(session_key)
+            .and_then(|entry| entry.session.as_ref())
+            .is_some_and(|session| !session.is_closed() && session.is_shared())
     }
 
     pub async fn run_turn(
@@ -679,7 +694,7 @@ impl AcpSessionSupervisor {
     pub(crate) fn begin_recycle_all(&self, clear_session_ids: bool) -> RecycleHandle {
         let mut entries = self.entries.lock().expect("supervisor entries lock");
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        let shared_processes = self.shared_pool.begin_drain_all();
+        let (shared_processes, initializing_transports) = self.shared_pool.begin_drain_all();
         let sessions = entries
             .values_mut()
             .filter_map(|entry| {
@@ -692,6 +707,7 @@ impl AcpSessionSupervisor {
         RecycleHandle {
             sessions,
             shared_processes,
+            initializing_transports,
         }
     }
 
@@ -708,7 +724,7 @@ impl AcpSessionSupervisor {
         let recycle = {
             let mut entries = self.entries.lock().expect("supervisor entries lock");
             let _ = self.shutdown_tx.send(true);
-            let shared_processes = self.shared_pool.begin_drain_all();
+            let (shared_processes, initializing_transports) = self.shared_pool.begin_drain_all();
             let sessions = entries
                 .values_mut()
                 .filter_map(|entry| entry.session.take())
@@ -716,6 +732,7 @@ impl AcpSessionSupervisor {
             RecycleHandle {
                 sessions,
                 shared_processes,
+                initializing_transports,
             }
         };
         recycle.finish().await;
@@ -748,7 +765,7 @@ impl AcpSessionSupervisor {
             let driver_for_stdout = Arc::clone(&self.driver);
             let interceptor: StdoutLineInterceptor =
                 Arc::new(move |line| driver_for_stdout.intercept_non_json_stdout_line(line));
-            let conn = self
+            let outcome = self
                 .shared_pool
                 .connect_or_spawn(
                     key,
@@ -763,12 +780,25 @@ impl AcpSessionSupervisor {
                         .effective_lifecycle_rpc_timeout(),
                 )
                 .await?;
-            return Ok(AcpSession::from_shared_connection(
-                conn,
-                Arc::clone(&self.driver),
-                Arc::clone(&self.permission_handler),
-                self.config.session.clone(),
-            ));
+            return match outcome {
+                ConnectOutcome::Shared(conn) => Ok(AcpSession::from_shared_connection(
+                    conn,
+                    Arc::clone(&self.driver),
+                    Arc::clone(&self.permission_handler),
+                    self.config.session.clone(),
+                )),
+                ConnectOutcome::Dedicated {
+                    transport,
+                    initialize,
+                } => Ok(AcpSession::from_initialized_transport(
+                    transport,
+                    *initialize,
+                    Arc::clone(&self.driver),
+                    Arc::clone(&self.permission_handler),
+                    self.config.session.clone(),
+                )
+                .await),
+            };
         }
 
         AcpSession::spawn(

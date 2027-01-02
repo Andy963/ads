@@ -2558,8 +2558,9 @@ impl AgyDriver {
                             challenge.into_error_details("acp_subprocess", None),
                         );
                     }
-                    if let Some(quota) =
-                        extract_agy_quota_exhausted_from_log_text(tail, now_unix_millis())
+                    if allow_pid_quota_log
+                        && let Some(quota) =
+                            extract_agy_quota_exhausted_from_log_text(tail, now_unix_millis())
                     {
                         return AcpError::quota_exhausted(quota);
                     }
@@ -2594,7 +2595,13 @@ impl AcpDriver for AgyDriver {
         launch_context: &AcpLaunchContext,
         session_context: &AcpSessionContext,
     ) -> bool {
-        if !self.config.shared_process || self.config.process_per_session {
+        if !self.config.shared_process
+            || self.config.process_per_session
+            || self.config.extra_args.iter().any(|arg| {
+                let trimmed = arg.trim();
+                trimmed == "--process-per-session" || trimmed.starts_with("--process-per-session=")
+            })
+        {
             return false;
         }
         if launch_context
