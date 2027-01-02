@@ -1968,7 +1968,75 @@ struct Bootstrap {
     authoritative: bool,
     thread_id: Option<String>,
     context_mode: &'static str,
+    context_usage: Option<ads_acp::SessionContextUsage>,
     workspace: Value,
+}
+
+fn load_lane_context_usage_on_conn(
+    connection: &rusqlite::Connection,
+    registry: Option<&crate::runtimes::RuntimeRegistry>,
+    lane: &LaneBinding,
+    workspace_root: &Path,
+    active_agent_id: &str,
+) -> Option<ads_acp::SessionContextUsage> {
+    if lane.namespace == SUBAGENT_NAMESPACE {
+        return None;
+    }
+    let active_agent_id = active_agent_id.trim();
+    if active_agent_id.is_empty() {
+        return None;
+    }
+    if active_agent_id == crate::runtimes::NATIVE_AGENT_ID {
+        let ctx = crate::session_resume::LaneSessionContext {
+            auth_user_id: lane.auth_user_id.clone(),
+            project_id: lane.session_id.clone(),
+            chat_session_id: lane.chat_session_id.clone(),
+            namespace: lane.namespace.clone(),
+            history_key: lane.history_key.clone(),
+            generation: lane.generation,
+            workspace_root: workspace_root.to_path_buf(),
+            active_agent_id: active_agent_id.to_string(),
+        };
+        let transcript_id =
+            crate::session_resume::resolve_active_native_transcript_id(connection, &ctx);
+        let native_wm_key =
+            ads_state::build_native_handoff_watermark_key(&lane.history_key, &transcript_id);
+        let wm = ads_state::load_context_handoff_watermark(connection, &native_wm_key)
+            .ok()
+            .flatten()?;
+        if wm.session_id.trim() != transcript_id.trim() {
+            return None;
+        }
+        let used = wm.last_context_used.filter(|v| *v > 0)?;
+        return Some(ads_acp::SessionContextUsage {
+            used: Some(used),
+            size: wm.last_context_size.filter(|v| *v > 0),
+            model: wm.last_model,
+        });
+    }
+    let runner = registry?.acp_runner_for_agent(active_agent_id)?;
+    let storage_key = ads_acp::build_acp_session_storage_key(
+        &lane.history_key,
+        &workspace_root.to_string_lossy(),
+        runner.driver_id(),
+        runner.account_id(),
+        &lane.namespace,
+    );
+    let saved_session_id = ads_acp::load_acp_session_id_on_conn(connection, &storage_key)
+        .ok()
+        .flatten()?;
+    let wm = ads_state::load_context_handoff_watermark(connection, &storage_key)
+        .ok()
+        .flatten()?;
+    if wm.session_id.trim() != saved_session_id.trim() {
+        return None;
+    }
+    let used = wm.last_context_used.filter(|v| *v > 0)?;
+    Some(ads_acp::SessionContextUsage {
+        used: Some(used),
+        size: wm.last_context_size.filter(|v| *v > 0),
+        model: wm.last_model,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1987,6 +2055,15 @@ fn load_bootstrap_for_lane(
     workspace_mode: BootstrapWorkspaceMode,
 ) -> Result<Bootstrap, StateError> {
     let is_subagent_lane = lane.namespace == SUBAGENT_NAMESPACE;
+    let active_agent_id = if is_subagent_lane {
+        String::new()
+    } else {
+        registry
+            .map(|reg| {
+                reg.resolve_active_agent_for_namespace(&lane.namespace, &lane.logical_history_key)
+            })
+            .unwrap_or_else(|| "codex".to_string())
+    };
     let (effective_model, effective_model_reasoning_effort) = if is_subagent_lane {
         (None, None)
     } else {
@@ -2077,6 +2154,8 @@ fn load_bootstrap_for_lane(
     } else {
         None
     };
+    let context_usage =
+        load_lane_context_usage_on_conn(&tx, registry, lane, workspace_root, &active_agent_id);
     tx.commit()?;
 
     let bootstrap_history = history_payload.is_some();
@@ -2097,6 +2176,7 @@ fn load_bootstrap_for_lane(
         authoritative,
         thread_id: None,
         context_mode: "fresh",
+        context_usage,
         workspace: if is_subagent_lane {
             json!({ "cwd": workspace_root.to_string_lossy() })
         } else {
@@ -4105,6 +4185,14 @@ fn build_welcome(
     frame.insert("activeAgentId".to_string(), json!(active_agent_id));
     frame.insert("contextMode".to_string(), json!(bootstrap.context_mode));
     frame.insert(
+        "contextUsage".to_string(),
+        bootstrap
+            .context_usage
+            .as_ref()
+            .map(|usage| json!(usage))
+            .unwrap_or(Value::Null),
+    );
+    frame.insert(
         "serverNowMs".to_string(),
         json!(ads_contract::time::now_unix_millis()),
     );
@@ -5057,11 +5145,32 @@ async fn handle_set_agent(
         }
         connection.active_agent_id = canonical.clone();
         save_lane_agent_async(registry, &connection.lane.logical_history_key, &canonical).await;
-        return send_json(
-            socket,
-            build_agents(connection.state, &connection.active_agent_id),
-        )
-        .await;
+        let db = connection.state.auth.db().clone();
+        let reg = Arc::clone(registry);
+        let lane = connection.lane.clone();
+        let workspace_root = connection.current_cwd.clone();
+        let agent_for_usage = canonical.clone();
+        let context_usage = tokio::task::spawn_blocking(move || {
+            let conn = db.connect().ok()?;
+            load_lane_context_usage_on_conn(
+                &conn,
+                Some(reg.as_ref()),
+                &lane,
+                &workspace_root,
+                &agent_for_usage,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        let mut frame = build_agents(connection.state, &connection.active_agent_id);
+        if let Some(obj) = frame.as_object_mut() {
+            obj.insert(
+                "contextUsage".to_string(),
+                context_usage.map(|u| json!(u)).unwrap_or(Value::Null),
+            );
+        }
+        return send_json(socket, frame).await;
     }
 
     if requested != "codex" {
@@ -7011,6 +7120,11 @@ async fn discard_active_acp_session_for_lane(
     );
     runner.discard_session(&storage_key).await;
     if clear_persisted_state {
+        if let Ok(Some(session_id)) = ads_acp::load_acp_session_id(db, &storage_key)
+            && let Ok(conn) = db.connect()
+        {
+            let _ = ads_state::clear_session_context_usage(&conn, runner.driver_id(), &session_id);
+        }
         let _ = ads_acp::clear_acp_session_state(db, &storage_key);
     }
 }
@@ -7052,6 +7166,7 @@ fn finalize_native_session_before_reset(
         let native_wm_key =
             ads_state::build_native_handoff_watermark_key(&lane.history_key, &transcript_id);
         let _ = ads_state::clear_context_handoff_watermark(&conn, &native_wm_key);
+        let _ = ads_state::clear_session_context_usage(&conn, "native", &transcript_id);
     }
 }
 
@@ -7393,6 +7508,7 @@ async fn handle_task_resume(
     let target_session_id = prepared.target_session_id.clone();
     let target_title = prepared.target_title.clone();
     let backfill_entries = prepared.backfill_entries;
+    let context_usage = prepared.context_usage;
     let agent_id = prepared.agent_id.clone();
     let acp_driver_id = prepared.acp_driver_id;
     let acp_account_id = prepared.acp_account_id;
@@ -7426,6 +7542,9 @@ async fn handle_task_resume(
             .latest_entry_id(&db_conn, &next_lane.history_key)?
             .unwrap_or(0);
         let watermark_now = ads_contract::time::now_unix_millis();
+        let resumed_context_used = context_usage.as_ref().and_then(|u| u.used);
+        let resumed_context_size = context_usage.as_ref().and_then(|u| u.size);
+        let resumed_context_model = context_usage.as_ref().and_then(|u| u.model.clone());
 
         if let Some(driver_id) = acp_driver_id.as_deref() {
             let new_storage_key = ads_acp::build_acp_session_storage_key(
@@ -7449,12 +7568,25 @@ async fn handle_task_resume(
                 &ads_state::ContextHandoffWatermark {
                     session_id: target_session_id.clone(),
                     last_seen_history_id: resumed_tip_id,
-                    last_context_used: None,
-                    last_context_size: None,
-                    last_model: None,
+                    last_context_used: resumed_context_used,
+                    last_context_size: resumed_context_size,
+                    last_model: resumed_context_model.clone(),
                     updated_at: watermark_now,
                 },
             )?;
+            if resumed_context_used.is_some() || resumed_context_size.is_some() {
+                let _ = ads_state::save_session_context_usage(
+                    &db_conn,
+                    driver_id,
+                    &target_session_id,
+                    &ads_state::SessionContextUsageSnapshot {
+                        used: resumed_context_used,
+                        size: resumed_context_size,
+                        model: resumed_context_model.clone(),
+                        updated_at: watermark_now,
+                    },
+                );
+            }
         } else if agent_id == crate::runtimes::NATIVE_AGENT_ID {
             ads_state::save_native_transcript_override(
                 &db_conn,
@@ -7472,12 +7604,25 @@ async fn handle_task_resume(
                 &ads_state::ContextHandoffWatermark {
                     session_id: target_session_id.clone(),
                     last_seen_history_id: resumed_tip_id,
-                    last_context_used: None,
-                    last_context_size: None,
-                    last_model: None,
+                    last_context_used: resumed_context_used,
+                    last_context_size: resumed_context_size,
+                    last_model: resumed_context_model.clone(),
                     updated_at: watermark_now,
                 },
             )?;
+            if resumed_context_used.is_some() || resumed_context_size.is_some() {
+                let _ = ads_state::save_session_context_usage(
+                    &db_conn,
+                    "native",
+                    &target_session_id,
+                    &ads_state::SessionContextUsageSnapshot {
+                        used: resumed_context_used,
+                        size: resumed_context_size,
+                        model: resumed_context_model,
+                        updated_at: watermark_now,
+                    },
+                );
+            }
         }
 
         let mut bootstrap = load_bootstrap_for_lane(

@@ -1012,7 +1012,13 @@ fn is_credential_field(key: &str) -> bool {
 fn normalize_usage(value: Value) -> Option<Value> {
     let object = value.as_object()?;
     let mut usage = Map::new();
-    for key in ["input_tokens", "output_tokens", "total_tokens"] {
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "context_used",
+        "context_size",
+    ] {
         let Some(item) = object.get(key) else {
             continue;
         };

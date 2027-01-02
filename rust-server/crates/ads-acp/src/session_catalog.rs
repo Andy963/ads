@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agy_transcript::parse_agy_timestamp_ms;
@@ -18,6 +19,23 @@ pub struct BackfillChatMessage {
     pub role: String,
     pub text: String,
     pub ts: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl SessionContextUsage {
+    pub fn is_empty(&self) -> bool {
+        self.used.is_none() && self.size.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,16 +242,34 @@ pub fn read_codex_backfill_messages(
     max_messages: usize,
     max_text_len: usize,
 ) -> Vec<BackfillChatMessage> {
+    read_codex_backfill_with_usage(rollout_path, max_messages, max_text_len).0
+}
+
+/// Parses readable user/assistant messages and the latest valid context usage snapshot
+/// (`token_count` `info.last_token_usage` / `info.model_context_window` and `turn_context.model`)
+/// from a Codex rollout JSONL file in a single scan.
+pub fn read_codex_backfill_with_usage(
+    rollout_path: &Path,
+    max_messages: usize,
+    max_text_len: usize,
+) -> (Vec<BackfillChatMessage>, Option<SessionContextUsage>) {
     let Ok(file) = File::open(rollout_path) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let reader = BufReader::new(file);
     let mut response_items = Vec::new();
     let mut event_items = Vec::new();
+    let mut latest_used: Option<u64> = None;
+    let mut latest_size: Option<u64> = None;
+    let mut latest_model: Option<String> = None;
 
     for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
-        if trimmed.is_empty() || !line_might_be_message(trimmed) {
+        if trimmed.is_empty()
+            || (!line_might_be_message(trimmed)
+                && !trimmed.contains("\"token_count\"")
+                && !trimmed.contains("\"turn_context\""))
+        {
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
@@ -245,6 +281,17 @@ pub fn read_codex_backfill_messages(
             .and_then(parse_agy_timestamp_ms)
             .unwrap_or(0);
         match value.get("type").and_then(Value::as_str) {
+            Some("turn_context") => {
+                if let Some(model) = value
+                    .get("payload")
+                    .and_then(|payload| payload.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    latest_model = Some(model.to_string());
+                }
+            }
             Some("response_item") => {
                 if let Some(payload) = value.get("payload") {
                     if payload.get("type").and_then(Value::as_str) == Some("message") {
@@ -256,7 +303,16 @@ pub fn read_codex_backfill_messages(
             }
             Some("event_msg") => {
                 if let Some(payload) = value.get("payload") {
-                    if let Some(msg) = parse_codex_event_message(payload, ts, max_text_len) {
+                    if payload.get("type").and_then(Value::as_str) == Some("token_count") {
+                        if let Some((used, size)) = parse_codex_token_count_payload(payload) {
+                            if let Some(u) = used {
+                                latest_used = Some(u);
+                            }
+                            if let Some(s) = size {
+                                latest_size = Some(s);
+                            }
+                        }
+                    } else if let Some(msg) = parse_codex_event_message(payload, ts, max_text_len) {
                         event_items.push(msg);
                     }
                 }
@@ -286,7 +342,35 @@ pub fn read_codex_backfill_messages(
         let drop_count = deduped.len() - max_messages;
         deduped.drain(0..drop_count);
     }
-    deduped
+    let usage = if latest_used.is_some() || latest_size.is_some() {
+        Some(SessionContextUsage {
+            used: latest_used,
+            size: latest_size,
+            model: latest_model,
+        })
+    } else {
+        None
+    };
+    (deduped, usage)
+}
+
+fn parse_codex_token_count_payload(payload: &Value) -> Option<(Option<u64>, Option<u64>)> {
+    let info = payload.get("info").and_then(Value::as_object)?;
+    let last_usage = info.get("last_token_usage").and_then(Value::as_object);
+    let used = last_usage.and_then(|usage| {
+        let total = usage.get("total_tokens").and_then(Value::as_u64);
+        let input = usage.get("input_tokens").and_then(Value::as_u64);
+        let output = usage.get("output_tokens").and_then(Value::as_u64);
+        total
+            .filter(|v| *v > 0)
+            .or_else(|| input.map(|i| i.saturating_add(output.unwrap_or(0))))
+            .filter(|v| *v > 0)
+    });
+    let size = info
+        .get("model_context_window")
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0);
+    (used.is_some() || size.is_some()).then_some((used, size))
 }
 
 fn normalize_workspace_filter(path: &Path) -> (String, Option<String>) {
@@ -998,5 +1082,82 @@ mod tests {
         assert_eq!(single.user_turns, 1);
         assert_eq!(single.message_count, 1);
         assert!(single.scan_complete);
+    }
+
+    #[test]
+    fn read_codex_backfill_with_usage_extracts_latest_last_token_usage_and_window() {
+        let dir = tempdir().expect("tempdir");
+        let rollout = dir.path().join("rollout-usage.jsonl");
+        let lines = [
+            serde_json::json!({
+                "timestamp": "2027-01-01T01:48:00Z",
+                "type": "turn_context",
+                "payload": { "cwd": "/repo/ads", "model": "gpt-5.4" }
+            }),
+            serde_json::json!({
+                "timestamp": "2027-01-01T01:48:01Z",
+                "type": "event_msg",
+                "payload": { "type": "token_count", "info": null }
+            }),
+            serde_json::json!({
+                "timestamp": "2027-01-01T01:48:02Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Analyze context"}]
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2027-01-01T01:48:03Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": { "input_tokens": 554_196, "output_tokens": 2_425, "total_tokens": 556_621 },
+                        "last_token_usage": { "input_tokens": 240_000, "output_tokens": 1_200, "total_tokens": 241_200 },
+                        "model_context_window": 258_400
+                    }
+                }
+            }),
+            // Subsequent turn after compaction lowers last_token_usage while cumulative grows.
+            serde_json::json!({
+                "timestamp": "2027-01-01T01:49:59Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": { "input_tokens": 719_111, "output_tokens": 7_195, "total_tokens": 726_306 },
+                        "last_token_usage": { "input_tokens": 43_926, "cached_input_tokens": 43_288, "output_tokens": 1_692, "total_tokens": 45_618 },
+                        "model_context_window": 258_400
+                    }
+                }
+            }),
+            serde_json::json!({
+                "timestamp": "2027-01-01T01:50:00Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Analysis complete."}]
+                }
+            }),
+        ];
+        fs::write(
+            &rollout,
+            lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write rollout");
+
+        let (messages, usage) = read_codex_backfill_with_usage(&rollout, 100, 4000);
+        assert_eq!(messages.len(), 2);
+        let usage = usage.expect("codex usage");
+        assert_eq!(usage.used, Some(45_618));
+        assert_eq!(usage.size, Some(258_400));
+        assert_eq!(usage.model.as_deref(), Some("gpt-5.4"));
     }
 }

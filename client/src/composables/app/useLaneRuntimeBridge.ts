@@ -5,6 +5,7 @@ import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";
 // at build time, so a wrong depth here would not fail build or vitest.
 import type { CanonicalLaneId } from "../../shared/terminology.js";
 import type { AgyUsageQuotaSnapshot } from "../../api/types.js";
+import type { LaneContextUsage } from "../../lib/contextUsage.js";
 import type { PendingAgentHandoffItem, QueuedPrompt } from "../../app/controllerTypes.js";
 
 export type ChatLane = CanonicalLaneId;
@@ -40,6 +41,7 @@ type RuntimeShape = {
   availableAgents: Ref<AgentOption[]>;
   activeAgentId: Ref<string>;
   threadWarning: Ref<string | null>;
+  contextUsage?: Ref<LaneContextUsage | null>;
   resumableSessions: Ref<ResumableSessionShape[]>;
   resumableSessionsBusy: Ref<boolean>;
   resumableSessionsError: Ref<string | null>;
@@ -213,6 +215,7 @@ export function useLaneRuntimeBridge(params: {
   const acopilotAgents = computed(() => acopilotRuntime.value.availableAgents.value);
   const acopilotActiveAgentId = computed(() => acopilotRuntime.value.activeAgentId.value);
   const acopilotThreadWarning = computed(() => acopilotRuntime.value.threadWarning.value);
+  const acopilotContextUsage = computed(() => acopilotRuntime.value.contextUsage?.value ?? null);
   const acopilotChatKey = computed(
     () => `${params.activeProjectId.value}:acopilot`,
   );
@@ -346,6 +349,7 @@ export function useLaneRuntimeBridge(params: {
     acopilotAgents,
     acopilotActiveAgentId,
     acopilotThreadWarning,
+    acopilotContextUsage,
     acopilotChatKey,
     acopilotPanelKey,
     actionsAgents,

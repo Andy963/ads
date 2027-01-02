@@ -132,20 +132,7 @@ impl ModelResolver {
         connection: &rusqlite::Connection,
         requested: &str,
     ) -> NativeResult<Option<ModelConfig>> {
-        if requested == "default" {
-            let models = list_service_models(connection, ads_state::CONVERSATION_SERVICE)?;
-            return Ok(models
-                .iter()
-                .find(|model| model.is_default)
-                .cloned()
-                .or_else(|| models.first().cloned()));
-        }
-        if let Some(model) = get_model_config(connection, requested)? {
-            return Ok(Some(model));
-        }
-        Ok(get_model_config_by_agent_model_id(
-            connection, requested, None,
-        )?)
+        find_saved_model_on_conn(connection, requested)
     }
 
     fn resolve_saved(
@@ -313,6 +300,48 @@ const CONTEXT_KEYS: &[&str] = &[
     "max_context_tokens",
 ];
 const OUTPUT_KEYS: &[&str] = &["max_output_tokens", "maxTokens"];
+
+fn find_saved_model_on_conn(
+    connection: &rusqlite::Connection,
+    requested: &str,
+) -> NativeResult<Option<ModelConfig>> {
+    if requested == "default" {
+        let models = list_service_models(connection, ads_state::CONVERSATION_SERVICE)?;
+        return Ok(models
+            .iter()
+            .find(|model| model.is_default)
+            .cloned()
+            .or_else(|| models.first().cloned()));
+    }
+    if let Some(model) = get_model_config(connection, requested)? {
+        return Ok(Some(model));
+    }
+    Ok(get_model_config_by_agent_model_id(
+        connection, requested, None,
+    )?)
+}
+
+/// Resolves the configured context window for a saved Native model directly from SQLite
+/// without inspecting credentials or external Codex fallback config files.
+pub fn resolve_saved_native_context_window(
+    connection: &rusqlite::Connection,
+    requested_model: Option<&str>,
+) -> Option<u64> {
+    let requested = requested_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
+        .unwrap_or("default");
+    let requested = if requested.eq_ignore_ascii_case("default") {
+        "default"
+    } else {
+        requested
+    };
+    if is_foreign_acp_model_id(requested) {
+        return None;
+    }
+    let saved = find_saved_model_on_conn(connection, requested).ok()??;
+    read_token_limit(saved.config_json.as_ref(), CONTEXT_KEYS, MIN_CONTEXT_WINDOW)
+}
 
 fn request_options(config: Option<&Value>) -> NativeRequestOptions {
     let reasoning_effort = read_string(config, "reasoningEffort")

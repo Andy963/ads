@@ -18,7 +18,7 @@ pub use agy_transcript::{
     derive_acp_dir_and_conv_id, discover_agy_child_transcript, is_agy_runtime_id,
     is_safe_agy_conversation_id, list_agy_resumable_conversations, parse_agy_timestamp_ms,
     parse_agy_workspace_paths, query_agy_conversation_summary, read_agy_backfill_messages,
-    sync_agy_transcript, sync_agy_transcript_with_options,
+    read_agy_backfill_with_usage, sync_agy_transcript, sync_agy_transcript_with_options,
 };
 
 pub use bridge::{
@@ -65,7 +65,7 @@ pub use prompt_runner::{
     DEFAULT_IDLE_TIMEOUT, DEFAULT_POST_OUTPUT_IDLE_TIMEOUT, QuotaUsageChecker,
     QuotaUsageCheckerFuture, TurnSucceededCallback, TurnSuccessMetrics,
     build_acp_session_storage_key, clear_acp_session_state, load_acp_session_id,
-    save_acp_session_id,
+    load_acp_session_id_on_conn, save_acp_session_id,
 };
 pub use protocol::{
     ACP_PROTOCOL_VERSION, AgentCapabilities, AuthMethod, AvailableCommand, ClientCapabilities,
@@ -92,9 +92,10 @@ pub use session::{
     build_session_update_params, spawn_inactivity_watchdog, spawn_turn_watchdog,
 };
 pub use session_catalog::{
-    BackfillChatMessage, CodexResumableSession, compact_snippet, find_codex_rollout_path,
-    is_codex_boilerplate_user_text, is_safe_session_id, list_codex_resumable_sessions,
-    read_codex_backfill_messages, strip_ads_bootstrap_history_prefix, truncate_text_chars,
+    BackfillChatMessage, CodexResumableSession, SessionContextUsage, compact_snippet,
+    find_codex_rollout_path, is_codex_boilerplate_user_text, is_safe_session_id,
+    list_codex_resumable_sessions, read_codex_backfill_messages, read_codex_backfill_with_usage,
+    strip_ads_bootstrap_history_prefix, truncate_text_chars,
 };
 pub use shared_process::{
     SHARED_SESSION_CLOSE_TIMEOUT, SHARED_SESSION_RELEASE_TIMEOUT, SharedProcessKey,

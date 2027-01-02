@@ -6,6 +6,7 @@ import MainChatMessageList from "./MainChatMessageList.vue";
 import type { ChatMessage, IncomingImage, QueuedPrompt } from "./mainChat/types";
 import type { LaneStatusAction, SubagentCardData } from "../app/controllerTypes";
 import type { AgyUsageQuotaSnapshot, ModelConfig } from "../api/types";
+import type { LaneContextUsage } from "../lib/contextUsage";
 import { useCopyMessage } from "./mainChat/useCopyMessage";
 import { loadMarkdown, loadedMarkdown } from "../lib/markdown/loader";
 import { createTapActivation } from "../lib/tapActivation";
@@ -55,6 +56,7 @@ const props = withDefaults(defineProps<{
   connectionPhase?: "connecting" | "syncing" | "reconnecting" | "error" | null;
   connectionPhaseMessage?: string | null;
   operationalError?: string | null;
+  contextUsage?: LaneContextUsage | null;
   hasOlderHistory?: boolean;
   loadingOlderHistory?: boolean;
 }>(), { voiceInputActive: true, serverClockOffsetMs: 0, transcriptAlignSeq: 0, transcriptAuthoritativeSeq: 0, transcriptResetSeq: 0 });
@@ -1321,6 +1323,7 @@ onBeforeUnmount(() => {
       :connection-phase="connectionPhase"
       :connection-phase-message="connectionPhaseMessage"
       :operational-error="operationalError"
+      :context-usage="contextUsage"
       @update:draft="emit('update:draft', $event)"
       @send="handleSend"
       @send-immediate="handleSendImmediate"

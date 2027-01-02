@@ -1,6 +1,7 @@
 import type { Ref } from "vue";
 
 import type { AgyUsageQuotaSnapshot, AgyVerificationChallenge } from "../api/types";
+import type { LaneContextUsage } from "../lib/contextUsage";
 import type { createLiveActivityWindow } from "../lib/live_activity";
 import type { TurnTiming } from "../lib/workDuration";
 import type { TranscriptViewport } from "./transcriptCache";
@@ -99,6 +100,7 @@ export type ResumableSession = {
   source: "app_server" | "rollout_file" | "ads_link" | "claude_transcript" | "agy_summary" | "native_transcript";
   isCurrent?: boolean;
   linkedHistoryKey?: string;
+  contextUsage?: LaneContextUsage | null;
 };
 
 /** Entries the backend withheld as noise, so the picker can offer to reveal them. */
@@ -328,6 +330,7 @@ export type ProjectRuntime = {
   modelId: Ref<string>;
   modelReasoningEffort: Ref<string>;
   activeThreadId: Ref<string | null>;
+  contextUsage?: Ref<LaneContextUsage | null>;
   workspacePath: Ref<string>;
   busy: Ref<boolean>;
   inputLocked: Ref<boolean>;

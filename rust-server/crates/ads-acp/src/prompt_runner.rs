@@ -22,10 +22,10 @@ use ads_runtime::{
 use ads_state::{
     CONTEXT_HANDOFF_WATERMARK_NAMESPACE, ContextHandoffWatermark,
     DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION, DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome,
-    HistoryStore, IndexedHistoryEntry, PromptExecutionMetadata, StateDb, StateError, StateResult,
-    build_client_message_history_kind, history_client_message_id,
+    HistoryStore, IndexedHistoryEntry, PromptExecutionMetadata, SessionContextUsageSnapshot,
+    StateDb, StateError, StateResult, build_client_message_history_kind, history_client_message_id,
     is_intermediate_assistant_history_kind, load_context_handoff_watermark,
-    save_context_handoff_watermark,
+    save_context_handoff_watermark, save_session_context_usage,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -451,6 +451,11 @@ impl AcpPromptRunner {
         let last_context_size = usage
             .and_then(|u| u.size)
             .or_else(|| prev_same_session.and_then(|wm| wm.last_context_size));
+        let normalized_model = model
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| prev_same_session.and_then(|wm| wm.last_model.clone()));
         save_context_handoff_watermark(
             &connection,
             storage_key,
@@ -459,13 +464,24 @@ impl AcpPromptRunner {
                 last_seen_history_id: latest_history_id,
                 last_context_used,
                 last_context_size,
-                last_model: model
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_string),
+                last_model: normalized_model.clone(),
                 updated_at,
             },
-        )
+        )?;
+        if last_context_used.is_some() || last_context_size.is_some() {
+            let _ = save_session_context_usage(
+                &connection,
+                self.config.driver.id(),
+                session_id,
+                &SessionContextUsageSnapshot {
+                    used: last_context_used,
+                    size: last_context_size,
+                    model: normalized_model,
+                    updated_at,
+                },
+            );
+        }
+        Ok(())
     }
 
     fn history(&self, namespace: &str) -> HistoryStore {
@@ -1721,6 +1737,7 @@ impl AcpPromptRunner {
                     )
                 }),
                 Arc::clone(&emitted_assistant_items),
+                self.config.agent_id.clone(),
             );
 
             let (watchdog_stop_tx, watchdog_stop_rx) = watch::channel(false);
@@ -2477,10 +2494,18 @@ fn wrap_context_with_activity(
     liveness: Arc<AcpTurnLiveness>,
     history_target: Option<(StateDb, HistoryStore, String, String)>,
     emitted_assistant_items: Arc<StdMutex<HashMap<String, String>>>,
+    agent_id: String,
 ) -> PromptRunContext {
     let inner = inner.clone();
     PromptRunContext::new(Arc::new(move |mut payload: Value| {
         liveness.touch();
+        if payload.get("type").and_then(Value::as_str) == Some("usage")
+            && !agent_id.trim().is_empty()
+            && let Some(obj) = payload.as_object_mut()
+            && !obj.contains_key("agentId")
+        {
+            obj.insert("agentId".to_string(), json!(agent_id));
+        }
         if payload.get("type").and_then(Value::as_str) == Some("assistant_item") {
             let item_id = payload
                 .get("assistantItemId")
@@ -2666,8 +2691,10 @@ fn session_storage_key(entry: &LaneTurn, driver_id: &str, account_id: Option<&st
     )
 }
 
-pub fn load_acp_session_id(db: &StateDb, key: &str) -> StateResult<Option<String>> {
-    let connection = db.connect()?;
+pub fn load_acp_session_id_on_conn(
+    connection: &rusqlite::Connection,
+    key: &str,
+) -> StateResult<Option<String>> {
     connection
         .query_row(
             "SELECT value FROM kv_state WHERE namespace = ?1 AND key = ?2",
@@ -2676,6 +2703,11 @@ pub fn load_acp_session_id(db: &StateDb, key: &str) -> StateResult<Option<String
         )
         .optional()
         .map_err(StateError::from)
+}
+
+pub fn load_acp_session_id(db: &StateDb, key: &str) -> StateResult<Option<String>> {
+    let connection = db.connect()?;
+    load_acp_session_id_on_conn(&connection, key)
 }
 
 pub fn save_acp_session_id(db: &StateDb, key: &str, session_id: &str) -> StateResult<()> {

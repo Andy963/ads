@@ -41,6 +41,7 @@ export function createProjectRuntime(options: { maxLiveActivitySteps: number }):
     modelId: ref("auto"),
     modelReasoningEffort: ref("high"),
     activeThreadId: ref<string | null>(null),
+    contextUsage: ref(null),
     workspacePath: ref(""),
     busy: ref(false),
     inputLocked: ref(false),

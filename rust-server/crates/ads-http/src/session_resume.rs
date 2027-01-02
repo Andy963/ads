@@ -2,17 +2,19 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ads_acp::{
-    BackfillChatMessage, build_acp_session_storage_key, compact_snippet, find_codex_rollout_path,
-    is_agy_runtime_id, is_safe_agy_conversation_id, is_safe_session_id,
+    BackfillChatMessage, SessionContextUsage, build_acp_session_storage_key, compact_snippet,
+    find_codex_rollout_path, is_agy_runtime_id, is_safe_agy_conversation_id, is_safe_session_id,
     list_agy_resumable_conversations, list_codex_resumable_sessions, load_acp_session_id,
-    query_agy_conversation_summary, read_agy_backfill_messages, read_codex_backfill_messages,
+    query_agy_conversation_summary, read_agy_backfill_with_usage, read_codex_backfill_with_usage,
     truncate_text_chars,
 };
+use ads_contract::native_transcript::{NativeTranscriptTurnRecord, NativeTranscriptTurnStatus};
 use ads_contract::ws::HistoryEntry;
 use ads_state::{
-    NativeTranscriptStore, StateDb, UpsertNativeSessionInput, WEB_ACOPILOT_NAMESPACE,
-    derive_native_transcript_id, get_lane_generation, get_native_session, list_native_sessions,
-    list_web_projects, load_native_transcript_override, logical_history_key,
+    NativeTranscriptStore, SessionContextUsageSnapshot, StateDb, UpsertNativeSessionInput,
+    WEB_ACOPILOT_NAMESPACE, derive_native_transcript_id, get_lane_generation, get_native_session,
+    list_native_sessions, list_session_context_usage_for_runtime, list_web_projects,
+    load_native_transcript_override, load_session_context_usage, logical_history_key,
     normalize_session_snippet, strip_recalled_memory_prefix, upsert_native_session,
 };
 use rusqlite::Connection;
@@ -65,6 +67,8 @@ pub struct ResumableSessionDto {
     pub updated_at: i64,
     pub source: &'static str,
     pub is_current: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<SessionContextUsage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -104,6 +108,7 @@ pub struct PreparedSessionResume {
     pub target_title: String,
     pub agent_id: String,
     pub backfill_entries: Vec<HistoryEntry>,
+    pub context_usage: Option<SessionContextUsage>,
     pub old_acp_storage_key: Option<String>,
     pub acp_driver_id: Option<String>,
     pub acp_account_id: Option<String>,
@@ -354,12 +359,12 @@ fn summarize_native_transcript_turns(
     }
 }
 
-pub fn read_native_backfill_messages(
+pub fn read_native_backfill_with_usage(
     connection: &Connection,
     transcript_id: &str,
     max_messages: usize,
     max_text_len: usize,
-) -> Vec<BackfillChatMessage> {
+) -> (Vec<BackfillChatMessage>, Option<SessionContextUsage>) {
     let store = NativeTranscriptStore::new(connection, &[]);
     let turns = store
         .list_turns(transcript_id, None, false)
@@ -379,7 +384,199 @@ pub fn read_native_backfill_messages(
         let drop_count = messages.len() - max_messages;
         messages.drain(0..drop_count);
     }
-    messages
+    let usage = extract_native_context_usage(connection, transcript_id, &turns);
+    (messages, usage)
+}
+
+fn snapshot_to_display_context_usage(
+    snapshot: SessionContextUsageSnapshot,
+) -> Option<SessionContextUsage> {
+    let used = snapshot.used.filter(|v| *v > 0)?;
+    Some(SessionContextUsage {
+        used: Some(used),
+        size: snapshot.size.filter(|v| *v > 0),
+        model: snapshot.model,
+    })
+}
+
+fn normalize_model_family_for_context_match(raw: &str) -> String {
+    let mut normalized = raw.trim().to_ascii_lowercase();
+    for prefix in ["agy:", "codex:", "native:"] {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            normalized = rest.trim().to_string();
+            break;
+        }
+    }
+    for suffix in [
+        "-minimal",
+        "-low",
+        "-medium",
+        "-high",
+        "-xhigh",
+        "-max",
+        "-thinking",
+    ] {
+        if let Some(base) = normalized.strip_suffix(suffix) {
+            if !base.is_empty() {
+                normalized = base.to_string();
+                break;
+            }
+        }
+    }
+    normalized
+}
+
+fn context_models_compatible(a: Option<&str>, b: Option<&str>) -> bool {
+    match (
+        a.map(str::trim).filter(|v| !v.is_empty()),
+        b.map(str::trim).filter(|v| !v.is_empty()),
+    ) {
+        (Some(lhs), Some(rhs)) => {
+            normalize_model_family_for_context_match(lhs)
+                == normalize_model_family_for_context_match(rhs)
+        }
+        _ => true,
+    }
+}
+
+fn merge_with_cached_session_usage(
+    extracted: Option<SessionContextUsage>,
+    cached: Option<SessionContextUsageSnapshot>,
+) -> Option<SessionContextUsage> {
+    match (extracted, cached) {
+        (Some(mut usage), Some(cache)) => {
+            let compatible =
+                context_models_compatible(usage.model.as_deref(), cache.model.as_deref());
+            if usage.used.filter(|v| *v > 0).is_none() && compatible {
+                usage.used = cache.used.filter(|v| *v > 0);
+            }
+            if usage.size.filter(|v| *v > 0).is_none() && compatible {
+                usage.size = cache.size.filter(|v| *v > 0);
+            }
+            if usage.model.is_none() {
+                usage.model = cache.model;
+            }
+            usage
+                .used
+                .filter(|v| *v > 0)
+                .map(|used| SessionContextUsage {
+                    used: Some(used),
+                    size: usage.size.filter(|v| *v > 0),
+                    model: usage.model,
+                })
+        }
+        (Some(usage), None) => usage
+            .used
+            .filter(|v| *v > 0)
+            .map(|used| SessionContextUsage {
+                used: Some(used),
+                size: usage.size.filter(|v| *v > 0),
+                model: usage.model,
+            }),
+        (None, Some(cache)) => snapshot_to_display_context_usage(cache),
+        (None, None) => None,
+    }
+}
+
+fn native_turn_has_tool_calls(turn: &NativeTranscriptTurnRecord) -> bool {
+    let Some(messages) = turn.messages.as_array() else {
+        return false;
+    };
+    messages.iter().any(|msg| {
+        msg.get("role").and_then(Value::as_str) == Some("tool")
+            || msg
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+    })
+}
+
+fn extract_native_context_usage(
+    connection: &Connection,
+    transcript_id: &str,
+    turns: &[NativeTranscriptTurnRecord],
+) -> Option<SessionContextUsage> {
+    let non_running: Vec<&NativeTranscriptTurnRecord> = turns
+        .iter()
+        .filter(|turn| turn.status != NativeTranscriptTurnStatus::Running)
+        .collect();
+    if non_running.is_empty() {
+        return None;
+    }
+
+    let latest_turn = *non_running.last()?;
+    let model = non_running.iter().rev().find_map(|turn| {
+        turn.provider
+            .as_ref()
+            .and_then(|provider| provider.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    });
+
+    let latest_usage_obj = latest_turn.usage.as_ref().and_then(Value::as_object);
+    let recorded_context_used = latest_usage_obj
+        .and_then(|u| u.get("context_used").or_else(|| u.get("contextUsed")))
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0);
+    let recorded_context_size = latest_usage_obj
+        .and_then(|u| u.get("context_size").or_else(|| u.get("contextSize")))
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0);
+
+    let cached = load_session_context_usage(connection, "native", transcript_id)
+        .ok()
+        .flatten();
+    let cached_compatible = cached
+        .as_ref()
+        .filter(|snap| context_models_compatible(model.as_deref(), snap.model.as_deref()));
+
+    let size = recorded_context_size
+        .or_else(|| cached_compatible.and_then(|snap| snap.size.filter(|v| *v > 0)))
+        .or_else(|| ads_native::resolve_saved_native_context_window(connection, model.as_deref()))
+        .or(Some(ads_native::DEFAULT_CONTEXT_WINDOW));
+
+    // Prefer exact latest-round context_used persisted by NativePromptRunner.
+    // For legacy turns recorded before context_used existed:
+    // - single-round turns without tool calls have non-cumulative input/output tokens;
+    // - multi-round legacy turns (or turns without usage) fall back to estimating the
+    //   projected continuation messages so cumulative billing totals are never surfaced.
+    let used = recorded_context_used
+        .or_else(|| {
+            if native_turn_has_tool_calls(latest_turn) {
+                return None;
+            }
+            let u = latest_usage_obj?;
+            let input = u
+                .get("input_tokens")
+                .or_else(|| u.get("inputTokens"))
+                .and_then(Value::as_u64);
+            let output = u
+                .get("output_tokens")
+                .or_else(|| u.get("outputTokens"))
+                .and_then(Value::as_u64);
+            let total = u
+                .get("total_tokens")
+                .or_else(|| u.get("totalTokens"))
+                .and_then(Value::as_u64);
+            input
+                .map(|i| i.saturating_add(output.unwrap_or(0)))
+                .or(total)
+                .filter(|v| *v > 0)
+        })
+        .or_else(|| {
+            let store = NativeTranscriptStore::new(connection, &[]);
+            let projected = store.list_turns(transcript_id, None, true).ok()?;
+            ads_native::estimate_native_continuation_tokens(&projected)
+        })
+        .or_else(|| cached_compatible.and_then(|snap| snap.used.filter(|v| *v > 0)));
+
+    used.map(|used| SessionContextUsage {
+        used: Some(used),
+        size: size.filter(|v| *v > 0),
+        model,
+    })
 }
 
 fn extract_messages_from_native_turn(
@@ -494,6 +691,29 @@ pub fn list_resumable_sessions_for_lane(
 
     let mut degraded = Vec::new();
     let mut raw_items: Vec<ResumableSessionDto> = Vec::new();
+    let cached_usage_scope = if is_agy_runtime_id(Some(&effective_agent_id)) {
+        Some("agy")
+    } else if effective_agent_id == CODEX_AGENT_ID {
+        Some("codex")
+    } else if effective_agent_id == NATIVE_AGENT_ID {
+        Some("native")
+    } else {
+        None
+    };
+    let cached_usage_map: HashMap<String, SessionContextUsage> = cached_usage_scope
+        .and_then(|scope| {
+            let conn = db.connect().ok()?;
+            list_session_context_usage_for_runtime(&conn, scope).ok()
+        })
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter_map(|(sid, snap)| {
+                    snapshot_to_display_context_usage(snap).map(|usage| (sid, usage))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     if is_agy_runtime_id(Some(&effective_agent_id)) {
         let data_dirs = registry
@@ -534,6 +754,7 @@ pub fn list_resumable_sessions_for_lane(
                             updated_at: conv.updated_at_ms,
                             source: "agy_summary",
                             is_current,
+                            context_usage: cached_usage_map.get(&conv.conversation_id).cloned(),
                         };
                         match by_id.get(&conv.conversation_id) {
                             Some(existing) if existing.updated_at >= dto.updated_at => {}
@@ -569,6 +790,7 @@ pub fn list_resumable_sessions_for_lane(
                             && session.message_count < 2
                             && session.user_turns <= 1
                             && !is_current;
+                        let cached_usage = cached_usage_map.get(&session.session_id).cloned();
                         raw_items.push(ResumableSessionDto {
                             agent_id: effective_agent_id.clone(),
                             session_id: session.session_id,
@@ -584,6 +806,7 @@ pub fn list_resumable_sessions_for_lane(
                             updated_at: session.updated_at_ms,
                             source: "rollout_file",
                             is_current,
+                            context_usage: cached_usage,
                         });
                     }
                 }
@@ -618,6 +841,7 @@ pub fn list_resumable_sessions_for_lane(
                             if record.turn_count <= 0 && !is_current {
                                 continue;
                             }
+                            let cached_usage = cached_usage_map.get(&record.transcript_id).cloned();
                             raw_items.push(ResumableSessionDto {
                                 agent_id: effective_agent_id.clone(),
                                 session_id: record.transcript_id,
@@ -632,6 +856,7 @@ pub fn list_resumable_sessions_for_lane(
                                 updated_at: record.updated_at,
                                 source: "native_transcript",
                                 is_current,
+                                context_usage: cached_usage,
                             });
                         }
                     }
@@ -724,111 +949,131 @@ pub fn prepare_session_resume(
         }
     };
 
-    let (target_title, raw_messages, old_acp_storage_key, acp_driver_id, acp_account_id) =
-        if is_agy_runtime_id(Some(&effective_agent_id)) {
-            if !is_safe_agy_conversation_id(&target_session_id) {
-                return Err("无效的 Antigravity 会话 ID".to_string());
-            }
-            let registry = registry.ok_or_else(|| "Antigravity 运行时当前不可用".to_string())?;
-            let data_dirs = registry.agy_data_dirs();
-            let mut matched_dir: Option<PathBuf> = None;
-            let mut title = String::new();
-            for dir in &data_dirs {
-                if let Some(summary) = query_agy_conversation_summary(dir, &target_session_id) {
-                    if !summary.parent_conversation_id.trim().is_empty() {
-                        return Err("不能将子代理会话作为主对话恢复".to_string());
-                    }
-                    title = compact_snippet(&summary.title, 120);
-                    matched_dir = Some(dir.clone());
-                    break;
+    let (
+        target_title,
+        raw_messages,
+        context_usage,
+        old_acp_storage_key,
+        acp_driver_id,
+        acp_account_id,
+    ) = if is_agy_runtime_id(Some(&effective_agent_id)) {
+        if !is_safe_agy_conversation_id(&target_session_id) {
+            return Err("无效的 Antigravity 会话 ID".to_string());
+        }
+        let registry = registry.ok_or_else(|| "Antigravity 运行时当前不可用".to_string())?;
+        let data_dirs = registry.agy_data_dirs();
+        let mut matched_dir: Option<PathBuf> = None;
+        let mut title = String::new();
+        for dir in &data_dirs {
+            if let Some(summary) = query_agy_conversation_summary(dir, &target_session_id) {
+                if !summary.parent_conversation_id.trim().is_empty() {
+                    return Err("不能将子代理会话作为主对话恢复".to_string());
                 }
-                if ads_acp::agy_transcript_path_for(dir, &target_session_id)
-                    .is_some_and(|p| p.is_file())
-                {
-                    matched_dir = Some(dir.clone());
-                    break;
-                }
+                title = compact_snippet(&summary.title, 120);
+                matched_dir = Some(dir.clone());
+                break;
             }
-            let acp_dir = matched_dir
-                .ok_or_else(|| format!("未找到 Antigravity 会话：{target_session_id}"))?;
-            let msgs = read_agy_backfill_messages(
-                &acp_dir,
-                &target_session_id,
-                max_history_entries,
-                max_text_length,
-            );
-            let runner = registry
-                .acp_runner_for_agent(&effective_agent_id)
-                .ok_or_else(|| "Antigravity 运行时当前不可用".to_string())?;
-            let old_key = build_acp_session_storage_key(
-                &ctx.history_key,
-                &ctx.workspace_root.to_string_lossy(),
-                runner.driver_id(),
-                runner.account_id(),
-                &ctx.namespace,
-            );
-            (
-                title,
-                msgs,
-                Some(old_key),
-                Some(runner.driver_id().to_string()),
-                runner.account_id().map(str::to_string),
-            )
-        } else if effective_agent_id == CODEX_AGENT_ID {
-            if !is_safe_session_id(&target_session_id) {
-                return Err("无效的 Codex 会话 ID".to_string());
+            if ads_acp::agy_transcript_path_for(dir, &target_session_id)
+                .is_some_and(|p| p.is_file())
+            {
+                matched_dir = Some(dir.clone());
+                break;
             }
-            let registry = registry.ok_or_else(|| "Codex 运行时当前不可用".to_string())?;
-            let codex_home = registry
-                .codex_home_dir()
-                .ok_or_else(|| "未能解析 CODEX_HOME 目录".to_string())?;
-            let rollout_path = find_codex_rollout_path(&codex_home, &target_session_id)
-                .ok_or_else(|| format!("未找到 Codex 会话文件：{target_session_id}"))?;
-            let msgs =
-                read_codex_backfill_messages(&rollout_path, max_history_entries, max_text_length);
-            let title = msgs
-                .iter()
-                .find(|m| m.role == "user")
-                .map(|m| compact_snippet(&m.text, 120))
-                .unwrap_or_default();
-            let runner = registry
-                .acp_runner_for_agent(&effective_agent_id)
-                .ok_or_else(|| "Codex 运行时当前不可用".to_string())?;
-            let old_key = build_acp_session_storage_key(
-                &ctx.history_key,
-                &ctx.workspace_root.to_string_lossy(),
-                runner.driver_id(),
-                runner.account_id(),
-                &ctx.namespace,
-            );
-            (
-                title,
-                msgs,
-                Some(old_key),
-                Some(runner.driver_id().to_string()),
-                runner.account_id().map(str::to_string),
-            )
-        } else if effective_agent_id == NATIVE_AGENT_ID {
-            let mut conn = db.connect().map_err(|e| e.to_string())?;
-            backfill_legacy_native_sessions_for_user(
-                &mut conn,
-                &ctx.auth_user_id,
-                &ctx.project_id,
-                &ctx.workspace_root,
-            );
-            let record = get_native_session(&conn, &ctx.auth_user_id, &target_session_id)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("未找到 Native 会话或无访问权限：{target_session_id}"))?;
-            let msgs = read_native_backfill_messages(
-                &conn,
-                &record.transcript_id,
-                max_history_entries,
-                max_text_length,
-            );
-            (record.title, msgs, None, None, None)
-        } else {
-            return Err(format!("当前运行时 {effective_agent_id} 暂不支持会话恢复"));
-        };
+        }
+        let acp_dir =
+            matched_dir.ok_or_else(|| format!("未找到 Antigravity 会话：{target_session_id}"))?;
+        let (msgs, extracted_usage) = read_agy_backfill_with_usage(
+            &acp_dir,
+            &target_session_id,
+            max_history_entries,
+            max_text_length,
+        );
+        let cached_usage = db
+            .connect()
+            .ok()
+            .and_then(|conn| load_session_context_usage(&conn, "agy", &target_session_id).ok())
+            .flatten();
+        let context_usage = merge_with_cached_session_usage(extracted_usage, cached_usage);
+        let runner = registry
+            .acp_runner_for_agent(&effective_agent_id)
+            .ok_or_else(|| "Antigravity 运行时当前不可用".to_string())?;
+        let old_key = build_acp_session_storage_key(
+            &ctx.history_key,
+            &ctx.workspace_root.to_string_lossy(),
+            runner.driver_id(),
+            runner.account_id(),
+            &ctx.namespace,
+        );
+        (
+            title,
+            msgs,
+            context_usage,
+            Some(old_key),
+            Some(runner.driver_id().to_string()),
+            runner.account_id().map(str::to_string),
+        )
+    } else if effective_agent_id == CODEX_AGENT_ID {
+        if !is_safe_session_id(&target_session_id) {
+            return Err("无效的 Codex 会话 ID".to_string());
+        }
+        let registry = registry.ok_or_else(|| "Codex 运行时当前不可用".to_string())?;
+        let codex_home = registry
+            .codex_home_dir()
+            .ok_or_else(|| "未能解析 CODEX_HOME 目录".to_string())?;
+        let rollout_path = find_codex_rollout_path(&codex_home, &target_session_id)
+            .ok_or_else(|| format!("未找到 Codex 会话文件：{target_session_id}"))?;
+        let (msgs, extracted_usage) =
+            read_codex_backfill_with_usage(&rollout_path, max_history_entries, max_text_length);
+        let cached_usage = db
+            .connect()
+            .ok()
+            .and_then(|conn| load_session_context_usage(&conn, "codex", &target_session_id).ok())
+            .flatten();
+        let context_usage = merge_with_cached_session_usage(extracted_usage, cached_usage);
+        let title = msgs
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| compact_snippet(&m.text, 120))
+            .unwrap_or_default();
+        let runner = registry
+            .acp_runner_for_agent(&effective_agent_id)
+            .ok_or_else(|| "Codex 运行时当前不可用".to_string())?;
+        let old_key = build_acp_session_storage_key(
+            &ctx.history_key,
+            &ctx.workspace_root.to_string_lossy(),
+            runner.driver_id(),
+            runner.account_id(),
+            &ctx.namespace,
+        );
+        (
+            title,
+            msgs,
+            context_usage,
+            Some(old_key),
+            Some(runner.driver_id().to_string()),
+            runner.account_id().map(str::to_string),
+        )
+    } else if effective_agent_id == NATIVE_AGENT_ID {
+        let mut conn = db.connect().map_err(|e| e.to_string())?;
+        backfill_legacy_native_sessions_for_user(
+            &mut conn,
+            &ctx.auth_user_id,
+            &ctx.project_id,
+            &ctx.workspace_root,
+        );
+        let record = get_native_session(&conn, &ctx.auth_user_id, &target_session_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("未找到 Native 会话或无访问权限：{target_session_id}"))?;
+        let (msgs, context_usage) = read_native_backfill_with_usage(
+            &conn,
+            &record.transcript_id,
+            max_history_entries,
+            max_text_length,
+        );
+        (record.title, msgs, context_usage, None, None, None)
+    } else {
+        return Err(format!("当前运行时 {effective_agent_id} 暂不支持会话恢复"));
+    };
 
     let now = ads_contract::time::now_unix_millis();
     let backfill_entries = convert_backfill_messages_to_history_entries(raw_messages, now);
@@ -838,6 +1083,7 @@ pub fn prepare_session_resume(
         target_title,
         agent_id: effective_agent_id,
         backfill_entries,
+        context_usage,
         old_acp_storage_key,
         acp_driver_id,
         acp_account_id,
@@ -937,5 +1183,110 @@ mod tests {
             "Clean prompt\n\n<recalled_memory>\n- memo item\n</recalled_memory>\n\n<ads_context_handoff mode=\"delta\" target=\"native\">\nUser [via codex]: Update\n</ads_context_handoff>",
         );
         assert_eq!(trailing_memory_then_handoff, "Clean prompt");
+    }
+
+    #[test]
+    fn merge_with_cached_session_usage_matches_effort_suffixes_and_blocks_mismatched_models() {
+        let extracted = Some(SessionContextUsage {
+            used: Some(425_705),
+            size: None,
+            model: Some("gemini-4-neon-xhigh".to_string()),
+        });
+        let cached_same = Some(SessionContextUsageSnapshot {
+            used: Some(374_109),
+            size: Some(1_048_576),
+            model: Some("agy:gemini-4-neon".to_string()),
+            updated_at: 100,
+        });
+        let merged = merge_with_cached_session_usage(extracted.clone(), cached_same)
+            .expect("merged compatible");
+        assert_eq!(merged.used, Some(425_705));
+        assert_eq!(merged.size, Some(1_048_576));
+        assert_eq!(merged.model.as_deref(), Some("gemini-4-neon-xhigh"));
+
+        let cached_other_model = Some(SessionContextUsageSnapshot {
+            used: Some(100_000),
+            size: Some(200_000),
+            model: Some("claude-sonnet-4-6".to_string()),
+            updated_at: 100,
+        });
+        let merged_mismatch = merge_with_cached_session_usage(extracted, cached_other_model)
+            .expect("merged mismatch");
+        assert_eq!(merged_mismatch.used, Some(425_705));
+        assert_eq!(
+            merged_mismatch.size, None,
+            "mismatched model family must not reuse another model's context size"
+        );
+    }
+
+    #[test]
+    fn extract_native_context_usage_avoids_legacy_multi_round_billing_sum() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = StateDb::open(dir.path().join("state.db")).expect("open db");
+        let conn = db.connect().expect("connect");
+        let store = NativeTranscriptStore::new(&conn, &[]);
+        store
+            .claim_transcript("tx-legacy-multi", "w1")
+            .expect("claim");
+        store
+            .begin_turn(ads_state::BeginNativeTurn {
+                transcript_id: "tx-legacy-multi".to_string(),
+                turn_id: "turn-1".to_string(),
+                messages: json!([
+                    { "role": "user", "content": "Inspect repository state" },
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call-1",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": "{}" }
+                        }]
+                    },
+                    { "role": "tool", "tool_call_id": "call-1", "content": "file contents" },
+                    { "role": "assistant", "content": "Done." }
+                ]),
+                entries: json!([]),
+                provider: json!({ "provider": "openai", "model": "gpt-5.6-luna" }),
+                writer_id: Some("w1".to_string()),
+                incremental: false,
+            })
+            .expect("begin");
+        store
+            .update_turn(ads_state::UpdateNativeTurn {
+                transcript_id: "tx-legacy-multi".to_string(),
+                turn_id: "turn-1".to_string(),
+                status: NativeTranscriptTurnStatus::Completed,
+                messages: json!([
+                    { "role": "user", "content": "Inspect repository state" },
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call-1",
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": "{}" }
+                        }]
+                    },
+                    { "role": "tool", "tool_call_id": "call-1", "content": "file contents" },
+                    { "role": "assistant", "content": "Done." }
+                ]),
+                entries: json!([]),
+                usage: Some(json!({
+                    "input_tokens": 4_782_624,
+                    "output_tokens": 25_665,
+                    "total_tokens": 4_808_289
+                })),
+                error_message: None,
+                writer_id: Some("w1".to_string()),
+            })
+            .expect("update");
+
+        let (_msgs, usage) = read_native_backfill_with_usage(&conn, "tx-legacy-multi", 50, 4000);
+        let usage = usage.expect("estimated legacy multi-round usage");
+        let used = usage.used.expect("used tokens");
+        assert!(used > 0 && used < 100_000, "got unexpected used={used}");
+        assert_eq!(usage.size, Some(ads_native::DEFAULT_CONTEXT_WINDOW));
+        assert_eq!(usage.model.as_deref(), Some("gpt-5.6-luna"));
     }
 }

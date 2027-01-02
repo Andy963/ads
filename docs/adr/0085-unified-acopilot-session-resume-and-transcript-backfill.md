@@ -39,3 +39,24 @@ After migrating to the Rust server (`rust-server`) and consolidating chat into t
 - Users on desktop and mobile can browse and resume prior `agy`, `codex`, or `native` sessions for the active workspace (or across workspaces) with both native model context continuity and immediate visual transcript backfill across all open tabs.
 - State database schema advances from v55 to v56 (`native_sessions` table and `idx_native_sessions_user_updated` index).
 - Backfilled chat history intentionally focuses on readable user and assistant prose rather than replaying historical raw tool execution blocks, keeping bootstrap payloads compact and predictable.
+
+## Amendment: Resumed Session Context Usage Backfill and Display
+
+### Context
+
+`task_resume` previously seeded the new generation's `ContextHandoffWatermark` with `last_context_used: None`, `last_context_size: None`, and `last_model: None`, leaving both proactive ACP context rollover (`check_proactive_acp_rollover`, [ADR 0089](0089-watermarked-budgeted-cross-runtime-context-handoff.md)) and the Web UI blind to the resumed session's context occupancy until a brand-new turn finished. In parallel, `ads-native` persisted cumulative multi-round billing `input_tokens` into `last_context_used` (contrary to [ADR 0023](0023-token-aware-native-context-projection.md)) and did not emit live `type: "usage"` frames.
+
+### Decision
+
+1. **Durable per-session context usage snapshots (`web_session_context_usage`)**:
+   - Store lightweight `SessionContextUsageSnapshot` (`used`, `size`, `model`, `updated_at`) entries in `kv_state` under namespace `web_session_context_usage`, keyed by `<runtime_scope>::<session_id>`.
+   - Update snapshots alongside `ContextHandoffWatermark` writes in `AcpPromptRunner`, `NativePromptRunner`, and `handle_task_resume`.
+   - Preserve snapshots across `clear_history` with `mode: "new_session"` so archived sessions retain their authoritative observed context window in `SessionResumePicker` and on subsequent resume; delete them only on explicit session deletion (`clear_history` without `mode: "new_session"`).
+2. **Single-pass extraction during `prepare_session_resume`**:
+   - **Codex (`codex`)**: extract the latest non-null `event_msg` `token_count` (`info.last_token_usage` and `info.model_context_window`) plus `turn_context.payload.model` in the same scan as message backfill, ignoring cumulative `total_token_usage`.
+   - **Antigravity (`agy`)**: extract `used = input_tokens + cache_read_tokens + output_tokens` and `model` from the latest `PLANNER_RESPONSE` step in `transcript.jsonl`, reusing authoritative cached `size` from `web_session_context_usage` only when normalized model families match (stripping effort suffixes such as `-xhigh`). Never fabricate a guessed context window when unobserved.
+   - **Native (`native`)**: record latest-round `context_used` and `context_size` on `NativeUsage` (overwritten rather than summed in `NativeUsage::merge`, excluding compaction side calls, while keeping cumulative billing fields intact per ADR 0023), emit live `type: "usage"` frames per main round, and write latest-round `last_context_used` into `ContextHandoffWatermark`. When resuming legacy turns without `context_used`, use single-round usage when tool-free or fall back to `estimate_native_continuation_tokens` rather than surfacing cumulative billing sums.
+3. **Bootstrap, runtime switch, and Web UI hydration**:
+   - Hydrate `Bootstrap.context_usage` in `load_bootstrap_for_lane` from the lane's active runtime watermark (verified against the active session/transcript ID) and emit `contextUsage` (or `null`) on `welcome` and `set_agent` `agents` frames, as well as cached `contextUsage` on `session_list_result` items via a single batched SQLite read.
+   - Stamp `agentId` on live `type: "usage"` frames so replayed or late frames from another runtime cannot overwrite the active runtime's context indicator.
+   - Surface compact context usage in `MainChatComposerPanel.vue` and `SessionResumePicker.vue`, clearing immediately on session reset, new session, clear session, or runtime switch.

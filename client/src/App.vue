@@ -195,6 +195,7 @@ const {
   acopilotAgents,
   acopilotActiveAgentId,
   acopilotThreadWarning,
+  acopilotContextUsage,
   acopilotChatKey,
   acopilotPanelKey,
   actionsAgents,
@@ -2290,6 +2291,7 @@ const acopilotOperationalError = computed(() => loggedIn.value
                 :connection-phase-message="acopilotConnectionPhase?.message ?? null"
                 :operational-error="acopilotOperationalError"
                 :thread-warning="acopilotThreadWarning"
+                :context-usage="acopilotContextUsage"
                 :has-older-history="activeAcopilotRuntime.hasOlderHistory?.value ?? false"
                 :loading-older-history="activeAcopilotRuntime.loadingOlderHistory?.value ?? false"
                 @send="sendAcopilotPrompt"
