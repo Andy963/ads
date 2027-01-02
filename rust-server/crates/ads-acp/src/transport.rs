@@ -171,6 +171,7 @@ struct TransportInner {
     closed: AtomicBool,
     close_reported: AtomicBool,
     graceful_close_requested: AtomicBool,
+    ungraceful_close_requested: AtomicBool,
     child_exited: AtomicBool,
     stdout_done: AtomicBool,
     stderr_done: AtomicBool,
@@ -313,6 +314,7 @@ impl AcpTransport {
             closed: AtomicBool::new(false),
             close_reported: AtomicBool::new(false),
             graceful_close_requested: AtomicBool::new(false),
+            ungraceful_close_requested: AtomicBool::new(false),
             child_exited: AtomicBool::new(pid.is_none()),
             stdout_done: AtomicBool::new(false),
             stderr_done: AtomicBool::new(!has_stderr),
@@ -347,6 +349,10 @@ impl AcpTransport {
 
     pub fn is_gracefully_closed(&self) -> bool {
         self.inner.graceful_close_requested.load(Ordering::Acquire)
+            && !self
+                .inner
+                .ungraceful_close_requested
+                .load(Ordering::Acquire)
     }
 
     pub fn stderr_tail(&self) -> Option<String> {
@@ -517,28 +523,59 @@ impl AcpTransport {
     /// flushing, waiting for clean exit, and escalating to process-group `SIGTERM`
     /// and finally `SIGKILL` if the process does not terminate.
     pub async fn close(&self) {
-        self.inner
-            .graceful_close_requested
-            .store(true, Ordering::Release);
-        self.inner.close_stdin().await;
+        self.close_with_mode(true).await;
+    }
 
-        if self.inner.pid.is_some()
+    /// Forcibly terminates the subprocess without marking the shutdown as graceful so any
+    /// aborted in-flight RPCs (such as healthy sibling turns on a shared process) receive
+    /// retryable `AcpError::Closed { graceful: false, .. }`.
+    pub(crate) async fn close_ungraceful(&self) {
+        self.close_with_mode(false).await;
+    }
+
+    async fn close_with_mode(&self, graceful: bool) {
+        if !graceful {
+            self.inner
+                .ungraceful_close_requested
+                .store(true, Ordering::Release);
+        } else if !self
+            .inner
+            .ungraceful_close_requested
+            .load(Ordering::Acquire)
+            && !self.inner.closed.load(Ordering::Acquire)
+        {
+            self.inner
+                .graceful_close_requested
+                .store(true, Ordering::Release);
+        }
+        let effective_graceful = graceful
             && !self
                 .inner
-                .wait_for_child_exit(self.inner.config.graceful_exit_timeout)
-                .await
-        {
-            self.inner.signal_process_group(libc::SIGTERM);
-            if !self
-                .inner
-                .wait_for_child_exit(self.inner.config.term_exit_timeout)
-                .await
-            {
-                self.inner.kill_process_group_once();
-                let _ = self
+                .ungraceful_close_requested
+                .load(Ordering::Acquire);
+        self.inner.close_stdin().await;
+
+        if self.inner.pid.is_some() {
+            let exited = if effective_graceful {
+                self.inner
+                    .wait_for_child_exit(self.inner.config.graceful_exit_timeout)
+                    .await
+            } else {
+                self.inner.child_exited.load(Ordering::Acquire)
+            };
+            if !exited {
+                self.inner.signal_process_group(libc::SIGTERM);
+                if !self
                     .inner
-                    .wait_for_child_exit(Duration::from_millis(500))
-                    .await;
+                    .wait_for_child_exit(self.inner.config.term_exit_timeout)
+                    .await
+                {
+                    self.inner.kill_process_group_once();
+                    let _ = self
+                        .inner
+                        .wait_for_child_exit(Duration::from_millis(500))
+                        .await;
+                }
             }
         }
         let exit_code = *self.inner.exit_code.lock().expect("exit code lock");
@@ -744,7 +781,8 @@ impl TransportInner {
         }
         AcpError::Closed {
             exit_code: *self.exit_code.lock().expect("exit code lock"),
-            graceful: self.graceful_close_requested.load(Ordering::Acquire),
+            graceful: self.graceful_close_requested.load(Ordering::Acquire)
+                && !self.ungraceful_close_requested.load(Ordering::Acquire),
             stderr_tail: self.stderr_tail_string(),
         }
     }
@@ -968,6 +1006,11 @@ fn dispatch_server_request(
         match handler(params, method, id.clone()).await {
             Ok(result) => {
                 let _ = transport.respond_result(id, result).await;
+            }
+            Err(AcpError::Rpc(details)) => {
+                let _ = transport
+                    .respond_error(id, details.code, details.message, details.data)
+                    .await;
             }
             Err(error) => {
                 let _ = transport

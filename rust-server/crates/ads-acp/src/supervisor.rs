@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -10,9 +10,15 @@ use tokio::sync::{Mutex, watch};
 use crate::bridge::{AcpStreamEvent, PermissionHandler};
 use crate::driver::{AcpDriver, AcpLaunchContext, AcpSessionContext};
 use crate::error::{AcpError, AcpResult};
+use crate::protocol::{ACP_PROTOCOL_VERSION, InitializeRequest};
 use crate::session::{
     AcpPromptRequest, AcpSession, AcpSessionConfig, AcpTurnResult, DEFAULT_SESSION_CLOSE_TIMEOUT,
 };
+use crate::shared_process::{
+    ConnectOutcome, ProcessIdentity, SHARED_SESSION_CLOSE_TIMEOUT, SHARED_SESSION_RELEASE_TIMEOUT,
+    SharedAcpProcess, SharedProcessKey, SharedProcessPool,
+};
+use crate::transport::{AcpTransport, StdoutLineInterceptor};
 
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 pub const DEFAULT_REAP_INTERVAL: Duration = Duration::from_secs(30);
@@ -219,13 +225,36 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-/// Manages one isolated ACP subprocess per active ADS session/thread with idle TTL
+/// Drained sessions and pooled processes returned by [`AcpSessionSupervisor::begin_recycle_all`].
+pub(crate) struct RecycleHandle {
+    sessions: Vec<Arc<AcpSession>>,
+    shared_processes: Vec<Arc<SharedAcpProcess>>,
+    initializing_transports: Vec<AcpTransport>,
+}
+
+impl RecycleHandle {
+    pub(crate) async fn finish(self) {
+        for transport in self.initializing_transports {
+            transport.close().await;
+        }
+        for process in self.shared_processes {
+            process.terminate(true).await;
+        }
+        for session in self.sessions {
+            session.shutdown().await;
+        }
+    }
+}
+
+/// Manages ACP subprocesses for active ADS sessions/threads (either 1:1 per-session isolation
+/// or opt-in pooled shared processes for compatible drivers like Antigravity) with idle TTL
 /// reclamation and automatic `session/resume` / `session/load` re-attachment on subsequent turns.
 pub struct AcpSessionSupervisor {
     driver: Arc<dyn AcpDriver>,
     permission_handler: Arc<dyn PermissionHandler>,
     config: AcpSupervisorConfig,
     entries: StdMutex<HashMap<String, ManagedSessionEntry>>,
+    shared_pool: Arc<SharedProcessPool>,
     epoch: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -242,12 +271,29 @@ impl AcpSessionSupervisor {
         permission_handler: Arc<dyn PermissionHandler>,
         config: AcpSupervisorConfig,
     ) -> Arc<Self> {
+        Self::with_shared_timeouts(
+            driver,
+            permission_handler,
+            config,
+            SHARED_SESSION_CLOSE_TIMEOUT,
+            SHARED_SESSION_RELEASE_TIMEOUT,
+        )
+    }
+
+    pub fn with_shared_timeouts(
+        driver: Arc<dyn AcpDriver>,
+        permission_handler: Arc<dyn PermissionHandler>,
+        config: AcpSupervisorConfig,
+        shared_close_timeout: Duration,
+        shared_release_timeout: Duration,
+    ) -> Arc<Self> {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let supervisor = Arc::new(Self {
             driver,
             permission_handler,
             config: config.clone(),
             entries: StdMutex::new(HashMap::new()),
+            shared_pool: SharedProcessPool::new(shared_close_timeout, shared_release_timeout),
             epoch: AtomicU64::new(0),
             shutdown_tx,
         });
@@ -284,12 +330,49 @@ impl AcpSessionSupervisor {
         self.epoch.load(Ordering::Acquire)
     }
 
+    /// Counts distinct live underlying ACP processes currently managed by this supervisor
+    /// (including any still-draining pooled processes). Multiple sessions sharing one pooled
+    /// process count as `1`.
     pub fn active_process_count(&self) -> usize {
+        let mut dedicated_ids = HashSet::new();
+        let mut shared_ids = HashSet::new();
+        {
+            let entries = self.entries.lock().expect("supervisor entries lock");
+            for entry in entries.values() {
+                let Some(session) = entry.session.as_ref() else {
+                    continue;
+                };
+                if session.transport().is_closed() {
+                    continue;
+                }
+                match session.process_identity() {
+                    ProcessIdentity::Dedicated(id) => {
+                        dedicated_ids.insert(id);
+                    }
+                    ProcessIdentity::Shared(id) => {
+                        shared_ids.insert(id);
+                    }
+                }
+            }
+        }
+        for id in self.shared_pool.live_process_ids() {
+            shared_ids.insert(id);
+        }
+        dedicated_ids.len() + shared_ids.len()
+    }
+
+    /// Counts live non-closed logical ACP sessions currently cached by this supervisor.
+    pub fn active_session_count(&self) -> usize {
         self.entries
             .lock()
             .expect("supervisor entries lock")
             .values()
-            .filter(|entry| entry.session.is_some())
+            .filter(|entry| {
+                entry
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.is_closed())
+            })
             .count()
     }
 
@@ -323,6 +406,17 @@ impl AcpSessionSupervisor {
                     .as_ref()
                     .is_some_and(|session| !session.is_closed())
             })
+    }
+
+    /// Returns whether the currently cached live session for `session_key` runs on a pooled
+    /// shared subprocess (`false` when dedicated 1:1 or not live).
+    pub fn is_session_shared(&self, session_key: &str) -> bool {
+        self.entries
+            .lock()
+            .expect("supervisor entries lock")
+            .get(session_key)
+            .and_then(|entry| entry.session.as_ref())
+            .is_some_and(|session| !session.is_closed() && session.is_shared())
     }
 
     pub async fn run_turn(
@@ -594,13 +688,14 @@ impl AcpSessionSupervisor {
         }
     }
 
-    /// Atomically advances the recycle epoch, drains all currently live subprocesses, and
-    /// optionally clears cached session IDs without marking the supervisor terminally shut down.
-    /// Callers must await `session.shutdown().await` on every returned session.
-    pub(crate) fn begin_recycle_all(&self, clear_session_ids: bool) -> Vec<Arc<AcpSession>> {
+    /// Atomically advances the recycle epoch, drains all currently live sessions and pooled
+    /// shared processes, and optionally clears cached session IDs without marking the supervisor
+    /// terminally shut down. Callers must await [`RecycleHandle::finish`] on the returned handle.
+    pub(crate) fn begin_recycle_all(&self, clear_session_ids: bool) -> RecycleHandle {
         let mut entries = self.entries.lock().expect("supervisor entries lock");
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        entries
+        let (shared_processes, initializing_transports) = self.shared_pool.begin_drain_all();
+        let sessions = entries
             .values_mut()
             .filter_map(|entry| {
                 if clear_session_ids {
@@ -608,33 +703,111 @@ impl AcpSessionSupervisor {
                 }
                 entry.session.take()
             })
-            .collect()
+            .collect();
+        RecycleHandle {
+            sessions,
+            shared_processes,
+            initializing_transports,
+        }
     }
 
     /// Shuts down all currently live subprocesses (and optionally clears cached session IDs)
     /// without marking the supervisor as terminally shut down. The background idle reaper
     /// remains active and subsequent turns spawn fresh subprocesses cleanly.
     pub async fn recycle_all(&self, clear_session_ids: bool) {
-        let sessions = self.begin_recycle_all(clear_session_ids);
-        for session in sessions {
-            session.shutdown().await;
-        }
+        self.begin_recycle_all(clear_session_ids).finish().await;
     }
 
     /// Permanently shuts down the supervisor, stops its idle reaper, closes all live
     /// subprocesses, and rejects all future turns with [`AcpError::Cancelled`].
     pub async fn shutdown_all(&self) {
-        let sessions: Vec<Arc<AcpSession>> = {
+        let recycle = {
             let mut entries = self.entries.lock().expect("supervisor entries lock");
             let _ = self.shutdown_tx.send(true);
-            entries
+            let (shared_processes, initializing_transports) = self.shared_pool.begin_drain_all();
+            let sessions = entries
                 .values_mut()
                 .filter_map(|entry| entry.session.take())
-                .collect()
+                .collect();
+            RecycleHandle {
+                sessions,
+                shared_processes,
+                initializing_transports,
+            }
         };
-        for session in sessions {
-            session.shutdown().await;
+        recycle.finish().await;
+    }
+
+    async fn create_session(
+        &self,
+        launch_ctx: &AcpLaunchContext,
+        session_ctx: &AcpSessionContext,
+    ) -> AcpResult<Arc<AcpSession>> {
+        if self.driver.supports_shared_process(launch_ctx, session_ctx) {
+            let launch_spec = self.driver.shared_launch_spec(launch_ctx)?;
+            let client_capabilities = self
+                .driver
+                .client_capabilities(self.config.session.client_capabilities.clone());
+            let init_request = InitializeRequest {
+                protocol_version: ACP_PROTOCOL_VERSION,
+                client_capabilities: client_capabilities.clone(),
+                client_info: Some(self.config.session.client_info.clone()),
+            };
+            let caps_val = serde_json::to_value(&client_capabilities).unwrap();
+            let info_val = serde_json::to_value(&self.config.session.client_info).unwrap();
+            let key = SharedProcessKey::build(
+                self.driver.id(),
+                &launch_spec,
+                &caps_val,
+                &info_val,
+                &session_ctx.mcp_servers,
+            );
+            let driver_for_stdout = Arc::clone(&self.driver);
+            let interceptor: StdoutLineInterceptor =
+                Arc::new(move |line| driver_for_stdout.intercept_non_json_stdout_line(line));
+            let outcome = self
+                .shared_pool
+                .connect_or_spawn(
+                    key,
+                    &launch_spec,
+                    self.config.session.transport.clone(),
+                    Some(interceptor),
+                    self.driver.as_ref(),
+                    serde_json::to_value(init_request).unwrap(),
+                    self.config
+                        .session
+                        .transport
+                        .effective_lifecycle_rpc_timeout(),
+                )
+                .await?;
+            return match outcome {
+                ConnectOutcome::Shared(conn) => Ok(AcpSession::from_shared_connection(
+                    conn,
+                    Arc::clone(&self.driver),
+                    Arc::clone(&self.permission_handler),
+                    self.config.session.clone(),
+                )),
+                ConnectOutcome::Dedicated {
+                    transport,
+                    initialize,
+                } => Ok(AcpSession::from_initialized_transport(
+                    transport,
+                    *initialize,
+                    Arc::clone(&self.driver),
+                    Arc::clone(&self.permission_handler),
+                    self.config.session.clone(),
+                )
+                .await),
+            };
         }
+
+        AcpSession::spawn(
+            Arc::clone(&self.driver),
+            launch_ctx,
+            Arc::clone(&self.permission_handler),
+            self.config.session.clone(),
+        )
+        .await
     }
 
     async fn spawn_and_attach(
@@ -655,13 +828,7 @@ impl AcpSessionSupervisor {
             mcp_servers: request.mcp_servers.clone(),
         };
 
-        let session = AcpSession::spawn(
-            Arc::clone(&self.driver),
-            &launch_ctx,
-            Arc::clone(&self.permission_handler),
-            self.config.session.clone(),
-        )
-        .await?;
+        let session = self.create_session(&launch_ctx, &session_ctx).await?;
 
         let init = match session.initialize().await {
             Ok(init) => init,
@@ -788,13 +955,7 @@ impl AcpSessionSupervisor {
         session_ctx: &AcpSessionContext,
     ) -> AcpResult<(Arc<AcpSession>, SessionAttachMode, Vec<AcpStreamEvent>)> {
         stale_session.shutdown().await;
-        let fresh = AcpSession::spawn(
-            Arc::clone(&self.driver),
-            launch_ctx,
-            Arc::clone(&self.permission_handler),
-            self.config.session.clone(),
-        )
-        .await?;
+        let fresh = self.create_session(launch_ctx, session_ctx).await?;
         if let Err(init_error) = fresh.initialize().await {
             fresh.shutdown().await;
             return Err(init_error);
