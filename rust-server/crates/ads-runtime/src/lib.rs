@@ -205,6 +205,8 @@ pub trait PromptQueueRunner: Send + Sync {
 
     fn abort_lane_turn(&self, _turn: &LaneTurn) {}
 
+    fn cancel_background_work(&self, _session_id: &str) {}
+
     fn reconcile_before_run<'a>(
         &'a self,
         entry: &'a PromptQueueEntry,

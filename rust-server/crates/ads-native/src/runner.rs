@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +15,8 @@ use ads_runtime::{
 };
 use ads_state::{
     AppendNativeTurn, BeginNativeTurn, DEFAULT_HISTORY_MAX_ENTRIES_PER_SESSION,
-    DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome, HistoryStore, NativeTranscriptStore,
-    PromptExecutionMetadata, StateDb, StateResult, UpdateNativeTurn,
+    DEFAULT_HISTORY_MAX_TEXT_LENGTH, HistoryAddOutcome, HistoryStore, NativeBackgroundCompaction,
+    NativeTranscriptStore, PromptExecutionMetadata, StateDb, StateResult, UpdateNativeTurn,
     build_client_message_history_kind, history_client_message_id,
     is_intermediate_assistant_history_kind,
 };
@@ -29,13 +29,16 @@ use crate::tools::{
     ToolLoopDecision, ToolLoopGuard, native_tool_definitions, paused_error,
 };
 use crate::{
-    Cancellation, ContextBudget, MiddlewareChannel, MiddlewarePipeline, ModelResolver,
-    NativeCapability, NativeChatMessage, NativeCompletionRequest, NativeContentPart,
-    NativeContinuationContext, NativeContinuationTurn, NativeError, NativeImageUrl,
-    NativeMessageContent, NativeProviderCapabilityStatus, NativeResult, NativeTextDelta,
-    NativeUsage, ResolveOptions, TokenCalibration, TurnContext, complete_native_model,
+    BackgroundCompactionConfig, Cancellation, ContextBudget, MiddlewareChannel, MiddlewarePipeline,
+    ModelResolver, NativeCapability, NativeChatMessage, NativeCompletionRequest, NativeContentPart,
+    NativeContinuationContext, NativeError, NativeImageUrl, NativeIndexedContinuationTurn,
+    NativeMessageContent, NativeModelConfig, NativeProviderCapabilities,
+    NativeProviderCapabilityStatus, NativeRequestOptions, NativeResult, NativeTextDelta,
+    NativeToolDefinition, NativeUsage, ResolveOptions, TokenCalibration, TurnContext,
+    complete_native_model,
     context::{format_context_diagnostic, project_messages_with_options},
-    project_native_continuation,
+    plan_background_compaction, project_native_continuation_with_compaction,
+    validate_background_compaction_summary,
 };
 
 const DEFAULT_MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
@@ -61,6 +64,7 @@ pub struct NativePromptRunnerOptions {
     pub middleware_channel: MiddlewareChannel,
     pub workspace_state_dir: Option<std::path::PathBuf>,
     pub workspaces_db_path: Option<std::path::PathBuf>,
+    pub background_compaction: BackgroundCompactionConfig,
 }
 
 impl NativePromptRunnerOptions {
@@ -83,13 +87,66 @@ impl NativePromptRunnerOptions {
             middleware_channel: MiddlewareChannel::Web,
             workspace_state_dir: None,
             workspaces_db_path: None,
+            background_compaction: BackgroundCompactionConfig::from_env(),
         }
     }
+}
+
+struct BackgroundCompactionTask {
+    run_id: u64,
+    cancellation: Cancellation,
+    done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+struct BackgroundCompactionCleanupGuard {
+    registry: Arc<Mutex<HashMap<String, BackgroundCompactionTask>>>,
+    transcript_id: String,
+    run_id: u64,
+    done_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for BackgroundCompactionCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.lock()
+            && guard
+                .get(&self.transcript_id)
+                .is_some_and(|task| task.run_id == self.run_id)
+        {
+            guard.remove(&self.transcript_id);
+        }
+        let _ = self.done_tx.send(true);
+    }
+}
+
+struct BackgroundCompactionJobInput {
+    db: StateDb,
+    transcript_id: String,
+    expected_writer_id: String,
+    model: NativeModelConfig,
+    capabilities: NativeProviderCapabilities,
+    request_options: NativeRequestOptions,
+    budget: ContextBudget,
+    system_messages: Vec<NativeChatMessage>,
+    tools: Vec<NativeToolDefinition>,
+    actual_context_used: Option<u64>,
+    config: BackgroundCompactionConfig,
 }
 
 pub struct NativePromptRunner {
     options: NativePromptRunnerOptions,
     active: Mutex<HashMap<LaneTurnKey, Cancellation>>,
+    bg_compactions: Arc<Mutex<HashMap<String, BackgroundCompactionTask>>>,
+    bg_compaction_seq: AtomicU64,
+}
+
+impl Drop for NativePromptRunner {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.bg_compactions.lock() {
+            for (_, task) in guard.drain() {
+                task.cancellation.cancel();
+            }
+        }
+    }
 }
 
 impl NativePromptRunner {
@@ -97,6 +154,27 @@ impl NativePromptRunner {
         Self {
             options,
             active: Mutex::new(HashMap::new()),
+            bg_compactions: Arc::new(Mutex::new(HashMap::new())),
+            bg_compaction_seq: AtomicU64::new(1),
+        }
+    }
+
+    pub fn cancel_background_compaction(&self, transcript_id: &str) {
+        if let Ok(mut guard) = self.bg_compactions.lock()
+            && let Some(task) = guard.remove(transcript_id)
+        {
+            task.cancellation.cancel();
+        }
+    }
+
+    pub async fn wait_for_background_compaction(&self, transcript_id: &str) {
+        let rx = self
+            .bg_compactions
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(transcript_id).map(|task| task.done_rx.clone()));
+        if let Some(mut rx) = rx {
+            let _ = rx.wait_for(|done| *done).await;
         }
     }
 
@@ -366,6 +444,7 @@ impl NativePromptRunner {
         request_options.max_tokens = Some(budget.reserved_tokens);
 
         let transcript_id = self.resolve_transcript_id(&entry, &cancellation).await?;
+        self.cancel_background_compaction(&transcript_id);
         let writer_id = format!("native-rust-{}", uuid::Uuid::new_v4());
         let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
         self.claim_transcript(&transcript_id, &writer_id, &cancellation)
@@ -373,6 +452,8 @@ impl NativePromptRunner {
         let continuation = self
             .load_continuation(&transcript_id, &writer_id, &cancellation)
             .await?;
+        let prior_turn_count = continuation.total_turns;
+        let applied_compaction = continuation.applied_compaction.clone();
         let required_recent_turns = continuation.pending_turns.saturating_add(1);
         let system_prompt = self.system_prompt(&entry)?;
         let native_wm_key =
@@ -429,8 +510,11 @@ impl NativePromptRunner {
         let clean_user_message = build_user_msg(&user_text, &images);
         let user_message = build_user_msg(&llm_user_text, &images);
         let mut current_messages = Vec::new();
+        let mut system_messages = Vec::new();
         if let Some(system_prompt) = system_prompt {
-            current_messages.push(NativeChatMessage::system(system_prompt));
+            let system_message = NativeChatMessage::system(system_prompt);
+            system_messages.push(system_message.clone());
+            current_messages.push(system_message);
         }
         current_messages.extend(continuation.messages);
         current_messages.push(user_message.clone());
@@ -472,6 +556,19 @@ impl NativePromptRunner {
             turn_started_at,
         )
         .await;
+        if let Some(applied) = applied_compaction.as_ref() {
+            context.emit(json!({
+                "type": "context",
+                "id": format!("{turn_id}-bg-compaction"),
+                "text": format!(
+                    "Applied background context summary covering {} earlier turn(s) (est. {} -> {} tokens).",
+                    applied.covered_turn_count,
+                    applied.source_estimated_tokens,
+                    applied.summary_estimated_tokens,
+                ),
+                "ts": now_ms(),
+            }));
+        }
 
         let history_db = self.options.db.clone();
         let history_transcript_id = transcript_id.clone();
@@ -1336,7 +1433,98 @@ impl NativePromptRunner {
             turn_completed_at,
             elapsed_ms,
         ));
+        let prior_covered = applied_compaction
+            .as_ref()
+            .map(|compaction| compaction.covered_turn_count)
+            .unwrap_or(0);
+        self.maybe_schedule_background_compaction(
+            &entry,
+            &transcript_id,
+            &writer_id,
+            &model,
+            capabilities,
+            &request_options,
+            &budget,
+            &system_messages,
+            &current_messages,
+            &tools,
+            last_context_used,
+            prior_turn_count,
+            prior_covered,
+        );
         Ok(PromptQueueRunOutcome::success())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_schedule_background_compaction(
+        &self,
+        entry: &LaneTurn,
+        transcript_id: &str,
+        expected_writer_id: &str,
+        model: &NativeModelConfig,
+        capabilities: NativeProviderCapabilities,
+        request_options: &NativeRequestOptions,
+        budget: &ContextBudget,
+        system_messages: &[NativeChatMessage],
+        current_messages: &[NativeChatMessage],
+        tools: &[NativeToolDefinition],
+        last_context_used: Option<u64>,
+        prior_turn_count: usize,
+        prior_covered: usize,
+    ) {
+        let config = self.options.background_compaction.clone();
+        if !config.enabled || entry.kind == LaneTurnKind::Scheduler {
+            return;
+        }
+        let total_turns_after = prior_turn_count.saturating_add(1);
+        let keep_recent = config.keep_recent_turns.max(1);
+        if total_turns_after.saturating_sub(keep_recent) <= prior_covered {
+            return;
+        }
+        let estimated_effective = crate::estimate_request_tokens(current_messages, tools);
+        let pressure = estimated_effective.max(last_context_used.unwrap_or(0));
+        if pressure < config.trigger_target_tokens(budget) {
+            return;
+        }
+
+        let run_id = self.bg_compaction_seq.fetch_add(1, Ordering::Relaxed);
+        let bg_cancel = Cancellation::new();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        if let Ok(mut guard) = self.bg_compactions.lock() {
+            if let Some(previous) = guard.insert(
+                transcript_id.to_string(),
+                BackgroundCompactionTask {
+                    run_id,
+                    cancellation: bg_cancel.clone(),
+                    done_rx,
+                },
+            ) {
+                previous.cancellation.cancel();
+            }
+        }
+        let registry = Arc::clone(&self.bg_compactions);
+        let job = BackgroundCompactionJobInput {
+            db: self.options.db.clone(),
+            transcript_id: transcript_id.to_string(),
+            expected_writer_id: expected_writer_id.to_string(),
+            model: model.clone(),
+            capabilities,
+            request_options: request_options.clone(),
+            budget: budget.clone(),
+            system_messages: system_messages.to_vec(),
+            tools: tools.to_vec(),
+            actual_context_used: last_context_used,
+            config,
+        };
+        tokio::spawn(async move {
+            let _cleanup = BackgroundCompactionCleanupGuard {
+                registry,
+                transcript_id: job.transcript_id.clone(),
+                run_id,
+                done_tx,
+            };
+            run_background_compaction_task(job, bg_cancel).await;
+        });
     }
 
     async fn record_terminal_timing(
@@ -1412,21 +1600,7 @@ impl NativePromptRunner {
         turn_deadline: Option<tokio::time::Instant>,
         on_delta: Option<NativeTextDelta>,
     ) -> NativeResult<crate::NativeCompletion> {
-        if let Some(deadline) = turn_deadline {
-            if tokio::time::Instant::now() >= deadline {
-                cancellation.cancel();
-                return Err(NativeError::TimedOut);
-            }
-            tokio::select! {
-                result = complete_native_model(request, cancellation, on_delta) => result,
-                _ = tokio::time::sleep_until(deadline) => {
-                    cancellation.cancel();
-                    Err(NativeError::TimedOut)
-                }
-            }
-        } else {
-            complete_native_model(request, cancellation, on_delta).await
-        }
+        complete_with_timeout_request(request, cancellation, turn_deadline, on_delta).await
     }
 
     async fn complete_with_retry<F>(
@@ -1592,24 +1766,33 @@ impl NativePromptRunner {
         writer_id: &str,
         cancellation: &Cancellation,
     ) -> NativeResult<NativeContinuationContext> {
-        let turns = retry_sqlite_busy_cancellable(cancellation, None, || {
-            let connection = self.options.db.connect()?;
-            let store = NativeTranscriptStore::new(&connection, &[]);
-            Ok(store.list_turns(transcript_id, Some(writer_id), true)?)
-        })
-        .await?;
+        let (turns, compaction) =
+            retry_sqlite_busy_cancellable(cancellation, None, || {
+                let connection = self.options.db.connect()?;
+                let store = NativeTranscriptStore::new(&connection, &[]);
+                Ok(store.list_turns_with_background_compaction(
+                    transcript_id,
+                    Some(writer_id),
+                    true,
+                )?)
+            })
+            .await?;
         let turns = turns
             .into_iter()
             .map(|turn| {
                 let messages = serde_json::from_value::<Vec<NativeChatMessage>>(turn.messages)
                     .map_err(|error| NativeError::malformed(error.to_string()))?;
-                Ok(NativeContinuationTurn {
+                Ok(NativeIndexedContinuationTurn {
+                    turn_id: turn.turn_id,
                     status: turn.status,
                     messages,
                 })
             })
             .collect::<NativeResult<Vec<_>>>()?;
-        Ok(project_native_continuation(&turns))
+        Ok(project_native_continuation_with_compaction(
+            &turns,
+            compaction.as_ref(),
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1968,6 +2151,176 @@ impl PromptQueueRunner for NativePromptRunner {
             .get(&entry.key)
         {
             cancellation.cancel();
+        }
+    }
+
+    fn cancel_background_work(&self, session_id: &str) {
+        self.cancel_background_compaction(session_id);
+    }
+}
+
+async fn complete_with_timeout_request(
+    request: &NativeCompletionRequest,
+    cancellation: &Cancellation,
+    turn_deadline: Option<tokio::time::Instant>,
+    on_delta: Option<NativeTextDelta>,
+) -> NativeResult<crate::NativeCompletion> {
+    if let Some(deadline) = turn_deadline {
+        if tokio::time::Instant::now() >= deadline {
+            cancellation.cancel();
+            return Err(NativeError::TimedOut);
+        }
+        tokio::select! {
+            result = complete_native_model(request, cancellation, on_delta) => result,
+            _ = tokio::time::sleep_until(deadline) => {
+                cancellation.cancel();
+                Err(NativeError::TimedOut)
+            }
+        }
+    } else {
+        complete_native_model(request, cancellation, on_delta).await
+    }
+}
+
+async fn run_background_compaction_task(
+    job: BackgroundCompactionJobInput,
+    cancellation: Cancellation,
+) {
+    if cancellation.is_cancelled() {
+        return;
+    }
+    let deadline =
+        (!job.config.timeout.is_zero()).then(|| tokio::time::Instant::now() + job.config.timeout);
+    let loaded = match retry_sqlite_busy_cancellable(&cancellation, deadline, || {
+        let connection = job.db.connect()?;
+        let store = NativeTranscriptStore::new(&connection, &[]);
+        Ok(store
+            .load_turns_for_background_compaction(&job.transcript_id, &job.expected_writer_id)?)
+    })
+    .await
+    {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) | Err(NativeError::Cancelled) => return,
+        Err(error) => {
+            eprintln!(
+                "[ads-native] background compaction load failed transcript={}: {}",
+                job.transcript_id,
+                redact_secret(&error.to_string(), &job.model.api_key)
+            );
+            return;
+        }
+    };
+    let (raw_turns, existing_compaction) = loaded;
+    let mut turns = Vec::with_capacity(raw_turns.len());
+    for turn in raw_turns {
+        let Ok(messages) = serde_json::from_value::<Vec<NativeChatMessage>>(turn.messages) else {
+            return;
+        };
+        turns.push(NativeIndexedContinuationTurn {
+            turn_id: turn.turn_id,
+            status: turn.status,
+            messages,
+        });
+    }
+    let plan = match plan_background_compaction(
+        &turns,
+        existing_compaction.as_ref(),
+        &job.system_messages,
+        &job.tools,
+        &job.budget,
+        job.actual_context_used,
+        &job.config,
+    ) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!(
+                "[ads-native] background compaction plan skipped transcript={}: {}",
+                job.transcript_id,
+                redact_secret(&error.to_string(), &job.model.api_key)
+            );
+            return;
+        }
+    };
+    if cancellation.is_cancelled() {
+        return;
+    }
+
+    let mut summary_options = job.request_options.clone();
+    summary_options.max_tokens = (plan.summary_max_tokens > 0).then_some(plan.summary_max_tokens);
+    let request = NativeCompletionRequest {
+        wire_api: job.model.wire_api,
+        base_url: job.model.base_url.clone(),
+        api_key: job.model.api_key.clone(),
+        model: job.model.model.clone(),
+        messages: plan.summary_request_messages.clone(),
+        tools: Vec::new(),
+        streaming: job.capabilities.non_streaming != NativeProviderCapabilityStatus::Supported,
+        output_schema: None,
+        options: summary_options,
+    };
+    let completion =
+        match complete_with_timeout_request(&request, &cancellation, deadline, None).await {
+            Ok(completion) => completion,
+            Err(NativeError::Cancelled) => return,
+            Err(error) => {
+                eprintln!(
+                    "[ads-native] background compaction upstream call failed transcript={}: {}",
+                    job.transcript_id,
+                    redact_secret(&error.to_string(), &job.model.api_key)
+                );
+                return;
+            }
+        };
+    if cancellation.is_cancelled() {
+        return;
+    }
+    let (summary, summary_estimated_tokens) =
+        match validate_background_compaction_summary(&completion, &plan) {
+            Ok(validated) => validated,
+            Err(error) => {
+                eprintln!(
+                    "[ads-native] background compaction summary rejected transcript={}: {}",
+                    job.transcript_id,
+                    redact_secret(&error.to_string(), &job.model.api_key)
+                );
+                return;
+            }
+        };
+    let record = NativeBackgroundCompaction {
+        transcript_id: job.transcript_id.clone(),
+        covered_through_turn_id: plan.covered_through_turn_id.clone(),
+        covered_turn_count: plan.covered_turn_count,
+        summary,
+        source_estimated_tokens: plan.source_estimated_tokens,
+        summary_estimated_tokens,
+        model: Some(job.model.model.clone()),
+        created_at: now_ms(),
+    };
+    match retry_sqlite_busy_cancellable(&cancellation, deadline, || {
+        let connection = job.db.connect()?;
+        let store =
+            NativeTranscriptStore::new(&connection, std::slice::from_ref(&job.model.api_key));
+        Ok(store.save_background_compaction_if_current(&job.expected_writer_id, &record)?)
+    })
+    .await
+    {
+        Ok(true) => {
+            eprintln!(
+                "[ads-native] background compaction saved transcript={} covered_turns={} est_tokens={}->{}",
+                job.transcript_id,
+                record.covered_turn_count,
+                record.source_estimated_tokens,
+                record.summary_estimated_tokens
+            );
+        }
+        Ok(false) | Err(NativeError::Cancelled) => {}
+        Err(error) => {
+            eprintln!(
+                "[ads-native] background compaction save failed transcript={}: {}",
+                job.transcript_id,
+                redact_secret(&error.to_string(), &job.model.api_key)
+            );
         }
     }
 }

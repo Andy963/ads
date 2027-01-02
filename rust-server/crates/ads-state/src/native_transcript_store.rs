@@ -3,13 +3,28 @@ use std::sync::OnceLock;
 use ads_contract::native_transcript::{NativeTranscriptTurnRecord, NativeTranscriptTurnStatus};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
 
 use crate::{StateError, StateResult, write_transaction};
 
+pub const NATIVE_BACKGROUND_COMPACTION_NAMESPACE: &str = "web_native_bg_compaction";
 const INTERRUPTED_ERROR: &str = "Native turn was interrupted before completion.";
 const MAX_TRANSCRIPT_ERROR_LENGTH: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeBackgroundCompaction {
+    pub transcript_id: String,
+    pub covered_through_turn_id: String,
+    pub covered_turn_count: usize,
+    pub summary: String,
+    pub source_estimated_tokens: u64,
+    pub summary_estimated_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub created_at: i64,
+}
 
 #[derive(Debug, Clone)]
 pub struct BeginNativeTurn {
@@ -393,97 +408,237 @@ impl<'a> NativeTranscriptStore<'a> {
         writer_id: Option<&str>,
         projection: bool,
     ) -> StateResult<Vec<NativeTranscriptTurnRecord>> {
+        let (turns, _) = self.list_turns_internal(transcript_id, writer_id, projection, false)?;
+        Ok(turns)
+    }
+
+    pub fn list_turns_with_background_compaction(
+        &self,
+        transcript_id: &str,
+        writer_id: Option<&str>,
+        projection: bool,
+    ) -> StateResult<(
+        Vec<NativeTranscriptTurnRecord>,
+        Option<NativeBackgroundCompaction>,
+    )> {
+        self.list_turns_internal(transcript_id, writer_id, projection, true)
+    }
+
+    pub fn load_background_compaction(
+        &self,
+        transcript_id: &str,
+    ) -> StateResult<Option<NativeBackgroundCompaction>> {
+        load_background_compaction_on(self.connection, transcript_id)
+    }
+
+    /// Reads the projection view of turns and any existing background compaction in a single
+    /// read-only snapshot transaction without interrupting running turns or holding a write lock.
+    /// Returns `Ok(None)` when the transcript lease no longer matches `expected_writer_id` or a
+    /// turn is currently running.
+    pub fn load_turns_for_background_compaction(
+        &self,
+        transcript_id: &str,
+        expected_writer_id: &str,
+    ) -> StateResult<
+        Option<(
+            Vec<NativeTranscriptTurnRecord>,
+            Option<NativeBackgroundCompaction>,
+        )>,
+    > {
+        let snapshot = {
+            let transaction = self.connection.unchecked_transaction()?;
+            let lease = transaction
+                .query_row(
+                    "SELECT writer_id FROM native_transcript_leases WHERE transcript_id = ?1",
+                    params![transcript_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if lease.as_deref() != Some(expected_writer_id) {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let has_running: Option<i64> = transaction
+                .query_row(
+                    "SELECT 1 FROM native_transcript_turns
+                     WHERE transcript_id = ?1 AND status = 'running'
+                     LIMIT 1",
+                    params![transcript_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if has_running.is_some() {
+                transaction.commit()?;
+                return Ok(None);
+            }
+            let raw_turns = read_raw_turns_on(&transaction, transcript_id, true)?;
+            let compaction = load_background_compaction_on(&transaction, transcript_id)?;
+            transaction.commit()?;
+            (raw_turns, compaction)
+        };
+        let (raw_turns, compaction) = snapshot;
+        Ok(Some((deserialize_turns(raw_turns, true), compaction)))
+    }
+
+    /// Atomically persists a derived background compaction summary if and only if:
+    /// 1. `native_transcript_leases.writer_id` still equals `expected_writer_id`,
+    /// 2. no turn in `transcript_id` is currently `running`,
+    /// 3. the durable turn prefix still matches `covered_through_turn_id` at
+    ///    `covered_turn_count - 1` and ends on a `completed` turn with no `running` turns, and
+    /// 4. no existing valid compaction already covers `>= record.covered_turn_count` turns.
+    pub fn save_background_compaction_if_current(
+        &self,
+        expected_writer_id: &str,
+        record: &NativeBackgroundCompaction,
+    ) -> StateResult<bool> {
+        let transcript_id = record.transcript_id.trim();
+        let covered_through_turn_id = record.covered_through_turn_id.trim();
+        if transcript_id.is_empty()
+            || covered_through_turn_id.is_empty()
+            || record.covered_turn_count == 0
+            || expected_writer_id.trim().is_empty()
+        {
+            return Ok(false);
+        }
+        let sanitized_summary =
+            redact_native_transcript_text(record.summary.trim(), &self.redactions, 0);
+        if sanitized_summary.trim().is_empty() {
+            return Ok(false);
+        }
+        let sanitized = NativeBackgroundCompaction {
+            transcript_id: transcript_id.to_string(),
+            covered_through_turn_id: covered_through_turn_id.to_string(),
+            covered_turn_count: record.covered_turn_count,
+            summary: sanitized_summary,
+            source_estimated_tokens: record.source_estimated_tokens,
+            summary_estimated_tokens: record.summary_estimated_tokens,
+            model: record
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            created_at: record.created_at.max(0),
+        };
+        let serialized = serde_json::to_string(&sanitized)?;
+        let transaction = write_transaction(self.connection)?;
+        let lease = transaction
+            .query_row(
+                "SELECT writer_id FROM native_transcript_leases WHERE transcript_id = ?1",
+                params![transcript_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if lease.as_deref() != Some(expected_writer_id) {
+            return Ok(false);
+        }
+        let has_running: Option<i64> = transaction
+            .query_row(
+                "SELECT 1 FROM native_transcript_turns
+                 WHERE transcript_id = ?1 AND status = 'running'
+                 LIMIT 1",
+                params![transcript_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if has_running.is_some() {
+            return Ok(false);
+        }
+        let turn_headers: Vec<(String, String)> = {
+            let mut statement = transaction.prepare(
+                "SELECT turn_id, status
+                 FROM native_transcript_turns
+                 WHERE transcript_id = ?1
+                 ORDER BY id ASC",
+            )?;
+            statement
+                .query_map(params![transcript_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if turn_headers.len() < sanitized.covered_turn_count {
+            return Ok(false);
+        }
+        let (boundary_turn_id, boundary_status) = &turn_headers[sanitized.covered_turn_count - 1];
+        if boundary_turn_id != &sanitized.covered_through_turn_id || boundary_status != "completed"
+        {
+            return Ok(false);
+        }
+        if turn_headers[..sanitized.covered_turn_count]
+            .iter()
+            .any(|(_, status)| status == "running")
+        {
+            return Ok(false);
+        }
+        if let Some(existing) = load_background_compaction_on(&transaction, transcript_id)?
+            && existing.covered_turn_count >= sanitized.covered_turn_count
+            && turn_headers
+                .get(existing.covered_turn_count - 1)
+                .is_some_and(|(turn_id, status)| {
+                    turn_id == &existing.covered_through_turn_id && status == "completed"
+                })
+        {
+            return Ok(false);
+        }
+        transaction.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(namespace, key) DO UPDATE SET
+               value = excluded.value,
+               updated_at = excluded.updated_at",
+            params![
+                NATIVE_BACKGROUND_COMPACTION_NAMESPACE,
+                transcript_id,
+                serialized,
+                sanitized.created_at
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    pub fn clear_background_compaction(&self, transcript_id: &str) -> StateResult<usize> {
+        let transcript_id = transcript_id.trim();
+        if transcript_id.is_empty() {
+            return Ok(0);
+        }
+        let deleted = self.connection.execute(
+            "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+            params![NATIVE_BACKGROUND_COMPACTION_NAMESPACE, transcript_id],
+        )?;
+        Ok(deleted)
+    }
+
+    fn list_turns_internal(
+        &self,
+        transcript_id: &str,
+        writer_id: Option<&str>,
+        projection: bool,
+        include_compaction: bool,
+    ) -> StateResult<(
+        Vec<NativeTranscriptTurnRecord>,
+        Option<NativeBackgroundCompaction>,
+    )> {
         if has_interruptible_running_turns_on(self.connection, transcript_id, writer_id)? {
             let transaction = write_transaction(self.connection)?;
             mark_running_turns_interrupted_on(&transaction, transcript_id, writer_id, now_ms())?;
             transaction.commit()?;
         }
-        let raw_turns = {
+        let (raw_turns, compaction) = {
             // Read turns and chunks in a read-only snapshot transaction and close
             // it before JSON deserialization so no write lock or long snapshot is held.
             let transaction = self.connection.unchecked_transaction()?;
-            let rows = {
-                let mut statement = transaction.prepare(
-                    "SELECT id, projection_seq, turn_id, status, messages_json, entries_json,
-                            usage_json, provider_json, error_message, created_at, updated_at
-                     FROM native_transcript_turns
-                     WHERE transcript_id = ?1
-                     ORDER BY id ASC",
-                )?;
-                statement
-                    .query_map(params![transcript_id], TurnRow::from_row)?
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            let mut raw = Vec::with_capacity(rows.len());
-            for row in rows {
-                let chunks = {
-                    let mut statement = transaction.prepare(
-                        "SELECT messages_json, entries_json FROM native_transcript_chunks
-                         WHERE turn_row_id = ?1 AND id > ?2 ORDER BY id",
-                    )?;
-                    statement
-                        .query_map(
-                            params![row.id, if projection { row.projection_seq } else { 0 }],
-                            |chunk| Ok((chunk.get::<_, String>(0)?, chunk.get::<_, String>(1)?)),
-                        )?
-                        .collect::<Result<Vec<_>, _>>()?
-                };
-                raw.push((row, chunks));
-            }
-            transaction.commit()?;
-            raw
-        };
-        let mut turns = Vec::with_capacity(raw_turns.len());
-        for (row, chunks) in raw_turns {
-            let mut messages = Vec::new();
-            if projection || chunks.is_empty() {
-                if let Some(items) = parse_json(&row.messages_json, json!([])).as_array() {
-                    messages.extend(items.iter().cloned());
-                }
-            }
-            for (messages_json, _) in &chunks {
-                if let Some(items) = parse_json(messages_json, json!([])).as_array() {
-                    messages.extend(items.iter().cloned());
-                }
-            }
-            let entries = if projection {
-                Vec::new()
-            } else if !chunks.is_empty() {
-                chunks
-                    .iter()
-                    .flat_map(|(_, entries_json)| {
-                        parse_json(entries_json, json!([]))
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default()
-                    })
-                    .collect()
+            let raw = read_raw_turns_on(&transaction, transcript_id, projection)?;
+            let compaction = if include_compaction {
+                load_background_compaction_on(&transaction, transcript_id)?
             } else {
-                parse_json(&row.entries_json, json!([]))
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
+                None
             };
-            turns.push(NativeTranscriptTurnRecord {
-                turn_id: row.turn_id,
-                status: NativeTranscriptTurnStatus::from_db(&row.status),
-                messages: Value::Array(messages),
-                entries: Value::Array(entries),
-                usage: row
-                    .usage_json
-                    .as_deref()
-                    .and_then(|value| serde_json::from_str(value).ok())
-                    .and_then(normalize_usage),
-                provider: row
-                    .provider_json
-                    .as_deref()
-                    .and_then(|value| serde_json::from_str(value).ok()),
-                error_message: row.error_message,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            });
-        }
-        Ok(turns)
+            transaction.commit()?;
+            (raw, compaction)
+        };
+        Ok((deserialize_turns(raw_turns, projection), compaction))
     }
 
     pub fn load_completed_messages(
@@ -531,7 +686,10 @@ impl<'a> NativeTranscriptStore<'a> {
     }
 
     pub fn clear(&self, transcript_id: &str, writer_id: Option<&str>) -> StateResult<()> {
-        clear_on(self.connection, transcript_id, writer_id)
+        let transaction = write_transaction(self.connection)?;
+        clear_on(&transaction, transcript_id, writer_id)?;
+        transaction.commit()?;
+        Ok(())
     }
 
     fn stringify(&self, value: &Value) -> StateResult<String> {
@@ -694,6 +852,145 @@ fn claim_transcript_on(
     Ok(())
 }
 
+type RawTurnWithChunks = (TurnRow, Vec<(String, String)>);
+
+fn read_raw_turns_on(
+    connection: &Connection,
+    transcript_id: &str,
+    projection: bool,
+) -> StateResult<Vec<RawTurnWithChunks>> {
+    let rows = {
+        let mut statement = connection.prepare(
+            "SELECT id, projection_seq, turn_id, status, messages_json, entries_json,
+                    usage_json, provider_json, error_message, created_at, updated_at
+             FROM native_transcript_turns
+             WHERE transcript_id = ?1
+             ORDER BY id ASC",
+        )?;
+        statement
+            .query_map(params![transcript_id], TurnRow::from_row)?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let mut raw = Vec::with_capacity(rows.len());
+    for row in rows {
+        let chunks = {
+            let mut statement = connection.prepare(
+                "SELECT messages_json, entries_json FROM native_transcript_chunks
+                 WHERE turn_row_id = ?1 AND id > ?2 ORDER BY id",
+            )?;
+            statement
+                .query_map(
+                    params![row.id, if projection { row.projection_seq } else { 0 }],
+                    |chunk| Ok((chunk.get::<_, String>(0)?, chunk.get::<_, String>(1)?)),
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        raw.push((row, chunks));
+    }
+    Ok(raw)
+}
+
+fn deserialize_turns(
+    raw_turns: Vec<RawTurnWithChunks>,
+    projection: bool,
+) -> Vec<NativeTranscriptTurnRecord> {
+    let mut turns = Vec::with_capacity(raw_turns.len());
+    for (row, chunks) in raw_turns {
+        let mut messages = Vec::new();
+        if projection || chunks.is_empty() {
+            if let Some(items) = parse_json(&row.messages_json, json!([])).as_array() {
+                messages.extend(items.iter().cloned());
+            }
+        }
+        for (messages_json, _) in &chunks {
+            if let Some(items) = parse_json(messages_json, json!([])).as_array() {
+                messages.extend(items.iter().cloned());
+            }
+        }
+        let entries = if projection {
+            Vec::new()
+        } else if !chunks.is_empty() {
+            chunks
+                .iter()
+                .flat_map(|(_, entries_json)| {
+                    parse_json(entries_json, json!([]))
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .collect()
+        } else {
+            parse_json(&row.entries_json, json!([]))
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
+        turns.push(NativeTranscriptTurnRecord {
+            turn_id: row.turn_id,
+            status: NativeTranscriptTurnStatus::from_db(&row.status),
+            messages: Value::Array(messages),
+            entries: Value::Array(entries),
+            usage: row
+                .usage_json
+                .as_deref()
+                .and_then(|value| serde_json::from_str(value).ok())
+                .and_then(normalize_usage),
+            provider: row
+                .provider_json
+                .as_deref()
+                .and_then(|value| serde_json::from_str(value).ok()),
+            error_message: row.error_message,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        });
+    }
+    turns
+}
+
+fn load_background_compaction_on(
+    connection: &Connection,
+    transcript_id: &str,
+) -> StateResult<Option<NativeBackgroundCompaction>> {
+    let transcript_id = transcript_id.trim();
+    if transcript_id.is_empty() {
+        return Ok(None);
+    }
+    let raw = connection
+        .query_row(
+            "SELECT value FROM kv_state WHERE namespace = ?1 AND key = ?2",
+            params![NATIVE_BACKGROUND_COMPACTION_NAMESPACE, transcript_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let parsed = serde_json::from_str::<NativeBackgroundCompaction>(&raw)
+        .ok()
+        .and_then(|mut record| {
+            record.transcript_id = record.transcript_id.trim().to_string();
+            record.covered_through_turn_id = record.covered_through_turn_id.trim().to_string();
+            record.summary = record.summary.trim().to_string();
+            record.model = record
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            record.created_at = record.created_at.max(0);
+            if record.transcript_id == transcript_id
+                && !record.covered_through_turn_id.is_empty()
+                && record.covered_turn_count > 0
+                && !record.summary.is_empty()
+            {
+                Some(record)
+            } else {
+                None
+            }
+        });
+    Ok(parsed)
+}
+
 fn clear_on(
     connection: &Connection,
     transcript_id: &str,
@@ -705,6 +1002,10 @@ fn clear_on(
                 "DELETE FROM native_transcript_turns WHERE transcript_id = ?1",
                 params![transcript_id],
             )?;
+            connection.execute(
+                "DELETE FROM kv_state WHERE namespace = ?1 AND key = ?2",
+                params![NATIVE_BACKGROUND_COMPACTION_NAMESPACE, transcript_id],
+            )?;
         }
         Some(writer_id) => {
             connection.execute(
@@ -715,6 +1016,19 @@ fn clear_on(
                      WHERE transcript_id = ?1 AND writer_id = ?2
                    )",
                 params![transcript_id, writer_id],
+            )?;
+            connection.execute(
+                "DELETE FROM kv_state
+                 WHERE namespace = ?1 AND key = ?2
+                   AND EXISTS (
+                     SELECT 1 FROM native_transcript_leases
+                     WHERE transcript_id = ?2 AND writer_id = ?3
+                   )",
+                params![
+                    NATIVE_BACKGROUND_COMPACTION_NAMESPACE,
+                    transcript_id,
+                    writer_id
+                ],
             )?;
         }
     }

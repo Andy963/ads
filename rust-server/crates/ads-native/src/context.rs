@@ -432,7 +432,7 @@ pub fn estimate_request_tokens(
     estimate_messages_tokens(messages).saturating_add(estimate_tool_definition_tokens(tools))
 }
 
-fn estimate_messages_tokens(messages: &[NativeChatMessage]) -> u64 {
+pub fn estimate_messages_tokens(messages: &[NativeChatMessage]) -> u64 {
     messages
         .iter()
         .map(estimate_message_tokens)

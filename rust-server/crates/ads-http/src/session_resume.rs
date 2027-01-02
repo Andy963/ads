@@ -528,8 +528,13 @@ fn extract_native_context_usage(
         })
         .or_else(|| {
             let store = NativeTranscriptStore::new(connection, &[]);
-            let projected = store.list_turns(transcript_id, None, true).ok()?;
-            ads_native::estimate_native_continuation_tokens(&projected)
+            let (projected, compaction) = store
+                .list_turns_with_background_compaction(transcript_id, None, true)
+                .ok()?;
+            ads_native::estimate_native_continuation_tokens_with_compaction(
+                &projected,
+                compaction.as_ref(),
+            )
         })
         .or_else(|| cached_compatible.and_then(|snap| snap.used.filter(|v| *v > 0)));
 

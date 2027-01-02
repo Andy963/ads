@@ -1373,6 +1373,12 @@ impl RuntimeRegistry {
             == CodexProbeStatus::Ready
     }
 
+    pub fn cancel_native_background_compaction(&self, transcript_id: &str) {
+        if let Some(runner) = self.native_runner.as_ref() {
+            runner.cancel_background_work(transcript_id);
+        }
+    }
+
     pub fn runner_for(&self, agent_id: &str) -> Result<Arc<dyn PromptQueueRunner>, String> {
         let target = agent_id.trim();
         if target == NATIVE_AGENT_ID {

@@ -117,7 +117,8 @@ pub use native_session_store::{
     save_native_transcript_override, strip_recalled_memory_prefix, upsert_native_session,
 };
 pub use native_transcript_store::{
-    AppendNativeTurn, BeginNativeTurn, NativeTranscriptStore, UpdateNativeTurn,
+    AppendNativeTurn, BeginNativeTurn, NATIVE_BACKGROUND_COMPACTION_NAMESPACE,
+    NativeBackgroundCompaction, NativeTranscriptStore, UpdateNativeTurn,
     redact_native_transcript_text,
 };
 pub use note_store::{
