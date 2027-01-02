@@ -823,6 +823,8 @@ fn parse_responses_usage(value: Option<&Value>) -> NativeResult<Option<NativeUsa
         input_tokens: read("input_tokens")?,
         output_tokens: read("output_tokens")?,
         total_tokens: read("total_tokens")?,
+        context_used: None,
+        context_size: None,
     };
     Ok((!usage.is_empty()).then_some(usage))
 }

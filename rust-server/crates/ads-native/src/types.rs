@@ -208,17 +208,40 @@ pub struct NativeUsage {
     pub output_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_size: Option<u64>,
 }
 
 impl NativeUsage {
     pub fn is_empty(&self) -> bool {
-        self.input_tokens.is_none() && self.output_tokens.is_none() && self.total_tokens.is_none()
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.total_tokens.is_none()
+            && self.context_used.is_none()
+            && self.context_size.is_none()
+    }
+
+    /// Returns the single-round context window occupancy represented by this usage record
+    /// (`input_tokens + output_tokens`, falling back to `total_tokens`), excluding zero values.
+    pub fn latest_round_context_tokens(&self) -> Option<u64> {
+        self.input_tokens
+            .map(|input| input.saturating_add(self.output_tokens.unwrap_or(0)))
+            .filter(|value| *value > 0)
+            .or_else(|| self.total_tokens.filter(|value| *value > 0))
     }
 
     pub fn merge(&mut self, other: &Self) {
         merge_counter(&mut self.input_tokens, other.input_tokens);
         merge_counter(&mut self.output_tokens, other.output_tokens);
         merge_counter(&mut self.total_tokens, other.total_tokens);
+        if let Some(context_used) = other.context_used.filter(|value| *value > 0) {
+            self.context_used = Some(context_used);
+        }
+        if let Some(context_size) = other.context_size.filter(|value| *value > 0) {
+            self.context_size = Some(context_size);
+        }
     }
 }
 
@@ -249,4 +272,54 @@ pub struct NativeCompletionRequest {
     pub streaming: bool,
     pub output_schema: Option<Value>,
     pub options: NativeRequestOptions,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_usage_merge_sums_billing_and_replaces_context_snapshot() {
+        let mut total = NativeUsage {
+            input_tokens: Some(12_000),
+            output_tokens: Some(500),
+            total_tokens: Some(12_500),
+            context_used: Some(12_500),
+            context_size: Some(262_144),
+        };
+        total.merge(&NativeUsage {
+            input_tokens: Some(18_000),
+            output_tokens: Some(700),
+            total_tokens: Some(18_700),
+            context_used: Some(18_700),
+            context_size: Some(262_144),
+        });
+        assert_eq!(total.input_tokens, Some(30_000));
+        assert_eq!(total.output_tokens, Some(1_200));
+        assert_eq!(total.total_tokens, Some(31_200));
+        assert_eq!(total.context_used, Some(18_700));
+        assert_eq!(total.context_size, Some(262_144));
+
+        // Side summary call with context_used = None preserves main context_used.
+        total.merge(&NativeUsage {
+            input_tokens: Some(5_000),
+            output_tokens: Some(400),
+            total_tokens: Some(5_400),
+            context_used: None,
+            context_size: None,
+        });
+        assert_eq!(total.input_tokens, Some(35_000));
+        assert_eq!(total.context_used, Some(18_700));
+        assert_eq!(total.context_size, Some(262_144));
+
+        // input_tokens = Some(0) with positive total_tokens falls back to total_tokens.
+        let zero_input = NativeUsage {
+            input_tokens: Some(0),
+            output_tokens: None,
+            total_tokens: Some(1_250),
+            context_used: None,
+            context_size: None,
+        };
+        assert_eq!(zero_input.latest_round_context_tokens(), Some(1_250));
+    }
 }

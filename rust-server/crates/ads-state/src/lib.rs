@@ -74,10 +74,14 @@ pub use auth_store::{
 };
 pub use cwd_store::{WEB_CWD_NAMESPACE, get_user_cwd, set_user_cwd};
 pub use handoff_watermark_store::{
-    CONTEXT_HANDOFF_WATERMARK_NAMESPACE, ContextHandoffWatermark,
-    build_native_handoff_watermark_key, clear_context_handoff_watermark,
-    clear_context_handoff_watermarks_matching, load_context_handoff_watermark,
-    save_context_handoff_watermark,
+    CONTEXT_HANDOFF_WATERMARK_NAMESPACE, ContextHandoffWatermark, SESSION_CONTEXT_USAGE_NAMESPACE,
+    SessionContextUsageSnapshot, build_native_handoff_watermark_key,
+    build_session_context_usage_key, clear_context_handoff_watermark,
+    clear_context_handoff_watermarks_matching, clear_session_context_usage,
+    context_models_compatible, list_session_context_usage_for_runtime,
+    load_context_handoff_watermark, load_session_context_usage,
+    normalize_model_family_for_context_match, save_context_handoff_watermark,
+    save_session_context_usage,
 };
 pub use history_store::{
     ASSISTANT_ITEM_HISTORY_PREFIX, ASSISTANT_PHASE_HISTORY_PREFIX,

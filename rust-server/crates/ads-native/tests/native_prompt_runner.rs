@@ -3524,3 +3524,137 @@ async fn native_omitted_handoff_writes_sanitized_snapshot_readable_via_read_file
 
     harness.drain().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_round_turn_emits_live_usage_and_persists_latest_round_context_not_billing_sum() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_route = Arc::clone(&calls);
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = Arc::clone(&calls_for_route);
+            async move {
+                let idx = calls.fetch_add(1, Ordering::SeqCst);
+                let chunks = if idx == 0 {
+                    vec![
+                        json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call-usage-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": "{\"path\":\"note.txt\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        }),
+                        json!({
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 12_000,
+                                "completion_tokens": 300,
+                                "total_tokens": 12_300
+                            }
+                        }),
+                    ]
+                } else {
+                    vec![
+                        json!({
+                            "choices": [{
+                                "delta": { "content": "Checked note." },
+                                "finish_reason": "stop"
+                            }]
+                        }),
+                        json!({
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 18_500,
+                                "completion_tokens": 450,
+                                "total_tokens": 18_950
+                            }
+                        }),
+                    ]
+                };
+                let mut sse = chunks
+                    .into_iter()
+                    .map(|chunk| format!("data: {chunk}\n\n"))
+                    .collect::<String>();
+                sse.push_str("data: [DONE]\n\n");
+                ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+            }
+        }),
+    );
+
+    let harness = Harness::start(router).await;
+    fs::write(harness.workspace.join("note.txt"), "hello world\n").expect("write note");
+    let entry = harness.enqueue("cm-native-usage-1", "Read note.txt");
+    let transcript_id = ads_state::derive_native_transcript_id(
+        &entry.auth_user_id,
+        entry.user_id,
+        &entry.workspace_root,
+        &entry.lane_namespace,
+    );
+    let out = harness
+        .runner
+        .run_prompt(entry, harness.context())
+        .await
+        .expect("run multi-round turn");
+    assert!(out.ok, "turn should succeed: {:?}", out.error);
+
+    let usage_events = harness.events_of("usage");
+    assert_eq!(usage_events.len(), 2, "expected one usage frame per round");
+    assert_eq!(usage_events[0]["agentId"], json!("codex"));
+    assert_eq!(usage_events[0]["used"], json!(12_300));
+    assert_eq!(
+        usage_events[0]["size"],
+        json!(ads_native::DEFAULT_CONTEXT_WINDOW)
+    );
+    assert_eq!(usage_events[1]["used"], json!(18_950));
+    assert_eq!(
+        usage_events[1]["size"],
+        json!(ads_native::DEFAULT_CONTEXT_WINDOW)
+    );
+
+    let conn = harness.db.connect().expect("conn");
+    let wm_key = ads_state::build_native_handoff_watermark_key(HISTORY_KEY, &transcript_id);
+    let wm = ads_state::load_context_handoff_watermark(&conn, &wm_key)
+        .expect("load wm")
+        .expect("watermark saved");
+    // Watermark must carry latest round (18_950), NOT cumulative billing input_tokens (30_500).
+    assert_eq!(wm.last_context_used, Some(18_950));
+    assert_eq!(
+        wm.last_context_size,
+        Some(ads_native::DEFAULT_CONTEXT_WINDOW)
+    );
+
+    let cached = ads_state::load_session_context_usage(&conn, "native", &transcript_id)
+        .expect("load session usage")
+        .expect("session usage cached");
+    assert_eq!(cached.used, Some(18_950));
+    assert_eq!(cached.size, Some(ads_native::DEFAULT_CONTEXT_WINDOW));
+
+    let turns = ads_state::NativeTranscriptStore::new(&conn, &[])
+        .list_turns(&transcript_id, None, false)
+        .expect("list turns");
+    let turn_usage = turns
+        .last()
+        .and_then(|t| t.usage.as_ref())
+        .expect("turn usage");
+    // Billing totals remain cumulative across rounds while context_used records latest round.
+    assert_eq!(turn_usage["input_tokens"], json!(30_500));
+    assert_eq!(turn_usage["output_tokens"], json!(750));
+    assert_eq!(turn_usage["context_used"], json!(18_950));
+    assert_eq!(
+        turn_usage["context_size"],
+        json!(ads_native::DEFAULT_CONTEXT_WINDOW)
+    );
+
+    harness.drain().await;
+}

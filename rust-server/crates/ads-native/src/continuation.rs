@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 
-use ads_contract::native_transcript::NativeTranscriptTurnStatus;
+use ads_contract::native_transcript::{NativeTranscriptTurnRecord, NativeTranscriptTurnStatus};
 use serde_json::json;
 
 use crate::NativeChatMessage;
+use crate::context::estimate_request_tokens;
+use crate::tools::native_tool_definitions;
 
 #[derive(Debug, Clone)]
 pub struct NativeContinuationTurn {
@@ -77,6 +79,29 @@ pub fn project_native_continuation(turns: &[NativeContinuationTurn]) -> NativeCo
         };
     }
     context
+}
+
+/// Estimates the prompt token occupancy of persisted Native transcript turns using the same
+/// continuation projection and tool definitions as `NativePromptRunner`.
+pub fn estimate_native_continuation_tokens(turns: &[NativeTranscriptTurnRecord]) -> Option<u64> {
+    let mut continuation_turns = Vec::with_capacity(turns.len());
+    for turn in turns {
+        let Ok(messages) = serde_json::from_value::<Vec<NativeChatMessage>>(turn.messages.clone())
+        else {
+            continue;
+        };
+        continuation_turns.push(NativeContinuationTurn {
+            status: turn.status,
+            messages,
+        });
+    }
+    let projected = project_native_continuation(&continuation_turns);
+    if projected.messages.is_empty() {
+        return None;
+    }
+    let tools = native_tool_definitions();
+    let estimated = estimate_request_tokens(&projected.messages, &tools);
+    (estimated > 0).then_some(estimated)
 }
 
 #[cfg(test)]

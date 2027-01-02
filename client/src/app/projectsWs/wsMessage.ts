@@ -38,6 +38,7 @@ import {
   normalizeAgyVerificationChallenge,
 } from "../../lib/agyVerification";
 import { normalizeAgyUsageQuotaSnapshot } from "../../lib/agyUsageQuota";
+import { normalizeLaneContextUsage, type LaneContextUsage } from "../../lib/contextUsage";
 import type { AgyUsageQuotaSnapshot } from "../../api/types";
 import { isNoActiveTurnNotice, isUserAbortFailure, upsertTurnFailureCard } from "../../lib/turnFailure";
 import type { ExecuteBlockUpdate } from "../chatExecute";
@@ -1615,6 +1616,13 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     };
   };
 
+  let welcomeHydratedContextUsage = false;
+  const setContextUsage = (next: LaneContextUsage | null): void => {
+    if (rt.contextUsage) {
+      rt.contextUsage.value = next;
+    }
+  };
+
   const handleSharedSessionReset = (payload: Record<string, unknown>): void => {
     const effectiveChatSessionId = String(rt.chatSessionId ?? "").trim() || "main";
     const resetScope = String(payload.scope ?? "").trim().toLowerCase() || "lane";
@@ -1657,6 +1665,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       finalizeCommandBlock(rt);
       rt.activeThreadId.value = null;
       rt.threadWarning.value = null;
+      setContextUsage(null);
       rt.ignoreNextHistory = false;
       rt.ignoreNextHistoryGeneration = undefined;
       rt.resumeReplacePending = true;
@@ -1679,6 +1688,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
     clearPendingPrompt(rt);
     clearStepLive(rt);
     finalizeCommandBlock(rt);
+    setContextUsage(null);
 
     if (!hasVisibleLocalContinuity) {
       rt.activeThreadId.value = null;
@@ -1938,6 +1948,11 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         rt.activeThreadId.value = threadId || null;
       }
       const nextActiveAgentId = String(rt.activeAgentId.value ?? "").trim();
+      if (Object.prototype.hasOwnProperty.call(rec, "contextUsage")) {
+        setContextUsage(normalizeLaneContextUsage(rec.contextUsage));
+      } else if (previousActiveAgentId && nextActiveAgentId && nextActiveAgentId !== previousActiveAgentId) {
+        setContextUsage(null);
+      }
       if (
         String(rec.effectiveModel ?? "").trim() ||
         String(rec.effectiveModelReasoningEffort ?? "").trim()
@@ -2582,6 +2597,11 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       if (handshakeReset) {
         terminalFenceActive = false;
         terminalFenceSeq = 0;
+        welcomeHydratedContextUsage = true;
+        setContextUsage(null);
+      } else if (Object.prototype.hasOwnProperty.call(msg, "contextUsage")) {
+        welcomeHydratedContextUsage = true;
+        setContextUsage(normalizeLaneContextUsage((msg as { contextUsage?: unknown }).contextUsage));
       }
       const contextMode = String(msg.contextMode ?? "").trim();
       const bootstrapHistory = (msg as { bootstrapHistory?: unknown }).bootstrapHistory === true;
@@ -2688,6 +2708,7 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       pendingTurnTimingByMessageId.clear();
       resetTurnPatchSummary();
       rt.awaitingBootstrapHistory = false;
+      setContextUsage(null);
       threadReset(rt, {
         notice: "上下文线程已重置。为避免误导，聊天历史已清空。",
         warning: null,
@@ -2704,7 +2725,11 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
       rt.resumableSessionsBusy.value = false;
       const error = typeof rec.error === "string" ? rec.error : null;
       rt.resumableSessionsError.value = error;
-      const items = Array.isArray(rec.items) ? (rec.items as ResumableSession[]) : [];
+      const items = (Array.isArray(rec.items) ? (rec.items as ResumableSession[]) : []).map((entry) => {
+        if (!entry || typeof entry !== "object") return entry;
+        const normalizedUsage = normalizeLaneContextUsage(entry.contextUsage);
+        return normalizedUsage ? { ...entry, contextUsage: normalizedUsage } : { ...entry, contextUsage: null };
+      });
       // A cursor page extends the list; anything else replaces it. Dedupe by id
       // so a session that shifted between pages cannot appear twice.
       if (rec.appended === true) {
@@ -2756,6 +2781,31 @@ export function createWsMessageHandler(args: WsMessageHandlerArgs) {
         message: message || "原生会话已不存在，已改用新会话继续；下一轮会带上最近聊天历史。",
       };
       rt.threadWarning.value = null;
+      return;
+    }
+
+    if (type === "usage") {
+      const rec = msg as Record<string, unknown>;
+      const eventAgentId = String(rec.agentId ?? rec.agent_id ?? "").trim().toLowerCase();
+      const activeAgentId = String(rt.activeAgentId.value ?? "").trim().toLowerCase();
+      if (eventAgentId && activeAgentId && eventAgentId !== activeAgentId) {
+        return;
+      }
+      const seq = Number(rec.seq);
+      if (Number.isFinite(seq) && seq > 0 && !eventAgentId && welcomeHydratedContextUsage) {
+        // Pre-upgrade persisted `usage` events in `sync_events` omit `agentId`; once `welcome`
+        // has hydrated authoritative `contextUsage`, ignore unstamped replayed rows.
+        return;
+      }
+      const parsed = normalizeLaneContextUsage(rec);
+      if (parsed) {
+        const prevModel = rt.contextUsage?.value?.model ?? null;
+        setContextUsage({
+          used: parsed.used,
+          size: parsed.size,
+          ...(parsed.model ? { model: parsed.model } : prevModel ? { model: prevModel } : {}),
+        });
+      }
       return;
     }
 

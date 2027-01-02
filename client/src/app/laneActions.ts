@@ -336,6 +336,9 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      if (!next) return;
      const rt = activeRuntime.value;
      if (!rt.availableAgents.value.some((agent) => agent.id === next && agent.ready)) return;
+     if (rt.activeAgentId.value !== next && rt.contextUsage) {
+       rt.contextUsage.value = null;
+     }
      rt.activeAgentId.value = next;
      alignRuntimeModelForAgent(rt, next, "actions");
      const payload: Record<string, string> = { agentId: next };
@@ -356,6 +359,9 @@ function clearRuntimeNoticeTimer(rt: Pick<ProjectRuntime, "noticeTimer">): void 
      if (!next) return;
      const rt = activeAcopilotRuntime.value;
      if (!rt.availableAgents.value.some((agent) => agent.id === next && agent.ready)) return;
+     if (rt.activeAgentId.value !== next && rt.contextUsage) {
+       rt.contextUsage.value = null;
+     }
      rt.activeAgentId.value = next;
      alignRuntimeModelForAgent(rt, next, "acopilot");
      rt.ws?.send?.("set_agent", { agentId: next });

@@ -138,6 +138,12 @@ struct RawTranscriptStep {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
     thinking: Option<String>,
     #[serde(default)]
     content: Option<String>,
@@ -497,6 +503,7 @@ pub fn list_agy_resumable_conversations(
 }
 
 /// Extracts readable user/assistant conversation turns from `<acp_dir>/brain/<id>/.system_generated/logs/transcript.jsonl`
+/// Parses readable user and assistant messages from an Antigravity `transcript.jsonl`
 /// (hydrating truncated `content` entries from `transcript_full.jsonl`) for Web UI history backfill.
 pub fn read_agy_backfill_messages(
     acp_dir: &Path,
@@ -504,15 +511,30 @@ pub fn read_agy_backfill_messages(
     max_messages: usize,
     max_text_len: usize,
 ) -> Vec<crate::session_catalog::BackfillChatMessage> {
+    read_agy_backfill_with_usage(acp_dir, conversation_id, max_messages, max_text_len).0
+}
+
+/// Parses readable user/assistant messages and the latest `PLANNER_RESPONSE` context usage
+/// (`input_tokens + cache_read_tokens + output_tokens`, plus `model`) from an Antigravity
+/// `transcript.jsonl` in a single pass.
+pub fn read_agy_backfill_with_usage(
+    acp_dir: &Path,
+    conversation_id: &str,
+    max_messages: usize,
+    max_text_len: usize,
+) -> (
+    Vec<crate::session_catalog::BackfillChatMessage>,
+    Option<crate::session_catalog::SessionContextUsage>,
+) {
     let Some(transcript_path) = agy_transcript_path_for(acp_dir, conversation_id) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     if !transcript_path.is_file() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let mut steps = read_raw_steps(&transcript_path);
     if steps.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let needed_full: HashSet<i64> = steps
         .iter()
@@ -537,6 +559,9 @@ pub fn read_agy_backfill_messages(
     }
 
     let mut messages = Vec::new();
+    let mut latest_used: Option<u64> = None;
+    let mut latest_usage_model: Option<String> = None;
+    let mut last_seen_model: Option<String> = None;
     for step in steps {
         let Some(step_type) = step.step_type.as_deref().map(str::trim) else {
             continue;
@@ -564,6 +589,29 @@ pub fn read_agy_backfill_messages(
                 }
             }
             "PLANNER_RESPONSE" => {
+                let step_model = step
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                if let Some(ref model) = step_model {
+                    last_seen_model = Some(model.clone());
+                }
+                if step.input_tokens.is_some()
+                    || step.cache_read_tokens.is_some()
+                    || step.output_tokens.is_some()
+                {
+                    let total = step
+                        .input_tokens
+                        .unwrap_or(0)
+                        .saturating_add(step.cache_read_tokens.unwrap_or(0))
+                        .saturating_add(step.output_tokens.unwrap_or(0));
+                    if total > 0 {
+                        latest_used = Some(total);
+                        latest_usage_model = step_model.or_else(|| last_seen_model.clone());
+                    }
+                }
                 let raw = step.content.as_deref().unwrap_or("");
                 let text = crate::session_catalog::truncate_text_chars(raw, max_text_len);
                 if !text.is_empty() {
@@ -582,7 +630,12 @@ pub fn read_agy_backfill_messages(
         let drop_count = messages.len() - max_messages;
         messages.drain(0..drop_count);
     }
-    messages
+    let usage = latest_used.map(|used| crate::session_catalog::SessionContextUsage {
+        used: Some(used),
+        size: None,
+        model: latest_usage_model,
+    });
+    (messages, usage)
 }
 
 /// Opens `<acp_dir>/conversation_summaries.db` in read-only, non-blocking mode and queries a row.
@@ -5411,5 +5464,74 @@ mod tests {
             vec!["conv-single-1", "conv-real-3", "conv-real-2", "conv-real-1"],
             "zero-step rows must be excluded and never consume the bounded scan limit"
         );
+    }
+
+    #[test]
+    fn read_agy_backfill_with_usage_sums_input_cache_and_output_of_latest_planner_step() {
+        let dir = tempdir().expect("tempdir");
+        let acp_dir = dir.path().join("antigravity-cli");
+        let conv_id = "conv-usage-1";
+        let logs_dir = acp_dir
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let transcript = [
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "source": "USER",
+                "created_at": "2026-12-31T09:59:00Z",
+                "content": "Summarize diff"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-31T10:00:12Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 4_227,
+                "cache_read_tokens": 368_694,
+                "output_tokens": 366,
+                "content": "Intermediate step"
+            }),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-31T10:00:22Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 2_434,
+                "cache_read_tokens": 370_874,
+                "output_tokens": 801,
+                "content": "Final summary"
+            }),
+            // A trailing zero-token or cancelled step after switching models must not decouple
+            // `usage.model` from the step that actually produced `latest_used`.
+            json!({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "status": "ERROR",
+                "created_at": "2026-12-31T10:01:00Z",
+                "model": "claude-opus-4-6-thinking-high",
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+                "content": ""
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(logs_dir.join("transcript.jsonl"), transcript).expect("write transcript");
+
+        let (messages, usage) = read_agy_backfill_with_usage(&acp_dir, conv_id, 100, 4000);
+        assert_eq!(messages.len(), 3);
+        let usage = usage.expect("agy usage");
+        assert_eq!(usage.used, Some(374_109));
+        assert_eq!(usage.size, None);
+        assert_eq!(usage.model.as_deref(), Some("gemini-4-neon-xhigh"));
     }
 }

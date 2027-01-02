@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { Close, Refresh, Search } from "@element-plus/icons-vue";
 
 import type { ResumableSession, ResumableSessionsHidden } from "../app/controllerTypes";
+import { formatContextUsageBadge } from "../lib/contextUsage";
 
 const props = defineProps<{
   sessions: ResumableSession[];
@@ -108,6 +109,10 @@ function displayTitle(session: ResumableSession): string {
   return session.title?.trim() || session.preview?.trim() || `会话 ${session.sessionId.slice(0, 8)}`;
 }
 
+function sessionUsageBadge(session: ResumableSession) {
+  return formatContextUsageBadge(session.contextUsage);
+}
+
 function onResume(session: ResumableSession): void {
   if (props.disabled) return;
   emit("resume", session.sessionId);
@@ -202,6 +207,14 @@ function onResume(session: ResumableSession): void {
             <span v-if="session.userTurns">· {{ session.userTurns }} 轮</span>
             <span v-else-if="session.messageCount">
               · {{ session.messageCount }} {{ session.source === "agy_summary" ? "步" : "条" }}
+            </span>
+            <span
+              v-if="sessionUsageBadge(session)"
+              class="sessionContextUsage"
+              :title="sessionUsageBadge(session)?.tooltip"
+              :data-testid="`session-picker-usage-${session.sessionId}`"
+            >
+              · {{ sessionUsageBadge(session)?.compactLabel }}
             </span>
             <span class="sessionCwd" :title="session.cwd">{{ session.cwd }}</span>
           </div>
@@ -436,6 +449,13 @@ function onResume(session: ResumableSession): void {
 .sessionCwd {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.sessionContextUsage {
+  flex: 0 0 auto;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .sessionBadge {

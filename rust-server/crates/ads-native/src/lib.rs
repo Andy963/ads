@@ -32,13 +32,13 @@ pub use completion::{
     resolve_native_stream_idle_timeout,
 };
 pub use context::{
-    ContextBudget, ContextDiagnostic, ContextProjection, TokenCalibration,
-    format_context_diagnostic, project_messages, project_messages_with_calibration,
-    project_messages_with_options,
+    ContextBudget, ContextDiagnostic, ContextProjection, DEFAULT_CONTEXT_WINDOW, TokenCalibration,
+    estimate_request_tokens, format_context_diagnostic, project_messages,
+    project_messages_with_calibration, project_messages_with_options,
 };
 pub use continuation::{
-    NativeContinuationContext, NativeContinuationTurn, project_native_continuation,
-    project_native_continuation_turn,
+    NativeContinuationContext, NativeContinuationTurn, estimate_native_continuation_tokens,
+    project_native_continuation, project_native_continuation_turn,
 };
 pub use directives::{
     SessionSearchMatch, ToolDirective, execute_tool_directives, execute_tool_directives_in,
@@ -49,7 +49,9 @@ pub use middleware::{
     AdsMiddleware, ContextArtifactMiddleware, GlobalRulesMiddleware, MiddlewareChannel,
     MiddlewareFuture, MiddlewareItem, MiddlewarePipeline, TurnContext,
 };
-pub use model::{ModelResolver, NativeModelConfig, ResolveOptions};
+pub use model::{
+    ModelResolver, NativeModelConfig, ResolveOptions, resolve_saved_native_context_window,
+};
 pub use retry::{
     DEFAULT_RETRY_COUNT, MAX_RETRY_AFTER_MS, TRANSIENT_MODEL_RETRY_COUNT_ENV,
     is_retryable_http_status, is_retryable_model_error, is_transient_upstream_model_error,

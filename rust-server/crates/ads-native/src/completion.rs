@@ -689,6 +689,8 @@ pub(crate) fn parse_usage(value: Option<&Value>) -> Option<NativeUsage> {
         input_tokens: read(&["prompt_tokens", "input_tokens"]),
         output_tokens: read(&["completion_tokens", "output_tokens"]),
         total_tokens: read(&["total_tokens"]),
+        context_used: None,
+        context_size: None,
     };
     (!usage.is_empty()).then_some(usage)
 }

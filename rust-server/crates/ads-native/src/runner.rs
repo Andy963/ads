@@ -558,6 +558,7 @@ impl NativePromptRunner {
         let tools = native_tool_definitions();
         let mut response_text = String::new();
         let mut usage: Option<NativeUsage> = None;
+        let mut last_context_used: Option<u64> = None;
         let mut loop_guard = ToolLoopGuard::new();
         let mut item_id = format!("{turn_id}-message-0");
         let mut assistant_phases: Vec<(String, String)> = Vec::new();
@@ -669,10 +670,27 @@ impl NativePromptRunner {
                             actual_input_tokens,
                         });
                     }
+                    let round_context_used = round_usage.latest_round_context_tokens();
+                    if let Some(used) = round_context_used {
+                        last_context_used = Some(used);
+                        context.emit(json!({
+                            "type": "usage",
+                            "clientMessageId": entry.client_message_id,
+                            "agentId": self.options.agent_id,
+                            "used": used,
+                            "size": budget.context_window,
+                            "model": model.model,
+                            "ts": now_ms(),
+                        }));
+                    }
+                    let mut recorded_usage = round_usage.clone();
+                    recorded_usage.context_used = round_context_used;
+                    recorded_usage.context_size =
+                        round_context_used.map(|_| budget.context_window);
                     if let Some(total) = usage.as_mut() {
-                        total.merge(round_usage);
+                        total.merge(&recorded_usage);
                     } else {
-                        usage = Some(round_usage.clone());
+                        usage = Some(recorded_usage);
                     }
                 }
                 if completion.tool_calls.is_empty()
@@ -958,7 +976,13 @@ impl NativePromptRunner {
                     },
                 )
                 .await?;
-                if let Some(summary_usage) = summary_usage.lock().expect("summary usage").take() {
+                if let Some(mut summary_usage) =
+                    summary_usage.lock().expect("summary usage").take()
+                {
+                    // Compaction summarization is a side call on a prefix and must not overwrite
+                    // the main conversation's latest-round context occupancy snapshot.
+                    summary_usage.context_used = None;
+                    summary_usage.context_size = None;
                     if let Some(total) = usage.as_mut() {
                         total.merge(&summary_usage);
                     } else {
@@ -1251,22 +1275,31 @@ impl NativePromptRunner {
             let latest_history_id = history
                 .latest_entry_id(&connection, &entry.history_key)?
                 .unwrap_or(0);
-            let input_tokens = usage
-                .as_ref()
-                .and_then(|u| u.get("inputTokens").or_else(|| u.get("input_tokens")))
-                .and_then(Value::as_u64);
             ads_state::save_context_handoff_watermark(
                 &connection,
                 &native_wm_key,
                 &ads_state::ContextHandoffWatermark {
                     session_id: transcript_id.clone(),
                     last_seen_history_id: latest_history_id,
-                    last_context_used: input_tokens,
+                    last_context_used,
                     last_context_size: Some(budget.context_window),
                     last_model: Some(model.model.clone()),
                     updated_at: turn_completed_at,
                 },
             )?;
+            if last_context_used.is_some() {
+                let _ = ads_state::save_session_context_usage(
+                    &connection,
+                    "native",
+                    &transcript_id,
+                    &ads_state::SessionContextUsageSnapshot {
+                        used: last_context_used,
+                        size: Some(budget.context_window),
+                        model: Some(model.model.clone()),
+                        updated_at: turn_completed_at,
+                    },
+                );
+            }
             Ok(())
         })
         .await?;

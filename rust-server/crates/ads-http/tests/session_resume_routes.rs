@@ -42,6 +42,29 @@ struct ResumeTestHarness {
 }
 
 fn setup_resume_harness(default_agent_id: &str) -> ResumeTestHarness {
+    setup_resume_harness_inner(default_agent_id, None)
+}
+
+struct NoopNativeRunner;
+
+impl PromptQueueRunner for NoopNativeRunner {
+    fn run_lane_turn<'a>(
+        &'a self,
+        _entry: LaneTurn,
+        _context: PromptRunContext,
+    ) -> PromptQueueFuture<'a, StateResult<PromptQueueRunOutcome>> {
+        Box::pin(async { Ok(PromptQueueRunOutcome::success()) })
+    }
+}
+
+fn setup_resume_harness_with_native(default_agent_id: &str) -> ResumeTestHarness {
+    setup_resume_harness_inner(default_agent_id, Some(Arc::new(NoopNativeRunner)))
+}
+
+fn setup_resume_harness_inner(
+    default_agent_id: &str,
+    native_runner: Option<Arc<dyn PromptQueueRunner>>,
+) -> ResumeTestHarness {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let db = StateDb::open(tempdir.path().join("state.db")).expect("state db");
     insert_user(
@@ -76,6 +99,7 @@ fn setup_resume_harness(default_agent_id: &str) -> ResumeTestHarness {
     reg_cfg.codex_home = Some(codex_home.clone());
     reg_cfg.agy_binary = "/nonexistent-agy-for-test".to_string();
     reg_cfg.codex_acp_binary = "/nonexistent-codex-for-test".to_string();
+    reg_cfg.native_runner = native_runner;
     let registry = RuntimeRegistry::new(reg_cfg);
 
     let auth = Arc::new(AuthService::new(
@@ -1356,5 +1380,678 @@ async fn zero_turn_sessions_excluded_across_all_runtimes_preserve_scan_budget_si
         .expect("quick resume when no other real sessions exist");
         let err = read_until_type(&mut ws, "error").await;
         assert_eq!(err["errorInfo"]["code"], "resume_failed");
+    }
+}
+
+#[tokio::test]
+async fn task_resume_backfills_context_usage_across_codex_agy_and_native_and_syncs_peer_tab() {
+    // 1. Codex: rollout token_count populates watermark, welcome.contextUsage (initiating + peer),
+    //    reconnect welcome, session_list_result, and set_agent clears/restores cleanly.
+    let harness = setup_resume_harness_with_native(CODEX_AGENT_ID);
+    let rollout_path = harness
+        .codex_home
+        .join("sessions/2026/12/12/rollout-2026-12-12T08-00-00-codex-usage-1.jsonl");
+    let ws_str = harness.workspace.to_string_lossy().to_string();
+    let codex_lines = [
+        json!({
+            "timestamp": "2026-12-12T08:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": "codex-usage-1", "cwd": ws_str, "source": "cli" }
+        }),
+        json!({
+            "timestamp": "2026-12-12T08:00:01Z",
+            "type": "turn_context",
+            "payload": { "cwd": ws_str, "model": "gpt-5.4" }
+        }),
+        json!({
+            "timestamp": "2026-12-12T08:00:02Z",
+            "type": "response_item",
+            "payload": { "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Check usage"}] }
+        }),
+        json!({
+            "timestamp": "2026-12-12T08:00:05Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": { "input_tokens": 500_000, "output_tokens": 4_000, "total_tokens": 504_000 },
+                    "last_token_usage": { "input_tokens": 238_000, "output_tokens": 1_200, "total_tokens": 239_200 },
+                    "model_context_window": 258_400
+                }
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-12T08:00:06Z",
+            "type": "response_item",
+            "payload": { "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Context usage recorded."}] }
+        }),
+    ];
+    fs::write(
+        &rollout_path,
+        codex_lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write codex rollout");
+
+    // Also seed an AGY conversation + authoritative cached size (compatible effort suffix).
+    let acp_dir = harness.gemini_dir.join("antigravity-cli");
+    let workspace_uri = format!("[\"file://{}\"]", harness.workspace.to_string_lossy());
+    let summary_conn = Connection::open(acp_dir.join("conversation_summaries.db")).expect("db");
+    summary_conn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                    killed INTEGER NOT NULL DEFAULT 0,
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time TEXT NOT NULL DEFAULT ''
+                );",
+        )
+        .expect("schema");
+    summary_conn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES
+                 ('agy-usage-1', 'AGY Usage Task', 'Preview', 'CASCADE_RUN_STATUS_IDLE', '', '', ?1, 0, 0, 6, '2026-12-12 08:10:00+00:00')",
+                rusqlite::params![workspace_uri],
+            )
+            .expect("seed agy summary");
+    drop(summary_conn);
+    let agy_logs = acp_dir.join("brain/agy-usage-1/.system_generated/logs");
+    fs::create_dir_all(&agy_logs).expect("mkdir agy logs");
+    fs::write(
+        agy_logs.join("transcript.jsonl"),
+        [
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "source": "USER",
+                "created_at": "2026-12-12T08:10:00Z",
+                "content": "Review PR"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-12T08:10:05Z",
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 2_434,
+                "cache_read_tokens": 370_874,
+                "output_tokens": 801,
+                "content": "Reviewed cleanly."
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .expect("write agy transcript");
+    {
+        let conn = harness.db.connect().expect("conn");
+        ads_state::save_session_context_usage(
+            &conn,
+            "agy",
+            "agy-usage-1",
+            &ads_state::SessionContextUsageSnapshot {
+                used: Some(300_000),
+                size: Some(1_048_576),
+                model: Some("gemini-4-neon".to_string()),
+                updated_at: 1_700_000_000,
+            },
+        )
+        .expect("seed cached agy size");
+    }
+
+    // Seed a Native session with new context_used/context_size usage fields.
+    {
+        let conn = harness.db.connect().expect("conn");
+        upsert_native_session(
+            &conn,
+            &UpsertNativeSessionInput {
+                transcript_id: "native-usage-1".to_string(),
+                auth_user_id: "user-1".to_string(),
+                project_id: "proj-1".to_string(),
+                chat_session_id: "acopilot".to_string(),
+                cwd: ws_str.clone(),
+                title: "Native Usage Session".to_string(),
+                preview: "Native preview".to_string(),
+                turn_count: 1,
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_100,
+                archived_at: Some(1_700_000_100),
+            },
+        )
+        .expect("upsert native session");
+        let store = NativeTranscriptStore::new(&conn, &[]);
+        store
+            .claim_transcript("native-usage-1", "w1")
+            .expect("claim");
+        store
+                .begin_turn(BeginNativeTurn {
+                    transcript_id: "native-usage-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    messages: json!([
+                        { "role": "user", "content": "Build feature" },
+                        { "role": "assistant", "content": "Feature built." }
+                    ]),
+                    entries: json!([
+                        { "kind": "message", "message": { "role": "user", "content": "Build feature" } },
+                        { "kind": "message", "message": { "role": "assistant", "content": "Feature built." } }
+                    ]),
+                    provider: json!({ "provider": "openai", "model": "gpt-5.6-luna" }),
+                    writer_id: Some("w1".to_string()),
+                    incremental: false,
+                })
+                .expect("begin native turn");
+        store
+                .update_turn(UpdateNativeTurn {
+                    transcript_id: "native-usage-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    status: NativeTranscriptTurnStatus::Completed,
+                    messages: json!([
+                        { "role": "user", "content": "Build feature" },
+                        { "role": "assistant", "content": "Feature built." }
+                    ]),
+                    entries: json!([
+                        { "kind": "message", "message": { "role": "user", "content": "Build feature" } },
+                        { "kind": "message", "message": { "role": "assistant", "content": "Feature built." } }
+                    ]),
+                    usage: Some(json!({
+                        "input_tokens": 900_000,
+                        "output_tokens": 12_000,
+                        "total_tokens": 912_000,
+                        "context_used": 64_500,
+                        "context_size": 262_144
+                    })),
+                    error_message: None,
+                    writer_id: Some("w1".to_string()),
+                })
+                .expect("update native turn");
+    }
+
+    // Pin the lane to codex so initial bootstrap stays on codex even with a ready native runner.
+    {
+        let conn = harness.db.connect().expect("conn");
+        let logical = logical_history_key("user-1", "proj-1", "acopilot");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES ('web_lane_agent', ?1, 'codex', 1700000000)
+             ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![logical],
+        )
+        .expect("pin lane agent to codex");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let origin = "http://localhost:8787";
+    let cookie = login_cookie(&harness.app, origin).await;
+    let app_clone = harness.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app_clone).await;
+    });
+    let ws_url = format!("ws://{addr}/ws");
+    let (mut ws1, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+        .await
+        .expect("connect 1");
+    let (mut ws2, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+        .await
+        .expect("connect 2");
+    let init_welcome = drain_bootstrap(&mut ws1).await;
+    assert_eq!(init_welcome["contextUsage"], Value::Null);
+    let _ = drain_bootstrap(&mut ws2).await;
+
+    // Resume Codex session on ws1 and verify both ws1 and peer ws2 receive welcome.contextUsage.
+    ws1.send(Message::Text(
+        json!({ "type": "task_resume", "payload": { "threadId": "codex-usage-1" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("resume codex");
+    let reset1 = read_until_type(&mut ws1, "session_reset").await;
+    let gen_after_codex = reset1["laneGeneration"].as_i64().expect("generation");
+    let welcome1 = read_until_type(&mut ws1, "welcome").await;
+    assert_eq!(welcome1["contextUsage"]["used"], json!(239_200));
+    assert_eq!(welcome1["contextUsage"]["size"], json!(258_400));
+    assert_eq!(welcome1["contextUsage"]["model"], json!("gpt-5.4"));
+    let _ = read_until_type(&mut ws1, "history").await;
+
+    let _reset2 = read_until_type(&mut ws2, "session_reset").await;
+    let welcome2 = read_until_type(&mut ws2, "welcome").await;
+    assert_eq!(welcome2["contextUsage"]["used"], json!(239_200));
+    assert_eq!(welcome2["contextUsage"]["size"], json!(258_400));
+    let _ = read_until_type(&mut ws2, "history").await;
+
+    // Verify persisted watermark carries backfilled context usage (ready for proactive rollover).
+    {
+        let conn = harness.db.connect().expect("conn");
+        let logical = logical_history_key("user-1", "proj-1", "acopilot");
+        let hk = history_key_for_generation(&logical, gen_after_codex);
+        let storage_key =
+            build_acp_session_storage_key(&hk, &ws_str, "codex", None, WEB_ACOPILOT_NAMESPACE);
+        let wm = ads_state::load_context_handoff_watermark(&conn, &storage_key)
+            .expect("load wm")
+            .expect("wm seeded");
+        assert_eq!(wm.last_context_used, Some(239_200));
+        assert_eq!(wm.last_context_size, Some(258_400));
+        assert_eq!(wm.last_model.as_deref(), Some("gpt-5.4"));
+    }
+
+    // Verify session_list surfaces cached contextUsage for Codex and AGY.
+    ws1.send(Message::Text(
+            json!({ "type": "session_list", "payload": { "includeAllCwds": false, "includeNoise": true } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("list codex");
+    let list_codex = read_until_type(&mut ws1, "session_list_result").await;
+    assert_eq!(
+        list_codex["items"][0]["contextUsage"]["used"],
+        json!(239_200)
+    );
+    assert_eq!(
+        list_codex["items"][0]["contextUsage"]["size"],
+        json!(258_400)
+    );
+
+    // Verify reconnect hydrates welcome.contextUsage automatically.
+    let (mut ws3, _) = connect_async(ws_request(&ws_url, &cookie, origin))
+        .await
+        .expect("connect 3");
+    let reconnect_welcome = drain_bootstrap(&mut ws3).await;
+    assert_eq!(reconnect_welcome["contextUsage"]["used"], json!(239_200));
+    assert_eq!(reconnect_welcome["contextUsage"]["size"], json!(258_400));
+    drop(ws3);
+
+    async fn read_agents_reply(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Value {
+        loop {
+            let frame = read_until_type(ws, "agents").await;
+            if frame.get("activeAgentId").and_then(Value::as_str).is_some() {
+                return frame;
+            }
+        }
+    }
+
+    // Verify set_agent restores active runtime contextUsage on rejection (unready agy),
+    // clears when switching to a fresh runtime (native), and handles subsequent rejection cleanly.
+    ws1.send(Message::Text(
+        json!({ "type": "set_agent", "payload": { "agentId": "agy" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("set_agent unready agy");
+    let _err = read_until_type(&mut ws1, "error").await;
+    let rejected_agents = read_agents_reply(&mut ws1).await;
+    assert_eq!(rejected_agents["activeAgentId"], json!("codex"));
+    assert_eq!(rejected_agents["contextUsage"]["used"], json!(239_200));
+    assert_eq!(rejected_agents["contextUsage"]["size"], json!(258_400));
+
+    ws1.send(Message::Text(
+        json!({ "type": "set_agent", "payload": { "agentId": "native" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("set_agent native");
+    let native_agents = read_agents_reply(&mut ws1).await;
+    assert_eq!(native_agents["activeAgentId"], json!("native"));
+    assert_eq!(native_agents["contextUsage"], Value::Null);
+
+    ws1.send(Message::Text(
+        json!({ "type": "set_agent", "payload": { "agentId": "codex" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("set_agent codex");
+    let _ = read_until_type(&mut ws1, "error").await;
+    let after_codex_reject = read_agents_reply(&mut ws1).await;
+    assert_eq!(after_codex_reject["activeAgentId"], json!("native"));
+    assert_eq!(after_codex_reject["contextUsage"], Value::Null);
+
+    // Verify idle afterSeq resume skips persisted `usage` frames (both stamped and legacy
+    // unstamped) so welcome.contextUsage stays authoritative after an ACP rollover/clear.
+    let anchor_seq = {
+        let mut conn = harness.db.connect().expect("conn");
+        let logical = logical_history_key("user-1", "proj-1", "acopilot");
+        let hk = history_key_for_generation(&logical, gen_after_codex);
+        let sync_store = ads_state::SyncEventStore::default();
+        let anchor = sync_store
+            .append(
+                &mut conn,
+                ads_state::AppendSyncEvent {
+                    namespace: WEB_ACOPILOT_NAMESPACE,
+                    lane_key: &hk,
+                    event_type: "status",
+                    payload: &json!({ "type": "status", "message": "anchor" }),
+                    run_id: None,
+                    event_id: None,
+                    revision: None,
+                    ts: Some(1_700_000_499),
+                },
+            )
+            .expect("append anchor")
+            .expect("anchor seq");
+        sync_store
+            .append(
+                &mut conn,
+                ads_state::AppendSyncEvent {
+                    namespace: WEB_ACOPILOT_NAMESPACE,
+                    lane_key: &hk,
+                    event_type: "usage",
+                    payload: &json!({
+                        "type": "usage",
+                        "agentId": "codex",
+                        "used": 250_000,
+                        "size": 258_400
+                    }),
+                    run_id: None,
+                    event_id: None,
+                    revision: None,
+                    ts: Some(1_700_000_500),
+                },
+            )
+            .expect("append stamped usage");
+        sync_store
+            .append(
+                &mut conn,
+                ads_state::AppendSyncEvent {
+                    namespace: WEB_ACOPILOT_NAMESPACE,
+                    lane_key: &hk,
+                    event_type: "usage",
+                    payload: &json!({
+                        "type": "usage",
+                        "used": 251_000,
+                        "size": 258_400
+                    }),
+                    run_id: None,
+                    event_id: None,
+                    revision: None,
+                    ts: Some(1_700_000_501),
+                },
+            )
+            .expect("append unstamped usage");
+        let storage_key =
+            build_acp_session_storage_key(&hk, &ws_str, "codex", None, WEB_ACOPILOT_NAMESPACE);
+        ads_acp::clear_acp_session_state(&harness.db, &storage_key)
+            .expect("clear acp state before idle replay");
+        conn.execute(
+            "INSERT INTO kv_state (namespace, key, value, updated_at) VALUES ('web_lane_agent', ?1, 'codex', 1700000502)
+             ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![logical],
+        )
+        .expect("restore pinned codex agent");
+        anchor
+    };
+    let replay_url = format!("{ws_url}?afterSeq={anchor_seq}&laneGeneration={gen_after_codex}");
+    let (mut ws_replay, _) = connect_async(ws_request(&replay_url, &cookie, origin))
+        .await
+        .expect("connect replay");
+    let mut saw_usage_replay = false;
+    let replay_welcome = read_until_type(&mut ws_replay, "welcome").await;
+    assert_eq!(replay_welcome["historyMode"], json!("resume"));
+    assert_eq!(replay_welcome["contextUsage"], Value::Null);
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws_replay.next())
+            .await
+            .expect("replay frame timeout")
+            .expect("frame")
+            .expect("ok frame");
+        if let Message::Text(text) = msg {
+            let parsed: Value = serde_json::from_str(&text).expect("json");
+            if parsed["type"] == "usage" {
+                saw_usage_replay = true;
+            }
+            if parsed["type"] == "agents" {
+                break;
+            }
+        }
+    }
+    assert!(
+        !saw_usage_replay,
+        "idle afterSeq replay must not resurrect stale usage frames after welcome"
+    );
+    drop(ws_replay);
+
+    // Verify New session clears welcome.contextUsage while preserving cached session usage.
+    ws1.send(Message::Text(
+        json!({ "type": "clear_history", "payload": { "mode": "new_session" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("new session");
+    let _ = read_until_type(&mut ws1, "session_reset").await;
+    let fresh_welcome = read_until_type(&mut ws1, "welcome").await;
+    assert_eq!(fresh_welcome["contextUsage"], Value::Null);
+    {
+        let conn = harness.db.connect().expect("conn");
+        let cached = ads_state::load_session_context_usage(&conn, "codex", "codex-usage-1")
+            .expect("load cached");
+        assert!(
+            cached.is_some(),
+            "new_session must preserve cached session usage"
+        );
+    }
+
+    // Verify AGY resume via prepare_session_resume merges transcript used + cached authoritative size.
+    let agy_harness = setup_resume_harness(AGY_DEFAULT_AGENT_ID);
+    let agy_acp_dir = agy_harness.gemini_dir.join("antigravity-cli");
+    let agy_ws_str = agy_harness.workspace.to_string_lossy().to_string();
+    let agy_ws_uri = format!("[\"file://{agy_ws_str}\"]");
+    let sconn = Connection::open(agy_acp_dir.join("conversation_summaries.db")).expect("db");
+    sconn
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                    killed INTEGER NOT NULL DEFAULT 0,
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time TEXT NOT NULL DEFAULT ''
+                );",
+        )
+        .expect("schema");
+    sconn
+            .execute(
+                "INSERT INTO conversation_summaries VALUES
+                 ('agy-usage-1', 'AGY Usage Task', 'Preview', 'CASCADE_RUN_STATUS_IDLE', '', '', ?1, 0, 0, 6, '2026-12-12 08:10:00+00:00')",
+                rusqlite::params![agy_ws_uri],
+            )
+            .expect("seed agy");
+    drop(sconn);
+    let agy_logs2 = agy_acp_dir.join("brain/agy-usage-1/.system_generated/logs");
+    fs::create_dir_all(&agy_logs2).expect("mkdir");
+    fs::write(
+        agy_logs2.join("transcript.jsonl"),
+        fs::read_to_string(agy_logs.join("transcript.jsonl")).expect("read"),
+    )
+    .expect("copy");
+    {
+        let conn = agy_harness.db.connect().expect("conn");
+        ads_state::save_session_context_usage(
+            &conn,
+            "agy",
+            "agy-usage-1",
+            &ads_state::SessionContextUsageSnapshot {
+                used: Some(300_000),
+                size: Some(1_048_576),
+                model: Some("gemini-4-neon".to_string()),
+                updated_at: 1_700_000_000,
+            },
+        )
+        .expect("seed agy cache");
+    }
+    let agy_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind agy");
+    let agy_addr = agy_listener.local_addr().expect("agy addr");
+    let agy_cookie = login_cookie(&agy_harness.app, origin).await;
+    let agy_app = agy_harness.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(agy_listener, agy_app).await;
+    });
+    let (mut ws_agy, _) = connect_async(ws_request(
+        &format!("ws://{agy_addr}/ws"),
+        &agy_cookie,
+        origin,
+    ))
+    .await
+    .expect("connect agy");
+    let _ = drain_bootstrap(&mut ws_agy).await;
+    ws_agy
+        .send(Message::Text(
+            json!({ "type": "task_resume", "payload": { "threadId": "agy-usage-1" } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("resume agy");
+    let _ = read_until_type(&mut ws_agy, "session_reset").await;
+    let agy_welcome = read_until_type(&mut ws_agy, "welcome").await;
+    assert_eq!(agy_welcome["contextUsage"]["used"], json!(374_109));
+    assert_eq!(agy_welcome["contextUsage"]["size"], json!(1_048_576));
+    assert_eq!(
+        agy_welcome["contextUsage"]["model"],
+        json!("gemini-4-neon-xhigh")
+    );
+
+    // Verify Native resume uses latest-round context_used (64_500), never billing sum (900_000).
+    let native_harness = setup_resume_harness(NATIVE_AGENT_ID);
+    let native_ws = native_harness.workspace.to_string_lossy().to_string();
+    {
+        let conn = native_harness.db.connect().expect("conn");
+        upsert_native_session(
+            &conn,
+            &UpsertNativeSessionInput {
+                transcript_id: "native-usage-1".to_string(),
+                auth_user_id: "user-1".to_string(),
+                project_id: "proj-1".to_string(),
+                chat_session_id: "acopilot".to_string(),
+                cwd: native_ws,
+                title: "Native Usage Session".to_string(),
+                preview: "Native preview".to_string(),
+                turn_count: 1,
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_100,
+                archived_at: Some(1_700_000_100),
+            },
+        )
+        .expect("upsert native");
+        let store = NativeTranscriptStore::new(&conn, &[]);
+        store
+            .claim_transcript("native-usage-1", "w1")
+            .expect("claim");
+        store
+                .begin_turn(BeginNativeTurn {
+                    transcript_id: "native-usage-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    messages: json!([
+                        { "role": "user", "content": "Build feature" },
+                        { "role": "assistant", "content": "Feature built." }
+                    ]),
+                    entries: json!([
+                        { "kind": "message", "message": { "role": "user", "content": "Build feature" } },
+                        { "kind": "message", "message": { "role": "assistant", "content": "Feature built." } }
+                    ]),
+                    provider: json!({ "provider": "openai", "model": "gpt-5.6-luna" }),
+                    writer_id: Some("w1".to_string()),
+                    incremental: false,
+                })
+                .expect("begin");
+        store
+                .update_turn(UpdateNativeTurn {
+                    transcript_id: "native-usage-1".to_string(),
+                    turn_id: "turn-1".to_string(),
+                    status: NativeTranscriptTurnStatus::Completed,
+                    messages: json!([
+                        { "role": "user", "content": "Build feature" },
+                        { "role": "assistant", "content": "Feature built." }
+                    ]),
+                    entries: json!([
+                        { "kind": "message", "message": { "role": "user", "content": "Build feature" } },
+                        { "kind": "message", "message": { "role": "assistant", "content": "Feature built." } }
+                    ]),
+                    usage: Some(json!({
+                        "input_tokens": 900_000,
+                        "output_tokens": 12_000,
+                        "total_tokens": 912_000,
+                        "context_used": 64_500,
+                        "context_size": 262_144
+                    })),
+                    error_message: None,
+                    writer_id: Some("w1".to_string()),
+                })
+                .expect("update");
+    }
+    let native_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind native");
+    let native_addr = native_listener.local_addr().expect("native addr");
+    let native_cookie = login_cookie(&native_harness.app, origin).await;
+    let native_app = native_harness.app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(native_listener, native_app).await;
+    });
+    let (mut ws_native, _) = connect_async(ws_request(
+        &format!("ws://{native_addr}/ws"),
+        &native_cookie,
+        origin,
+    ))
+    .await
+    .expect("connect native");
+    let _ = drain_bootstrap(&mut ws_native).await;
+    ws_native
+        .send(Message::Text(
+            json!({ "type": "task_resume", "payload": { "threadId": "native-usage-1" } })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("resume native");
+    let _ = read_until_type(&mut ws_native, "session_reset").await;
+    let native_welcome = read_until_type(&mut ws_native, "welcome").await;
+    assert_eq!(native_welcome["contextUsage"]["used"], json!(64_500));
+    assert_eq!(native_welcome["contextUsage"]["size"], json!(262_144));
+    assert_eq!(
+        native_welcome["contextUsage"]["model"],
+        json!("gpt-5.6-luna")
+    );
+
+    // Explicit clear_history (without mode: "new_session") removes cached session usage.
+    ws_native
+        .send(Message::Text(
+            json!({ "type": "clear_history", "payload": {} })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("explicit clear native");
+    let _ = read_until_type(&mut ws_native, "session_reset").await;
+    let cleared_welcome = read_until_type(&mut ws_native, "welcome").await;
+    assert_eq!(cleared_welcome["contextUsage"], Value::Null);
+    {
+        let conn = native_harness.db.connect().expect("conn");
+        assert!(
+            ads_state::load_session_context_usage(&conn, "native", "native-usage-1")
+                .expect("load cleared")
+                .is_none()
+        );
     }
 }

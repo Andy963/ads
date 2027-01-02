@@ -9,6 +9,7 @@ import type { LaneStatusAction } from "../app/controllerTypes";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { isValidAgyVerificationUrl, openExternalAuthUrl } from "../lib/agyVerification";
 import { buildComposerQuotaBorderStyle, resolveComposerQuotaBars } from "../lib/agyUsageQuota";
+import { formatContextUsageBadge, type LaneContextUsage } from "../lib/contextUsage";
 import { supportsAgentModel } from "../lib/model_agent";
 import { resolveComposerImagePreview } from "./mainChat/attachmentPreview";
 import type { IncomingImage, QueuedPrompt } from "./mainChat/types";
@@ -64,6 +65,7 @@ const props = withDefaults(defineProps<{
   connectionPhase?: "connecting" | "syncing" | "reconnecting" | "error" | null;
   connectionPhaseMessage?: string | null;
   operationalError?: string | null;
+  contextUsage?: LaneContextUsage | null;
 }>(), { voiceInputActive: true });
 
 const emit = defineEmits<{
@@ -83,6 +85,7 @@ const emit = defineEmits<{
 }>();
 
 const canInterrupt = computed(() => props.busy && props.connected);
+const contextUsageBadge = computed(() => formatContextUsageBadge(props.contextUsage));
 const visibleQueuedPrompts = computed(() => props.queuedPrompts.filter((prompt) => prompt.origin !== "system"));
 const hasScheduledQuotaResume = computed(() =>
   visibleQueuedPrompts.value.some(
@@ -884,6 +887,21 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
+    </div>
+
+    <div v-if="contextUsageBadge" class="composerMetaRow">
+      <span
+        class="contextUsagePill"
+        :class="`contextUsagePill--${contextUsageBadge.tone}`"
+        :title="contextUsageBadge.tooltip"
+        :data-context-tone="contextUsageBadge.tone"
+        data-testid="composer-context-usage"
+      >
+        <span v-if="contextUsageBadge.barWidth !== null" class="contextUsageBar" aria-hidden="true">
+          <span class="contextUsageBarFill" :style="{ width: `${contextUsageBadge.barWidth}%` }" />
+        </span>
+        <span class="contextUsageText">{{ contextUsageBadge.label }}</span>
+      </span>
     </div>
 
     <div
@@ -2343,6 +2361,68 @@ onBeforeUnmount(() => {
   .actionSheet {
     width: min(270px, calc(100vw - 40px));
   }
+}
+
+.composerMetaRow {
+  width: 100%;
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 4px;
+}
+
+.contextUsagePill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.contextUsagePill--warn {
+  color: #b45309;
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.contextUsagePill--danger {
+  color: var(--danger, #dc2626);
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
+.contextUsageBar {
+  width: 26px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.28);
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+
+.contextUsageBarFill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent, #4f46e5);
+}
+
+.contextUsagePill--warn .contextUsageBarFill {
+  background: #f59e0b;
+}
+
+.contextUsagePill--danger .contextUsageBarFill {
+  background: var(--danger, #dc2626);
+}
+
+.contextUsageText {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 @keyframes voiceBars {
