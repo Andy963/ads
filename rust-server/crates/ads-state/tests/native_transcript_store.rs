@@ -321,3 +321,272 @@ fn transcript_history_pages_chunks_and_hides_opaque_reasoning() {
     assert_eq!(content["entries"].as_array().expect("entries").len(), 1);
     assert_eq!(content["entries"][0]["kind"], json!("command"));
 }
+
+#[test]
+fn background_compaction_enforces_lease_prefix_monotonic_redaction_and_clear() {
+    use ads_state::{NativeBackgroundCompaction, UpdateNativeTurn};
+
+    let directory = tempdir().expect("temp dir");
+    let db = StateDb::open(directory.path().join("state.db")).expect("state db");
+    let connection = db.connect().expect("connection");
+    let store = NativeTranscriptStore::new(&connection, &["explicit-api-key-999".to_string()]);
+    let tid = "bg-compact-transcript";
+
+    store
+        .claim_transcript(tid, "writer-1")
+        .expect("claim writer-1");
+    for (turn_id, status) in [
+        ("turn-1", NativeTranscriptTurnStatus::Completed),
+        ("turn-2", NativeTranscriptTurnStatus::Interrupted),
+        ("turn-3", NativeTranscriptTurnStatus::Completed),
+    ] {
+        store
+            .begin_turn(BeginNativeTurn {
+                transcript_id: tid.to_string(),
+                turn_id: turn_id.to_string(),
+                messages: json!([{"role": "user", "content": format!("prompt {turn_id}")}]),
+                entries: json!([]),
+                provider: json!({"provider": "openai"}),
+                writer_id: Some("writer-1".to_string()),
+                incremental: true,
+            })
+            .expect("begin turn");
+        store
+            .update_turn(UpdateNativeTurn {
+                transcript_id: tid.to_string(),
+                turn_id: turn_id.to_string(),
+                status,
+                messages: json!([
+                    {"role": "user", "content": format!("prompt {turn_id}")},
+                    {"role": "assistant", "content": format!("reply {turn_id}")}
+                ]),
+                entries: json!([]),
+                usage: None,
+                error_message: None,
+                writer_id: Some("writer-1".to_string()),
+            })
+            .expect("finish turn");
+    }
+
+    // Wrong writer gets None from read-only snapshot loader.
+    assert!(
+        store
+            .load_turns_for_background_compaction(tid, "wrong-writer")
+            .expect("wrong writer snapshot")
+            .is_none()
+    );
+    let (loaded_turns, loaded_compaction) = store
+        .load_turns_for_background_compaction(tid, "writer-1")
+        .expect("writer-1 snapshot")
+        .expect("snapshot available");
+    assert_eq!(loaded_turns.len(), 3);
+    assert!(loaded_compaction.is_none());
+
+    let candidate_t1 = NativeBackgroundCompaction {
+        transcript_id: tid.to_string(),
+        covered_through_turn_id: "turn-1".to_string(),
+        covered_turn_count: 1,
+        summary: "Kept decision with explicit-api-key-999 and sk-live-secret987654321.".to_string(),
+        source_estimated_tokens: 4_000,
+        summary_estimated_tokens: 120,
+        model: Some("fake-model".to_string()),
+        created_at: 1_700_000_001,
+    };
+
+    // Wrong writer lease is rejected.
+    assert!(
+        !store
+            .save_background_compaction_if_current("wrong-writer", &candidate_t1)
+            .expect("wrong writer rejected")
+    );
+
+    // Non-completed boundary turn (turn-2 is Interrupted) is rejected.
+    assert!(
+        !store
+            .save_background_compaction_if_current(
+                "writer-1",
+                &NativeBackgroundCompaction {
+                    covered_through_turn_id: "turn-2".to_string(),
+                    covered_turn_count: 2,
+                    ..candidate_t1.clone()
+                },
+            )
+            .expect("interrupted boundary rejected")
+    );
+
+    // Mismatched turn_id at boundary is rejected.
+    assert!(
+        !store
+            .save_background_compaction_if_current(
+                "writer-1",
+                &NativeBackgroundCompaction {
+                    covered_through_turn_id: "turn-999".to_string(),
+                    ..candidate_t1.clone()
+                },
+            )
+            .expect("mismatched turn_id rejected")
+    );
+
+    // Valid compaction commits and redacts both explicit and pattern secrets.
+    assert!(
+        store
+            .save_background_compaction_if_current("writer-1", &candidate_t1)
+            .expect("save turn-1 compaction")
+    );
+    let saved = store
+        .load_background_compaction(tid)
+        .expect("load saved")
+        .expect("compaction exists");
+    assert_eq!(saved.covered_turn_count, 1);
+    assert_eq!(saved.covered_through_turn_id, "turn-1");
+    assert!(!saved.summary.contains("explicit-api-key-999"));
+    assert!(!saved.summary.contains("sk-live-secret987654321"));
+    assert!(saved.summary.contains("[redacted]"));
+
+    // Equal or smaller covered_turn_count is rejected (monotonic progress).
+    assert!(
+        !store
+            .save_background_compaction_if_current("writer-1", &candidate_t1)
+            .expect("non-advancing rejected")
+    );
+
+    // Advancing to turn-3 (Completed) succeeds.
+    let candidate_t3 = NativeBackgroundCompaction {
+        covered_through_turn_id: "turn-3".to_string(),
+        covered_turn_count: 3,
+        summary: "Updated summary covering turns 1 through 3.".to_string(),
+        source_estimated_tokens: 9_000,
+        summary_estimated_tokens: 180,
+        created_at: 1_700_000_002,
+        ..candidate_t1.clone()
+    };
+    assert!(
+        store
+            .save_background_compaction_if_current("writer-1", &candidate_t3)
+            .expect("save advancing compaction")
+    );
+    assert_eq!(
+        store
+            .load_background_compaction(tid)
+            .expect("load updated")
+            .expect("updated exists")
+            .covered_turn_count,
+        3
+    );
+
+    // While a new turn is running, both load_turns_for_background_compaction and save return None/false.
+    store
+        .begin_turn(BeginNativeTurn {
+            transcript_id: tid.to_string(),
+            turn_id: "turn-4".to_string(),
+            messages: json!([{"role": "user", "content": "running turn"}]),
+            entries: json!([]),
+            provider: json!({"provider": "openai"}),
+            writer_id: Some("writer-1".to_string()),
+            incremental: true,
+        })
+        .expect("begin running turn");
+    assert!(
+        store
+            .load_turns_for_background_compaction(tid, "writer-1")
+            .expect("running turn blocks snapshot")
+            .is_none()
+    );
+    assert!(
+        !store
+            .save_background_compaction_if_current(
+                "writer-1",
+                &NativeBackgroundCompaction {
+                    covered_through_turn_id: "turn-4".to_string(),
+                    covered_turn_count: 4,
+                    ..candidate_t3.clone()
+                },
+            )
+            .expect("running turn blocks save")
+    );
+
+    // Wrong writer cannot clear turns or derived compaction.
+    store
+        .clear(tid, Some("wrong-writer"))
+        .expect("wrong writer clear no-op");
+    assert!(
+        store
+            .load_background_compaction(tid)
+            .expect("compaction preserved on wrong-writer clear")
+            .is_some()
+    );
+
+    // Explicit clear removes turns AND derived compaction atomically.
+    store.clear(tid, None).expect("clear transcript");
+    assert!(
+        store
+            .load_background_compaction(tid)
+            .expect("load after clear")
+            .is_none()
+    );
+    // Stale save after clear cannot resurrect the cache even if lease was not changed.
+    assert!(
+        !store
+            .save_background_compaction_if_current("writer-1", &candidate_t1)
+            .expect("stale save after clear rejected")
+    );
+    assert!(
+        store
+            .load_background_compaction(tid)
+            .expect("still empty after rejected save")
+            .is_none()
+    );
+
+    // claim_transcript_and_clear also removes derived compaction atomically.
+    store
+        .claim_transcript(tid, "writer-2")
+        .expect("claim writer-2");
+    store
+        .begin_turn(BeginNativeTurn {
+            transcript_id: tid.to_string(),
+            turn_id: "turn-new-1".to_string(),
+            messages: json!([{"role": "user", "content": "fresh"}]),
+            entries: json!([]),
+            provider: json!({"provider": "openai"}),
+            writer_id: Some("writer-2".to_string()),
+            incremental: true,
+        })
+        .expect("begin fresh turn");
+    store
+        .update_turn(UpdateNativeTurn {
+            transcript_id: tid.to_string(),
+            turn_id: "turn-new-1".to_string(),
+            status: NativeTranscriptTurnStatus::Completed,
+            messages: json!([
+                {"role": "user", "content": "fresh"},
+                {"role": "assistant", "content": "done"}
+            ]),
+            entries: json!([]),
+            usage: None,
+            error_message: None,
+            writer_id: Some("writer-2".to_string()),
+        })
+        .expect("complete fresh turn");
+    assert!(
+        store
+            .save_background_compaction_if_current(
+                "writer-2",
+                &NativeBackgroundCompaction {
+                    covered_through_turn_id: "turn-new-1".to_string(),
+                    covered_turn_count: 1,
+                    summary: "Fresh summary".to_string(),
+                    ..candidate_t1
+                },
+            )
+            .expect("save fresh compaction")
+    );
+    store
+        .claim_transcript_and_clear(tid, "writer-3")
+        .expect("claim and clear");
+    assert!(
+        store
+            .load_background_compaction(tid)
+            .expect("compaction cleared by claim_transcript_and_clear")
+            .is_none()
+    );
+}

@@ -3658,3 +3658,427 @@ async fn multi_round_turn_emits_live_usage_and_persists_latest_round_context_not
 
     harness.drain().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_pre_compaction_runs_async_and_applies_on_next_turn_without_mutating_transcript()
+{
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let summary_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests_for_router = Arc::clone(&requests);
+    let summary_count_for_router = Arc::clone(&summary_count);
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let requests = Arc::clone(&requests_for_router);
+            let summary_count = Arc::clone(&summary_count_for_router);
+            async move {
+                let payload: Value = serde_json::from_str(&body).expect("chat request body");
+                let is_summary = payload.get("tools").is_none();
+                requests.lock().expect("requests").push(payload);
+                if is_summary {
+                    let count = summary_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let body = json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": format!("Compact summary gen {count}: preserved earlier architecture decisions.")
+                            },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 200, "completion_tokens": 20, "total_tokens": 220}
+                    })
+                    .to_string();
+                    return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+                }
+                let reply = format!("Detailed assistant analysis: {}", "r".repeat(6_000));
+                let event = json!({
+                    "choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]
+                });
+                let body = format!(
+                    "data: {event}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":4000,\"completion_tokens\":1500,\"total_tokens\":5500}}}}\n\ndata: [DONE]\n\n"
+                );
+                ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+            }
+        }),
+    );
+
+    let harness = Harness::start_with_wire(router, "chat", Arc::clone(&requests)).await;
+    harness.set_model_config_json(json!({
+        "max_input_tokens": 11_000,
+        "max_output_tokens": 1_000
+    }));
+
+    // Run 3 large completed turns so total effective context exceeds 65% of 10_000 input budget.
+    let e1 = harness.enqueue("cm-bg-1", &format!("TURN_ONE_MARKER {}", "a".repeat(6_000)));
+    let transcript_id = transcript_id_for(&e1);
+    assert!(
+        harness
+            .runner
+            .run_prompt(e1, harness.context())
+            .await
+            .expect("turn 1")
+            .ok
+    );
+    let e2 = harness.enqueue("cm-bg-2", &format!("TURN_TWO_MARKER {}", "b".repeat(6_000)));
+    assert!(
+        harness
+            .runner
+            .run_prompt(e2, harness.context())
+            .await
+            .expect("turn 2")
+            .ok
+    );
+    // Still only 2 turns (keep_recent_turns == 2) -> no background compaction yet.
+    harness
+        .runner
+        .wait_for_background_compaction(&transcript_id)
+        .await;
+    assert_eq!(summary_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let e3 = harness.enqueue(
+        "cm-bg-3",
+        &format!("TURN_THREE_MARKER {}", "c".repeat(6_000)),
+    );
+    assert!(
+        harness
+            .runner
+            .run_prompt(e3, harness.context())
+            .await
+            .expect("turn 3")
+            .ok
+    );
+    harness
+        .runner
+        .wait_for_background_compaction(&transcript_id)
+        .await;
+    assert_eq!(summary_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let saved_first = {
+        let conn = harness.db.connect().expect("conn");
+        NativeTranscriptStore::new(&conn, &[])
+            .load_background_compaction(&transcript_id)
+            .expect("load compaction")
+            .expect("compaction saved after turn 3")
+    };
+    assert_eq!(saved_first.covered_turn_count, 1);
+    assert!(saved_first.summary.contains("Compact summary gen 1"));
+    assert!(saved_first.summary_estimated_tokens < saved_first.source_estimated_tokens);
+
+    // Turn 4 consumes the background summary immediately, keeps turns 2 & 3 verbatim,
+    // emits a context diagnostic, and leaves durable transcript untouched.
+    let e4 = harness.enqueue(
+        "cm-bg-4",
+        &format!("TURN_FOUR_MARKER {}", "d".repeat(6_000)),
+    );
+    assert!(
+        harness
+            .runner
+            .run_prompt(e4, harness.context())
+            .await
+            .expect("turn 4")
+            .ok
+    );
+
+    let bodies_after_t4 = harness.request_bodies();
+    let t4_request = bodies_after_t4
+        .iter()
+        .rev()
+        .find(|body| body.get("tools").is_some())
+        .expect("turn 4 model request");
+    let t4_messages = t4_request
+        .get("messages")
+        .and_then(Value::as_array)
+        .expect("t4 messages");
+    assert!(has_message_text(
+        t4_messages,
+        ads_native::BACKGROUND_COMPACTION_ASSISTANT_PREFIX
+    ));
+    assert!(has_message_text(t4_messages, "Compact summary gen 1"));
+    assert!(
+        !has_message_text(t4_messages, "TURN_ONE_MARKER"),
+        "compacted turn 1 raw text should be replaced by summary"
+    );
+    assert!(has_message_text(t4_messages, "TURN_TWO_MARKER"));
+    assert!(has_message_text(t4_messages, "TURN_THREE_MARKER"));
+    assert!(has_message_text(t4_messages, "TURN_FOUR_MARKER"));
+    assert!(harness.events_of("context").iter().any(|event| {
+        event
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.ends_with("-bg-compaction"))
+    }));
+
+    // Wait for chained compaction after Turn 4 -> covers turns 1..=2 and includes gen 1 summary.
+    harness
+        .runner
+        .wait_for_background_compaction(&transcript_id)
+        .await;
+    assert_eq!(summary_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let saved_second = {
+        let conn = harness.db.connect().expect("conn");
+        let store = NativeTranscriptStore::new(&conn, &[]);
+        let turns = store
+            .list_turns(&transcript_id, None, false)
+            .expect("durable turns intact");
+        assert_eq!(
+            turns.len(),
+            4,
+            "durable transcript turns must remain unmodified"
+        );
+        assert!(turns[0].messages.to_string().contains("TURN_ONE_MARKER"));
+        store
+            .load_background_compaction(&transcript_id)
+            .expect("load chained compaction")
+            .expect("chained compaction saved")
+    };
+    assert_eq!(saved_second.covered_turn_count, 2);
+    assert!(saved_second.summary.contains("Compact summary gen 2"));
+
+    let all_bodies = harness.request_bodies();
+    let summary_requests: Vec<&Value> = all_bodies
+        .iter()
+        .filter(|body| body.get("tools").is_none())
+        .collect();
+    assert_eq!(summary_requests.len(), 2);
+    let second_summary_msgs = summary_requests[1]
+        .get("messages")
+        .and_then(Value::as_array)
+        .expect("second summary messages");
+    assert!(has_message_text(
+        second_summary_msgs,
+        "Compact summary gen 1"
+    ));
+    assert!(has_message_text(second_summary_msgs, "TURN_TWO_MARKER"));
+
+    harness.drain().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_turn_cancels_inflight_background_compaction_and_blocks_stale_commit() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let summary_started = Arc::new(tokio::sync::Notify::new());
+    let summary_release = Arc::new(tokio::sync::Notify::new());
+    let summary_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests_for_router = Arc::clone(&requests);
+    let started_for_router = Arc::clone(&summary_started);
+    let release_for_router = Arc::clone(&summary_release);
+    let calls_for_router = Arc::clone(&summary_calls);
+
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let requests = Arc::clone(&requests_for_router);
+            let started = Arc::clone(&started_for_router);
+            let release = Arc::clone(&release_for_router);
+            let calls = Arc::clone(&calls_for_router);
+            async move {
+                let payload: Value = serde_json::from_str(&body).expect("chat request body");
+                let is_summary = payload.get("tools").is_none();
+                requests.lock().expect("requests").push(payload);
+                if is_summary {
+                    let call_idx = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if call_idx == 1 {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    let body = json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": format!("Summary attempt {call_idx}")
+                            },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                    .to_string();
+                    return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+                }
+                let reply = format!("Reply {}", "y".repeat(6_000));
+                let event = json!({
+                    "choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]
+                });
+                let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+            }
+        }),
+    );
+
+    let harness = Harness::start_with_wire(router, "chat", Arc::clone(&requests)).await;
+    harness.set_model_config_json(json!({
+        "max_input_tokens": 11_000,
+        "max_output_tokens": 1_000
+    }));
+
+    let e1 = harness.enqueue("cm-race-1", &format!("RACE_1 {}", "a".repeat(6_000)));
+    let transcript_id = transcript_id_for(&e1);
+    assert!(
+        harness
+            .runner
+            .run_prompt(e1, harness.context())
+            .await
+            .expect("t1")
+            .ok
+    );
+    let e2 = harness.enqueue("cm-race-2", &format!("RACE_2 {}", "b".repeat(6_000)));
+    assert!(
+        harness
+            .runner
+            .run_prompt(e2, harness.context())
+            .await
+            .expect("t2")
+            .ok
+    );
+    let e3 = harness.enqueue("cm-race-3", &format!("RACE_3 {}", "c".repeat(6_000)));
+    assert!(
+        harness
+            .runner
+            .run_prompt(e3, harness.context())
+            .await
+            .expect("t3")
+            .ok
+    );
+
+    // Wait until turn 3's background compaction request hits the mock server.
+    tokio::time::timeout(Duration::from_secs(5), summary_started.notified())
+        .await
+        .expect("background compaction should start after turn 3");
+
+    // Immediately run Turn 4 while Turn 3's summary request is still blocked on the server.
+    // Turn 4 must cancel the in-flight compaction and complete without waiting on it.
+    let e4 = harness.enqueue("cm-race-4", "short follow-up");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            harness.runner.run_prompt(e4, harness.context()),
+        )
+        .await
+        .expect("turn 4 must not block on inflight background compaction")
+        .expect("turn 4")
+        .ok
+    );
+
+    // Release the old server handler and await Turn 4's fresh background compaction.
+    summary_release.notify_waiters();
+    harness
+        .runner
+        .wait_for_background_compaction(&transcript_id)
+        .await;
+
+    let saved = {
+        let conn = harness.db.connect().expect("conn");
+        NativeTranscriptStore::new(&conn, &[])
+            .load_background_compaction(&transcript_id)
+            .expect("load compaction")
+            .expect("fresh compaction from turn 4 should persist")
+    };
+    // Stale attempt 1 (covered_turn_count=1) must not win over Turn 4's compaction (covered_turn_count=2).
+    assert_eq!(saved.covered_turn_count, 2);
+    assert!(saved.summary.contains("Summary attempt 2"));
+
+    harness.drain().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_background_compaction_does_not_fail_turn_or_corrupt_continuation() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let summary_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let requests_for_router = Arc::clone(&requests);
+    let failures_for_router = Arc::clone(&summary_failures);
+
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let requests = Arc::clone(&requests_for_router);
+            let failures = Arc::clone(&failures_for_router);
+            async move {
+                let payload: Value = serde_json::from_str(&body).expect("chat request body");
+                let is_summary = payload.get("tools").is_none();
+                requests.lock().expect("requests").push(payload);
+                if is_summary {
+                    failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "temporary summary error",
+                    )
+                        .into_response();
+                }
+                let reply = format!("Normal reply {}", "m".repeat(6_000));
+                let event = json!({
+                    "choices": [{"delta": {"content": reply}, "finish_reason": "stop"}]
+                });
+                let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+            }
+        }),
+    );
+
+    let harness = Harness::start_with_wire(router, "chat", Arc::clone(&requests)).await;
+    harness.set_model_config_json(json!({
+        "max_input_tokens": 11_000,
+        "max_output_tokens": 1_000
+    }));
+
+    let e1 = harness.enqueue("cm-fail-bg-1", &format!("FAIL_BG_1 {}", "a".repeat(6_000)));
+    let transcript_id = transcript_id_for(&e1);
+    assert!(
+        harness
+            .runner
+            .run_prompt(e1, harness.context())
+            .await
+            .expect("t1")
+            .ok
+    );
+    let e2 = harness.enqueue("cm-fail-bg-2", &format!("FAIL_BG_2 {}", "b".repeat(6_000)));
+    assert!(
+        harness
+            .runner
+            .run_prompt(e2, harness.context())
+            .await
+            .expect("t2")
+            .ok
+    );
+    let e3 = harness.enqueue("cm-fail-bg-3", &format!("FAIL_BG_3 {}", "c".repeat(6_000)));
+    assert!(
+        harness
+            .runner
+            .run_prompt(e3, harness.context())
+            .await
+            .expect("t3")
+            .ok
+    );
+
+    harness
+        .runner
+        .wait_for_background_compaction(&transcript_id)
+        .await;
+    assert_eq!(
+        summary_failures.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "background compaction should attempt once without noisy retries"
+    );
+    {
+        let conn = harness.db.connect().expect("conn");
+        assert!(
+            NativeTranscriptStore::new(&conn, &[])
+                .load_background_compaction(&transcript_id)
+                .expect("load compaction")
+                .is_none()
+        );
+    }
+
+    // Subsequent turn still succeeds seamlessly with full durable transcript continuation.
+    let e4 = harness.enqueue("cm-fail-bg-4", "follow up after failed compaction");
+    assert!(
+        harness
+            .runner
+            .run_prompt(e4, harness.context())
+            .await
+            .expect("t4")
+            .ok
+    );
+    harness
+        .runner
+        .wait_for_background_compaction(&transcript_id)
+        .await;
+    harness.drain().await;
+}

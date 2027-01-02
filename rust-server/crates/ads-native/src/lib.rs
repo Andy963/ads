@@ -25,7 +25,16 @@ pub use capabilities::{
 pub use cfmem::{
     CfMemClient, CfMemMiddleware, CfMemScope, normalize_cfmem_url, resolve_cfmem_scope,
 };
-pub use compact::compact_execution;
+pub use compact::{
+    BACKGROUND_COMPACT_ENABLED_ENV, BACKGROUND_COMPACT_KEEP_RECENT_TURNS_ENV,
+    BACKGROUND_COMPACT_TIMEOUT_MS_ENV, BACKGROUND_COMPACT_TRIGGER_RATIO_ENV,
+    BACKGROUND_COMPACTION_ASSISTANT_PREFIX, BACKGROUND_COMPACTION_USER_ANCHOR,
+    BackgroundCompactionConfig, BackgroundCompactionPlan,
+    DEFAULT_BACKGROUND_COMPACT_KEEP_RECENT_TURNS, DEFAULT_BACKGROUND_COMPACT_MIN_PREFIX_TOKENS,
+    DEFAULT_BACKGROUND_COMPACT_TIMEOUT_MS, DEFAULT_BACKGROUND_COMPACT_TRIGGER_RATIO,
+    build_compaction_summary_messages, compact_execution, plan_background_compaction,
+    validate_background_compaction_summary,
+};
 pub use completion::{
     DEFAULT_NATIVE_STREAM_IDLE_TIMEOUT, NATIVE_STREAM_IDLE_TIMEOUT_ENV, complete_native_model,
     complete_native_model_with_thought, normalize_upstream_base_url,
@@ -33,12 +42,14 @@ pub use completion::{
 };
 pub use context::{
     ContextBudget, ContextDiagnostic, ContextProjection, DEFAULT_CONTEXT_WINDOW, TokenCalibration,
-    estimate_request_tokens, format_context_diagnostic, project_messages,
+    estimate_messages_tokens, estimate_request_tokens, format_context_diagnostic, project_messages,
     project_messages_with_calibration, project_messages_with_options,
 };
 pub use continuation::{
-    NativeContinuationContext, NativeContinuationTurn, estimate_native_continuation_tokens,
+    AppliedBackgroundCompaction, NativeContinuationContext, NativeContinuationTurn,
+    NativeIndexedContinuationTurn, compaction_matches_turns, estimate_native_continuation_tokens,
     project_native_continuation, project_native_continuation_turn,
+    project_native_continuation_with_compaction,
 };
 pub use directives::{
     SessionSearchMatch, ToolDirective, execute_tool_directives, execute_tool_directives_in,

@@ -100,4 +100,5 @@
 - 0089 - [ADR 0089: Watermarked, Budgeted Cross-Runtime Context Handoff](0089-watermarked-budgeted-cross-runtime-context-handoff.md)
 - 0090 - [ADR 0090: Manual-First Account Reset Dashboard with Matched Antigravity Quota Sync](0090-account-reset-dashboard-and-matched-agy-sync.md)
 - 0091 - [ADR 0091: Shared ACP Process Pooling for Antigravity](0091-shared-acp-process-pooling-for-antigravity.md)
+- 0092 - [ADR 0092: Asynchronous Background Context Pre-Compaction for Native Runtime](0092-native-background-context-pre-compaction.md)
 <!-- ADS:ADR_INDEX_END -->
